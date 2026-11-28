@@ -29,6 +29,7 @@ export async function typecheck(files: ReadonlyMap<string, string>): Promise<str
           racku: [at(join("src", "index.ts"))],
           "racku/std": [at(join("src", "std", "index.ts"))],
           "racku/bench": [at(join("src", "bench.ts"))],
+          "racku/ai": [at(join("src", "ai", "index.ts"))],
           valibot: [at(join("node_modules", "valibot"))],
         },
       },

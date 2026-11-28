@@ -272,3 +272,88 @@ The bench writes a device file for each stub and for its probe, which import the
 | `probeDevice(spec)` | function | Defines the device above the device on a bench, which passes every event it receives to the test. |
 | `StubDeviceSpec` | type | What a stub's device file passes to `stubDevice()`. |
 | `ProbeDeviceSpec` | type | What a probe's device file passes to `probeDevice()`. |
+
+## racku/ai
+
+The forms of AI APIs, their converters, the container, the connectors, and the agent loop. See [AI formats](../guides/ai.md), and the [reference of AI formats](ai.md) for what maps to what.
+
+### Chat
+
+| Export | Kind | What it is |
+|---|---|---|
+| `readChatRequest(api, body)`, `writeChatRequest(api, request, options?)` | function | Read a request of a chat API into the chat form, and write one. |
+| `readChatResponse(api, body)`, `writeChatResponse(api, response, options?)` | function | The same for responses that don't stream. |
+| `convertChatRequest(from, to, body, options?)`, `convertChatResponse(from, to, body, options?)` | function | Read with one API and write with another. |
+| `readChatStream(api)`, `writeChatStream(api, options?)` | function | A reader of an API's server-sent events into the form's events, and a writer back. |
+| `convertChatStream(from, to, options?)` | function | A `TransformStream` from the bytes of one API's stream to another's. |
+| `collectChat(options?)`, `chatEvents(response)` | function | Collect a stream's events into its response, and give the events of a response. |
+| `ChatRequestSchema`, `ChatResponseSchema`, `ChatStreamEventSchema` | constant | The schemas of the chat form. |
+| `AiChat` | constant | `ai-chat/v1`: `complete` and `stream`. |
+| `ChatApi` | type | `"anthropic.messages"`, `"openai.chat"`, or `"openai.responses"`. |
+| `ChatRequest`, `ChatResponse`, `ChatMessage`, `ChatPart`, `ChatCitation`, `ChatTool`, `ChatToolChoice`, `ChatChoice`, `ChatStopReason`, `ChatUsage`, `ChatReasoning`, `ChatOutputFormat` | type | The chat form. |
+| `ChatStreamEvent` | type | An event of a stream of the chat form. |
+| `ChatWriteOptions` | type | The options of the chat writers: `fallback`, `anthropicVersion`, `includeUsage`, and `maxBytes`. |
+| `ChatStreamReader`, `ChatStreamWriter`, `ChatCollector` | type | What `readChatStream`, `writeChatStream`, and `collectChat` return. |
+
+### Generation
+
+| Export | Kind | What it is |
+|---|---|---|
+| `readGenerationRequest(api, http)`, `writeGenerationRequest(api, request, options?)` | function | Read an HTTP request of a generation API into the generation form, and write one. |
+| `readGenerationTask(api, http)`, `writeGenerationTask(api, task, options?)` | function | Read an answer below 400 as a task, and write a task as an answer, to a poll or, with `answer: "start"`, to the request that started it. |
+| `pollGeneration(api, task)`, `cancelGeneration(api, task)` | function | The HTTP request that polls a task, and the one that cancels it, or `undefined`. |
+| `convertGenerationRequest(from, to, http, options?)`, `convertGenerationTask(from, to, http, options?)` | function | Read with one API and write with another. |
+| `GenerationRequestSchema`, `GenerationTaskSchema` | constant | The schemas of the generation form. |
+| `AiGeneration` | constant | `ai-generation/v1`: `start`, `get`, and `cancel`. |
+| `GenerationApi` | type | The id of a generation API, such as `"openai.images"`. |
+| `GenerationRequest`, `GenerationInput`, `GenerationRole`, `GenerationTask`, `GenerationStatus`, `GenerationOutput`, `GenerationMediaOutput`, `GenerationTextOutput`, `GenerationUsage` | type | The generation form. |
+| `GenerationWriteOptions` | type | The options of the generation writers: `fallback` and `answer`. |
+
+### Decisions
+
+| Export | Kind | What it is |
+|---|---|---|
+| `readDecisionRequest(api, http)`, `writeDecisionRequest(api, request, options?)` | function | Read an HTTP request of a decision API into the decision form, and write one. |
+| `readDecisionResponse(api, body)`, `writeDecisionResponse(api, response, options?)` | function | Read an answer's body, and write one, its answers in the order of `options.questions` where given. |
+| `convertDecisionRequest(from, to, http, options?)`, `convertDecisionResponse(from, to, body, options?)` | function | Read with one API and write with another. |
+| `DecisionRequestSchema`, `DecisionResponseSchema`, `DecisionQuestionSchema`, `DecisionAnswerSchema`, `DecisionContentSchema`, `DecisionPartSchema`, `DecisionOptionSchema`, `DecisionLevelSchema`, `DecisionUsageSchema` | constant | The schemas of the decision form. |
+| `AiDecision` | constant | `ai-decision/v1`: `decide`. |
+| `DecisionApi` | type | The id of a decision API, such as `"typesafe.systemone"`. |
+| `DecisionRequest`, `DecisionResponse`, `DecisionUsage` | type | A request and a response of the decision form. |
+| `DecisionQuestion`, `DecisionBooleanQuestion`, `DecisionChoiceQuestion`, `DecisionScoreQuestion`, `DecisionBoxQuestion`, `DecisionOption`, `DecisionLevel` | type | The questions, and the options and levels of choices and scores. |
+| `DecisionAnswer`, `DecisionBooleanAnswer`, `DecisionChoiceAnswer`, `DecisionScoreAnswer`, `DecisionBoxAnswer`, `DecisionRefusalAnswer`, `DecisionChoiceProbability`, `DecisionScoreProbability`, `DecisionBox` | type | The answers, and their probabilities and boxes. |
+| `DecisionContent`, `DecisionPart`, `DecisionTextPart`, `DecisionJsonPart`, `DecisionImagePart`, `DecisionMediaPart` | type | The evidence, instructions, and descriptions: a string, or parts. |
+| `DecisionWriteOptions` | type | The options of the decision writers: `fallback`, and for responses, `questions`. |
+
+### HTTP descriptions
+
+| Export | Kind | What it is |
+|---|---|---|
+| `toRequest(base, http, init?)`, `fromRequest(request, options?)` | function | A `Request` from a description, and a description from a `Request`, without its credentials. |
+| `toResponse(http)`, `fromResponse(response, options?)` | function | The same for responses. |
+| `AiHttpRequest`, `AiHttpResponse`, `AiHttpPart` | type | The descriptions of HTTP messages. |
+| `HttpReadOptions` | type | The options of `fromRequest` and `fromResponse`: `maxBytes`, and for `fromRequest`, `prefix`. |
+
+### Errors and extensions
+
+| Export | Kind | What it is |
+|---|---|---|
+| `readError(api, body, status?)`, `writeError(api, error)` | function | Read a vendor's error body into the error form, and write one with its status. |
+| `aiError(error)` | function | A `RackError` with the code `AI_VENDOR`, which a provider throws for a vendor's error. |
+| `dropExtensions(form, keep?)` | function | A copy of a form without its extension fields, except those that `keep` accepts. |
+| `AiErrorSchema` | constant | The schema of the error form. |
+| `AiError`, `AiErrorType` | type | The error form, and its types. |
+| `Extensions`, `VendorItem`, `Media` | type | What the forms share. |
+| `Unmapped`, `Fallback`, `FallbackAnswer`, `WriteOptions` | type | An item without an equivalent, the fallback that settles it, its answers, and the options of every writer. |
+
+### The container and server-sent events
+
+| Export | Kind | What it is |
+|---|---|---|
+| `pack(kind, value, limits?)`, `unpack(bytes, kind?, limits?)` | function | A value of a form as a MessagePack envelope, and back, checked against its kind's schema. |
+| `packStream(kind, limits?)`, `unpackStream(kind?, limits?)` | function | `TransformStream`s of envelopes, one after another. |
+| `readSse(options?)`, `writeSse()`, `formatSse(event)` | function | Server-sent events from bytes, to bytes, and one event as text. |
+| `SseReader` | class | A reader of server-sent events, to push bytes into. |
+| `AiKind` | type | A kind of the container, such as `"chat.request"`. |
+| `CodecLimits` | type | The bounds of the container: `maxBytes` and `maxDepth`. |
+| `SseEvent`, `SseReadOptions` | type | An event, and the options of reading. |

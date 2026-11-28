@@ -1,0 +1,183 @@
+/**
+ * Runs the app of the AI guide, docs/guides/ai.md, file by file, as the guide shows it: a
+ * provider of ai-chat/v1 for Anthropic's Messages API, here a fake one, and a gateway that answers
+ * OpenAI's Chat Completions.
+ *
+ * @decision .agents/decisions/261128_012949-ai-api-formats.md#documentation
+ */
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { join } from "node:path";
+import { ROOT, type TempApp, tempApp } from "./fixtures/app.ts";
+import { typecheck } from "./fixtures/typecheck.ts";
+
+const GUIDE = await Bun.file(join(ROOT, "docs", "guides", "ai.md")).text();
+
+/** The guide's files of the app under gateway/, by path. */
+function files(): Map<string, string> {
+  const result = new Map<string, string>();
+  for (const [, code = ""] of GUIDE.matchAll(/```ts\n([\s\S]*?)```/g)) {
+    const path = /^\/\/ (gateway\/[\w./-]+\.ts)\n/.exec(code)?.[1];
+    if (path === undefined) continue;
+    if (result.has(path)) throw new Error(`${path} appears twice in the guide`);
+    result.set(path, code);
+  }
+  return result;
+}
+
+const apps: TempApp[] = [];
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map((app) => app.remove()));
+});
+
+let upstream: ReturnType<typeof Bun.serve>;
+const reply = (content: unknown[], stop: string) => ({
+  id: "msg_1",
+  type: "message",
+  role: "assistant",
+  model: "claude-opus-5-5",
+  content,
+  stop_reason: stop,
+  stop_sequence: null,
+  usage: { input_tokens: 12, output_tokens: 6 },
+});
+beforeAll(() => {
+  // A fake of Anthropic's Messages API: a tool call when the assistant has tools, and an answer.
+  upstream = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const body = (await request.json()) as {
+        tools?: { name: string }[];
+        messages: { content: string | { type: string; content?: string | { text: string }[] }[] }[];
+        stream?: boolean;
+      };
+      const last = body.messages.at(-1)?.content;
+      const result = Array.isArray(last)
+        ? last.find((part) => part.type === "tool_result")
+        : undefined;
+      let message: unknown;
+      if (result !== undefined) {
+        // Anthropic's writer sends a result of one plain text part as a string.
+        const time =
+          typeof result.content === "string" ? result.content : (result.content?.[0]?.text ?? "");
+        message = reply([{ type: "text", text: `It is ${time}.` }], "end_turn");
+      } else if (body.tools?.some((tool) => tool.name === "clock_now")) {
+        message = reply(
+          [{ type: "tool_use", id: "toolu_1", name: "clock_now", input: {} }],
+          "tool_use",
+        );
+      } else {
+        message = reply([{ type: "text", text: "Hello! How can I help?" }], "end_turn");
+      }
+      if (body.stream !== true) return Response.json(message);
+      const events = [
+        {
+          type: "message_start",
+          message: { ...(message as object), content: [], stop_reason: null },
+        },
+        ...(message as { content: Record<string, unknown>[] }).content.flatMap((block, index) => [
+          {
+            type: "content_block_start",
+            index,
+            content_block:
+              block.type === "text" ? { type: "text", text: "" } : { ...block, input: {} },
+          },
+          block.type === "text"
+            ? {
+                type: "content_block_delta",
+                index,
+                delta: { type: "text_delta", text: block.text },
+              }
+            : {
+                type: "content_block_delta",
+                index,
+                delta: { type: "input_json_delta", partial_json: "{}" },
+              },
+          { type: "content_block_stop", index },
+        ]),
+        {
+          type: "message_delta",
+          delta: {
+            stop_reason: (message as { stop_reason: string }).stop_reason,
+            stop_sequence: null,
+          },
+          usage: { output_tokens: 6 },
+        },
+        { type: "message_stop" },
+      ];
+      return new Response(
+        events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+        {
+          headers: { "content-type": "text/event-stream" },
+        },
+      );
+    },
+  });
+});
+afterAll(() => upstream.stop(true));
+
+async function freePort(): Promise<number> {
+  const server = Bun.serve({ port: 0, fetch: () => new Response() });
+  const { port } = server;
+  await server.stop();
+  return port as number;
+}
+
+// @doc docs/guides/ai.md#a-gateway-device
+test("the gateway of the AI guide runs as written", async () => {
+  const sources = files();
+  expect([...sources.keys()].sort()).toEqual([
+    "gateway/devices/claude.ts",
+    "gateway/devices/gateway.ts",
+    "gateway/rack.ts",
+  ]);
+  expect(await typecheck(sources)).toBe("");
+  const app = await tempApp();
+  apps.push(app);
+  const port = String(await freePort());
+  for (const [path, code] of sources) {
+    await app.write(
+      path,
+      code.replaceAll("https://api.anthropic.com", upstream.url.origin).replaceAll("3000", port),
+    );
+  }
+  await app.write(
+    "main.ts",
+    `import { start } from "racku";
+import manifest from "./gateway/rack.ts";
+
+const running = await start(manifest, { baseDir: import.meta.dir + "/gateway" });
+try {
+  const chat = await fetch("http://127.0.0.1:${port}/v1/chat/completions", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ messages: [{ role: "user", content: "Hello" }] }),
+  });
+  console.log(JSON.stringify(await chat.json()));
+} finally {
+  await running.stop();
+}
+`,
+  );
+  const run = Bun.spawn([process.execPath, "main.ts"], {
+    cwd: app.dir,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, stdout, stderr] = await Promise.all([
+    run.exited,
+    new Response(run.stdout).text(),
+    new Response(run.stderr).text(),
+  ]);
+  expect({ code, stderr: code === 0 ? "" : stderr }).toEqual({ code: 0, stderr: "" });
+  const [chat] = stdout
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line));
+  expect(chat).toMatchObject({
+    object: "chat.completion",
+    choices: [
+      { message: { role: "assistant", content: "Hello! How can I help?" }, finish_reason: "stop" },
+    ],
+  });
+}, 60_000);

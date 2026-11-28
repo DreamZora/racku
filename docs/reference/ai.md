@@ -1,0 +1,497 @@
+# AI formats
+
+What maps to what in `racku/ai`, API by API: the common fields of each form and the vendor fields they come from, what has no equivalent and what happens to it by default, and how values come back changed after a round trip. [AI formats](../guides/ai.md) explains how to use them; [API](api.md#rackuai) lists the exports.
+
+Every field that a reader doesn't map stays in the form's `extensions`, under the API's id and in the vendor's shape, and goes back to that API unchanged. An item of a list that a reader can't map becomes a vendor item, `{ type: "vendor", api, value }`.
+
+## Chat
+
+Three APIs: `anthropic.messages`, Anthropic's Messages API; `openai.chat`, OpenAI's Chat Completions; and `openai.responses`, OpenAI's Responses API.
+
+### Anthropic Messages
+
+Requests, `POST /v1/messages`:
+
+| Anthropic | Form |
+|---|---|
+| `model`, `max_tokens`, `stop_sequences`, `stream` | `model`, `maxOutputTokens`, `stop`, `stream` |
+| `system`, a string or text blocks | `system`, text parts |
+| `messages[].role`: `user`, `assistant`, and `system` between turns | `messages[].role` |
+| content as a string | one text part |
+| `text`, with `citations` | a text part; `web_search_result_location` citations as `url` citations, others as vendor items |
+| `image`, with a `base64`, `url`, or `file` source | an image part, with `data`, `url`, or `file` media |
+| `document`, with a `base64`, `text`, `url`, or `file` source, and a `title` | a file part, with `data`, `text`, `url`, or `file` media, and `title` |
+| `tool_use` | a tool call, with the JSON text of `input` |
+| `tool_result`, with `is_error` | a tool result, with `error` |
+| `thinking`, with `signature`; `redacted_thinking`, with `data` | a reasoning part with `text` and `signature`; with `encrypted` |
+| `tools[]` without a `type`, or with `"custom"`, with `strict` | a function tool, `input_schema` as `parameters`, with `strict` |
+| `tool_choice` `auto`, `any`, `tool`, `none`; `disable_parallel_tool_use` | `toolChoice` `auto`, `required`, `tool`, `none`; `parallelToolCalls: false` |
+| `temperature`, `top_p`, `top_k` | `temperature`, `topP`, `topK` |
+| `thinking`: `enabled` with `budget_tokens`, `adaptive`, `disabled`; `display` `summarized` or `omitted` | `reasoning.enabled` and `budgetTokens`; `reasoning.summary` `auto` or `none` |
+| `output_config.effort`, `output_config.format` | `reasoning.effort`, `output.format` of type `json_schema` |
+| `metadata.user_id` | `userId` |
+
+- Other content blocks, such as server tool uses and their results, are vendor items; other tools, such as server tools, are vendor tools; other fields, such as `cache_control`, `service_tier`, `container`, `mcp_servers`, and `context_management`, are extension fields.
+- The writer puts `system` and every leading message of the role `system` or `developer` into the top-level `system`, and writes later ones as messages of the role `system`.
+- Values: effort `minimal` becomes `low`; effort `none` becomes `thinking: { type: "disabled" }` when `reasoning.enabled` is absent; `reasoning.enabled: true` without `budgetTokens` becomes `thinking: { type: "adaptive" }`; summaries `concise` and `detailed` become `display: "summarized"`; `toolChoice` `required` becomes `any`.
+- The option `anthropicVersion` is `"2026-10-21"` by default, or `"2023-06-01"`. With `2026-10-21`, `temperature`, `topP`, and `topK` drop, a file part in an assistant message fails, and citations of a text part in a user message drop.
+
+Responses: `id`, `model`, `content`, `stop_reason`, `stop_sequence`, and `usage` map to the response's `id`, `model`, its one choice's content, stop reason, and stop sequence, and its usage; the other fields are extension fields.
+
+### OpenAI Chat Completions
+
+Requests, `POST /v1/chat/completions`:
+
+| Chat Completions | Form |
+|---|---|
+| `model`, `stream`, `temperature`, `top_p`, `parallel_tool_calls` | the same fields in camelCase |
+| `max_completion_tokens`, or the deprecated `max_tokens` without it | `maxOutputTokens` |
+| `stop`, a string or a list | `stop` |
+| messages of the roles `system`, `developer`, `user`, `assistant` | messages of those roles |
+| a run of messages of the role `tool`, with `tool_call_id` | a user message with their tool results |
+| content as a string, or parts `text`, `image_url` with `detail`, `input_audio`, `file`, `refusal` | text, image with `detail`, audio, file, and refusal parts |
+| `refusal` and `tool_calls` of an assistant message, of the types `function` and `custom` | a refusal part and tool calls, `custom` ones with `freeform: true` |
+| `tools[]` of the types `function` and `custom` | function and freeform tools |
+| `tool_choice` `none`, `auto`, `required`, or a named tool | `toolChoice` |
+| `reasoning_effort` | `reasoning.effort`, with `reasoning.enabled` `false` for `none` and `true` for the others |
+| `verbosity`, `response_format` | `output.verbosity`, `output.format` |
+| `safety_identifier` | `userId` |
+
+- Other fields, such as `n`, `seed`, `logprobs`, `logit_bias`, `modalities`, `audio`, `web_search_options`, `store`, `metadata`, `service_tier`, and `prompt_cache_key`, are extension fields. Messages of the deprecated role `function` are vendor items.
+- The writer puts `system` into a leading message of the role `system`, and the tool results of a user message into `tool` messages, before a user message with the rest of its parts.
+- `store`, `metadata`, `service_tier`, `moderation`, `prompt_cache_key`, `prompt_cache_options`, `prompt_cache_retention`, `top_logprobs`, `user`, and a part's `prompt_cache_breakpoint` carry over between the extensions of Chat Completions and Responses.
+
+Responses: `id`, `model`, `created`, `choices[].message`, `finish_reason`, and `usage` map to the form, and `url_citation` annotations become `url` citations of the text part whose range they give. The writer joins a choice's text parts into its `content`, and writes its refusal parts as its `refusal`.
+
+### OpenAI Responses
+
+Requests, `POST /v1/responses`:
+
+| Responses | Form |
+|---|---|
+| `model`, `stream`, `temperature`, `top_p`, `parallel_tool_calls`, `max_output_tokens` | `model`, `stream`, `temperature`, `topP`, `parallelToolCalls`, `maxOutputTokens` |
+| `instructions` | `system`, one text part |
+| `input` as a string | one user message |
+| a message item of any role, with `input_text`, `input_image` with `detail`, `input_file`, `output_text` with `annotations`, and `refusal` content | a message with text, image, file, and refusal parts |
+| `function_call` and `custom_tool_call` items | tool calls in an assistant message, by `call_id` |
+| `function_call_output` and `custom_tool_call_output` items | tool results in a user message, by `call_id` |
+| `reasoning` items, with `summary`, `content`, and `encrypted_content` | reasoning parts with `summary`, `text`, and `encrypted` |
+| `tools[]` of the types `function` and `custom` | function and freeform tools |
+| `tool_choice` | `toolChoice` |
+| `reasoning.effort`, `reasoning.summary` | `reasoning.effort`, `reasoning.summary` |
+| `text.format`, `text.verbosity` | `output.format`, `output.verbosity` |
+| `safety_identifier` | `userId` |
+
+- Items of other types, such as hosted tool calls and `item_reference`, are vendor items; tools of other types, such as `web_search` and `mcp`, are vendor tools; other fields, such as `include`, `store`, `background`, `previous_response_id`, and `conversation`, are extension fields.
+- The `type`, `id`, and `status` of items are extensions of their parts. The writer writes consecutive text and refusal parts of an assistant message as one message item while they carry the same item id, or none.
+- The writer writes `system` as `instructions`, joining several text parts with blank lines, and an image without `detail` with `detail: "auto"`.
+
+Responses: `id`, `model`, `created_at`, `output`, `usage`, and `error` map to the form, with the stop reason from `status`, `incomplete_details.reason`, and the calls in `output`.
+
+### Streams of the chat APIs
+
+- `readChatStream(api)` and `writeChatStream(api)` turn each API's events into the form's events, and back: `start`, `part`, `delta`, `citation`, `part_end`, `finish`, `usage`, `end`, and `error`.
+- Anthropic: `message_start` is `start`; `content_block_start` is `part`; `text_delta`, `thinking_delta`, `input_json_delta`, and `signature_delta` are `delta` events; `citations_delta` is `citation`; `content_block_stop` is `part_end`; `message_delta` is `finish` and `usage`; `message_stop` is `end`; `error` is `error`; `ping` and other events are vendor items.
+- Chat Completions: the first chunk is `start`; a choice's `content`, `refusal`, and each index of `tool_calls` begin a part on their first non-empty value, and add `delta` events after; `finish_reason` is `finish`; the chunk of usage is `usage`; `[DONE]` is `end`.
+- Responses: `response.created` is `start`; `response.output_item.added` and `response.content_part.added` begin parts; the `.delta` events are `delta` events; `response.output_text.annotation.added` is `citation`; `response.output_item.done` is `part_end`; `response.completed` and `response.incomplete` are `finish`, `usage`, and `end`; `error` and `response.failed` are `error`. The writer rebuilds the events that only repeat what came before, with `sequence_number`s of its own, from 0.
+- `end()` of a reader fails with `AI_INVALID` when the stream stopped before its last event. `convertChatStream(from, to)` writes the target's error event and closes when an event fails to convert.
+
+### Stop reasons
+
+| Anthropic | Form | Chat Completions | Responses |
+|---|---|---|---|
+| `end_turn` | `end` | `stop` | `completed` |
+| `max_tokens` | `max_tokens` | `length` | `incomplete`, `max_output_tokens` |
+| `stop_sequence` | `stop_sequence` | `stop` | `completed` |
+| `tool_use` | `tool_calls` | `tool_calls` | `completed`, with calls in `output` |
+| `refusal` | `content_filter` | `content_filter` | `incomplete`, `content_filter` |
+| `pause_turn` | `pause` | none | none |
+| `model_context_window_exceeded` | `context_limit` | `length` | `incomplete`, `max_output_tokens` |
+
+A reader takes the first row that holds the API's value, so Chat Completions' `stop` reads as `end`.
+
+### Usage
+
+- The form's `inputTokens` counts every input token, cache reads and writes included: Anthropic's is the sum of `input_tokens`, `cache_creation_input_tokens`, and `cache_read_input_tokens`, and its writer subtracts them again; OpenAI's input tokens already count them.
+- `cacheReadTokens`, `cacheWriteTokens`, and `reasoningTokens` map to OpenAI's `cached_tokens`, `cache_write_tokens`, and `reasoning_tokens`, and Anthropic's `cache_read_input_tokens` and `cache_creation_input_tokens`.
+- OpenAI's writers write `totalTokens`, or the sum of `inputTokens` and `outputTokens` when the form lacks it.
+
+### What fails without a fallback
+
+- Fail: the stop reason `pause` for Chat Completions and Responses; `stop` for Responses; content that a role can't hold; audio for Anthropic and Responses; files of another vendor, and documents given as text, for Chat Completions and Responses; tool results with images or files for Chat Completions; freeform tools, and tool calls whose input isn't an object, for Anthropic; refusal parts for Anthropic; vendor items of another API; `output.format` of type `json` for Anthropic; more than one choice for Anthropic and Responses; a response's `error` for Anthropic and Chat Completions; with `anthropicVersion: "2026-10-21"`, a file part in an assistant message; the extension fields `previous_response_id`, `conversation`, `prompt`, `background`, and `background_options` of Responses, `mcp_servers`, `container`, and `thread` of Anthropic, and `n` above 1, `modalities` other than text, `audio`, and `web_search_options` of Chat Completions; and fields that an API requires.
+- Drop: every other unmapped field and extension field, such as `topK`, `seed`, cache control, `detail` of images for Anthropic, citations the target can't carry, reasoning parts of another API, usage details, and vendor events of another API in streams.
+- Required: `model` for every API, and `max_tokens` for Anthropic. Ids and times that a response lacks, the writer fills.
+
+### Normalizations
+
+A round trip through a chat API gives its input back, except:
+
+- A list that holds one plain text part is written as a string where the API takes a string.
+- Responses' `instructions` hold several text parts joined with blank lines.
+- A Chat Completions response joins a choice's text parts into one `content`, and an assistant message without text has `content: null`; one whose content holds only refusal parts is written with `content: null` and their text as `refusal`.
+- Chat Completions' `max_tokens` is written as `max_completion_tokens`, a `stop` string as a list of one, and a chunk's `usage: null` is left out; in streams, each event is a chunk of its own.
+- Fields that a response always has are written with `null` or the defaults the API gives them.
+- A Responses image without `detail` is written with `detail: "auto"`, and an assistant message without an id, of plain text, in the short form `{ role: "assistant", content }`.
+- Anthropic's thinking blocks start without `signature`, which a `signature_delta` carries.
+- Responses' streams have their repeated events rebuilt, with `sequence_number`s of the writer's own.
+
+### Errors of the chat APIs
+
+`readError(api, body, status?)` reads Anthropic's `{ type: "error", error: { type, message } }` and OpenAI's `{ error: { message, type, param, code } }`, and `writeError(api, error)` writes them with the status of each type:
+
+| Type | Anthropic | OpenAI |
+|---|---|---|
+| `invalid_request`, `content_filter` | `invalid_request_error`, 400 | `invalid_request_error`, 400 |
+| `authentication` | `authentication_error`, 401 | `authentication_error`, 401 |
+| `billing` | `billing_error`, 402 | `insufficient_quota`, 429 |
+| `permission` | `permission_error`, 403 | `permission_error`, 403 |
+| `not_found` | `not_found_error`, 404 | `not_found_error`, 404 |
+| `too_large` | `request_too_large`, 413 | `invalid_request_error`, 413 |
+| `rate_limit` | `rate_limit_error`, 429 | `rate_limit_error`, 429 |
+| `server` | `api_error`, 500 | `server_error`, 500 |
+| `timeout` | `timeout_error`, 504 | `timeout_error`, 504 |
+| `overloaded` | `overloaded_error`, 529 | `service_unavailable_error`, 503 |
+
+### The chat connector
+
+`ai-chat/v1` has two members: `complete`, which answers with a `ChatResponse`, and `stream`, which answers with a byte stream of `chat.event` frames of the container. The member decides whether the answer streams. A provider throws `aiError(error)` for a vendor's error, which reaches the caller as `AI_VENDOR` with the error in `data.error`; once `stream` has answered, a vendor's error is the stream's last event.
+
+## Generation
+
+Fourteen APIs, which answer with a result at once or with a task to poll. Their writers return, and their readers take, the HTTP descriptions below.
+
+### HTTP requests and responses
+
+- `AiHttpRequest` is `{ method, path, headers?, body? | multipart? }`: the path below the API's base URL, with its query, or an absolute URL that the vendor gave; protocol headers in lowercase, never credentials; a JSON body or multipart parts.
+- `AiHttpResponse` is `{ status, headers?, body }`, the body JSON or a `Uint8Array`.
+- `toRequest(base, http, init?)` makes a `Request`, with the headers and the signal of `init`, and `redirect: "error"`. An absolute path must be `https` and on the base's host, or below `bfl.ai`, where BFL's polling URLs point; others fail with `AI_INVALID`.
+- `fromRequest(request, options?)` keeps `content-type`, `accept`, and the protocol headers `x-runway-version`, `x-dashscope-async`, `x-dashscope-sse`, `x-dashscope-ossresourceresolve`, `typesafe-danger-zone-images`, and `typesafe-danger-zone-long-context`, and no others. `options.prefix` comes off the path.
+- `fromRequest` and `fromResponse` read at most `maxBytes`, 64 MiB by default, and fail with `AI_LIMIT` beyond. A body is JSON when its content type says so, multipart for `multipart/form-data`, and bytes otherwise.
+
+### OpenAI Images
+
+`openai.images`, base `https://api.openai.com/v1`: `POST /images/generations`, and `POST /images/edits` for a request with inputs, written as JSON; it answers at once.
+
+| OpenAI | Form |
+|---|---|
+| `model`, `prompt`, `quality`, `background` | the same |
+| `n` | `count` |
+| `size` `"WxH"` | `width`, `height` |
+| `output_format` `png`, `jpeg`, `webp`, `gif`, `svg` | `format`, as media types |
+| `safety_identifier` | `userId` |
+| `images[]`, `{ image_url }` or `{ file_id }`; multipart `image` and `image[]` | references |
+| `mask` | a mask, of the mode `alpha` |
+| `markup` | a vendor item |
+| answer: `created`; `data[]` with `b64_json` or `url`, and `revised_prompt`; `size`; `output_format`; `usage` | `createdAt`; image outputs with `revisedPrompt`, their dimensions, and their media type; usage |
+
+- The reader reads multipart edits too, with numbers and booleans parsed and names such as `svg[model]` nested; the writer writes them as JSON, with files as data URLs.
+- A moderation block, `moderation_blocked`, reads as the type `content_filter`. The API reports failures only as errors: a task that hasn't succeeded can't be its answer.
+
+### Gemini images
+
+`google.images`, base `https://generativelanguage.googleapis.com/v1beta`, or Vertex's `…/v1/projects/{project}/locations/{location}/publishers/google`: `POST /models/{model}:generateContent`; it answers at once.
+
+| Gemini | Form |
+|---|---|
+| the path's model | `model` |
+| the text part of the one user content of `contents` | `prompt` |
+| its `inlineData` and `fileData` parts | references |
+| `generationConfig.imageConfig.aspectRatio`, `.imageSize` | `aspectRatio`, `resolution` |
+| `generationConfig.seed`, `.candidateCount` | `seed`, `count` |
+| answer: the parts of every candidate | outputs, images and text, each with its candidate's index as `candidate` in its extensions |
+| `usageMetadata` | usage |
+
+- `contents` of more than one content, or with more than one text part, stays whole in the extensions.
+- Parts with `thought: true` are vendor items. A blocked prompt, or no image and a first candidate that ends with a reason that blocks images, such as `IMAGE_SAFETY`, fails with `content_filter`.
+
+### Stability AI
+
+`stability.images`, base `https://api.stability.ai/v2beta`: `POST /stable-image/{endpoint}`, multipart, with `accept: application/json`; some endpoints start a task, polled at `GET /results/{id}`.
+
+| Stability | Form |
+|---|---|
+| the endpoint `generate/ultra`, `generate/core`, `generate/sd3` with or without `model`, or another path such as `edit/inpaint` | `model`: `ultra`, `core`, `sd3`, a model whose name begins with `sd3.`, or the path |
+| `prompt`, `negative_prompt`, `aspect_ratio`, `seed`, `output_format` | `prompt`, `negativePrompt`, `aspectRatio`, `seed`, `format` |
+| the file `image`; `mask`; `style_image`; other files, by `part` in the input's extensions | the first reference; a mask of the mode `white`; a style; references |
+| answer `{ image, finish_reason, seed }`, or bytes with those headers | one image output, its type from its bytes |
+| `{ id }`; a poll's `202` | `queued`; `running` |
+
+`finish_reason: "CONTENT_FILTERED"` fails with `content_filter`, its blurred image kept in `outputs`.
+
+### Black Forest Labs
+
+`bfl.flux`, base `https://api.bfl.ai/v1` or a regional host: `POST /{model}`, a task polled at the `polling_url` it answers with.
+
+| BFL | Form |
+|---|---|
+| the path | `model` |
+| `prompt`, `width`, `height`, `aspect_ratio`, `resolution`, `seed`, `output_format` | `prompt`, `width`, `height`, `aspectRatio`, `resolution`, `seed`, `format` |
+| `prompt_upsampling`, or `disable_pup` inverted for `flux-2-pro` and `flux-2-max` models | `enhancePrompt` |
+| `user`, `webhook_url` | `userId`, `callbackUrl` |
+| `images` (`flux-3-`), `image` with `mask` (fill and expand), `image_prompt` (`flux-pro-1.1`), `input_image` to `input_image_8` (others) | references, and a mask of the mode `white` |
+| `result.sample`, `progress` | an image output, `progress` |
+
+BFL's polls don't repeat `polling_url`: a caller keeps it from the start's task, in the extensions of the tasks it polls with. Statuses: `Pending` is `queued`; `Reasoning` and `Generating` are `running`; `Ready` is `succeeded`; `Request Moderated` and `Content Moderated` fail with `content_filter`; `Error`, `Failed`, and `No Card Generated` fail; `Task not found` fails with `not_found`. `flux-3-` models have no `seed`, `output_format`, or `webhook_url`.
+
+### xAI images
+
+`xai.images`, base `https://api.x.ai/v1`: `POST /images/generations`, or `/images/edits` with references; at once, or a task when `deferred`, polled at `GET /images/{id}`.
+
+| xAI | Form |
+|---|---|
+| `model`, `prompt`, `resolution`, `quality` | the same |
+| `n`, `aspect_ratio`, `user` | `count`, `aspectRatio`, `userId` |
+| `image`, or `images`, each `{ url }` or `{ file_id }` | references |
+| `data[]` with `url` or `b64_json` and `mime_type` | image outputs |
+
+Statuses: `pending` is `running`, `done` is `succeeded`, `failed` fails, and `expired` fails with the type `timeout` and the code `expired`.
+
+### Seedream
+
+`ark.images`, base `https://ark.cn-beijing.volces.com/api/v3` or `https://ark.ap-southeast.bytepluses.com/api/v3`: `POST /images/generations`; it answers at once.
+
+| Ark | Form |
+|---|---|
+| `model`, `prompt`, `watermark`, `background` | the same |
+| `image`, a string or a list | references |
+| `size` `"WxH"`, or a tier such as `"2K"` | `width` and `height`, or `resolution`; with both, `resolution` has no field |
+| `output_format`, `safety_identifier` | `format`, `userId` |
+| `data[]` with `url` or `b64_json`, and `size` | image outputs with their dimensions; an item with an `error` is a vendor item |
+
+### Veo
+
+`google.veo`, base `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google`: `POST /models/{model}:predictLongRunning`, a task polled with `POST /models/{model}:fetchPredictOperation`.
+
+| Veo | Form |
+|---|---|
+| `instances[0].prompt` | `prompt` |
+| `instances[0].image`, `.lastFrame`, `.video`, `.mask` | a first frame, a last frame, a source, a mask |
+| `instances[0].referenceImages`, `referenceType` `asset` or `style` | references, styles |
+| `parameters.sampleCount`, `.durationSeconds`, `.aspectRatio`, `.resolution`, `.seed`, `.negativePrompt`, `.enhancePrompt`, `.generateAudio`, `.task` | `count`, `duration`, `aspectRatio`, `resolution`, `seed`, `negativePrompt`, `enhancePrompt`, `audio`, `operation` |
+| media `{ bytesBase64Encoded, mimeType }`, `{ gcsUri, mimeType }` | bytes, `gs://` URLs |
+| the start's `name`; `done`; `response.videos[]` | `id`; `running` or the end; video outputs |
+
+A poll's answer without videos and with `raiMediaFilteredCount` above 0 fails with `content_filter`.
+
+### Runway
+
+`runway.videos`, base `https://api.dev.runwayml.com/v1`, header `x-runway-version: 2024-11-06`: `POST /text_to_video`, `/image_to_video` with frames, `/video_to_video` with a source; a task polled at `GET /tasks/{id}` and cancelled with `DELETE /tasks/{id}`.
+
+| Runway | Form |
+|---|---|
+| `model`, `negativePrompt`, `duration`, `seed`, `audio`, `resolution` | the same |
+| `promptText` | `prompt` |
+| `ratio` `"W:H"` in pixels | `width`, `height` |
+| `outputFormat` `mp4`, `mov` | `format` |
+| `promptImage`, a string or `[{ uri, position }]` | a first frame, or frames |
+| `references`, `referenceVideos`, `referenceAudio`; `videoUri` | references; a source |
+| `status`, `createdAt`, `progress`, `output[]`, `failure`, `failureCode` | the task |
+
+Statuses: `PENDING` and `THROTTLED` are `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAILED`, and `CANCELLED`.
+
+### Kling
+
+`kling.videos`, base `https://api-singapore.klingai.com` or `https://api-beijing.klingai.com`: `POST /text-to-video/{model}`, `/image-to-video/{model}` with frames only, `/omni-video/{model}` with other inputs; a task polled at `GET /tasks?task_ids={id}`.
+
+| Kling | Form |
+|---|---|
+| the path's model; `prompt`, or a `prompt` item of `contents` | `model`; `prompt` |
+| `settings.resolution`, `.aspect_ratio`, `.duration`, `.audio` (`native`, `off`) | `resolution`, `aspectRatio`, `duration`, `audio` |
+| `options.callback_url`, `.watermark_info.enabled` | `callbackUrl`, `watermark` |
+| `contents`: `first_frame`, `last_frame`, `refer_image`, `feature_video`, `base_video` | frames, references, a source |
+| `middle_frame`, `element`, `voice` items | vendor items |
+| the envelope's `data`; `create_time`, `update_time` in milliseconds; `outputs[]`; `message` | the task |
+
+Statuses: `submitted` is `queued`, `processing` is `running`, then `succeeded` and `failed`; a poll with an empty list fails with `not_found`.
+
+### MiniMax
+
+`minimax.videos`, base `https://api.minimax.io`: `POST /v2/video_generation`, a task polled at `GET /v2/query/video_generation/{id}` and cancelled, while queued, with `DELETE /v2/video_generation/{id}`.
+
+| MiniMax | Form |
+|---|---|
+| `model`, `resolution`, `duration` | the same; `resolution` and `duration` are required |
+| the `text` item of `content` | `prompt` |
+| `ratio`, `generate_audio`, `aigc_watermark`, `callback_url` | `aspectRatio`, `audio`, `watermark`, `callbackUrl` |
+| `content` items `image_url`, `video_url`, `audio_url` with roles `first_frame`, `last_frame`, `reference_image`, `reference_video`, `reference_audio` | inputs; an image without a role is a first frame |
+| the start's `task_id`; `task`, or its fields with `response_format: "flat"` | the task |
+
+### Luma
+
+`luma.generations`, base `https://agents.lumalabs.ai/v1`: `POST /generations`, a task polled at `GET /generations/{id}`.
+
+| Luma | Form |
+|---|---|
+| `type` `video`, `video_edit`, `image`, `image_edit` | `output`, and whether a source or a reference comes with it |
+| `model`, `prompt`, `aspect_ratio`, `user_id` | `model`, `prompt`, `aspectRatio`, `userId` |
+| `video.resolution`, `video.duration` (`"5s"`) | `resolution`, `duration` |
+| `video.start_frame`, `video.end_frame`, `source` | a first frame, a last frame, a source or a reference |
+| `state`, `created_at`, `output[]`, `failure_reason`, `failure_code` | the task; `content_moderated` with `content_filter` |
+
+Statuses: `queued`, `processing` is `running`, `completed` is `succeeded`, and `failed`.
+
+### Seedance
+
+`ark.videos`, base as Seedream's: `POST /contents/generations/tasks`, a task polled at `GET /contents/generations/tasks/{id}` and cancelled, while queued, with `DELETE` on the same path.
+
+| Ark | Form |
+|---|---|
+| `model`, `resolution`, `duration`, `seed`, `watermark` | the same |
+| the `text` item of `content` | `prompt` |
+| `ratio`, `generate_audio`, `output_format`, `callback_url`, `safety_identifier`, `omni_reference_task_type` | `aspectRatio`, `audio`, `format`, `callbackUrl`, `userId`, `operation` |
+| `content` items `image_url` with `first_frame`, `last_frame`, `reference_image`; `video_url`; `audio_url` | inputs; an image without a role is a first frame |
+| `content.video_url`, `content.last_frame_url` | a video output, an image output |
+
+Statuses: `queued`, `running`, `succeeded`, `failed`, `cancelled`, and `expired`, which fails with the type `timeout` and the code `expired`.
+
+### Wan
+
+`alibaba.videos`, base `https://{workspace}.{region}.maas.aliyuncs.com/api/v1` or `https://dashscope-intl.aliyuncs.com/api/v1`, header `x-dashscope-async: enable`: `POST /services/aigc/video-generation/video-synthesis`, a task polled at `GET /tasks/{id}` and cancelled, while queued, with `POST /tasks/{id}/cancel`. The protocol is that of Wan 2.7 and later and of HappyHorse.
+
+| Alibaba | Form |
+|---|---|
+| `model`; `input.prompt`, `input.negative_prompt` | `model`, `prompt`, `negativePrompt` |
+| `parameters.resolution`, `.ratio`, `.duration`, `.seed`, `.audio`, `.prompt_extend`, `.watermark` | `resolution`, `aspectRatio`, `duration`, `seed`, `audio`, `enhancePrompt`, `watermark` |
+| `input.media` items `first_frame`, `last_frame`, `reference_image`, `reference_video`, `reference_audio` | inputs; other types are vendor items |
+| `output.task_id`, `output.task_status`, `submit_time` in UTC+8, `video_url`, `actual_prompt`, `code`, `message` | the task |
+
+Statuses: `PENDING` is `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAILED`, `CANCELED`, and `UNKNOWN`, which fails with `not_found`. The fields of the older protocol stay in the extensions, so `width` and `height` have no field.
+
+### xAI videos
+
+`xai.videos`, base `https://api.x.ai/v1`: `POST /videos/generations`, `/videos/edits` with a source, `/videos/extensions` with a source and `operation: "extend"`; a task polled at `GET /videos/{id}`.
+
+| xAI | Form |
+|---|---|
+| `model`, `prompt`, `duration`, `resolution` | the same |
+| `aspect_ratio`, `generate_audio`, `user` | `aspectRatio`, `audio`, `userId` |
+| `image`, `last_frame`, `reference_images`, `reference_audios`, `video` | a first frame, a last frame, references, a source |
+| `request_id`; `status`; `progress` from 0 to 100; `video` | the task, with `progress` from 0 to 1 |
+
+### Generation: what fails without a fallback
+
+- Requests fail on an `output` the API doesn't generate; `prompt`, `negativePrompt`, `count` above 1, `width`, `height`, `aspectRatio`, `resolution`, `duration`, `format`, `operation`, `audio`, `callbackUrl`, `background: "transparent"`, and `watermark: true` where the API has no field; inputs whose type, role, mask mode, or media the API can't take; vendor items of another API; and fields that the API requires. `count: 1`, `background` `"auto"` and `"opaque"`, and `watermark: false` need no field.
+- Requests drop `seed`, `quality`, `enhancePrompt`, and `userId` where the API has no field, and extension fields of other APIs.
+- Tasks fail on a status the API can't express, outputs it can't hold, and an id or a status that its answer requires; they drop text outputs, vendor outputs of another API, `progress`, `revisedPrompt`, `seed`, dimensions, times, and usage where the API has no field.
+
+### Generation: normalizations
+
+- Tiers are written in the vendor's case, such as `"1K"` and `"720P"`, and read in lowercase; `adaptive` reads as `auto`.
+- An image without a role, for MiniMax and Seedance, is written with the role `first_frame`.
+- OpenAI's multipart edits are written as JSON, and its answers with `output_format` and `size` from their outputs.
+- Gemini's prompt is written before its images.
+- The endpoint of Runway, Kling, and xAI follows the inputs and `operation`.
+- Times are written in the API's format and unit, rounded to it.
+- Bytes without a media type take the type that their first bytes show: PNG, JPEG, GIF, or WebP, and `application/octet-stream` otherwise.
+- One reference given in a list is written as one value, for xAI and Seedream; text items and prompts are written first, for MiniMax, Seedance, and Kling; Runway's first frame given alone as a list is written as a string.
+- Stability's multipart parts are written in one order, files first, and an answer of bytes as JSON. BFL's and Kling's data URLs are written as plain base64, and BFL's polls with `result`, `progress`, `details`, and `preview`.
+- Kling's output durations are written in their shortest form, and its envelopes with a `request_id` and the `message` `SUCCEED` where they lack them; Luma's Generation is written with `output`, `failure_reason`, and `failure_code`, and a request without `type` reads as an image.
+- Gemini's parts in snake case are written in camel case, and `contents` given as one object as a list of one; a poll of Veo without `done` is written with `done: false`.
+
+### Errors of the generation APIs
+
+- An answer with a status of 400 or above isn't a task: `readGenerationTask` fails with `AI_INVALID`, and `readError` reads it.
+- Each API's errors read into the error form and write back with the statuses the API gives its types. `content_filter` is written as the API's moderation error where it has one, such as OpenAI's `moderation_blocked` with 400 and Stability's `content_moderation` with 403, and as its error of an invalid request otherwise.
+
+### The generation connector
+
+`ai-generation/v1` has three members, each answering with a `GenerationTask`:
+
+- `start(request)`: `succeeded` or `failed` for an API that answers at once, and `queued` or `running`, with the id to poll, otherwise.
+- `get(task)`: the task's state now, from its `id`, `model`, and `extensions`.
+- `cancel(task)`: cancels a task that hasn't ended. Runway's, MiniMax's, and Seedance's cancel deletes the record of a task that has ended, so `cancelGeneration` gives a request only for a task that is `queued` or `running`, and for MiniMax, Seedance, and Alibaba only `queued`. A provider whose vendor can't cancel fails with `AI_UNMAPPED`.
+
+## Decisions
+
+Five APIs: `typesafe.systemone`, `openrouter.decisions`, `perplexity.decisions`, and `cloudflare.clef`, of the System One family, and `openai.decisions`. Their request writers return HTTP descriptions; their response writers return bodies.
+
+### System One
+
+`typesafe.systemone`, base `https://api.typesafe.ai/v1`: `POST /systemone`.
+
+| System One | Form |
+|---|---|
+| `model` | `model` |
+| `state`: a string; an object or a list of JSON; a list with media parts | `input`: the string; one `json` part; parts |
+| `questions`, a map | questions in its order, each key as `name` |
+| `noul` with `criteria.true` and `.false` | `boolean` with `yes` and `no` |
+| `choice` with `criteria`, a map of labels | `choice` with options |
+| `score` with `criteria`, a list | `score` with levels: strings as labels, other content as descriptions |
+| `box` | `box` |
+| `assets`, referred to by whole strings | image parts |
+| answers, a map: `noul`, `choice` with `probabilities`, `score` with `probabilities` and `legend`, `box` | answers in its order: `probability`, `choice`, `score`, probabilities as lists, labels from `legend`, `box` |
+| `confidence` | each answer's extensions |
+| `usage.input_tokens`, `.output_tokens` | usage |
+
+- A value with a media part nested inside it is a vendor item. Assets that strings refer to inside longer text or JSON stay in the extensions.
+- The writer gives image parts new asset keys, `<image:` and 32 hexadecimal digits and `>`, and sends `typesafe-danger-zone-images: true` with images and boxes. `typesafe-danger-zone-long-context` goes back as a header from the request's extension field `headers`.
+- Questions without a name get `q1`, `q2`, and so on.
+
+### OpenAI Decisions
+
+`openai.decisions`, base `https://api.openai.com/v1`: `POST /decisions`.
+
+| OpenAI | Form |
+|---|---|
+| `model`, `safety_identifier` | `model`, `userId` |
+| `input`: a string; messages | `input`: the string; the parts of user messages, other items as vendor items |
+| `input_text`, `input_image` with `detail`, `input_json` | text, image with `detail`, and `json` parts |
+| `questions`, a list with optional names | questions |
+| `predicate`; `choice` with `choices`; `score` with `levels` | `boolean`; `choice` with options; `score` with levels |
+| answers, a list; `probability`, `choice`, `score`, `probabilities`; `refusal` | answers; `refusal` |
+| `confidence` | each answer's extensions |
+| `usage` with `cached_tokens` | usage, with `cacheReadTokens` |
+
+### OpenRouter decisions
+
+`openrouter.decisions`, base `https://openrouter.ai/api/alpha`: `POST /decisions`. Its mapping is System One's, plus: the media parts `image_url`, `input_audio`, `video_url`, and `file`; `user` as `userId`; `refusal` answers; and `input_tokens_details.cached_tokens`. OpenRouter's API is in alpha, so its mapping may change in a patch version.
+
+### Perplexity decisions
+
+`perplexity.decisions`, base `https://api.perplexity.ai/v1`: `POST /decisions`. Its mapping is System One's, plus `image_url` parts; `locate` questions and answers are vendor items, and `mode` is an extension field that fails for other APIs.
+
+### Cloudflare Clef
+
+`cloudflare.clef`, base `https://api.cloudflare.com/client/v4/accounts/{account}/ai`: `POST /run/@cf/cloudflare/{model}`. Its mapping is System One's, with the model in the path and the body; `images`, `audio`, and `videos` as media parts after the rest of `input`; and answers in Cloudflare's envelope, `{ result, success, errors, messages }`, whose `success: false` fails with `AI_INVALID`.
+
+### Confidence
+
+`confidence` stays in each answer's extensions, under the API that gave it. A writer whose API requires it takes the API's own value; without one, it computes the value from `probabilities` where the API documents a formula, with n the number of entries, m the most likely, the lowest among ties, and n = 1 giving 1:
+
+| API | Choice | Score |
+|---|---|---|
+| `typesafe.systemone` | (p_m − 1/n) / (1 − 1/n) | max(0, 1 − Σ p_i·\|i − m\| / D), D = (1/n)·Σ_i \|i − (n − 1)/2\| |
+| `perplexity.decisions` | the same | max(0, 1 − Σ p_i·\|i − m\| / D), D = (1/n)·Σ_i \|i − m\| |
+
+Otherwise, as for OpenAI and Clef, a missing confidence is a `required` item, which fails.
+
+### Answers and questions
+
+- Readers keep the answers in the order that the body gives.
+- With `options.questions`, a response writer orders the answers by the questions, writes `name: null` for questions without one for OpenAI, takes the labels of score probabilities from the questions' levels, and fails on a question without an answer. Without it, a writer for OpenAI fails when its fallback left out an answer, since OpenAI's answers are positional.
+
+### Decisions: what fails without a fallback
+
+- Requests fail on `yes` and `no` for OpenAI; `box` for OpenAI, Perplexity, and Clef; vendor questions of another API, such as `locate`; boolean option values, and levels with both a label and a description or with neither, for the System One family; content an API can't hold, such as audio, video, and files for OpenAI, TypeSafe, and Perplexity, URLs for the APIs that take bytes, and JSON that isn't objects for OpenAI; vendor items of another API in content; the extension fields `assets` and Perplexity's `mode` for other APIs; and fields an API requires.
+- Responses fail on `refusal` for TypeSafe, Perplexity, and Clef; `box` for OpenAI, Perplexity, and Clef; boolean choices for the System One family; vendor answers of another API; and required fields.
+- Drop: `userId` and image `detail` where there's no field, usage details, OpenRouter's routing fields, `confidence` of other APIs, and other APIs' extension fields.
+
+### Decisions: normalizations
+
+- TypeSafe's assets get new keys, its multipart requests are written as JSON with `data_base64`, `jpeg` is written as `jpg`, and its header for images is sent exactly when the request needs it.
+- A content that is one asset reference or one media part is written as a list of one; `null` instructions and criteria are left out; OpenRouter's asset references are written as `image_url` parts, and Clef's `{ content_type, base64 }` media as data URLs, in an envelope with all its fields.
+- OpenAI's `input` stays a string only when it was one; user messages are written with their content as a list, one for each run of parts between vendor items, without `type: "message"`; an answer without a name is written with `name: null`.
+
+### Errors of the decision APIs
+
+`readError` and `writeError` read and write System One's `{ detail }`, OpenAI's, OpenRouter's, and Perplexity's `{ error }`, and Cloudflare's `{ errors, success: false }`, with the statuses each gives its types.
+
+### The decision connector
+
+`ai-decision/v1` has one member, `decide`, which answers a `DecisionRequest` with a `DecisionResponse`, its answers in the order of the questions; a vendor's error is `aiError(error)`, as for the other connectors.
+
+## The container
+
+- Each value travels as a MessagePack envelope, `{ "racku.ai": 1, kind, value }`, which `pack(kind, value)` writes and `unpack(bytes, kind?)` reads, each validating the value against its kind's schema. `packStream(kind)` and `unpackStream(kind?)` carry one envelope after another.
+- The kinds: `chat.request`, `chat.response`, `chat.event`, `generation.request`, `generation.task`, `decision.request`, `decision.response`, and `error`.
+- The container holds nil, booleans, integers, floats, strings, binaries, arrays, and maps with string keys; [Limits](limits.md#rackuai) gives its bounds.

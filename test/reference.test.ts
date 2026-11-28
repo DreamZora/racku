@@ -79,12 +79,21 @@ function exportsOf(text: string): string[] {
 // @doc docs/reference/api.md#rackubench
 // @doc docs/reference/api.md#the-bench
 // @doc docs/reference/api.md#device-files-of-the-bench
-test("the API reference lists every export of the three entry points, and nothing else", async () => {
+// @doc docs/reference/api.md#rackuai
+// @doc docs/reference/api.md#chat
+// @doc docs/reference/api.md#generation
+// @doc docs/reference/api.md#decisions
+// @doc docs/reference/api.md#http-descriptions
+// @doc docs/reference/api.md#errors-and-extensions
+// @doc docs/reference/api.md#the-container-and-server-sent-events
+test("the API reference lists every export of the four entry points, and nothing else", async () => {
   const api = await read("docs/reference/api.md");
   const entries = {
     racku: "src/index.ts",
     "racku/std": "src/std/index.ts",
     "racku/bench": "src/bench.ts",
+    // @decision .agents/decisions/261128_012949-ai-api-formats.md#impact
+    "racku/ai": "src/ai/index.ts",
   };
   for (const [entry, file] of Object.entries(entries)) {
     const start = api.indexOf(`\n## ${entry}\n`);
@@ -235,6 +244,22 @@ test("the error codes reference lists every code that the rack and the standard 
     names(cell),
   );
   expect(listedStd.sort()).toEqual([...new Set(std)].sort());
+});
+
+// @doc docs/reference/errors.md#codes-of-rackuai
+// @decision .agents/decisions/261128_012949-ai-api-formats.md#errors
+test("the error codes reference lists every code that racku/ai raises", async () => {
+  const errors = await read("docs/reference/errors.md");
+  const code = (
+    await Promise.all(
+      [...new Bun.Glob("**/*.ts").scanSync(join(ROOT, "src", "ai"))].map((path) =>
+        read(join("src", "ai", path)),
+      ),
+    )
+  ).join("\n");
+  const raised = [...new Set(code.match(/"AI_[A-Z]+"/g) ?? [])].map((c) => c.slice(1, -1)).sort();
+  const listed = rows(errors, "| Code | What it means |").flatMap(([cell = ""]) => names(cell));
+  expect(listed.sort()).toEqual(raised);
 });
 
 // @doc docs/reference/cli.md#commands

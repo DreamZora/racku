@@ -156,3 +156,16 @@ See [Hot-plug devices](../guides/hotplug.md).
 | A stream in a call to a stub | 16 MiB, read whole | The call fails with `RACK_INVALID_INPUT` or `RACK_INVALID_OUTPUT`. |
 
 See [Testing a device](../guides/testing.md).
+
+## racku/ai
+
+| Bound | Default | Beyond it |
+|---|---|---|
+| A value in the container, `pack` and `unpack` | 64 MiB and a depth of 100, options of each call | `AI_LIMIT`, before the work that exceeds it |
+| A frame of `unpackStream` | as a value; one incomplete frame at a time | `AI_LIMIT`; bytes that end inside a frame fail with `AI_INVALID` |
+| An event of server-sent events | 64 MiB, an option | `AI_LIMIT` |
+| What readers keep of a vendor value | 64 levels deep | `AI_LIMIT` |
+| Items that `AI_UNMAPPED` lists | 100, and the number of the others | — |
+| Choices and parts of a chat stream | 128 choices, 4 096 parts each | `AI_LIMIT` at the event |
+| What a chat stream writer repeats, and `collectChat()` holds | `maxBytes`, 64 MiB | `AI_LIMIT` |
+| A body that `fromRequest` and `fromResponse` read | `maxBytes`, 64 MiB | `AI_LIMIT` |

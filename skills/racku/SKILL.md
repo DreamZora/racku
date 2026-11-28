@@ -28,6 +28,7 @@ The documentation ships with the package, and this skill names each document by 
 - In-memory state lives in the device file's module variables, which belong to one instance, since each instance runs in a Worker of its own: `node_modules/racku/docs/guides/devices.md#a-device-file`. It reaches a new instance only through `snapshot` and `restore`, and only in a swap; a crash or a restart starts the device without it. Keep state that matters in a storage device: `node_modules/racku/docs/guides/updates.md#hot-swaps-cold-swaps-and-restarts` and `node_modules/racku/docs/guides/faults.md#crashes`.
 - A device that must never run twice at once, such as one that holds a file or a lock, declares `swap: "cold"`: `node_modules/racku/docs/guides/updates.md#hot-swaps-cold-swaps-and-restarts`.
 - Device files import the framework as `racku` and `racku/std`, tests as `racku/bench` too, and the app declares its dependencies in its `package.json`, so that firmware keeps them outside the bundle: `node_modules/racku/docs/concepts.md#firmware`.
+- AI models are devices too: `racku/ai` converts between vendors' formats and calls no one, so a device calls its vendor with `fetch` and provides `ai-chat/v1`, `ai-generation/v1`, or `ai-decision/v1` to the others: `node_modules/racku/docs/guides/ai.md`.
 - Plugins of an app are devices in a hot-plug directory, which start on their own and come and go with their files. A host reaches them with `every(connector)`, calls the extension points that they provide, and discovers their own calls through `commands/v1`; nothing registers by a call: `node_modules/racku/docs/guides/hotplug.md`.
 
 ## Pitfalls
@@ -60,6 +61,7 @@ The documentation ships with the package, and this skill names each document by 
 | How does a device serve HTTP or WebSocket itself? | `node_modules/racku/docs/guides/listeners.md` |
 | How do I route HTTP and WebSocket to devices? | `node_modules/racku/docs/guides/http.md` |
 | How do I store data? | `node_modules/racku/docs/guides/storage.md` |
+| How do I call or serve AI models, or convert between vendors' APIs? | `node_modules/racku/docs/guides/ai.md` and `node_modules/racku/docs/reference/ai.md` |
 | What happens when a device crashes, hangs, or falls behind? | `node_modules/racku/docs/guides/faults.md` |
 | How do swaps, reloads, fallback, and rollback work? | `node_modules/racku/docs/guides/updates.md` |
 | How do a running rack's devices follow data, such as one per entry of a file? | `node_modules/racku/docs/guides/running.md#a-layout-that-follows-data` |

@@ -118,7 +118,8 @@ What works, on Linux, macOS, and Windows:
 - the standard `memkv` and `sqlite` devices, the `rack` command, a test bench, injected faults, counters, and logs for other programs;
 - a dashboard in the browser, from `rack dashboard`, that shows a running rack and its recent events, and operates it;
 - a rack in one executable, from `rack compile`, whose devices files beside it replace, at a reload or, with `--watch`, as they change;
-- hot-plug directories, whose devices come and go with their files and are left out when they can't run, every needs that reach them, and commands that hosts discover.
+- hot-plug directories, whose devices come and go with their files and are left out when they can't run, every needs that reach them, and commands that hosts discover;
+- `racku/ai`: converters between the chat APIs of Anthropic and OpenAI, fourteen APIs of image and video generation, and five decision services, through vendor-neutral forms with MessagePack as their container, and connectors that put models behind devices.
 
 racku follows semantic versioning from 1.0.0: only a major version breaks the public API, what the documents of the [reference](docs/README.md#reference) give. It isn't on npm yet, so apps add it through git, at the tag of a version, as [Getting started](docs/getting-started.md#add-racku) shows.
 

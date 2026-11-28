@@ -36,6 +36,9 @@ function files(): Map<string, string> {
       // test/hotplug.test.ts runs and type-checks.
       // @decision .agents/decisions/261121_065823-hot-plug-directories.md#tests
       if (path === undefined || path.startsWith("tools/")) continue;
+      // The AI guide's app, under gateway/, calls a vendor, which test/ai-guide.test.ts fakes.
+      // @decision .agents/decisions/261128_012949-ai-api-formats.md#documentation
+      if (path.startsWith("gateway/")) continue;
       if (result.has(path))
         throw new Error(`${path} appears twice in the guides, again in ${name}`);
       result.set(path, code);

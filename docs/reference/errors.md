@@ -27,3 +27,12 @@ A device gives its callers codes of its own by throwing `new RackError(code, mes
 | Code | Device | Meaning |
 |---|---|---|
 | `SQL_ERROR` | `sqlite` | The database failed the statement. `data.code` holds the driver's code, such as `SQLITE_CONSTRAINT_UNIQUE`. |
+
+## Codes of racku/ai
+
+| Code | What it means |
+|---|---|
+| `AI_INVALID` | A vendor value that can't be read, a value of a form, a fallback's answer, server-sent events, container bytes, or an HTTP description that doesn't fit what it must be. `data` holds the path and, where a schema failed, its issues. |
+| `AI_UNMAPPED` | A write met items without an equivalent that weren't left out or replaced. `data.items` lists up to 100 of them, each with its kind and path, and `data.more` the number of the others. |
+| `AI_LIMIT` | An input exceeded a bound, such as the 64 MiB of the container. `data` names the bound and its value. |
+| `AI_VENDOR` | A provider of a connector passes a vendor's error on: `data.error` is the error form, which `writeError` writes in any vendor's format. |
