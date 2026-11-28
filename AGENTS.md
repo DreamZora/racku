@@ -52,6 +52,12 @@ This file defines the project background, architectural constraints, and working
 - The project and its package are named racku, as [The project and its package are named racku](.agents/decisions/261122_044025-the-name-racku.md) decides; the informal tags up to v0.6.0, and the decisions before that one, keep the name rack42u.
 - [rack dashboard, a page in the browser that monitors and operates a running rack, and the feed of the rack's recent events](.agents/decisions/261124_055114-rack-dashboard.md) is implemented, and came in 1.1.0: `events()` keeps the rack's last 1 000 events, which the management endpoint and `rack ctl events` serve, and `rack dashboard` serves a page on loopback, behind a token in its URL's fragment, that shows the rack and runs operations on it, as a client of the endpoint. The page is TypeScript with the DOM's types in `src/dashboard/page/`, which `bun run typecheck` checks as a program of its own, and shares the types of the reports in `src/reports.ts` with racku. [After the review of rack dashboard](.agents/decisions/261124_100151-after-the-dashboard-review.md) has the page read the feed from the record before the newest, bounds the waits of `rack ctl` as the dashboard's, checks the options of `rollback()` and `restart()`, and exports `ListenerStatus`, with `ListenerState` deprecated.
 - The repository is public since 2026-11-22, as `DreamZora/racku`, as [The repository is public before the first formal release](.agents/decisions/261122_062703-public-before-the-first-release.md) records: with `SECURITY.md`, private vulnerability reporting, and actions pinned by commit.
+- `racku/ai`, a fourth entry point, is on `main` since 2026-11-28, as five decisions accepted that day under the user's authorization decide:
+  - [racku/ai, intermediate forms of AI APIs with converters to and from vendor formats, and MessagePack as their container](.agents/decisions/261128_012949-ai-api-formats.md): forms of plain data with `extensions` and vendor items, fallbacks for items without an equivalent, `dropExtensions` for untrusted input, a MessagePack codec of racku's own as the container, server-sent events, and the codes `AI_INVALID`, `AI_UNMAPPED`, `AI_LIMIT`, and `AI_VENDOR`;
+  - [Chat formats](.agents/decisions/261128_013446-ai-chat-formats.md): Anthropic's Messages API and OpenAI's Chat Completions and Responses, streaming and not, and `ai-chat/v1`;
+  - [Generation formats](.agents/decisions/261128_063814-ai-generation-formats.md): fourteen APIs of images and videos, from OpenAI's Images API to Veo, Runway, Kling, MiniMax, Luma, Seedance, Wan, and xAI, through descriptions of HTTP requests, tasks that callers poll, and `ai-generation/v1`;
+  - [Decision formats](.agents/decisions/261128_064409-ai-decision-formats.md): TypeSafe's System One API for Jev, OpenRouter's, Perplexity's, Cloudflare's Clef, and OpenAI's Decisions API, and `ai-decision/v1`;
+  - [The agent loop](.agents/decisions/261128_071210-ai-agent-loop.md): `agent()`, a chat model that calls tools in turns, with hooks, approvals, pauses, and states to resume from, `commandTools()` from `commands/v1`, and `agentHost()`, which serves runs as `ai-agent/v1` and carries them across a swap, with the code `AI_AGENT`.
 - Do not assume that a module, command, or directory exists; trust the actual repository content.
 
 ## Project positioning
@@ -279,6 +285,10 @@ src/                 framework source
   streams.ts         both ends of the byte streams in calls, on a link or the data channel
   listeners.ts       the listeners that devices open with ctx.serve, in the Worker host
   firmware.ts        per-device Bun.build with content hashes
+  ai/                entry point of racku/ai, which the runtime never imports: common.ts, what the
+                     forms share; msgpack.ts and container.ts, the container; sse.ts; http.ts, the
+                     descriptions of HTTP messages; errors.ts; connectors.ts; chat/, generation/,
+                     and decision/, a form and a module per API each; agent/, the agent loop
   bench.ts           entry point of racku/bench: one device in a rack of its own, with stubs
   std/               entry point of racku/std and the standard devices
     http.ts          the http/v2 connector and httpHandler
