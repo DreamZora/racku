@@ -6,6 +6,7 @@
  * @decision .agents/decisions/261128_012949-ai-api-formats.md#the-container
  */
 import type * as v from "valibot";
+import { AgentStateSchema } from "./agent/form.ts";
 import { ChatRequestSchema, ChatResponseSchema, ChatStreamEventSchema } from "./chat/form.ts";
 import { AiErrorSchema, check, invalid, isRecord } from "./common.ts";
 import { DecisionRequestSchema, DecisionResponseSchema } from "./decision/form.ts";
@@ -25,6 +26,8 @@ const KINDS = {
   // @decision .agents/decisions/261128_064409-ai-decision-formats.md#the-connector
   "decision.request": DecisionRequestSchema,
   "decision.response": DecisionResponseSchema,
+  // @decision .agents/decisions/261128_071210-ai-agent-loop.md#the-state
+  "agent.state": AgentStateSchema,
   error: AiErrorSchema,
 } satisfies Record<string, v.GenericSchema<unknown, unknown>>;
 

@@ -334,6 +334,23 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 | `AiHttpRequest`, `AiHttpResponse`, `AiHttpPart` | type | The descriptions of HTTP messages. |
 | `HttpReadOptions` | type | The options of `fromRequest` and `fromResponse`: `maxBytes`, and for `fromRequest`, `prefix`. |
 
+### Agents
+
+| Export | Kind | What it is |
+|---|---|---|
+| `agent(definition)` | function | An agent, whose `run()` starts a run and whose `resume()` goes on from a state. |
+| `chatModel(port, options?)` | function | A model from a port of `ai-chat/v1`. |
+| `commandTools(port, options?)` | function | Tools from the commands of a port of `commands/v1`. |
+| `agentHost(agent, options?)` | function | The runs of an agent behind a device, as a port of `ai-agent/v1`. |
+| `AiAgent` | constant | `ai-agent/v1`: `start`, `resume`, `pause`, `cancel`, `get`, `wait`, `list`, and the event `event`. |
+| `AgentStateSchema`, `AgentInputSchema`, `AgentInfoSchema`, `AgentResultSchema`, `AgentRunEventSchema` | constant | The schemas of a run's state, input, info, result, and events. |
+| `Agent`, `AgentDefinition`, `AgentRun`, `AgentRunOptions`, `AgentResumeOptions`, `AgentInput`, `AgentResult` | type | An agent, its definition, a run, and their options and results. |
+| `AgentTool`, `AgentToolContext`, `AgentCall`, `AgentResultParts` | type | A tool, what its `run` gets, a call of the model, and a call's result. |
+| `AgentHooks`, `AgentHookContext`, `AgentToolAnswer`, `AgentApproval` | type | The hooks, what they get, and the answers of `beforeTool` and of approvals. |
+| `AgentLimits`, `AgentState`, `AgentStatus`, `AgentPendingCall`, `AgentError`, `AgentEvent` | type | The limits of a run, its state, and its events. |
+| `ChatModel`, `ChatPort`, `CommandsPort`, `CommandInfoLike`, `CommandToolOptions` | type | A model, and the ports and options of the adapters. |
+| `AgentHost`, `AgentHostOptions`, `AgentPort`, `AgentStore`, `AgentInfo` | type | The host, its options, its port, its store, and what it tells about a run. |
+
 ### Errors and extensions
 
 | Export | Kind | What it is |

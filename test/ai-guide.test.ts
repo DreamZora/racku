@@ -1,9 +1,10 @@
 /**
  * Runs the app of the AI guide, docs/guides/ai.md, file by file, as the guide shows it: a
- * provider of ai-chat/v1 for Anthropic's Messages API, here a fake one, and a gateway that answers
- * OpenAI's Chat Completions.
+ * provider of ai-chat/v1 for Anthropic's Messages API, here a fake one, a gateway that answers
+ * OpenAI's Chat Completions, and an assistant whose agent uses the clock's commands as tools.
  *
  * @decision .agents/decisions/261128_012949-ai-api-formats.md#documentation
+ * @decision .agents/decisions/261128_071210-ai-agent-loop.md#impact
  */
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { join } from "node:path";
@@ -124,10 +125,13 @@ async function freePort(): Promise<number> {
 }
 
 // @doc docs/guides/ai.md#a-gateway-device
-test("the gateway of the AI guide runs as written", async () => {
+// @doc docs/guides/ai.md#an-agent-device
+test("the gateway and the assistant of the AI guide run as written", async () => {
   const sources = files();
   expect([...sources.keys()].sort()).toEqual([
+    "gateway/devices/assistant.ts",
     "gateway/devices/claude.ts",
+    "gateway/devices/clock.ts",
     "gateway/devices/gateway.ts",
     "gateway/rack.ts",
   ]);
@@ -154,6 +158,11 @@ try {
     body: JSON.stringify({ messages: [{ role: "user", content: "Hello" }] }),
   });
   console.log(JSON.stringify(await chat.json()));
+  const agent = await fetch("http://127.0.0.1:${port}/v1/agent", {
+    method: "POST",
+    body: JSON.stringify({ input: "What time is it?" }),
+  });
+  console.log(JSON.stringify(await agent.json()));
 } finally {
   await running.stop();
 }
@@ -170,7 +179,7 @@ try {
     new Response(run.stderr).text(),
   ]);
   expect({ code, stderr: code === 0 ? "" : stderr }).toEqual({ code: 0, stderr: "" });
-  const [chat] = stdout
+  const [chat, agent] = stdout
     .split("\n")
     .filter((line) => line.startsWith("{"))
     .map((line) => JSON.parse(line));
@@ -180,4 +189,6 @@ try {
       { message: { role: "assistant", content: "Hello! How can I help?" }, finish_reason: "stop" },
     ],
   });
+  expect(agent.status).toBe("done");
+  expect(agent.text).toMatch(/^It is \d{4}-\d{2}-\d{2}T/);
 }, 60_000);

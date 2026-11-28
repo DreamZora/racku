@@ -169,3 +169,5 @@ See [Testing a device](../guides/testing.md).
 | Choices and parts of a chat stream | 128 choices, 4 096 parts each | `AI_LIMIT` at the event |
 | What a chat stream writer repeats, and `collectChat()` holds | `maxBytes`, 64 MiB | `AI_LIMIT` |
 | A body that `fromRequest` and `fromResponse` read | `maxBytes`, 64 MiB | `AI_LIMIT` |
+| An agent's run | the limits of [Limits of a run](ai.md#limits-of-a-run) | `AI_LIMIT`, or an error result for a tool |
+| The runs of an agent host | `maxRuns` 64, `maxEnded` 64, `stopTimeout` 10 000 ms, `maxSnapshotBytes` 256 MiB | `RACK_OVERLOADED` for a new run; an interrupted run; states of ended runs left out of a snapshot |

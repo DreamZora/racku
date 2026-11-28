@@ -17,7 +17,7 @@ A form is plain data: objects, lists, strings, finite numbers, booleans, `null`,
 - Fields that one API has and the others don't go to `extensions`, under the API's id and its own names: `{ "openai.chat": { seed: 7 } }`.
 - Items that the form has no type for, such as the blocks of Anthropic's server tools, are vendor items, `{ type: "vendor", api, value }`, which keep the vendor's JSON whole.
 - Media are `{ type: "url", url }`, `{ type: "data", data, mediaType }`, `{ type: "file", id, vendor }`, or `{ type: "text", text }`. Readers decode base64 and data URLs into bytes, and writers encode them as the target wants.
-- Two more forms follow the same rules: the generation form, for fourteen APIs of images and videos, in [Generating images and videos](#generating-images-and-videos), and the decision form, for five decision services, in [Decisions](#decisions).
+- Two more forms follow the same rules: the generation form, for fourteen APIs of images and videos, in [Generating images and videos](#generating-images-and-videos), and the decision form, for five decision services, in [Decisions](#decisions). [An agent](#an-agent) runs a chat model that calls tools in turns.
 
 ## Reading and writing
 
@@ -106,7 +106,7 @@ return new Response(upstream.body?.pipeThrough(convertChatStream("anthropic.mess
 
 - `readError(api, body, status?)` reads a vendor's error body into the error form, `{ message, type?, code?, param?, status? }`, and `writeError(api, error)` returns `{ status, body }` as that API answers it, with the status the API gives the error's type.
 - A provider of a connector throws `aiError(error)`, a `RackError` with the code `AI_VENDOR` whose `data.error` is the error form.
-- The other codes of `racku/ai` are `AI_INVALID`, for input that doesn't fit, `AI_UNMAPPED`, for items without an equivalent, and `AI_LIMIT`, for a bound exceeded; [Error codes](../reference/errors.md#codes-of-rackuai) lists them.
+- The other codes of `racku/ai` are `AI_INVALID`, for input that doesn't fit, `AI_UNMAPPED`, for items without an equivalent, `AI_LIMIT`, for a bound exceeded, and `AI_AGENT`, for an agent's run that failed for a reason without a code of its own; [Error codes](../reference/errors.md#codes-of-rackuai) lists them.
 - The error form's types are `invalid_request`, `authentication`, `billing`, `permission`, `not_found`, `too_large`, `rate_limit`, `overloaded`, `server`, `timeout`, and `content_filter`, a vendor's moderation refusing the input or the output.
 
 ## The container
@@ -258,32 +258,7 @@ export default device({
 });
 ```
 
-The rack mounts them below the panel, with the vendor's URL and model in the provider's configuration, and its key in `ANTHROPIC_API_KEY`:
-
-```ts
-// gateway/rack.ts
-import { rack, slot } from "racku";
-import { httpPanel } from "racku/std";
-
-export default rack("gateway", {
-  slots: {
-    1: slot("./devices/claude.ts", {
-      config: { url: "https://api.anthropic.com", model: "claude-opus-5-5" },
-    }),
-    2: slot("./devices/gateway.ts"),
-    3: httpPanel({ port: 3000, routes: { "/v1/chat/completions": "gateway.http" } }),
-  },
-});
-```
-
-An OpenAI client then talks to the rack:
-
-```sh
-curl -s localhost:3000/v1/chat/completions -H 'content-type: application/json' \
-  -d '{"messages":[{"role":"user","content":"Hello"}]}'
-```
-
-The provider and the gateway are separate devices, so each can be replaced while the rack runs, and another provider, for another vendor, can take the first one's place without the gateway changing.
+[An agent device](#an-agent-device) adds an agent to the same app, and mounts them all.
 
 ## Generating images and videos
 
@@ -371,3 +346,148 @@ const answer = writeDecisionResponse("openai.decisions", form, {
 - OpenAI's `predicate` can't say what each outcome means, so `yes` and `no` fail by default; a fallback may fold them into the instructions.
 
 `AiDecision`, `ai-decision/v1`, puts a decision service behind a device, with one member, `decide`.
+
+## An agent
+
+`agent(definition)` runs a chat model that calls tools in turns, until it ends its turn, a limit stops it, or the caller pauses or cancels it:
+
+```ts
+import { agent, chatModel } from "racku/ai";
+import * as v from "valibot";
+
+const assistant = agent({
+  model: chatModel(ctx.ports.chat),
+  system: "You keep the user's calendar.",
+  request: { model: "claude-opus-5-5", maxOutputTokens: 4096 },
+  tools: [
+    {
+      name: "book",
+      description: "Books a meeting",
+      input: v.object({ title: v.string(), at: v.string() }),
+      approval: true, // a person approves each booking
+      run: (input) => calendar.book(input),
+    },
+  ],
+  hooks: {
+    beforeTool: (call) => (call.name === "book" && isWeekend(call.input) ? { deny: "No meetings on weekends." } : undefined),
+  },
+});
+
+const run = assistant.run("Book lunch with Ada on Friday at noon.");
+for await (const event of run.events()) if (event.type === "tool_start") console.log(event.call.name);
+let result = await run.done;
+if (result.status === "paused") {
+  // The booking waits for an approval: keep result.state, ask a person, then go on.
+  result = await assistant.resume(result.state, { answers: { [result.pending?.[0]?.id ?? ""]: "allow" } }).done;
+}
+```
+
+- The model is a `ChatModel`, an object with `complete` and, optionally, `stream`; `chatModel(port)` makes one from a port of `ai-chat/v1`, and an app may write its own that calls a vendor.
+- A tool's errors, an unknown tool, and input that doesn't fit its schema answer the model with error results, and the run goes on. Only a model that keeps failing, a hook that fails, or a limit fails the run, with `failed` and a code.
+- `beforeModel`, `afterModel`, `beforeTool`, `afterTool`, `beforeStop`, `onEvent`, and `onCheckpoint` are the hooks; `beforeStop` can make the model go on with `{ continue }`, as a check of its work.
+- The state is plain data, which the container holds as `agent.state`: `onCheckpoint` keeps it at each safe point, and `resume(state)` goes on from it in another process. A call that the state finds interrupted runs again only if its tool's `rerun` says it may.
+- `toolChoice` `required` in `request` makes the model call a tool every turn, so the run ends only at `maxSteps`.
+- `commandTools(port)` makes tools of another device's commands, from `commands/v1`, and a `tools` function asked before each model call follows the devices that come and go.
+
+`agentHost(agent, options?)` serves the runs of an agent from a device, as `AiAgent`, `ai-agent/v1`: `start`, `resume`, `pause`, `cancel`, `get`, `wait`, and `list`, and an `event` for each event. It starts stopped: the device calls `host.start()` in `activate` and `host.stop()` in `deactivate`, and passes `snapshot` and `restore` on, so that a run goes on in the next instance when the device is replaced, and never runs in two instances at once.
+
+## An agent device
+
+The gateway's app gains an assistant: an agent whose model is the provider above, and whose tools are the commands of a clock, a device of its own. The clock offers one command through `commands/v1`:
+
+```ts
+// gateway/devices/clock.ts
+import { device } from "racku";
+import { Commands, commands } from "racku/std";
+import * as v from "valibot";
+
+export default device({
+  model: "clock",
+  provides: { commands: Commands },
+  powerOn: () => ({
+    commands: commands({
+      now: {
+        description: "The current time, as ISO 8601",
+        input: v.object({}),
+        run: () => new Date().toISOString(),
+      },
+    }),
+  }),
+});
+```
+
+The assistant hosts the agent's runs, serves them as `ai-agent/v1` to other devices, and answers HTTP requests itself. It starts and stops the host in `activate` and `deactivate`, and passes its runs on through `snapshot` and `restore`, so that a run goes on when the assistant is replaced:
+
+```ts
+// gateway/devices/assistant.ts
+import { device } from "racku";
+import { type AgentHost, AiAgent, AiChat, agent, agentHost, chatModel, commandTools } from "racku/ai";
+import { Commands, Http, httpHandler } from "racku/std";
+
+let host: AgentHost | undefined;
+
+export default device({
+  model: "assistant",
+  needs: { chat: AiChat, clock: Commands },
+  provides: { agent: AiAgent, http: Http },
+  powerOn: (ctx) => {
+    host = agentHost(
+      agent({
+        model: chatModel(ctx.ports.chat),
+        system: "You answer questions about the time.",
+        request: { maxOutputTokens: 1024 },
+        // Asked before each model call, so that the tools follow the clock's commands.
+        tools: () => commandTools(ctx.ports.clock, { prefix: "clock" }),
+      }),
+      { emit: (event) => ctx.emit.agent.event(event) },
+    );
+    const runs = host.port;
+    return {
+      agent: runs,
+      http: httpHandler(async (request) => {
+        const { input } = (await request.json()) as { input: string };
+        const { id } = await runs.start({ input });
+        const result = await runs.wait({ id }, { signal: request.signal });
+        return Response.json({ id, status: result.status, text: result.text });
+      }),
+    };
+  },
+  activate: () => host?.start(),
+  deactivate: () => host?.stop(),
+  snapshot: () => host?.snapshot(),
+  restore: (_ctx, state) => host?.restore(state),
+});
+```
+
+The rack mounts every device below the panel, each above what it needs, with the vendor's URL and model in the provider's configuration, and its key in `ANTHROPIC_API_KEY`:
+
+```ts
+// gateway/rack.ts
+import { rack, slot } from "racku";
+import { httpPanel } from "racku/std";
+
+export default rack("gateway", {
+  slots: {
+    1: slot("./devices/claude.ts", {
+      config: { url: "https://api.anthropic.com", model: "claude-opus-5-5" },
+    }),
+    2: slot("./devices/clock.ts"),
+    3: slot("./devices/assistant.ts"),
+    4: slot("./devices/gateway.ts"),
+    5: httpPanel({
+      port: 3000,
+      routes: { "/v1/chat/completions": "gateway.http", "/v1/agent": "assistant.http" },
+    }),
+  },
+});
+```
+
+An OpenAI client then talks to the rack, and anyone can ask the assistant:
+
+```sh
+curl -s localhost:3000/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hello"}]}'
+curl -s localhost:3000/v1/agent -d '{"input":"What time is it?"}'
+```
+
+The provider, the gateway, and the assistant are separate devices, so each can be replaced while the rack runs: another provider, for another vendor, can take the first one's place without the others changing, and a new build of the assistant goes on with the runs of the old one. A request that waits for a run when the assistant is replaced gets an error, `AI_AGENT` with the reason `stopped`, while the run itself goes on in the new instance; a client asks for it again by its id through `ai-agent/v1`.

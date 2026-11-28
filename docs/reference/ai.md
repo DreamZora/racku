@@ -490,8 +490,108 @@ Otherwise, as for OpenAI and Clef, a missing confidence is a `required` item, wh
 
 `ai-decision/v1` has one member, `decide`, which answers a `DecisionRequest` with a `DecisionResponse`, its answers in the order of the questions; a vendor's error is `aiError(error)`, as for the other connectors.
 
+## Agents
+
+`agent(definition)` runs a model that calls tools in turns; [An agent](../guides/ai.md#an-agent) shows it at work. The model is a `ChatModel`, an object with `complete` and, optionally, `stream`; `chatModel(port)` makes one from a port of `ai-chat/v1`.
+
+### The agent loop
+
+1. The input, a string, parts, or messages, becomes the first user message.
+2. Before each model call, `maxSteps` is checked, a `tools` function is asked for the tools, and the request, built from `request`, `system`, the messages, and the tools, passes through `beforeModel`.
+3. The model answers, through `stream` where it has one and `stream` isn't `false`, or `complete`; errors that may pass are retried. The answer passes through `afterModel`, and its assistant message is added.
+4. By the stop reason: tool calls run, and the loop goes back to step 2; `pause` goes back to step 2; `end` and `stop_sequence` ask `beforeStop`, which may add a user message and go back; any other reason ends the run.
+
+- The calls of an answer go through `beforeTool` and their tool's `approval`, in order, before any runs; then the approved ones run, at most `maxParallelTools` at a time, and `afterTool` takes each result. The results are added as one user message, in the order of the calls.
+- Input that isn't the JSON text of an object is kept as `{}`, and answers with an error result that quotes it. With `max_tokens`, every call answers with an error result instead of running.
+
+### Tools of an agent
+
+| Field | What it does |
+|---|---|
+| `name` | 1 to 64 letters, digits, `_`, and `-`, unique among the tools |
+| `description` | what the model reads about the tool |
+| `input` | a Standard Schema, which validates the input and gives the model its JSON Schema |
+| `parameters` | a JSON Schema for the model, where `input` gives none |
+| `run(input, context)` | runs the call, with `context.signal`, `context.call`, and `context.run` |
+| `timeout` | milliseconds, the limit `toolTimeout` by default |
+| `approval` | `true`, or a function of the input, for a call that waits for an approval |
+| `rerun` | whether an interrupted call may run again on resume |
+
+- A string becomes one text part, a list of text and image parts stays as it is, `undefined` is empty text, and other JSON becomes its JSON text.
+- A tool that throws, one that doesn't exist, input that fails the schema, a call past its timeout, a value that isn't JSON, and a result longer than `maxToolOutput` answer the model with error results, and the run goes on.
+- `commandTools(port, options?)` makes a tool of each command of a `commands/v1` port, named by the command with `.` as `_` and `options.prefix` before it, and leaves out, through `options.skipped`, a command whose name doesn't fit or repeats another's.
+
+### Hooks
+
+| Hook | Answers |
+|---|---|
+| `beforeModel(request)` | nothing, or a request to send instead |
+| `afterModel(response)` | nothing, or an answer to use instead |
+| `beforeTool(call)` | nothing, which lets `approval` decide; `"allow"`; `{ deny }`; `{ input }`; `{ result }`; `{ pause }` |
+| `afterTool(call, result)` | nothing, or a result to use instead |
+| `beforeStop(response)` | nothing, or `{ continue }`, a user message that makes the model go on |
+| `onEvent(event)` | synchronous; what it throws is ignored |
+| `onCheckpoint(state)` | the run waits for it at each safe point |
+
+Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the run with that error, and one that throws anything else, or times out, fails it with `AI_AGENT`, `data.hook` naming it.
+
+### Approvals, pauses, and resuming
+
+- A call that `beforeTool` answers with `{ pause }`, or whose `approval` asks, waits with the status `approval`; the other calls run, then the run pauses.
+- `run.pause(reason?)` waits for the model call or the calls under way, then stops at the next safe point; `run.cancel()`, or the run's `signal`, aborts them at once.
+- `agent.resume(state, options?)` goes on from a state of any status but `done`, which takes only new input. `options.answers` settle the calls that wait, by id: `"allow"`, `{ deny }`, `{ input }`, or `{ result }`; an answer for any other id fails with `AI_INVALID`, and so does `options.input` while a call waits.
+- A call that a resumed state finds `running` was interrupted: it runs again if its tool's `rerun` is true, and otherwise answers with an error result that says it may or may not have taken effect.
+- New input starts a new turn: the counts of steps, calls, and continues start again from 0, and calls that hadn't run answer with error results.
+
+### The state of a run
+
+- `AgentState` is plain data: `version`, `id`, `status`, `messages` without the system prompt, the counts `steps`, `toolCalls`, and `continues`, `pending` calls, `pause`, `held`, `stopReason`, `error`, and summed `usage`. The container holds it as `agent.state`.
+- Safe points: after the input is added, after each model answer, after the calls of an answer are gated, before calls start, with their status `running`, after each call ends, and when the run stops.
+- `run.done` resolves, and never rejects, with `{ status, state, response?, text?, stopReason?, error?, pending?, usage }`.
+
+### Events of a run
+
+`start`, `model` with a chat event, `message`, `tool_start`, `tool_end` with the result and its milliseconds, `retry`, `pause`, `end`, and `dropped`. They go to `onEvent` and the run's options' `onEvent`, and to `run.events()`, an iterator for one reader that holds at most 4,096 events, dropping `model` events beyond and reporting their count with `dropped`.
+
+### Limits of a run
+
+| Limit | Default | Bounds |
+|---|---|---|
+| `maxSteps` | 64 | model calls in a turn |
+| `maxToolCalls` | 256 | calls that run in a turn |
+| `maxParallelTools` | 8 | calls that run at once |
+| `maxContinues` | 8 | turns that `beforeStop` adds in a turn |
+| `modelTimeout` | 600,000 ms | each model call |
+| `toolTimeout` | 120,000 ms | each call, unless its tool gives its own |
+| `hookTimeout` | 30,000 ms | each hook, a `tools` function, and an `approval` function |
+| `retries` | `[1000, 4000, 15000]` | the delays before each retry of a model call |
+| `maxToolOutput` | 1 MiB | the text and bytes of one result |
+| `maxStateBytes` | 64 MiB | the text and bytes of a state |
+
+- Retried: `AI_VENDOR` of the types `rate_limit`, `overloaded`, `server`, and `timeout`; `RACK_TIMEOUT`, `RACK_LINK_DOWN`, and `RACK_OVERLOADED`; a model call past its timeout; and a stream that ends before its end.
+- Beyond `maxSteps`, `maxToolCalls`, `maxContinues`, or `maxStateBytes`, the run fails with `AI_LIMIT`, naming the limit. A run fails with `AI_AGENT` for a model, a hook, or a `tools` function that throws something other than a `RackError`.
+
+### The agent connector
+
+`ai-agent/v1`: `start({ input, id? })`, `resume({ id, answers?, input? })`, `pause({ id, reason? })`, and `cancel({ id })` answer with the run's info, `{ id, status, steps, pending?, reason? }`; `get({ id })` with its state; `wait({ id })` with its result once it stops, within the call's timeout; `list()` with the info of every run; and the event `event` carries `{ id, seq, event }`.
+
+`agentHost(agent, options?)` implements it for a device:
+
+| Option | Default | What it does |
+|---|---|---|
+| `store` | none | `{ get, set, delete, list }` of states by id, which keeps each checkpoint |
+| `maxRuns` | 64 | runs that haven't ended; beyond, `start` and `resume` fail with `RACK_OVERLOADED` |
+| `maxEnded` | 64 | states of ended runs kept, the oldest giving way |
+| `events` | `"steps"` | `"all"` emits `model` events too |
+| `emit` | none | sends each event, such as `ctx.emit.agent.event`; never awaited, and its failures counted in `host.dropped` |
+| `stopTimeout` | 10,000 ms | how long `stop()` waits for runs to pause before it interrupts them; keep it below the rack's `hookTimeout` |
+| `maxSnapshotBytes` | 256 MiB | the bound of `snapshot()`, beyond which the largest states of ended runs stay out |
+
+- The host starts stopped: `host.start()` goes in `activate`, `host.stop()` in `deactivate`, and `host.snapshot()` and `host.restore()` in the hooks of their names. `stop()` pauses every run, interrupts those that don't pause within `stopTimeout`, marks both `held`, and fails open `wait`s; `start()` goes on with the runs that carry `held`, and, without a snapshot, with the store's states that carry `held` or are `running`.
+- The host's own errors are `AI_AGENT` with `data.reason`: `"stopped"`, `"unknown_run"`, `"exists"`, and `"active"`.
+
 ## The container
 
 - Each value travels as a MessagePack envelope, `{ "racku.ai": 1, kind, value }`, which `pack(kind, value)` writes and `unpack(bytes, kind?)` reads, each validating the value against its kind's schema. `packStream(kind)` and `unpackStream(kind?)` carry one envelope after another.
-- The kinds: `chat.request`, `chat.response`, `chat.event`, `generation.request`, `generation.task`, `decision.request`, `decision.response`, and `error`.
+- The kinds: `chat.request`, `chat.response`, `chat.event`, `generation.request`, `generation.task`, `decision.request`, `decision.response`, `agent.state`, and `error`.
 - The container holds nil, booleans, integers, floats, strings, binaries, arrays, and maps with string keys; [Limits](limits.md#rackuai) gives its bounds.
