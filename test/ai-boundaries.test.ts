@@ -10,7 +10,9 @@ import { ROOT } from "./fixtures/app.ts";
 
 const SRC = join(ROOT, "src");
 const AI = join(SRC, "ai");
-const ALLOWED = new Set(["errors.ts", "connector.ts", "schema.ts"]);
+// manifest.ts gives aiDevice() its slot().
+// @decision .agents/decisions/261203_231022-ai-vendors.md#what-changes-in-earlier-decisions
+const ALLOWED = new Set(["errors.ts", "connector.ts", "schema.ts", "manifest.ts"]);
 
 /** The relative imports of each source file, resolved to paths under `src/`. */
 async function imports(): Promise<{ file: string; target: string }[]> {
@@ -32,7 +34,7 @@ test("no file of the rack runtime imports racku/ai", async () => {
   expect(offenders).toEqual([]);
 });
 
-test("racku/ai imports from the rest of src/ only errors, connectors, and schema helpers", async () => {
+test("racku/ai imports from the rest of src/ only errors, connectors, schema helpers, and slot()", async () => {
   const outside = (await imports())
     .filter(({ file, target }) => file.startsWith(AI) && !target.startsWith(AI))
     .map(({ target }) => relative(SRC, target));

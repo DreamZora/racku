@@ -100,7 +100,7 @@ export interface AiEndpoint {
  * What is wrong with the URL of an endpoint, or `undefined` when nothing is. The message never
  * repeats the URL, which may hold credentials.
  */
-function urlProblem(url: string): string | undefined {
+export function urlProblem(url: string): string | undefined {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -353,7 +353,16 @@ export interface HttpReadOptions {
   maxBytes?: number;
 }
 
-async function readBody(
+/**
+ * Reads a body whole, failing beyond its bound.
+ *
+ * @param body The body, or `null` for none.
+ * @param maxBytes The most bytes to read.
+ * @returns The bytes.
+ * @throws RackError `AI_LIMIT` beyond `maxBytes`, after cancelling the body; `AI_INVALID` for a
+ *   bound that isn't a positive integer.
+ */
+export async function readBody(
   body: ReadableStream<Uint8Array> | null,
   maxBytes: number,
 ): Promise<Uint8Array> {

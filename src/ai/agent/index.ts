@@ -5,11 +5,9 @@
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#what-it-is
  */
 export {
-  type ChatPort,
   type CommandInfoLike,
   type CommandsPort,
   type CommandToolOptions,
-  chatModel,
   commandTools,
 } from "./adapters.ts";
 export {

@@ -1,14 +1,22 @@
 /**
- * Tests of ai-generation/v1 in a rack: a provider for an API that answers at once and one that
- * runs tasks, a caller that polls a task to its end, a cancel, a vendor without one, and a
- * vendor's error on a poll, which never reads as a task that failed.
+ * Tests of ai-generation/v1 in a rack: the AI device, with the setting of an API that answers at
+ * once and of one that runs tasks, a caller that polls a task to its end, a cancel, a vendor
+ * without one, and a vendor's error on a poll, which never reads as a task that failed.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#tests
+ * @decision .agents/decisions/261203_231022-ai-vendors.md#the-ai-device
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { slot } from "racku";
-import { type GenerationTask, pack, unpack } from "racku/ai";
+import {
+  aiDevice,
+  type GenerationApi,
+  type GenerationPort,
+  type GenerationTask,
+  generationClient,
+  pack,
+  unpack,
+} from "racku/ai";
 import { errorOf, useRacks } from "./fixtures/app.ts";
 
 const PNG =
@@ -60,17 +68,23 @@ beforeAll(() => {
 afterAll(() => upstream.stop(true));
 
 const startRack = useRacks();
-const generator = (api: string) =>
-  startRack({
-    slots: { 1: slot("./devices/ai-generator.ts", { config: { url: upstream.url.origin, api } }) },
-  });
+const generator = async (api: GenerationApi) => {
+  const { running } = await startRack({ slots: { 1: aiDevice() } });
+  const port = {
+    start: (input, options) => running.call("ai.generation", "start", input, options),
+    get: (input, options) => running.call("ai.generation", "get", input, options),
+    cancel: (input, options) => running.call("ai.generation", "cancel", input, options),
+  } as GenerationPort;
+  // The caller holds the setting, and the client passes it with each call.
+  return generationClient(port, { api, url: upstream.url.origin });
+};
 
 // @doc docs/reference/ai.md#the-generation-connector
 // @doc docs/guides/ai.md#generating-images-and-videos
 describe("the generation connector", () => {
   test("an API that answers at once gives a task that has succeeded", async () => {
-    const { running } = await generator("openai.images");
-    const task = (await running.call("ai-generator.images", "start", {
+    const images = await generator("openai.images");
+    const task = (await images.start({
       output: "image",
       model: "gpt-image-2.6-flare",
       prompt: "An otter",
@@ -84,8 +98,8 @@ describe("the generation connector", () => {
   });
 
   test("a caller polls a task to its end with get, sending back only its id, model, and extensions", async () => {
-    const { running } = await generator("runway.videos");
-    let task = (await running.call("ai-generator.images", "start", {
+    const images = await generator("runway.videos");
+    let task = (await images.start({
       output: "video",
       model: "gen4.5",
       prompt: "A lighthouse",
@@ -96,7 +110,7 @@ describe("the generation connector", () => {
     expect(task.status).toBe("queued");
     const seen: (string | undefined)[] = [];
     for (let polls = 0; polls < 5 && task.status !== "succeeded"; polls++) {
-      task = (await running.call("ai-generator.images", "get", {
+      task = (await images.get({
         id: task.id,
         model: task.model,
         extensions: task.extensions,
@@ -111,34 +125,34 @@ describe("the generation connector", () => {
   });
 
   test("cancel cancels a task that hasn't ended, and fails where the vendor can't", async () => {
-    const { running } = await generator("runway.videos");
-    const task = (await running.call("ai-generator.images", "start", {
+    const images = await generator("runway.videos");
+    const task = (await images.start({
       output: "video",
       model: "gen4.5",
       prompt: "A storm",
     })) as GenerationTask;
-    const cancelled = (await running.call("ai-generator.images", "cancel", task)) as GenerationTask;
+    const cancelled = (await images.cancel(task)) as GenerationTask;
     expect(cancelled.status).toBe("cancelled");
     const once = await generator("openai.images");
-    const done = (await once.running.call("ai-generator.images", "start", {
+    const done = (await once.start({
       output: "image",
       model: "gpt-image-2.6-flare",
       prompt: "An otter",
     })) as GenerationTask;
-    const error = await errorOf(once.running.call("ai-generator.images", "cancel", done));
+    const error = await errorOf(once.cancel(done));
     expect(error.code).toBe("AI_UNMAPPED");
   });
 
   test("a vendor's 429 on a poll reaches the caller as AI_VENDOR, not as a task that failed", async () => {
-    const { running } = await generator("runway.videos");
-    const task = (await running.call("ai-generator.images", "start", {
+    const images = await generator("runway.videos");
+    const task = (await images.start({
       output: "video",
       model: "gen4.5",
       prompt: "Rain",
     })) as GenerationTask;
     busy = true;
     try {
-      const error = await errorOf(running.call("ai-generator.images", "get", task));
+      const error = await errorOf(images.get(task));
       expect(error.code).toBe("AI_VENDOR");
       expect((error.data as { error: { type: string } }).error.type).toBe("rate_limit");
     } finally {

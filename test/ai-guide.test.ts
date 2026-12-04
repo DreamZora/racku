@@ -1,10 +1,12 @@
 /**
- * Runs the app of the AI guide, docs/guides/ai.md, file by file, as the guide shows it: a
- * provider of ai-chat/v1 for Anthropic's Messages API, here a fake one, a gateway that answers
- * OpenAI's Chat Completions, and an assistant whose agent uses the clock's commands as tools.
+ * Runs the app of the AI guide, docs/guides/ai.md, file by file, as the guide shows it: the AI
+ * device, which sends requests to a vendor of Anthropic's Messages API, here a fake one; a gateway
+ * that answers OpenAI's Chat Completions; and an assistant whose agent uses the clock's commands
+ * as tools. The gateway and the assistant hold the vendor's setting, and pass it with each call.
  *
  * @decision .agents/decisions/261128_012949-ai-api-formats.md#documentation
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#impact
+ * @decision .agents/decisions/261203_231022-ai-vendors.md#tests
  */
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { join } from "node:path";
@@ -47,7 +49,7 @@ beforeAll(() => {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      // The provider's endpoint is the vendor's URL, to which the version prefix and the path go.
+      // The setting's URL is the vendor's, to which the version prefix and the path go.
       // @decision .agents/decisions/261203_194801-ai-endpoints.md#endpoints
       if (new URL(request.url).pathname !== "/v1/messages") {
         return Response.json(
@@ -134,11 +136,11 @@ async function freePort(): Promise<number> {
 
 // @doc docs/guides/ai.md#a-gateway-device
 // @doc docs/guides/ai.md#an-agent-device
+// @doc docs/guides/ai.md#the-chat-connector
 test("the gateway and the assistant of the AI guide run as written", async () => {
   const sources = files();
   expect([...sources.keys()].sort()).toEqual([
     "gateway/devices/assistant.ts",
-    "gateway/devices/claude.ts",
     "gateway/devices/clock.ts",
     "gateway/devices/gateway.ts",
     "gateway/rack.ts",

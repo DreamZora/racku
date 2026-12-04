@@ -28,12 +28,12 @@ Each guide covers one part of racku. Together they build one small app, a greete
 - [Faults and overload](guides/faults.md): crashes, hangs and watchdogs, stuck threads, and bounded backlogs.
 - [Managing a running rack](guides/managing.md): `rack ctl`, the dashboard, and the management endpoint.
 - [Storage devices](guides/storage.md): `memkv` and `sqlite`.
-- [AI formats](guides/ai.md): `racku/ai`, the forms of chat, generation, and decision APIs and their converters, the container, the connectors, a gateway, and agents that call tools in turns.
+- [AI formats](guides/ai.md): `racku/ai`, the forms of chat, generation, and decision APIs and their converters, the container, vendors and the AI device, the connectors, a gateway, and agents that call tools in turns.
 
 ## Reference
 
 - [API](reference/api.md): every export of `racku`, `racku/std`, `racku/bench`, and `racku/ai`.
-- [AI formats](reference/ai.md): what maps to what in `racku/ai`, API by API, the endpoints that requests go to, the agent loop, and the container.
+- [AI formats](reference/ai.md): what maps to what in `racku/ai`, API by API, the endpoints that requests go to, vendors' settings, the request functions, the AI device and its clients, the agent loop, and the container.
 - [The rack command](reference/cli.md): its commands, exit codes, flags, operations, and environment variables.
 - [Error codes](reference/errors.md): `RackError`, and the codes of the rack, of the standard devices, and of `racku/ai`.
 - [Reports](reference/reports.md): what `status()`, `metrics()`, `history()`, and the log report.

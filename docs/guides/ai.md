@@ -123,6 +123,38 @@ const { kind, value } = unpack(bytes, "chat.request");
 - Lists of a form accept items of types that this version doesn't know, so a later version of racku can add types; writers treat them as items without an equivalent.
 - Each value takes at most 64 MiB and a depth of 100, options of each call; [Limits](../reference/limits.md#rackuai) lists the bounds.
 
+## Vendors
+
+A vendor is one setting: its API, which fixes the format and where its key goes, its URL, the API's own by default, its key, and the model of the requests that name none. The request functions take the setting when the request is sent: they write the vendor's format, put the key in the header that the API reads, send the request, and read the answer into the form.
+
+```ts
+import { sendChat, streamChat } from "racku/ai";
+
+const claude = { api: "anthropic.messages", key: process.env.ANTHROPIC_API_KEY, model: "claude-opus-5-5" } as const;
+const reply = await sendChat(claude, {
+  maxOutputTokens: 1024,
+  messages: [{ role: "user", content: [{ type: "text", text: "Hello" }] }],
+});
+
+// Another vendor, or a gateway that serves OpenAI's format under a prefix of its own, is another setting.
+const gateway = { api: "openai.chat", url: "https://example/api/v3", versionPrefix: false, key, model: "gpt-5" } as const;
+const events = await streamChat(gateway, request, { body: { prompt_cache_key: session } });
+for await (const event of events) if (event.type === "delta") process.stdout.write(event.text);
+```
+
+- `sendChat` and `streamChat`, `sendGeneration`, `sendGenerationPoll`, and `sendGenerationCancel`, and `sendDecision` send the requests of the three forms. Each waits 600 000 ms at most, a stream for each of its chunks, and takes a `signal`.
+- A setting's `headers` and `body` go with every request, and a request adds its own over them, in its options: headers such as a gateway's own, and fields that merge into the vendor's body, such as OpenAI's `service_tier` and `prompt_cache_key`. `anthropic-version` in the headers says which version of Anthropic's API to write for.
+- A vendor's error is `AI_VENDOR`, and so is a vendor that can't be reached, of the type `server`, or that doesn't answer in time, of the type `timeout`. Nothing is retried: a retry, or a switch to another vendor, is a bounded loop of the caller's, on the error's type.
+- `aiDevice()` mounts the AI device, which makes these requests for other devices: it provides the connectors below and holds no setting, so each call carries its own. A caller keeps its setting in a client, which passes it with every call, and `use()` switches the vendor or the key from the next request on:
+
+```ts
+import { chatClient } from "racku/ai";
+
+const chat = chatClient(ctx.ports.ai, claude);
+const answer = await chat.complete(request);
+chat.use({ api: "openai.chat", key: process.env.OPENAI_API_KEY, model: "gpt-5" });
+```
+
 ## Endpoints
 
 A request goes to its vendor, or to a gateway that serves the vendor's format, through `toRequest(endpoint, http, init?)`. `chatHttp(api, body)` describes a chat request; the writers of generation and decisions give descriptions already. A description carries its API's version prefix, `/v1` for the chat APIs, apart from its path:
@@ -147,87 +179,15 @@ const request = toRequest("https://api.openai.com", http, {
 - `versionPrefix: false` leaves the prefix out, for a URL that holds the version already, such as `https://api.openai.com/v1`, the base of OpenAI's SDK, or a gateway's own prefix.
 - `direct: true` sends the request to `url` as it is, whatever its prefix and path; only the path's query joins it. It suits an API whose requests go to one path, such as a chat API; the polls and cancels of generation tasks go to paths of their own, so a device makes those with an endpoint that isn't direct.
 - `AiEndpointSchema` checks an endpoint in a device's configuration. A URL that isn't `http` or `https`, or that holds a user name, a password, or a fragment, fails with `AI_INVALID`: credentials go in the headers of `init`. [The reference](../reference/ai.md#endpoints) gives each API's URL and prefix.
+- A vendor's setting holds an endpoint's `url`, `versionPrefix`, and `direct`, and its key, which the request functions put into the headers.
 
 ## The chat connector
 
-`AiChat`, `ai-chat/v1`, puts a chat model behind a device. `complete(request)` answers with a `ChatResponse`; `stream(request)` answers with a byte stream of `chat.event` envelopes, whatever the request's `stream` says. A provider whose vendor fails throws `aiError(error)`; once `stream` has answered, a vendor's error is the stream's last event. A call that its caller cancels, or whose timeout passes, aborts `call.signal` at the provider, which passes it on to `fetch`. Models often take longer than the rack's default `callTimeout` of 30 s, so callers give their calls a `timeout`.
+`AiChat`, `ai-chat/v1`, puts chat models behind a device, such as the AI device. Each call is `{ vendor, request }`, the setting of the vendor that its caller chose, and the request: `complete` answers with a `ChatResponse`, and `stream` with a byte stream of `chat.event` envelopes, whatever the request's `stream` says. `chatClient(port, vendor)` makes those calls for a caller, and its `stream` gives the form's events. A provider whose vendor fails throws `aiError(error)`; once `stream` has answered, a vendor's error is the stream's last event. A call that its caller cancels, or whose timeout passes, aborts `call.signal` at the provider, which passes it on to its request. Models often take longer than the rack's default `callTimeout` of 30 s, so a chat client's calls wait 600 s by default.
 
 ## A gateway device
 
-An app that answers OpenAI's Chat Completions with a model behind it that speaks Anthropic's Messages API. A device provides `ai-chat/v1` by calling the vendor:
-
-```ts
-// gateway/devices/claude.ts
-import { device } from "racku";
-import {
-  AiChat,
-  AiEndpointSchema,
-  aiError,
-  type ChatRequest,
-  type ChatStreamEvent,
-  chatHttp,
-  packStream,
-  readChatResponse,
-  readChatStream,
-  readError,
-  readSse,
-  type SseEvent,
-  toRequest,
-  writeChatRequest,
-} from "racku/ai";
-import * as v from "valibot";
-
-export default device({
-  model: "claude",
-  config: v.object({ endpoint: AiEndpointSchema, model: v.string() }),
-  provides: { chat: AiChat },
-  powerOn: (ctx) => {
-    const call = async (request: ChatRequest, stream: boolean, signal: AbortSignal) => {
-      // A request without a model or a limit gets the device's own; the member decides streaming.
-      const form = { model: ctx.config.model, maxOutputTokens: 4096, ...request, stream };
-      const http = chatHttp("anthropic.messages", writeChatRequest("anthropic.messages", form));
-      const response = await fetch(
-        toRequest(ctx.config.endpoint, http, {
-          headers: {
-            "anthropic-version": "2026-10-21",
-            "x-api-key": process.env.ANTHROPIC_API_KEY ?? "",
-          },
-          signal,
-        }),
-      );
-      if (!response.ok || response.body === null) {
-        throw aiError(readError("anthropic.messages", await response.json(), response.status));
-      }
-      return response;
-    };
-    return {
-      chat: {
-        complete: async (request, { signal }) => {
-          const response = await call(request, false, signal);
-          return readChatResponse("anthropic.messages", await response.json());
-        },
-        stream: async (request, { signal }) => {
-          const response = await call(request, true, signal);
-          const reader = readChatStream("anthropic.messages");
-          return (response.body as ReadableStream<Uint8Array>)
-            .pipeThrough(readSse())
-            .pipeThrough(
-              new TransformStream<SseEvent, ChatStreamEvent>({
-                transform: (event, controller) => {
-                  for (const formEvent of reader.push(event)) controller.enqueue(formEvent);
-                },
-                flush: () => void reader.end(),
-              }),
-            )
-            .pipeThrough(packStream("chat.event"));
-        },
-      },
-    };
-  },
-});
-```
-
-Another device answers OpenAI's clients, behind the HTTP panel. It drops the extensions of the requests it reads, so that clients reach only the common fields, and drops what OpenAI's format can't hold of the answers, such as thinking:
+An app that answers OpenAI's Chat Completions with a model behind it that speaks Anthropic's Messages API. The AI device sends the requests, and the gateway, behind the HTTP panel, holds the vendor's setting, which its configuration gives, and passes it with every call through a chat client. It drops the extensions of the requests it reads, so that clients reach only the common fields, and drops what OpenAI's format can't hold of the answers, such as thinking:
 
 ```ts
 // gateway/devices/gateway.ts
@@ -235,54 +195,58 @@ import { device, RackError } from "racku";
 import {
   type AiError,
   AiChat,
+  AiVendorSchema,
   type ChatStreamEvent,
+  chatClient,
   dropExtensions,
   formatSse,
   readChatRequest,
-  unpackStream,
   writeChatResponse,
   writeChatStream,
   writeError,
 } from "racku/ai";
 import { Http, httpHandler } from "racku/std";
+import * as v from "valibot";
 
 const API = "openai.chat";
 
 export default device({
   model: "gateway",
-  needs: { chat: AiChat },
+  config: v.object({ vendor: AiVendorSchema }),
+  needs: { ai: AiChat },
   provides: { http: Http },
-  powerOn: (ctx) => ({
-    http: httpHandler(async (request) => {
-      const form = dropExtensions(readChatRequest(API, await request.json()));
-      const fallback = () => "drop" as const;
-      try {
-        if (form.stream !== true) {
-          const response = await ctx.ports.chat.complete(form, { timeout: 120_000 });
-          return Response.json(writeChatResponse(API, response, { fallback }));
+  powerOn: (ctx) => {
+    const chat = chatClient(ctx.ports.ai, ctx.config.vendor, { timeout: 120_000 });
+    return {
+      http: httpHandler(async (request) => {
+        const read = dropExtensions(readChatRequest(API, await request.json()));
+        // The setting names the model, and Anthropic's API needs a limit, which clients may leave out.
+        const form = { ...read, model: undefined, maxOutputTokens: read.maxOutputTokens ?? 4096 };
+        const fallback = () => "drop" as const;
+        try {
+          if (form.stream !== true) {
+            return Response.json(writeChatResponse(API, await chat.complete(form), { fallback }));
+          }
+          const writer = writeChatStream(API, { fallback });
+          const encoder = new TextEncoder();
+          const body = (await chat.stream(form)).pipeThrough(
+            new TransformStream<ChatStreamEvent, Uint8Array>({
+              transform: (event, controller) => {
+                for (const sse of writer.push(event)) controller.enqueue(encoder.encode(formatSse(sse)));
+              },
+            }),
+          );
+          return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        } catch (error) {
+          if (error instanceof RackError && error.code === "AI_VENDOR") {
+            const { status, body } = writeError(API, (error.data as { error: AiError }).error);
+            return Response.json(body, { status });
+          }
+          throw error;
         }
-        const bytes = await ctx.ports.chat.stream(form, { timeout: 120_000 });
-        const writer = writeChatStream(API, { fallback });
-        const encoder = new TextEncoder();
-        const body = bytes.pipeThrough(unpackStream("chat.event")).pipeThrough(
-          new TransformStream<{ value: unknown }, Uint8Array>({
-            transform: ({ value }, controller) => {
-              for (const event of writer.push(value as ChatStreamEvent)) {
-                controller.enqueue(encoder.encode(formatSse(event)));
-              }
-            },
-          }),
-        );
-        return new Response(body, { headers: { "content-type": "text/event-stream" } });
-      } catch (error) {
-        if (error instanceof RackError && error.code === "AI_VENDOR") {
-          const { status, body } = writeError(API, (error.data as { error: AiError }).error);
-          return Response.json(body, { status });
-        }
-        throw error;
-      }
-    }),
-  }),
+      }),
+    };
+  },
 });
 ```
 
@@ -290,7 +254,20 @@ export default device({
 
 ## Generating images and videos
 
-Fourteen APIs of images and videos share the generation form, from OpenAI's Images API to Runway, Kling, and Veo; [the reference](../reference/ai.md#generation) lists them. Their requests depend on more than a body, so their writers return a description of the HTTP request, which `toRequest()` turns into a `Request`:
+Fourteen APIs of images and videos share the generation form, from OpenAI's Images API to Runway, Kling, and Veo; [the reference](../reference/ai.md#generation) lists them. `sendGeneration` starts a task at the vendor that a setting names, and `sendGenerationPoll` asks for its state:
+
+```ts
+import { sendGeneration } from "racku/ai";
+
+const task = await sendGeneration({ api: "bfl.flux", key: process.env.BFL_API_KEY }, {
+  output: "image",
+  model: "flux-2-pro",
+  prompt: "A lighthouse on a cliff at dusk",
+  aspectRatio: "16:9",
+});
+```
+
+Their requests depend on more than a body, so their writers return a description of the HTTP request, which the request functions send, and `toRequest()` turns into a `Request` for a device that sends it itself:
 
 ```ts
 import { aiError, readError, readGenerationTask, toRequest, writeGenerationRequest } from "racku/ai";
@@ -325,17 +302,18 @@ const http = writeGenerationRequest("openai.images", request, {
 });
 ```
 
-`AiGeneration`, `ai-generation/v1`, puts a vendor behind a device: `start(request)` answers with the task, `get(task)` with its state now, and `cancel(task)` cancels it. The caller polls, at the pace the vendor asks and within a bound of its own:
+`AiGeneration`, `ai-generation/v1`, puts generation behind a device, such as the AI device: `start({ vendor, request })` answers with the task, `get({ vendor, task })` with its state now, and `cancel({ vendor, task })` cancels it. A generation client passes the caller's setting with each call, and the caller polls, at the pace the vendor asks and within a bound of its own:
 
 ```ts
-import type { GenerationTask } from "racku/ai";
+import { type GenerationTask, generationClient } from "racku/ai";
 
-let task: GenerationTask = await ctx.ports.images.start(request, { timeout: 120_000 });
+const images = generationClient(ctx.ports.images, { api: "runway.videos", key: process.env.RUNWAYML_API_SECRET });
+let task: GenerationTask = await images.start(request);
 const deadline = Date.now() + 10 * 60_000;
 while (task.status !== "succeeded" && task.status !== "failed" && task.status !== "cancelled") {
   if (Date.now() > deadline) throw new Error("the generation took too long");
   await Bun.sleep(5000);
-  task = await ctx.ports.images.get({ id: task.id, model: task.model, extensions: task.extensions });
+  task = await images.get({ id: task.id, model: task.model, extensions: task.extensions });
 }
 ```
 
@@ -373,20 +351,21 @@ const answer = writeDecisionResponse("openai.decisions", form, {
 - `confidence` stays in each answer's extensions, under the API that gave it, since each vendor computes it its own way. A writer for an API that requires it, and documents its formula, computes it from the probabilities; for one that doesn't, such as OpenAI's, it is a `required` item, which the fallback above answers.
 - OpenAI's `predicate` can't say what each outcome means, so `yes` and `no` fail by default; a fallback may fold them into the instructions.
 
-`AiDecision`, `ai-decision/v1`, puts a decision service behind a device, with one member, `decide`.
+`sendDecision(vendor, request)` sends a request to the vendor that a setting names, and puts the answers in the order of the questions. `AiDecision`, `ai-decision/v1`, puts decision services behind a device, such as the AI device, with one member, `decide({ vendor, request })`, which `decisionClient(port, vendor)` calls with the caller's setting.
 
 ## An agent
 
 `agent(definition)` runs a chat model that calls tools in turns, until it ends its turn, a limit stops it, or the caller pauses or cancels it:
 
 ```ts
-import { agent, chatModel } from "racku/ai";
+import { agent, chatClient } from "racku/ai";
 import * as v from "valibot";
 
+const model = chatClient(ctx.ports.ai, { api: "anthropic.messages", key, model: "claude-opus-5-5" });
 const assistant = agent({
-  model: chatModel(ctx.ports.chat),
+  model,
   system: "You keep the user's calendar.",
-  request: { model: "claude-opus-5-5", maxOutputTokens: 4096 },
+  request: { maxOutputTokens: 4096 },
   tools: [
     {
       name: "book",
@@ -410,7 +389,7 @@ if (result.status === "paused") {
 }
 ```
 
-- The model is a `ChatModel`, an object with `complete` and, optionally, `stream`; `chatModel(port)` makes one from a port of `ai-chat/v1`, and an app may write its own that calls a vendor.
+- The model is a `ChatModel`, an object with `complete` and, optionally, `stream`. A chat client is one, with the setting of its vendor, and `model.use(setting)` switches the vendor of the agent's next turn; an app may also write its own, with `sendChat` and `streamChat`.
 - A tool's errors, an unknown tool, and input that doesn't fit its schema answer the model with error results, and the run goes on. Only a model that keeps failing, a hook that fails, or a limit fails the run, with `failed` and a code.
 - `beforeModel`, `afterModel`, `beforeTool`, `afterTool`, `beforeStop`, `onEvent`, and `onCheckpoint` are the hooks; `beforeStop` can make the model go on with `{ continue }`, as a check of its work.
 - The state is plain data, which the container holds as `agent.state`: `onCheckpoint` keeps it at each safe point, and `resume(state)` goes on from it in another process. A call that the state finds interrupted runs again only if its tool's `rerun` says it may.
@@ -421,7 +400,7 @@ if (result.status === "paused") {
 
 ## An agent device
 
-The gateway's app gains an assistant: an agent whose model is the provider above, and whose tools are the commands of a clock, a device of its own. The clock offers one command through `commands/v1`:
+The gateway's app gains an assistant: an agent whose model is a chat client of the AI device, with the assistant's own setting, and whose tools are the commands of a clock, a device of its own. The clock offers one command through `commands/v1`:
 
 ```ts
 // gateway/devices/clock.ts
@@ -449,19 +428,30 @@ The assistant hosts the agent's runs, serves them as `ai-agent/v1` to other devi
 ```ts
 // gateway/devices/assistant.ts
 import { device } from "racku";
-import { type AgentHost, AiAgent, AiChat, agent, agentHost, chatModel, commandTools } from "racku/ai";
+import {
+  type AgentHost,
+  AiAgent,
+  AiChat,
+  AiVendorSchema,
+  agent,
+  agentHost,
+  chatClient,
+  commandTools,
+} from "racku/ai";
 import { Commands, Http, httpHandler } from "racku/std";
+import * as v from "valibot";
 
 let host: AgentHost | undefined;
 
 export default device({
   model: "assistant",
-  needs: { chat: AiChat, clock: Commands },
+  config: v.object({ vendor: AiVendorSchema }),
+  needs: { ai: AiChat, clock: Commands },
   provides: { agent: AiAgent, http: Http },
   powerOn: (ctx) => {
     host = agentHost(
       agent({
-        model: chatModel(ctx.ports.chat),
+        model: chatClient(ctx.ports.ai, ctx.config.vendor),
         system: "You answer questions about the time.",
         request: { maxOutputTokens: 1024 },
         // Asked before each model call, so that the tools follow the clock's commands.
@@ -487,21 +477,27 @@ export default device({
 });
 ```
 
-The rack mounts every device below the panel, each above what it needs, with the vendor's endpoint and model in the provider's configuration, and its key in `ANTHROPIC_API_KEY`. A gateway that serves Anthropic's format under a prefix of its own takes `{ url, versionPrefix: false }`, as [Endpoints](#endpoints) shows:
+The rack mounts every device below the panel, each above what it needs, with the AI device at the bottom. The gateway and the assistant hold the vendor's setting in their configurations, its key from `ANTHROPIC_API_KEY`; a gateway that serves Anthropic's format under a prefix of its own takes its `url` there, with `versionPrefix: false` where the prefix holds the version, as [Endpoints](#endpoints) shows:
 
 ```ts
 // gateway/rack.ts
 import { rack, slot } from "racku";
+import { aiDevice } from "racku/ai";
 import { httpPanel } from "racku/std";
+
+const claude = {
+  api: "anthropic.messages",
+  url: "https://api.anthropic.com",
+  key: process.env.ANTHROPIC_API_KEY,
+  model: "claude-opus-5-5",
+};
 
 export default rack("gateway", {
   slots: {
-    1: slot("./devices/claude.ts", {
-      config: { endpoint: { url: "https://api.anthropic.com" }, model: "claude-opus-5-5" },
-    }),
+    1: aiDevice(),
     2: slot("./devices/clock.ts"),
-    3: slot("./devices/assistant.ts"),
-    4: slot("./devices/gateway.ts"),
+    3: slot("./devices/assistant.ts", { config: { vendor: claude } }),
+    4: slot("./devices/gateway.ts", { config: { vendor: claude } }),
     5: httpPanel({
       port: 3000,
       routes: { "/v1/chat/completions": "gateway.http", "/v1/agent": "assistant.http" },
@@ -518,4 +514,4 @@ curl -s localhost:3000/v1/chat/completions -H 'content-type: application/json' \
 curl -s localhost:3000/v1/agent -d '{"input":"What time is it?"}'
 ```
 
-The provider, the gateway, and the assistant are separate devices, so each can be replaced while the rack runs: another provider, for another vendor, can take the first one's place without the others changing, and a new build of the assistant goes on with the runs of the old one. A request that waits for a run when the assistant is replaced gets an error, `AI_AGENT` with the reason `stopped`, while the run itself goes on in the new instance; a client asks for it again by its id through `ai-agent/v1`.
+The AI device, the gateway, and the assistant are separate devices, so each can be replaced while the rack runs. The AI device holds no setting, so a new version of it loses nothing, and the others don't change; the gateway and the assistant hold their settings, so another vendor, or another key, is another setting in their configurations, or a client's `use()` while they run, and a new build of the assistant goes on with the runs of the old one. A request that waits for a run when the assistant is replaced gets an error, `AI_AGENT` with the reason `stopped`, while the run itself goes on in the new instance; a client asks for it again by its id through `ai-agent/v1`.

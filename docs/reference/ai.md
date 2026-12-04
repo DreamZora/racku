@@ -6,7 +6,7 @@ Every field that a reader doesn't map stays in the form's `extensions`, under th
 
 ## Endpoints
 
-Every request of `racku/ai` goes to its vendor, or to a gateway that serves the vendor's format, through `toRequest(endpoint, http, init?)`. The writers of generation and decisions, their polls and cancels, and `chatHttp(api, body)` for chat give descriptions that carry their API's version prefix apart from the path.
+Every request of `racku/ai` goes to its vendor, or to a gateway that serves the vendor's format, through `toRequest(endpoint, http, init?)`. The writers of generation and decisions, their polls and cancels, and `chatHttp(api, body)` for chat give descriptions that carry their API's version prefix apart from the path. A vendor's setting holds an endpoint's fields, as [Vendors](#vendors) says.
 
 - An endpoint is a URL, or `{ url, versionPrefix?, direct? }`; `AiEndpointSchema` checks one, such as in a device's configuration. An endpoint with other fields, or with fields of other types, fails with `AI_INVALID`.
   - `versionPrefix`, `true` by default: whether the URL gets the description's prefix before its path. It matters only for a description with a prefix.
@@ -52,6 +52,101 @@ Every request of `racku/ai` goes to its vendor, or to a gateway that serves the 
 | `{ url: "https://example/api/v3", versionPrefix: false }` | `https://example/api/v3/chat/completions` |
 | `{ url: "https://example/api/anthropic", versionPrefix: false }` | `https://example/api/anthropic/messages` |
 | `{ url: "https://example/api/v3/chat/completions", direct: true }` | `https://example/api/v3/chat/completions` |
+
+## Vendors
+
+A vendor's setting, `AiVendor`, names the vendor of a request: its API, where its requests go, its key, and what every request to it adds. Callers hold their settings and pass them with each request: the request functions take them, and [the AI device](#the-ai-device) holds none.
+
+| Field | Default | What it does |
+|---|---|---|
+| `api` | — | The vendor's API, such as `anthropic.messages`: its format, [the header of its key](#where-the-key-goes), and its URL. |
+| `url` | the API's, as [Endpoints](#endpoints) lists it | The vendor's URL or a gateway's. `google.veo` and `cloudflare.clef` have none of their own. |
+| `versionPrefix` | `true` | As an endpoint's. |
+| `direct` | `false` | As an endpoint's. |
+| `key` | none | The API key; without one, a request carries no credential. |
+| `headers` | none | More headers on every request. |
+| `body` | none | Fields merged into the body of every request. |
+| `model` | none | The model of the requests that name none; a request's own stays. |
+
+- `AiVendorSchema` checks a setting, such as in a device's configuration. A setting with other fields or fields of other types, an empty `key`, a `url` that an endpoint can't take, header names that aren't HTTP tokens or values with line breaks, a `body` that isn't a JSON object or is deeper than 64 levels, or an `api` that isn't one of `racku/ai`'s fails with `AI_INVALID`, and so does a setting whose API is of another kind than the function's or the connector's.
+- The messages of `AiVendorSchema` name the field and never repeat a value, so no error repeats a key or a header, including the rack's check of a call's input.
+
+### Where the key goes
+
+| API | The key's header |
+|---|---|
+| `bfl.flux` | `x-key` |
+| `google.images` | `x-goog-api-key`, as the Gemini API reads it |
+| every other API | `authorization: Bearer <key>` |
+
+- Requests of `anthropic.messages` also carry `anthropic-version`.
+- A token that the client renews, such as Vertex AI's access tokens for `google.veo`, goes in `key`, and its caller renews it. `google.images` on Vertex AI takes its token in `headers`, as `authorization: Bearer <token>`, without `key`.
+- A gateway that reads its key elsewhere, such as one of Anthropic's format that reads only `x-api-key`, takes it in `headers`, without `key`.
+
+### Headers and fields that a request adds
+
+- A request carries the setting's `headers` and `body`, and those of its call over them: the options of a request function, or of a client's call.
+- Headers apply in this order, each replacing one of the same name: the description's protocol headers, such as `x-runway-version`; the setting's; the call's; `anthropic-version`; and the key's header. `content-type` and `content-length` stay those of the body.
+- `anthropic-version` in the setting's or the call's headers is the version that Anthropic's writer writes for, `"2026-10-21"` or `"2023-06-01"`; another fails with `AI_INVALID`. Without it, a request is written for `"2026-10-21"`, which it carries.
+- `body` merges as the API's extensions do: after the common fields, object by object and recursively, the setting's over the request's own extensions for the API, and the call's over the setting's. Stability's multipart writer puts the fields where it puts the API's extensions; polls and cancels carry no body.
+- The writers' checks apply first: a field that an API requires, such as Anthropic's `maxOutputTokens`, comes from the request.
+
+### Request functions
+
+| Function | Answers |
+|---|---|
+| `sendChat(vendor, request, options?)` | a `ChatResponse`, for a request that doesn't stream |
+| `streamChat(vendor, request, options?)` | a `ReadableStream` of `ChatStreamEvent`s |
+| `sendGeneration(vendor, request, options?)` | the `GenerationTask` that the request starts |
+| `sendGenerationPoll(vendor, task, options?)` | the task now; the task as it is for an API that answers at once |
+| `sendGenerationCancel(vendor, task, options?)` | the task after a poll, the cancel, and a poll |
+| `sendDecision(vendor, request, options?)` | a `DecisionResponse`, its answers in the order of the questions |
+
+| Option | Default | What it does |
+|---|---|---|
+| `signal` | none | Aborts the request, and a stream; the request fails with its reason. |
+| `timeout` | 600 000 ms | The most that a request waits, to the end of its answer; for a stream, for its head and then for each chunk. |
+| `maxBytes` | 64 MiB | The most of an answer that a function reads; a stream's events have the bound of `readSse`. |
+| `headers`, `body` | none | What this request adds, over the setting's. |
+| `fallback` | none | The writer's fallback. |
+
+- `sendChat` and `streamChat` set the request's `stream`. A stream's events end with those of the reader's end; a vendor's error event is its last, and bytes that end before the closing event fail with `AI_INVALID`.
+- A cancel polls first, sends the cancel only for a task that the API can still cancel, and polls again for its answer, which a `404` makes `cancelled`. An API without a cancel, or a task that it can no longer cancel, fails with `AI_UNMAPPED`, its one item at the path `cancel`.
+- They don't retry: a retry, or a switch to another vendor, is a bounded loop of the caller's.
+
+### Failures
+
+| What happens | Error |
+|---|---|
+| The vendor answers with 400 or above | `AI_VENDOR`, from `readError`, with the body read as JSON or as text |
+| The vendor can't be reached, or redirects | `AI_VENDOR` of the type `server`, whose message names the host, never the URL's path or query |
+| The timeout passes | `AI_VENDOR` of the type `timeout` |
+| The caller's signal aborts | the signal's reason |
+| An answer beyond `maxBytes` | `AI_LIMIT` |
+| An answer that isn't the API's structure | `AI_INVALID`, with its path |
+
+### The AI device
+
+`aiDevice(options?)` mounts the AI device, of the model `ai`, which provides `ai-chat/v1` as `chat`, `ai-generation/v1` as `generation`, and `ai-decision/v1` as `decision`. It has no configuration; `options.name` names it.
+
+- Each call carries its setting, `{ vendor, request }`, or `{ vendor, task }` for `get` and `cancel`, and the device makes the request with the request functions and the call's signal, so that a call that its caller cancels, or whose timeout passes, aborts it.
+- It holds nothing between calls: no setting, no state, and no retries. A swap or a restart loses nothing.
+- Items without an equivalent take their defaults there, since a call can't carry a fallback.
+- A setting travels next to the request, never inside a form, so the container, an agent's state, and stores never hold a key. racku writes no call's input to a file, a log, a report, or an event, and the device's errors name fields and hosts, never a value of a key or a header.
+
+### Clients
+
+`chatClient(port, vendor, options?)`, `generationClient(port, vendor, options?)`, and `decisionClient(port, vendor, options?)` hold a setting for their caller, and pass it with every call through the port, a port of the AI device or of any provider of the connector.
+
+| Client | Members |
+|---|---|
+| chat | `complete(request, options?)`; `stream(request, options?)`, which answers with the form's events; `use(vendor)` |
+| generation | `start(request, options?)`, `get(task, options?)`, `cancel(task, options?)`, `use(vendor)` |
+| decision | `decide(request, options?)`, `use(vendor)` |
+
+- A call's options are `signal`, `timeout`, and `headers` and `body`, which the client puts into the setting that it sends. A client's calls wait 600 000 ms by default for chat and generation, and 30 000 ms for decisions, its `options.timeout`.
+- `use(vendor)` replaces the setting: a request that has started keeps the one it took, and the next request takes the new one. A client and `use()` check a setting, and fail with `AI_INVALID`.
+- A chat client is a `ChatModel`, which an agent takes as its model.
 
 ## Chat
 
@@ -203,7 +298,7 @@ A round trip through a chat API gives its input back, except:
 
 ### The chat connector
 
-`ai-chat/v1` has two members: `complete`, which answers with a `ChatResponse`, and `stream`, which answers with a byte stream of `chat.event` frames of the container. The member decides whether the answer streams. A provider throws `aiError(error)` for a vendor's error, which reaches the caller as `AI_VENDOR` with the error in `data.error`; once `stream` has answered, a vendor's error is the stream's last event.
+`ai-chat/v1` has two members, each taking `{ vendor, request }`, the vendor's setting and the request: `complete`, which answers with a `ChatResponse`, and `stream`, which answers with a byte stream of `chat.event` frames of the container. The member decides whether the answer streams. [The AI device](#the-ai-device) provides it, and [a chat client](#clients) makes its calls. A provider throws `aiError(error)` for a vendor's error, which reaches the caller as `AI_VENDOR` with the error in `data.error`; once `stream` has answered, a vendor's error is the stream's last event.
 
 ## Generation
 
@@ -444,11 +539,11 @@ Statuses: `PENDING` is `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAIL
 
 ### The generation connector
 
-`ai-generation/v1` has three members, each answering with a `GenerationTask`:
+`ai-generation/v1` has three members, each taking the vendor's setting with its input and answering with a `GenerationTask`:
 
-- `start(request)`: `succeeded` or `failed` for an API that answers at once, and `queued` or `running`, with the id to poll, otherwise.
-- `get(task)`: the task's state now, from its `id`, `model`, and `extensions`.
-- `cancel(task)`: cancels a task that hasn't ended. Runway's, MiniMax's, and Seedance's cancel deletes the record of a task that has ended, so `cancelGeneration` gives a request only for a task that is `queued` or `running`, and for MiniMax, Seedance, and Alibaba only `queued`. A provider whose vendor can't cancel fails with `AI_UNMAPPED`.
+- `start({ vendor, request })`: `succeeded` or `failed` for an API that answers at once, and `queued` or `running`, with the id to poll, otherwise.
+- `get({ vendor, task })`: the task's state now, from its `id`, `model`, and `extensions`.
+- `cancel({ vendor, task })`: cancels a task that hasn't ended. Runway's, MiniMax's, and Seedance's cancel deletes the record of a task that has ended, so `cancelGeneration` gives a request only for a task that is `queued` or `running`, and for MiniMax, Seedance, and Alibaba only `queued`. A provider whose vendor can't cancel fails with `AI_UNMAPPED`.
 
 ## Decisions
 
@@ -537,11 +632,11 @@ Otherwise, as for OpenAI and Clef, a missing confidence is a `required` item, wh
 
 ### The decision connector
 
-`ai-decision/v1` has one member, `decide`, which answers a `DecisionRequest` with a `DecisionResponse`, its answers in the order of the questions; a vendor's error is `aiError(error)`, as for the other connectors.
+`ai-decision/v1` has one member, `decide`, which takes `{ vendor, request }` and answers the `DecisionRequest` with a `DecisionResponse`, its answers in the order of the questions; a vendor's error is `aiError(error)`, as for the other connectors.
 
 ## Agents
 
-`agent(definition)` runs a model that calls tools in turns; [An agent](../guides/ai.md#an-agent) shows it at work. The model is a `ChatModel`, an object with `complete` and, optionally, `stream`; `chatModel(port)` makes one from a port of `ai-chat/v1`.
+`agent(definition)` runs a model that calls tools in turns; [An agent](../guides/ai.md#an-agent) shows it at work. The model is a `ChatModel`, an object with `complete` and, optionally, `stream`; `chatClient(port, vendor)` makes one from a port of `ai-chat/v1` and a vendor's setting.
 
 ### The agent loop
 

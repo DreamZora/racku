@@ -5,7 +5,7 @@ import {
   AiChat,
   agent,
   agentHost,
-  chatModel,
+  chatClient,
   commandTools,
 } from "racku/ai";
 import { Commands } from "racku/std";
@@ -14,18 +14,23 @@ import * as v from "valibot";
 let host: AgentHost | undefined;
 
 /**
- * A device that hosts the runs of an agent, whose model is a provider of `ai-chat/v1` and whose
- * tools are the commands of the device below it, and that carries its runs across a swap.
+ * A device that hosts the runs of an agent, whose model is a client of `ai-chat/v1` with the
+ * setting of a vendor of Anthropic's format at the configured URL, and whose tools are the
+ * commands of the device below it, and that carries its runs across a swap.
  */
 export default device({
   model: "ai-agent",
-  config: v.object({ stopTimeout: v.optional(v.number()) }),
+  config: v.object({ url: v.string(), stopTimeout: v.optional(v.number()) }),
   needs: { chat: AiChat, tools: Commands },
   provides: { agent: AiAgent },
   powerOn: (ctx) => {
     host = agentHost(
       agent({
-        model: chatModel(ctx.ports.chat, { timeout: 10_000 }),
+        model: chatClient(
+          ctx.ports.chat,
+          { api: "anthropic.messages", url: ctx.config.url },
+          { timeout: 10_000 },
+        ),
         system: "You tell the time.",
         request: { model: "fake", maxOutputTokens: 256 },
         tools: () => commandTools(ctx.ports.tools, { prefix: "clock" }),

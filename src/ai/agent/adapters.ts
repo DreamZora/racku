@@ -1,13 +1,11 @@
 /**
- * What connects the agent loop to other devices: `chatModel()`, a model from a port of
- * `ai-chat/v1`, and `commandTools()`, tools from the commands of a port of `commands/v1`.
+ * What connects the agent loop to other devices: `commandTools()`, tools from the commands of a
+ * port of `commands/v1`. Its model comes from `chatClient()`, a client of `ai-chat/v1`.
  *
- * @decision .agents/decisions/261128_071210-ai-agent-loop.md#the-definition
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#tools
+ * @decision .agents/decisions/261203_231022-ai-vendors.md#what-changes-in-earlier-decisions
  */
-import type { ChatRequest, ChatResponse, ChatStreamEvent } from "../chat/form.ts";
-import { unpackStream } from "../container.ts";
-import type { AgentTool, ChatModel } from "./form.ts";
+import type { AgentTool } from "./form.ts";
 
 /** Options of a call through a port, as a port's client takes them. */
 interface PortCallOptions {
@@ -15,41 +13,8 @@ interface PortCallOptions {
   signal?: AbortSignal;
 }
 
-/** A port of `ai-chat/v1`, as `ctx.ports.<need>` gives it. */
-export interface ChatPort {
-  complete(input: ChatRequest, options?: PortCallOptions): Promise<ChatResponse>;
-  stream?(input: ChatRequest, options?: PortCallOptions): Promise<ReadableStream<Uint8Array>>;
-}
-
-/** The default timeout of the calls of `chatModel()`, as the limit `modelTimeout`. */
-const MODEL_TIMEOUT = 600_000;
 /** The default timeout of the calls of `commandTools()`, as the limit `toolTimeout`. */
 const TOOL_TIMEOUT = 120_000;
-
-/**
- * Makes a model from a port of `ai-chat/v1`, which streams through the port's `stream`.
- *
- * @param port The port, such as `ctx.ports.chat`.
- * @param options `timeout`, the milliseconds of each call: 600 000 by default.
- * @returns The model, for an agent's definition.
- */
-export function chatModel(port: ChatPort, options: { timeout?: number } = {}): ChatModel {
-  const timeout = options.timeout ?? MODEL_TIMEOUT;
-  const model: ChatModel = {
-    complete: (request, { signal }) => port.complete(request, { timeout, signal }),
-  };
-  const stream = port.stream;
-  if (typeof stream === "function") {
-    model.stream = async (request, { signal }) => {
-      const bytes = await stream.call(port, request, { timeout, signal });
-      const frames = bytes.pipeThrough(unpackStream("chat.event"));
-      return (async function* () {
-        for await (const frame of frames) yield frame.value as ChatStreamEvent;
-      })();
-    };
-  }
-  return model;
-}
 
 /** One command, as `list()` of `commands/v1` describes it. */
 export interface CommandInfoLike {

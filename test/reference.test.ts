@@ -84,6 +84,7 @@ function exportsOf(text: string): string[] {
 // @doc docs/reference/api.md#generation
 // @doc docs/reference/api.md#decisions
 // @doc docs/reference/api.md#http-descriptions
+// @doc docs/reference/api.md#vendors
 // @doc docs/reference/api.md#agents
 // @doc docs/reference/api.md#errors-and-extensions
 // @doc docs/reference/api.md#the-container-and-server-sent-events

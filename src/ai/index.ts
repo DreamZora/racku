@@ -42,11 +42,9 @@ export {
   agent,
   agentHost,
   type ChatModel,
-  type ChatPort,
   type CommandInfoLike,
   type CommandsPort,
   type CommandToolOptions,
-  chatModel,
   commandTools,
 } from "./agent/index.ts";
 export {
@@ -86,6 +84,19 @@ export {
   writeChatResponse,
   writeChatStream,
 } from "./chat/index.ts";
+export {
+  type AiCallOptions,
+  type AiClientOptions,
+  type ChatClient,
+  type ChatPort,
+  chatClient,
+  type DecisionClient,
+  type DecisionPort,
+  decisionClient,
+  type GenerationClient,
+  type GenerationPort,
+  generationClient,
+} from "./clients.ts";
 export {
   type AiError,
   AiErrorSchema,
@@ -186,6 +197,7 @@ export {
   toRequest,
   toResponse,
 } from "./http.ts";
+export { type AiDeviceOptions, aiDevice } from "./mount.ts";
 export type { CodecLimits } from "./msgpack.ts";
 export {
   formatSse,
@@ -195,3 +207,15 @@ export {
   type SseReadOptions,
   writeSse,
 } from "./sse.ts";
+export {
+  type AiApi,
+  type AiSendOptions,
+  type AiVendor,
+  AiVendorSchema,
+  sendChat,
+  sendDecision,
+  sendGeneration,
+  sendGenerationCancel,
+  sendGenerationPoll,
+  streamChat,
+} from "./vendors.ts";

@@ -1,14 +1,15 @@
 /**
- * Tests of the agent host and of ai-agent/v1 in a rack: a run through a provider of ai-chat/v1
- * with tools from a device's commands, its calls, a run that goes on across a hot swap of its
- * device without running in two instances, and a wait that a swap ends.
+ * Tests of the agent host and of ai-agent/v1 in a rack: a run whose model is a chat client of the
+ * AI device, with tools from a device's commands, its calls, a run that goes on across a hot swap
+ * of its device without running in two instances, and a wait that a swap ends.
  *
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#the-connector
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#tests
+ * @decision .agents/decisions/261203_231022-ai-vendors.md#clients-the-settings-that-a-caller-holds
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { slot } from "racku";
-import type { AgentResult, AgentState } from "racku/ai";
+import { type AgentResult, type AgentState, aiDevice } from "racku/ai";
 import { errorOf, useRacks, waitFor } from "./fixtures/app.ts";
 
 let upstream: ReturnType<typeof Bun.serve>;
@@ -57,9 +58,11 @@ const startRack = useRacks();
 function assistant() {
   return startRack({
     slots: {
-      1: slot("./devices/ai-provider.ts", { config: { url: upstream.url.origin } }),
+      1: aiDevice(),
       2: slot("./devices/ai-clock.ts"),
-      3: slot("./devices/ai-agent.ts", { config: { stopTimeout: 300 } }),
+      3: slot("./devices/ai-agent.ts", {
+        config: { url: upstream.url.origin, stopTimeout: 300 },
+      }),
     },
   });
 }

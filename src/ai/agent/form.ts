@@ -22,7 +22,7 @@ import {
 } from "../chat/form.ts";
 import { type Extensions, ExtensionsSchema, JsonSchema } from "../common.ts";
 
-/** A model that the loop calls: the app's, or `chatModel(port)` for a port of `ai-chat/v1`. */
+/** A model that the loop calls: the app's, or a `chatClient()` of a port of `ai-chat/v1`. */
 export interface ChatModel {
   /** Answers a request whole. */
   complete(request: ChatRequest, options: { signal: AbortSignal }): Promise<ChatResponse>;

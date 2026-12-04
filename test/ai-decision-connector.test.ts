@@ -1,16 +1,19 @@
 /**
- * Tests of the decision connector, ai-decision/v1: a provider in a rack that calls a vendor
- * speaking TypeSafe's System One API, here a fake one, answers in the order of the questions; a
- * vendor's error reaches the caller as AI_VENDOR; a call whose timeout passes stops the provider's
- * request to its vendor; and the container packs both kinds of the decision form.
+ * Tests of the decision connector, ai-decision/v1: the AI device in a rack, with each call's
+ * setting for a vendor speaking TypeSafe's System One API, here a fake one, answers in the order
+ * of the questions; a vendor's error reaches the caller as AI_VENDOR; a call whose timeout passes
+ * stops the device's request to its vendor; and the container packs both kinds of the decision
+ * form.
  *
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#the-connector
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#tests
+ * @decision .agents/decisions/261203_231022-ai-vendors.md#the-ai-device
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { decode as referenceDecode } from "@msgpack/msgpack";
-import { slot } from "racku";
 import {
+  type AiVendor,
+  aiDevice,
   type DecisionRequest,
   type DecisionResponse,
   pack,
@@ -74,12 +77,15 @@ afterAll(() => upstream.stop(true));
 const startRack = useRacks();
 
 async function provider() {
-  return startRack({
-    slots: {
-      1: slot("./devices/ai-decider.ts", { config: { url: upstream.url.origin } }),
-    },
-  });
+  return startRack({ slots: { 1: aiDevice() } });
 }
+
+/** The caller's setting, with its key, which goes with each call. */
+const vendor = (): AiVendor => ({
+  api: "typesafe.systemone",
+  url: upstream.url.origin,
+  key: "test-key",
+});
 
 const request = (model: string): DecisionRequest => ({
   model,
@@ -105,9 +111,14 @@ const request = (model: string): DecisionRequest => ({
 describe("the decision connector", () => {
   test("decide answers with the response, its answers in the order of the questions", async () => {
     const { running } = await provider();
-    const response = (await running.call("ai-decider.decisions", "decide", request("jev-1.14.0"), {
-      timeout: 10_000,
-    })) as DecisionResponse;
+    const response = (await running.call(
+      "ai.decision",
+      "decide",
+      { vendor: vendor(), request: request("jev-1.14.0") },
+      {
+        timeout: 10_000,
+      },
+    )) as DecisionResponse;
     expect(response).toEqual({
       model: "jev-1.14.0",
       answers: [
@@ -144,7 +155,12 @@ describe("the decision connector", () => {
   test("a vendor's error reaches the caller as AI_VENDOR with the error form", async () => {
     const { running } = await provider();
     const error = await errorOf(
-      running.call("ai-decider.decisions", "decide", request("busy"), { timeout: 10_000 }),
+      running.call(
+        "ai.decision",
+        "decide",
+        { vendor: vendor(), request: request("busy") },
+        { timeout: 10_000 },
+      ),
     );
     expect(error.code).toBe("AI_VENDOR");
     expect((error.data as { error: unknown }).error).toEqual({
@@ -158,7 +174,12 @@ describe("the decision connector", () => {
     const { running } = await provider();
     const before = aborted;
     const error = await errorOf(
-      running.call("ai-decider.decisions", "decide", request("hang"), { timeout: 300 }),
+      running.call(
+        "ai.decision",
+        "decide",
+        { vendor: vendor(), request: request("hang") },
+        { timeout: 300 },
+      ),
     );
     expect(error.code).toBe("RACK_TIMEOUT");
     await waitFor(() => (aborted > before ? true : undefined), 5_000);
@@ -168,7 +189,12 @@ describe("the decision connector", () => {
     const { running } = await provider();
     const sent = received.length;
     const error = await errorOf(
-      running.call("ai-decider.decisions", "decide", { questions: "none" }, { timeout: 10_000 }),
+      running.call(
+        "ai.decision",
+        "decide",
+        { vendor: vendor(), request: { questions: "none" } },
+        { timeout: 10_000 },
+      ),
     );
     expect(error.code).toBe("RACK_INVALID_INPUT");
     // The schema refused it before the provider wrote anything to its vendor.

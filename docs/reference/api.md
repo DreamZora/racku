@@ -289,7 +289,7 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 | `convertChatStream(from, to, options?)` | function | A `TransformStream` from the bytes of one API's stream to another's. |
 | `collectChat(options?)`, `chatEvents(response)` | function | Collect a stream's events into its response, and give the events of a response. |
 | `ChatRequestSchema`, `ChatResponseSchema`, `ChatStreamEventSchema` | constant | The schemas of the chat form. |
-| `AiChat` | constant | `ai-chat/v1`: `complete` and `stream`. |
+| `AiChat` | constant | `ai-chat/v1`: `complete` and `stream`, each taking `{ vendor, request }`. |
 | `ChatApi` | type | `"anthropic.messages"`, `"openai.chat"`, or `"openai.responses"`. |
 | `ChatRequest`, `ChatResponse`, `ChatMessage`, `ChatPart`, `ChatCitation`, `ChatTool`, `ChatToolChoice`, `ChatChoice`, `ChatStopReason`, `ChatUsage`, `ChatReasoning`, `ChatOutputFormat` | type | The chat form. |
 | `ChatStreamEvent` | type | An event of a stream of the chat form. |
@@ -305,7 +305,7 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 | `pollGeneration(api, task)`, `cancelGeneration(api, task)` | function | The HTTP request that polls a task, and the one that cancels it, or `undefined`. |
 | `convertGenerationRequest(from, to, http, options?)`, `convertGenerationTask(from, to, http, options?)` | function | Read with one API and write with another. |
 | `GenerationRequestSchema`, `GenerationTaskSchema` | constant | The schemas of the generation form. |
-| `AiGeneration` | constant | `ai-generation/v1`: `start`, `get`, and `cancel`. |
+| `AiGeneration` | constant | `ai-generation/v1`: `start`, taking `{ vendor, request }`, and `get` and `cancel`, taking `{ vendor, task }`. |
 | `GenerationApi` | type | The id of a generation API, such as `"openai.images"`. |
 | `GenerationRequest`, `GenerationInput`, `GenerationRole`, `GenerationTask`, `GenerationStatus`, `GenerationOutput`, `GenerationMediaOutput`, `GenerationTextOutput`, `GenerationUsage` | type | The generation form. |
 | `GenerationWriteOptions` | type | The options of the generation writers: `fallback` and `answer`. |
@@ -318,7 +318,7 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 | `readDecisionResponse(api, body)`, `writeDecisionResponse(api, response, options?)` | function | Read an answer's body, and write one, its answers in the order of `options.questions` where given. |
 | `convertDecisionRequest(from, to, http, options?)`, `convertDecisionResponse(from, to, body, options?)` | function | Read with one API and write with another. |
 | `DecisionRequestSchema`, `DecisionResponseSchema`, `DecisionQuestionSchema`, `DecisionAnswerSchema`, `DecisionContentSchema`, `DecisionPartSchema`, `DecisionOptionSchema`, `DecisionLevelSchema`, `DecisionUsageSchema` | constant | The schemas of the decision form. |
-| `AiDecision` | constant | `ai-decision/v1`: `decide`. |
+| `AiDecision` | constant | `ai-decision/v1`: `decide`, taking `{ vendor, request }`. |
 | `DecisionApi` | type | The id of a decision API, such as `"typesafe.systemone"`. |
 | `DecisionRequest`, `DecisionResponse`, `DecisionUsage` | type | A request and a response of the decision form. |
 | `DecisionQuestion`, `DecisionBooleanQuestion`, `DecisionChoiceQuestion`, `DecisionScoreQuestion`, `DecisionBoxQuestion`, `DecisionOption`, `DecisionLevel` | type | The questions, and the options and levels of choices and scores. |
@@ -337,12 +337,29 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 | `AiEndpointSchema` | constant | The schema of an endpoint, such as in a device's configuration. |
 | `HttpReadOptions` | type | The options of `fromRequest` and `fromResponse`: `maxBytes`, and for `fromRequest`, `prefix`. |
 
+### Vendors
+
+| Export | Kind | What it is |
+|---|---|---|
+| `sendChat(vendor, request, options?)`, `streamChat(vendor, request, options?)` | function | Send a chat request to the vendor that a setting names, and read its answer, whole or as the form's events. |
+| `sendGeneration(vendor, request, options?)`, `sendGenerationPoll(vendor, task, options?)`, `sendGenerationCancel(vendor, task, options?)` | function | Start a generation task at a vendor, ask for its state now, and cancel it. |
+| `sendDecision(vendor, request, options?)` | function | Send a decision request to a vendor, and read its answer, in the order of the questions. |
+| `aiDevice(options?)` | function | Mounts the AI device, which provides the three connectors and holds no setting. |
+| `chatClient(port, vendor, options?)`, `generationClient(port, vendor, options?)`, `decisionClient(port, vendor, options?)` | function | A client that holds a setting for its caller and passes it with every call through a port; `use(vendor)` switches it. |
+| `AiVendorSchema` | constant | The schema of a setting, such as in a device's configuration. |
+| `AiVendor` | type | A vendor's setting: `api`, `url`, `versionPrefix`, `direct`, `key`, `headers`, `body`, and `model`. |
+| `AiApi` | type | The id of a chat, generation, or decision API. |
+| `AiSendOptions` | type | The options of the request functions: `signal`, `timeout`, `maxBytes`, `headers`, `body`, and `fallback`. |
+| `AiDeviceOptions` | type | The options of `aiDevice()`: `name`. |
+| `ChatClient`, `GenerationClient`, `DecisionClient` | type | What the clients return. |
+| `ChatPort`, `GenerationPort`, `DecisionPort` | type | The ports that the clients call through. |
+| `AiCallOptions`, `AiClientOptions` | type | The options of a client's call, `signal`, `timeout`, `headers`, and `body`, and of a client, `timeout`. |
+
 ### Agents
 
 | Export | Kind | What it is |
 |---|---|---|
 | `agent(definition)` | function | An agent, whose `run()` starts a run and whose `resume()` goes on from a state. |
-| `chatModel(port, options?)` | function | A model from a port of `ai-chat/v1`. |
 | `commandTools(port, options?)` | function | Tools from the commands of a port of `commands/v1`. |
 | `agentHost(agent, options?)` | function | The runs of an agent behind a device, as a port of `ai-agent/v1`. |
 | `AiAgent` | constant | `ai-agent/v1`: `start`, `resume`, `pause`, `cancel`, `get`, `wait`, `list`, and the event `event`. |
@@ -351,7 +368,7 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 | `AgentTool`, `AgentToolContext`, `AgentCall`, `AgentResultParts` | type | A tool, what its `run` gets, a call of the model, and a call's result. |
 | `AgentHooks`, `AgentHookContext`, `AgentToolAnswer`, `AgentApproval` | type | The hooks, what they get, and the answers of `beforeTool` and of approvals. |
 | `AgentLimits`, `AgentState`, `AgentStatus`, `AgentPendingCall`, `AgentError`, `AgentEvent` | type | The limits of a run, its state, and its events. |
-| `ChatModel`, `ChatPort`, `CommandsPort`, `CommandInfoLike`, `CommandToolOptions` | type | A model, and the ports and options of the adapters. |
+| `ChatModel`, `CommandsPort`, `CommandInfoLike`, `CommandToolOptions` | type | A model, which a chat client is, and the port and options of `commandTools()`. |
 | `AgentHost`, `AgentHostOptions`, `AgentPort`, `AgentStore`, `AgentInfo` | type | The host, its options, its port, its store, and what it tells about a run. |
 
 ### Errors and extensions
