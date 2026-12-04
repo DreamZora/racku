@@ -59,6 +59,7 @@ This file defines the project background, architectural constraints, and working
   - [Decision formats](.agents/decisions/261128_064409-ai-decision-formats.md): TypeSafe's System One API for Jev, OpenRouter's, Perplexity's, Cloudflare's Clef, and OpenAI's Decisions API, and `ai-decision/v1`;
   - [The agent loop](.agents/decisions/261128_071210-ai-agent-loop.md): `agent()`, a chat model that calls tools in turns, with hooks, approvals, pauses, and states to resume from, `commandTools()` from `commands/v1`, and `agentHost()`, which serves runs as `ai-agent/v1` and carries them across a swap, with the code `AI_AGENT`.
 - [Endpoints of racku/ai](.agents/decisions/261203_194801-ai-endpoints.md), accepted by the user on 2026-12-03, sends every request of `racku/ai` through `toRequest` to an endpoint, `{ url, versionPrefix?, direct? }`: the descriptions of requests carry their API's version prefix, such as `/v1`, which the URL gets unless `versionPrefix` is `false`, `direct` makes the URL the request's whole URL, and `chatHttp` describes the requests of the chat APIs.
+- [Vendors of racku/ai](.agents/decisions/261203_231022-ai-vendors.md), accepted by the user on 2026-12-03, makes a vendor one setting, `{ api, url?, key?, headers?, body?, model? }`, that callers hold and pass with each request: request functions such as `sendChat` send the forms to the vendor it names, `aiDevice()` mounts the AI device, which provides the three AI connectors, takes the setting with each call, and holds none, and clients such as `chatClient(port, setting)` pass a caller's setting with every call and switch it with `use()`. `chatModel()` gave way to the chat client.
 - Do not assume that a module, command, or directory exists; trust the actual repository content.
 
 ## Project positioning
@@ -288,8 +289,10 @@ src/                 framework source
   firmware.ts        per-device Bun.build with content hashes
   ai/                entry point of racku/ai, which the runtime never imports: common.ts, what the
                      forms share; msgpack.ts and container.ts, the container; sse.ts; http.ts, the
-                     descriptions of HTTP messages; errors.ts; connectors.ts; chat/, generation/,
-                     and decision/, a form and a module per API each; agent/, the agent loop
+                     descriptions of HTTP messages; errors.ts; connectors.ts; vendors.ts, settings
+                     and the request functions; clients.ts; device.ts, the AI device, which
+                     mount.ts mounts; chat/, generation/, and decision/, a form and a module per
+                     API each; agent/, the agent loop
   bench.ts           entry point of racku/bench: one device in a rack of its own, with stubs
   std/               entry point of racku/std and the standard devices
     http.ts          the http/v2 connector and httpHandler
