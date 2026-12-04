@@ -218,6 +218,7 @@ describe("Runway's API", () => {
     };
     expect(writeGenerationRequest(RUNWAY, base)).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/text_to_video",
       headers: HEADERS,
       body: { model: "gen4.5", promptText: "p" },
@@ -385,6 +386,7 @@ describe("Runway's API", () => {
     const task = readGenerationTask(RUNWAY, F.runwayStart);
     expect(pollGeneration(RUNWAY, task)).toEqual({
       method: "GET",
+      prefix: "/v1",
       path: "/tasks/17f20503-6c24-4c16-946b-35dbbce2af2f",
       headers: HEADERS,
     });
@@ -393,6 +395,7 @@ describe("Runway's API", () => {
     for (const status of ["queued", "running"]) {
       expect(cancelGeneration(RUNWAY, { id: "t-1", status })).toEqual({
         method: "DELETE",
+        prefix: "/v1",
         path: "/tasks/t-1",
         headers: HEADERS,
       });
@@ -1163,6 +1166,7 @@ describe("conversions from Kling's API to Runway's", () => {
     const { seen, fallback } = recorder();
     expect(convertGenerationRequest(KLING, RUNWAY, F.klingFrames, { fallback })).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/image_to_video",
       headers: HEADERS,
       body: {
@@ -1196,6 +1200,7 @@ describe("conversions from Kling's API to Runway's", () => {
     });
     expect(written).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/text_to_video",
       headers: HEADERS,
       body: {
@@ -1215,6 +1220,7 @@ describe("conversions from Kling's API to Runway's", () => {
     });
     expect(written).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/video_to_video",
       headers: HEADERS,
       body: {

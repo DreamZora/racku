@@ -3,9 +3,10 @@
  * each generation API, the requests that poll and cancel a task, and conversions between APIs.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#apis-and-functions
+ * @decision .agents/decisions/261203_194801-ai-endpoints.md#version-prefixes-in-the-descriptions-of-requests
  */
 import { type AiError, check, invalid, isRecord, Output } from "../common.ts";
-import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
+import { type AiHttpRequest, type AiHttpResponse, prefixed } from "../http.ts";
 import { alibaba } from "./alibaba.ts";
 import { arkImages, arkVideos } from "./ark.ts";
 import { bfl } from "./bfl.ts";
@@ -97,7 +98,7 @@ export function readGenerationRequest(api: GenerationApi, http: AiHttpRequest): 
  * @param api The API's id.
  * @param request The request.
  * @param options The fallback for items without an equivalent.
- * @returns The HTTP request, for `toRequest()`.
+ * @returns The HTTP request, for `toRequest()`, with the API's version prefix where it has one.
  * @throws RackError `AI_INVALID` for a request that doesn't fit the form, or a fallback's answer
  *   that doesn't fit; `AI_UNMAPPED` for items without an equivalent that fail.
  */
@@ -111,7 +112,7 @@ export function writeGenerationRequest(
   const out = new Output(api, options);
   const http = module.writeRequest(request, out);
   out.finish();
-  return http;
+  return prefixed(http, module.prefix);
 }
 
 /**
@@ -170,7 +171,9 @@ export function pollGeneration(
   api: GenerationApi,
   task: GenerationTask,
 ): AiHttpRequest | undefined {
-  return moduleOf(api).poll(checkTask(task, api));
+  const module = moduleOf(api);
+  const http = module.poll(checkTask(task, api));
+  return http === undefined ? undefined : prefixed(http, module.prefix);
 }
 
 /**
@@ -186,7 +189,9 @@ export function cancelGeneration(
   api: GenerationApi,
   task: GenerationTask,
 ): AiHttpRequest | undefined {
-  return moduleOf(api).cancel(checkTask(task, api));
+  const module = moduleOf(api);
+  const http = module.cancel(checkTask(task, api));
+  return http === undefined ? undefined : prefixed(http, module.prefix);
 }
 
 /**

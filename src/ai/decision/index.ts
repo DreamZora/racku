@@ -4,9 +4,10 @@
  *
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#apis-and-functions
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#answers-and-questions
+ * @decision .agents/decisions/261203_194801-ai-endpoints.md#version-prefixes-in-the-descriptions-of-requests
  */
 import { type AiError, check, invalid, isRecord } from "../common.ts";
-import type { AiHttpRequest } from "../http.ts";
+import { type AiHttpRequest, prefixed } from "../http.ts";
 import {
   DECISION_APIS,
   type DecisionApi,
@@ -80,8 +81,8 @@ export function readDecisionRequest(api: DecisionApi, http: AiHttpRequest): Deci
  * @param api The API's id.
  * @param request The request.
  * @param options The fallback for items without an equivalent.
- * @returns The HTTP request, for `toRequest()`: a JSON body, with Clef's model in the path and
- *   TypeSafe's headers.
+ * @returns The HTTP request, for `toRequest()`: a JSON body, with the API's version prefix where
+ *   it has one, Clef's model in the path, and TypeSafe's headers.
  * @throws RackError `AI_INVALID` for a request that doesn't fit the form, or a fallback's answer
  *   that doesn't fit; `AI_UNMAPPED`, listing them, for items without an equivalent that fail.
  */
@@ -95,7 +96,7 @@ export function writeDecisionRequest(
   const out = new DecisionOutput(api, options);
   const http = module.writeRequest(request, out);
   out.finish();
-  return http;
+  return prefixed(http, module.prefix);
 }
 
 /**

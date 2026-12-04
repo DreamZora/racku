@@ -583,6 +583,8 @@ function writeError(error: AiError): { status: number; body: Record<string, unkn
 }
 
 /** The module of `kling.videos`. */
+// No version prefix: Kling's paths name no version.
+// @decision .agents/decisions/261203_194801-ai-endpoints.md#version-prefixes-in-the-descriptions-of-requests
 export const kling: GenerationModule = {
   readRequest,
   writeRequest,

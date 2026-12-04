@@ -1654,12 +1654,27 @@ function writeCloudflareError(error: AiError): { status: number; body: Record<st
 
 // --- Modules ----------------------------------------------------------------------------------
 
+/**
+ * The version prefix of each API of the family; Clef has none, since its base holds the version
+ * before an account.
+ *
+ * @decision .agents/decisions/261203_194801-ai-endpoints.md#version-prefixes-in-the-descriptions-of-requests
+ */
+const PREFIXES: Readonly<Record<SystemOneApi, string | undefined>> = {
+  [TYPESAFE]: "/v1",
+  [OPENROUTER]: "/alpha",
+  [PERPLEXITY]: "/v1",
+  [CLEF]: undefined,
+};
+
 function moduleOf(
   api: SystemOneApi,
   errors: Pick<DecisionModule, "readError" | "writeError">,
 ): DecisionModule {
   const profile = PROFILES[api];
+  const prefix = PREFIXES[api];
   return {
+    ...(prefix === undefined ? {} : { prefix }),
     readRequest: (http) => readRequest(profile, http),
     writeRequest: (request, out) => writeRequest(profile, request, out),
     readResponse: (body) => readResponse(profile, body),

@@ -181,7 +181,7 @@ describe("MiniMax's video generation", () => {
     const second = { type: "text", text: "a second text" };
     const form = readGenerationRequest(MINIMAX, {
       method: "POST",
-      path: "/v2/video_generation",
+      path: "/video_generation",
       body: {
         model: "MiniMax-H3",
         content: [image, { type: "text", text: "p" }, unknown, second],
@@ -503,11 +503,13 @@ describe("MiniMax's video generation", () => {
   test("a poll asks for the task by its id, and only a queued task is cancelled", () => {
     expect(pollGeneration(MINIMAX, { id: "4240/1" })).toEqual({
       method: "GET",
-      path: "/v2/query/video_generation/4240%2F1",
+      prefix: "/v2",
+      path: "/query/video_generation/4240%2F1",
     });
     expect(cancelGeneration(MINIMAX, { id: F.MINIMAX_ID, status: "queued" })).toEqual({
       method: "DELETE",
-      path: `/v2/video_generation/${F.MINIMAX_ID}`,
+      prefix: "/v2",
+      path: `/video_generation/${F.MINIMAX_ID}`,
     });
     for (const status of ["running", "succeeded", "failed", "cancelled", undefined]) {
       expect(cancelGeneration(MINIMAX, { id: F.MINIMAX_ID, status })).toBeUndefined();
@@ -823,6 +825,7 @@ describe("Luma's Agents API", () => {
   test("a poll asks for the generation by its id, and Luma has no cancel", () => {
     expect(pollGeneration(LUMA, { id: F.LUMA_ID })).toEqual({
       method: "GET",
+      prefix: "/v1",
       path: `/generations/${F.LUMA_ID}`,
     });
     for (const status of ["queued", "running", undefined]) {
@@ -1193,10 +1196,12 @@ describe("Wan on Alibaba Cloud Model Studio", () => {
   test("a poll asks for the task by its id, and only a pending task is cancelled", () => {
     expect(pollGeneration(ALIBABA, { id: "0385dc79/x" })).toEqual({
       method: "GET",
+      prefix: "/v1",
       path: "/tasks/0385dc79%2Fx",
     });
     expect(cancelGeneration(ALIBABA, { id: "0385dc79", status: "queued" })).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/tasks/0385dc79/cancel",
     });
     for (const status of ["running", "succeeded", "failed", "cancelled", undefined]) {
@@ -1232,7 +1237,7 @@ describe("vendor values that name properties of Object.prototype", () => {
     const item = { type: "constructor", constructor: { url: "https://e.com/a.png" } };
     const minimax = readGenerationRequest(MINIMAX, {
       method: "POST",
-      path: "/v2/video_generation",
+      path: "/video_generation",
       body: { model: "m", content: [item], resolution: "768P", duration: 6 },
     });
     expect(minimax.inputs).toEqual([{ type: "vendor", api: MINIMAX, value: item }]);
@@ -1266,6 +1271,7 @@ describe("a conversion from MiniMax to Wan", () => {
     });
     expect(written).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/services/aigc/video-generation/video-synthesis",
       headers: { "x-dashscope-async": "enable" },
       body: {

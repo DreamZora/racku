@@ -203,7 +203,7 @@ describe("Stability AI's Stable Image API", () => {
 
   test("a written request makes a request for fetch, its files a form", async () => {
     const request = toRequest(
-      "https://api.stability.ai/v2beta",
+      "https://api.stability.ai",
       writeGenerationRequest(S, readGenerationRequest(S, F.inpaint)),
     );
     expect(request.url).toBe("https://api.stability.ai/v2beta/stable-image/edit/inpaint");
@@ -302,6 +302,7 @@ describe("Stability AI's Stable Image API", () => {
     expect(writeGenerationTask(S, task)).toEqual(answer);
     const twice = {
       method: "POST" as const,
+      prefix: "/v2beta",
       path: "/stable-image/generate/core",
       headers: { accept: "application/json" },
       multipart: [
@@ -334,6 +335,7 @@ describe("Stability AI's Stable Image API", () => {
     const task = readGenerationTask(S, F.asyncStart);
     expect(pollGeneration(S, task)).toEqual({
       method: "GET",
+      prefix: "/v2beta",
       path: `/results/${F.GENERATION_ID}`,
       headers: { accept: "application/json" },
     });
@@ -573,6 +575,7 @@ describe("Black Forest Labs' FLUX API", () => {
     // An image it can't read is a vendor item, which goes back in its place.
     const odd = {
       method: "POST" as const,
+      prefix: "/v1",
       path: "/flux-3-image",
       body: { prompt: "p", images: [url.url, 7, F.PNG] },
     };
@@ -674,6 +677,7 @@ describe("Black Forest Labs' FLUX API", () => {
   test("numbered images map up to the first one missing, and the others stay as they came", () => {
     const fixture = {
       method: "POST" as const,
+      prefix: "/v1",
       path: "/flux-2-flex",
       body: { prompt: "p", input_image: url.url, input_image_3: F.PNG, width: 0, height: 0 },
     };
@@ -812,6 +816,7 @@ describe("Black Forest Labs' FLUX API", () => {
     );
     expect(pollGeneration(B, { id: "a b&c" })).toEqual({
       method: "GET",
+      prefix: "/v1",
       path: "/get_result?id=a%20b%26c",
     });
     for (const polling_url of [
@@ -968,6 +973,7 @@ describe("a conversion from OpenAI's Images API to BFL's", () => {
     });
     expect(written).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/flux-2-pro",
       body: {
         prompt: "Put the otter in a teacup",

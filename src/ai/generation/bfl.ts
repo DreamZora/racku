@@ -631,6 +631,7 @@ function writeError(error: AiError): { status: number; body: Record<string, unkn
 
 /** The module of `bfl.flux`. */
 export const bfl: GenerationModule = {
+  prefix: "/v1",
   readRequest,
   writeRequest,
   readTask,

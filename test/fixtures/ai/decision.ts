@@ -31,13 +31,14 @@ export function jpeg(n: number): string {
 }
 
 function post(
+  prefix: string,
   path: string,
   body: Record<string, unknown>,
   headers?: Record<string, string>,
 ): AiHttpRequest {
   return headers === undefined
-    ? { method: "POST", path, body }
-    : { method: "POST", path, headers, body };
+    ? { method: "POST", prefix, path, body }
+    : { method: "POST", prefix, path, headers, body };
 }
 
 // --- TypeSafe's System One --------------------------------------------------------------------
@@ -47,7 +48,7 @@ const charged =
 const usage = { input_tokens: 120, output_tokens: 12 };
 
 /** The OpenAPI document's example of a noul question. */
-export const typesafeNoul = post("/systemone", {
+export const typesafeNoul = post("/v1", "/systemone", {
   model: "jev-latest",
   state: charged,
   questions: { billing: { type: "noul", instructions: "Is this message about billing?" } },
@@ -60,7 +61,7 @@ export const typesafeNoulAnswer = {
 };
 
 /** The OpenAPI document's example of a choice. */
-export const typesafeChoice = post("/systemone", {
+export const typesafeChoice = post("/v1", "/systemone", {
   model: "jev-latest",
   state: charged,
   questions: {
@@ -90,7 +91,7 @@ export const typesafeChoiceAnswer = {
 };
 
 /** The OpenAPI document's example of a score. */
-export const typesafeScore = post("/systemone", {
+export const typesafeScore = post("/v1", "/systemone", {
   model: "jev-latest",
   state: charged,
   questions: {
@@ -118,6 +119,7 @@ export const typesafeScoreAnswer = {
 
 /** The OpenAPI document's example of a box question, with the header that its summary names. */
 export const typesafeBox = post(
+  "/v1",
   "/systemone",
   {
     model: "jev-preview",
@@ -143,6 +145,7 @@ export const typesafeBoxAnswer = {
 /** The images guide's multipart request, with the JPEG of a doorbell camera. */
 export const typesafeMultipart: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/systemone",
   headers: { "typesafe-danger-zone-images": "true" },
   multipart: [
@@ -182,6 +185,7 @@ export const pictureAssets = {
  * out.
  */
 export const typesafePictures = post(
+  "/v1",
   "/systemone",
   {
     model: "jev-latest",
@@ -222,6 +226,7 @@ export const typesafePictures = post(
 
 /** A request with the long-context header, and a state that is a list of JSON. */
 export const typesafeLongContext = post(
+  "/v1",
   "/systemone",
   {
     model: "jev-1.14.0",
@@ -255,7 +260,7 @@ const openaiUsage = {
 };
 
 /** The API reference's example. */
-export const openaiPredicate = post("/decisions", {
+export const openaiPredicate = post("/v1", "/decisions", {
   model: "gpt-6-luna",
   input: "The package arrived with a broken screen.",
   questions: [
@@ -274,7 +279,7 @@ export const openaiPredicateAnswer = {
 };
 
 /** The guide's choice, which routes a complaint. */
-export const openaiChoice = post("/decisions", {
+export const openaiChoice = post("/v1", "/decisions", {
   model: "gpt-6-luna",
   input: "I was charged twice for my order.",
   questions: [
@@ -312,7 +317,7 @@ export const openaiChoiceAnswer = {
 };
 
 /** The guide's score of a severity. */
-export const openaiScore = post("/decisions", {
+export const openaiScore = post("/v1", "/decisions", {
   model: "gpt-6-luna",
   input: "Export fails in Safari but works in Chrome.",
   questions: [
@@ -348,7 +353,7 @@ export const openaiScoreAnswer = {
 };
 
 /** The guide's JSON evidence. */
-export const openaiJson = post("/decisions", {
+export const openaiJson = post("/v1", "/decisions", {
   model: "gpt-6-luna",
   input: [
     {
@@ -375,7 +380,7 @@ export const openaiJson = post("/decisions", {
 });
 
 /** The guide's check of a photo, with TypeSafe's PNG for the guide's `$IMAGE_BASE64`. */
-export const openaiImage = post("/decisions", {
+export const openaiImage = post("/v1", "/decisions", {
   model: "gpt-6-luna",
   input: [
     {
@@ -397,7 +402,7 @@ export const openaiImage = post("/decisions", {
 });
 
 /** The guide's images in the instructions of a question. */
-export const openaiInstructionImages = post("/decisions", {
+export const openaiInstructionImages = post("/v1", "/decisions", {
   model: "gpt-6-luna",
   input: [
     {
@@ -428,7 +433,7 @@ export const openaiInstructionImages = post("/decisions", {
  * tool call and its output, and an assistant's message, with the other fields of a request and
  * an unnamed choice of boolean values.
  */
-export const openaiConversation = post("/decisions", {
+export const openaiConversation = post("/v1", "/decisions", {
   model: "gpt-6-luna",
   input: [
     { role: "developer", content: "Judge only what the customer says." },
@@ -495,7 +500,7 @@ export const openaiError = {
 // --- OpenRouter's Decisions API ---------------------------------------------------------------
 
 /** The OpenAPI document's example. */
-export const openrouterRequest = post("/decisions", {
+export const openrouterRequest = post("/alpha", "/decisions", {
   model: "typesafe/jev-1.13",
   questions: {
     is_bug: {
@@ -559,7 +564,7 @@ export const openrouterAnswer = {
 };
 
 /** The multimodal guide's quickstart, with TypeSafe's PNG for its `$IMAGE`. */
-export const openrouterImage = post("/decisions", {
+export const openrouterImage = post("/alpha", "/decisions", {
   model: "cloudflare/clef-flash",
   state: [
     "Listing title: Red square sticker",
@@ -595,7 +600,7 @@ export const openrouterImageAnswer = {
  * The multimodal guide's parts of audio, video, documents, and images, in one state, with the
  * fields of a request that route it.
  */
-export const openrouterMedia = post("/decisions", {
+export const openrouterMedia = post("/alpha", "/decisions", {
   model: "google/gemini-decision-1",
   state: [
     "A support call, its screen recording, and the invoice.",
@@ -618,7 +623,7 @@ export const openrouterMedia = post("/decisions", {
 });
 
 /** The multimodal guide's assets, as TypeSafe's SDK writes them, with distinct bytes. */
-export const openrouterAssets = post("/decisions", {
+export const openrouterAssets = post("/alpha", "/decisions", {
   model: "typesafe/jev-1.14",
   state: { photo: "a3f1c2e8-found" },
   assets: {
@@ -634,7 +639,7 @@ export const openrouterAssets = post("/decisions", {
 });
 
 /** The guide's box question, with TypeSafe's PNG for its cut base64. */
-export const openrouterBox = post("/decisions", {
+export const openrouterBox = post("/alpha", "/decisions", {
   model: "typesafe/jev-1.14",
   state: [
     "Photo from vehicle inspection:",
@@ -687,7 +692,7 @@ export const openrouterErrors = {
 // --- Perplexity's Decisions API ---------------------------------------------------------------
 
 /** The documentation's example. */
-export const perplexityRequest = post("/decisions", {
+export const perplexityRequest = post("/v1", "/decisions", {
   model: "pplx-decider-latest",
   state: {
     title: "Battery died after two weeks",
@@ -742,7 +747,7 @@ export const perplexityAnswer = {
 };
 
 /** The documentation's image as an item of state, with TypeSafe's PNG for its cut base64. */
-export const perplexityImage = post("/decisions", {
+export const perplexityImage = post("/v1", "/decisions", {
   model: "pplx-decider-latest",
   state: [
     "Which color is the square?",
@@ -752,7 +757,7 @@ export const perplexityImage = post("/decisions", {
 });
 
 /** An image as an object value of state, which the documentation allows at any depth. */
-export const perplexityNested = post("/decisions", {
+export const perplexityNested = post("/v1", "/decisions", {
   model: "pplx-decider-latest",
   state: {
     listing: "Red square sticker",
@@ -765,7 +770,7 @@ const aeropress =
   "The AeroPress arrived with a cracked filter cap. I emailed help@brewco.example on Monday and nobody replied.";
 
 /** The documentation's locate question, with a noul question next to it. */
-export const perplexityLocate = post("/decisions", {
+export const perplexityLocate = post("/v1", "/decisions", {
   model: "pplx-decider-v1.3",
   state: aeropress,
   questions: {
@@ -787,7 +792,7 @@ export const perplexityLocateAnswer = {
 };
 
 /** The documentation's web grounding. */
-export const perplexityGrounding = post("/decisions", {
+export const perplexityGrounding = post("/v1", "/decisions", {
   model: "pplx-decider-latest",
   mode: "web_grounding",
   state: "Claim: The James Webb Space Telescope launched in December 2021.",

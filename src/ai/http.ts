@@ -5,6 +5,7 @@
  * bound what they read.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#http-requests-and-responses
+ * @decision .agents/decisions/261203_194801-ai-endpoints.md
  */
 import * as v from "valibot";
 import { invalid, isRecord, JsonObjectSchema, limit } from "./common.ts";
@@ -18,8 +19,15 @@ export type AiHttpPart =
 export interface AiHttpRequest {
   method: "GET" | "POST" | "DELETE";
   /**
-   * The path below the API's base URL, with its query, such as `/images/generations`; or an
-   * absolute URL that the vendor gave, such as BFL's `polling_url`.
+   * The API's version prefix, `/` and one segment such as `/v1`, which `toRequest` puts between
+   * the endpoint's URL and `path` unless the endpoint says otherwise; absent for an API without
+   * one, and with an absolute `path`.
+   */
+  prefix?: string;
+  /**
+   * The path below the API's version prefix, or below its URL for an API without one, with its
+   * query, such as `/images/generations`; or an absolute URL that the vendor gave, such as BFL's
+   * `polling_url`.
    */
   path: string;
   /** Headers of the vendor's protocol, such as `x-runway-version`, in lowercase; never credentials. */
@@ -50,13 +58,77 @@ export const AiHttpPartSchema = v.union([
   }),
 ]);
 
+/** The shape of a version prefix: `/` and one segment, such as `/v1` or `/v2beta`. */
+const PREFIX = /^\/[A-Za-z0-9._~-]+$/;
+
 /** The schema of an {@link AiHttpRequest}. */
 export const AiHttpRequestSchema = v.object({
   method: v.picklist(["GET", "POST", "DELETE"]),
+  prefix: v.optional(v.pipe(v.string(), v.regex(PREFIX, "a version prefix is / and one segment"))),
   path: v.string(),
   headers: v.optional(v.record(v.string(), v.string())),
   body: v.optional(JsonObjectSchema),
   multipart: v.optional(v.array(AiHttpPartSchema)),
+});
+
+/**
+ * Where the requests of an API go: a URL, and whether the descriptions' version prefixes go into
+ * it, or whether it is the requests' whole URL.
+ *
+ * @decision .agents/decisions/261203_194801-ai-endpoints.md#endpoints
+ */
+export interface AiEndpoint {
+  /**
+   * An absolute `http` or `https` URL without a user name, a password, or a fragment, such as
+   * `https://api.openai.com` or a gateway's `https://example/api`; with `direct`, the requests'
+   * whole URL. Its query goes on every request.
+   */
+  url: string;
+  /**
+   * Whether the URL gets a description's version prefix, such as `/v1`, before its path: `true`
+   * by default. It matters only for a description with a prefix, and not with `direct`.
+   */
+  versionPrefix?: boolean;
+  /**
+   * Whether `url` is the requests' whole URL, to which `toRequest` appends neither a prefix nor a
+   * path, only the parameters of the path's query: `false` by default.
+   */
+  direct?: boolean;
+}
+
+/**
+ * What is wrong with the URL of an endpoint, or `undefined` when nothing is. The message never
+ * repeats the URL, which may hold credentials.
+ */
+function urlProblem(url: string): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return "the URL of an endpoint isn't an absolute URL";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return `the URL of an endpoint is http or https, not ${parsed.protocol.slice(0, -1)}`;
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    return "the URL of an endpoint holds no user name or password: send credentials in headers";
+  }
+  // `hash` is empty for a URL that ends with a bare "#", which still has a fragment.
+  if (parsed.href.includes("#")) return "the URL of an endpoint has no fragment";
+  return undefined;
+}
+
+/** The schema of an {@link AiEndpoint}, such as in a device's configuration. */
+export const AiEndpointSchema = v.strictObject({
+  url: v.pipe(
+    v.string(),
+    v.check(
+      (url) => urlProblem(url) === undefined,
+      (issue) => urlProblem(String(issue.input)) ?? "the URL of an endpoint isn't valid",
+    ),
+  ),
+  versionPrefix: v.optional(v.boolean()),
+  direct: v.optional(v.boolean()),
 });
 
 /** The default bound of what `fromRequest` and `fromResponse` read. */
@@ -115,25 +187,118 @@ function isAbsolute(path: string): boolean {
 }
 
 /**
- * Makes a `Request` for `fetch` from a description.
+ * A description with its API's version prefix, unless the API has none or the path is absolute,
+ * such as a polling URL that the vendor gave.
  *
- * @param base The API's base URL, such as `https://api.openai.com/v1`.
+ * @decision .agents/decisions/261203_194801-ai-endpoints.md#version-prefixes-in-the-descriptions-of-requests
+ */
+export function prefixed(http: AiHttpRequest, prefix: string | undefined): AiHttpRequest {
+  if (prefix === undefined || isAbsolute(http.path)) return http;
+  const { method, ...rest } = http;
+  return { method, prefix, ...rest };
+}
+
+/** An endpoint that fits its schema, from a URL or an endpoint. */
+function endpointOf(endpoint: string | AiEndpoint): AiEndpoint {
+  const result = v.safeParse(
+    AiEndpointSchema,
+    typeof endpoint === "string" ? { url: endpoint } : endpoint,
+  );
+  if (result.success) return result.output;
+  const issue = result.issues[0];
+  // A check's message is urlProblem's, which never repeats the URL.
+  throw invalid(
+    issue.type === "check"
+      ? issue.message
+      : `an endpoint is a URL or { url, versionPrefix?, direct? }: ${issue.message}`,
+    {},
+  );
+}
+
+/** A path and its query, without the "?". */
+function splitQuery(path: string): [string, string] {
+  const at = path.indexOf("?");
+  return at === -1 ? [path, ""] : [path.slice(0, at), path.slice(at + 1)];
+}
+
+/** The decoded name of a parameter of a query, or the name as written when it doesn't decode. */
+function parameterName(piece: string): string {
+  const name = piece.split("=", 1)[0] ?? "";
+  try {
+    return decodeURIComponent(name.replaceAll("+", " "));
+  } catch {
+    // A name with a broken escape compares as it is written.
+    return name;
+  }
+}
+
+/**
+ * The parameters of `first`, then those of `second`, which replace the parameters of `first` of
+ * the same name; each as it is written, so that no value is encoded again.
+ */
+function mergeQueries(first: string, second: string): string {
+  const pieces = (query: string) => query.split("&").filter((piece) => piece !== "");
+  const later = pieces(second);
+  const names = new Set(later.map(parameterName));
+  return [...pieces(first).filter((piece) => !names.has(parameterName(piece))), ...later].join("&");
+}
+
+/**
+ * The URL of a request with a relative path: the endpoint's URL, then the description's prefix
+ * unless the endpoint says otherwise, then the path, appended as text and never resolved; with
+ * `direct`, the endpoint's URL alone. The query holds the URL's parameters, then the path's.
+ *
+ * @decision .agents/decisions/261203_194801-ai-endpoints.md#the-urls-that-torequest-takes
+ */
+function joinUrl(endpoint: AiEndpoint, http: AiHttpRequest): string {
+  const url = new URL(endpoint.url);
+  const [path, query] = splitQuery(http.path);
+  let href = url.origin + url.pathname;
+  if (endpoint.direct !== true) {
+    href = href.replace(/\/+$/, "");
+    if (endpoint.versionPrefix !== false && http.prefix !== undefined) href += http.prefix;
+    href += path;
+  }
+  const merged = mergeQueries(url.search.slice(1), query);
+  return merged === "" ? href : `${href}?${merged}`;
+}
+
+/**
+ * Makes a `Request` for `fetch` from a description, sent to an endpoint.
+ *
+ * @param endpoint The URL of the API, such as `https://api.openai.com` or a gateway's
+ *   `https://example/api`; or an {@link AiEndpoint}, which also says whether the URL gets the
+ *   description's version prefix, `true` by default, and whether it is the request's whole URL,
+ *   `false` by default.
  * @param http The description.
  * @param init Headers to add, such as credentials, and the `signal`; the description's headers
  *   come first, and `init`'s replace them.
  * @returns The request, which never follows a redirect.
- * @throws RackError `AI_INVALID` for a description that doesn't fit, or an absolute path on a
- *   host that the API doesn't use.
+ * @throws RackError `AI_INVALID` for an endpoint or a description that doesn't fit, a URL that
+ *   isn't `http` or `https` or holds a user name, a password, or a fragment, or an absolute path
+ *   on a host that the API doesn't use.
  */
-export function toRequest(base: string, http: AiHttpRequest, init: RequestInit = {}): Request {
+export function toRequest(
+  endpoint: string | AiEndpoint,
+  http: AiHttpRequest,
+  init: RequestInit = {},
+): Request {
+  const target = endpointOf(endpoint);
   const result = v.safeParse(AiHttpRequestSchema, http);
-  if (!result.success) throw invalid("the HTTP request doesn't fit its description", {});
+  if (!result.success) {
+    // The keys say where, without repeating values, which may be anything a caller put there.
+    const where = (result.issues[0].path ?? []).map((item) => String(item.key)).join(".");
+    throw invalid(
+      `the HTTP request doesn't fit its description${where === "" ? "" : ` at ${where}`}`,
+      { path: where },
+    );
+  }
   if (http.body !== undefined && http.multipart !== undefined) {
     throw invalid("an HTTP request has a JSON body or a multipart body, not both", {});
   }
   let url: string;
   if (isAbsolute(http.path)) {
-    if (!allowedUrl(http.path, base)) {
+    if (!allowedUrl(http.path, target.url)) {
       throw invalid(`the request may not go to ${http.path}: it isn't a host of the API`, {
         path: http.path,
       });
@@ -141,11 +306,11 @@ export function toRequest(base: string, http: AiHttpRequest, init: RequestInit =
     url = http.path;
   } else {
     if (!http.path.startsWith("/")) {
-      throw invalid(`a path below the base URL starts with "/": ${http.path}`, {
+      throw invalid(`a path below the endpoint's URL starts with "/": ${http.path}`, {
         path: http.path,
       });
     }
-    url = base.replace(/\/+$/, "") + http.path;
+    url = joinUrl(target, http);
   }
   const headers = new Headers(http.headers ?? {});
   let body: RequestInit["body"];
@@ -166,13 +331,20 @@ export function toRequest(base: string, http: AiHttpRequest, init: RequestInit =
     body = form;
   }
   for (const [name, value] of new Headers(init.headers ?? {})) headers.set(name, value);
-  return new Request(url, {
-    ...init,
-    method: http.method,
-    headers,
-    body,
-    redirect: "error",
-  });
+  try {
+    return new Request(url, {
+      ...init,
+      method: http.method,
+      headers,
+      body,
+      redirect: "error",
+    });
+  } catch (error) {
+    // The endpoint and the description fit their schemas; what remains is a path that no URL can
+    // hold, or a method that can't carry a body. The URL holds no credentials, as checked above.
+    const reason = error instanceof Error ? error.message : String(error);
+    throw invalid(`the description doesn't make a request: ${reason}`, { path: http.path });
+  }
 }
 
 /** Options of {@link fromRequest} and {@link fromResponse}. */

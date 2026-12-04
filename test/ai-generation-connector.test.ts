@@ -23,19 +23,21 @@ beforeAll(() => {
     port: 0,
     async fetch(request) {
       const url = new URL(request.url);
-      if (request.method === "POST" && url.pathname === "/images/generations") {
+      // Both APIs' paths are below their version prefix, /v1, as at the vendors' hosts.
+      // @decision .agents/decisions/261203_194801-ai-endpoints.md#endpoints
+      if (request.method === "POST" && url.pathname === "/v1/images/generations") {
         return Response.json({
           created: 1789000000,
           data: [{ b64_json: PNG }],
           output_format: "png",
         });
       }
-      if (request.method === "POST" && url.pathname === "/text_to_video") {
+      if (request.method === "POST" && url.pathname === "/v1/text_to_video") {
         const id = `task-${tasks.size + 1}`;
         tasks.set(id, { polls: 0, status: "PENDING" });
         return Response.json({ id });
       }
-      const match = /^\/tasks\/(.+)$/.exec(url.pathname);
+      const match = /^\/v1\/tasks\/(.+)$/.exec(url.pathname);
       const task = match === null ? undefined : tasks.get(match[1] as string);
       if (task === undefined || match === null)
         return Response.json({ error: "Not found" }, { status: 404 });

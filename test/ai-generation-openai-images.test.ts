@@ -90,6 +90,7 @@ describe("round trips through OpenAI's Images API", () => {
     expect(form.count).toBe(2);
     expect(writeGenerationRequest(API, form)).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/images/edits",
       body: {
         model: "gpt-image-2.6-sunburst",

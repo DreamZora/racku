@@ -696,6 +696,7 @@ function writeResponse(
 
 /** The module of `openai.decisions`. */
 export const openaiDecisions: DecisionModule = {
+  prefix: "/v1",
   readRequest,
   writeRequest,
   readResponse,

@@ -123,6 +123,31 @@ const { kind, value } = unpack(bytes, "chat.request");
 - Lists of a form accept items of types that this version doesn't know, so a later version of racku can add types; writers treat them as items without an equivalent.
 - Each value takes at most 64 MiB and a depth of 100, options of each call; [Limits](../reference/limits.md#rackuai) lists the bounds.
 
+## Endpoints
+
+A request goes to its vendor, or to a gateway that serves the vendor's format, through `toRequest(endpoint, http, init?)`. `chatHttp(api, body)` describes a chat request; the writers of generation and decisions give descriptions already. A description carries its API's version prefix, `/v1` for the chat APIs, apart from its path:
+
+```ts
+import { chatHttp, toRequest, writeChatRequest } from "racku/ai";
+
+const http = chatHttp("openai.chat", writeChatRequest("openai.chat", form));
+const request = toRequest("https://api.openai.com", http, {
+  headers: { authorization: `Bearer ${key}` },
+});
+// POST https://api.openai.com/v1/chat/completions
+```
+
+| Endpoint | The request goes to |
+|---|---|
+| `"https://example/api"` | `https://example/api/v1/chat/completions` |
+| `{ url: "https://example/api/v3", versionPrefix: false }` | `https://example/api/v3/chat/completions` |
+| `{ url: "https://example/api/v3/chat/completions", direct: true }` | `https://example/api/v3/chat/completions` |
+
+- `url` is the vendor's URL without the version, such as `https://api.anthropic.com`, or a gateway's. `toRequest` appends the prefix and the path as text, so a path of the URL stays, and keeps the URL's query, such as Azure OpenAI's `api-version`, on every request.
+- `versionPrefix: false` leaves the prefix out, for a URL that holds the version already, such as `https://api.openai.com/v1`, the base of OpenAI's SDK, or a gateway's own prefix.
+- `direct: true` sends the request to `url` as it is, whatever its prefix and path; only the path's query joins it. It suits an API whose requests go to one path, such as a chat API; the polls and cancels of generation tasks go to paths of their own, so a device makes those with an endpoint that isn't direct.
+- `AiEndpointSchema` checks an endpoint in a device's configuration. A URL that isn't `http` or `https`, or that holds a user name, a password, or a fragment, fails with `AI_INVALID`: credentials go in the headers of `init`. [The reference](../reference/ai.md#endpoints) gives each API's URL and prefix.
+
 ## The chat connector
 
 `AiChat`, `ai-chat/v1`, puts a chat model behind a device. `complete(request)` answers with a `ChatResponse`; `stream(request)` answers with a byte stream of `chat.event` envelopes, whatever the request's `stream` says. A provider whose vendor fails throws `aiError(error)`; once `stream` has answered, a vendor's error is the stream's last event. A call that its caller cancels, or whose timeout passes, aborts `call.signal` at the provider, which passes it on to `fetch`. Models often take longer than the rack's default `callTimeout` of 30 s, so callers give their calls a `timeout`.
@@ -136,37 +161,40 @@ An app that answers OpenAI's Chat Completions with a model behind it that speaks
 import { device } from "racku";
 import {
   AiChat,
+  AiEndpointSchema,
   aiError,
   type ChatRequest,
   type ChatStreamEvent,
+  chatHttp,
   packStream,
   readChatResponse,
   readChatStream,
   readError,
   readSse,
   type SseEvent,
+  toRequest,
   writeChatRequest,
 } from "racku/ai";
 import * as v from "valibot";
 
 export default device({
   model: "claude",
-  config: v.object({ url: v.string(), model: v.string() }),
+  config: v.object({ endpoint: AiEndpointSchema, model: v.string() }),
   provides: { chat: AiChat },
   powerOn: (ctx) => {
     const call = async (request: ChatRequest, stream: boolean, signal: AbortSignal) => {
       // A request without a model or a limit gets the device's own; the member decides streaming.
       const form = { model: ctx.config.model, maxOutputTokens: 4096, ...request, stream };
-      const response = await fetch(`${ctx.config.url}/v1/messages`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "anthropic-version": "2026-10-21",
-          "x-api-key": process.env.ANTHROPIC_API_KEY ?? "",
-        },
-        body: JSON.stringify(writeChatRequest("anthropic.messages", form)),
-        signal,
-      });
+      const http = chatHttp("anthropic.messages", writeChatRequest("anthropic.messages", form));
+      const response = await fetch(
+        toRequest(ctx.config.endpoint, http, {
+          headers: {
+            "anthropic-version": "2026-10-21",
+            "x-api-key": process.env.ANTHROPIC_API_KEY ?? "",
+          },
+          signal,
+        }),
+      );
       if (!response.ok || response.body === null) {
         throw aiError(readError("anthropic.messages", await response.json(), response.status));
       }
@@ -273,13 +301,13 @@ const http = writeGenerationRequest("bfl.flux", {
   prompt: "A lighthouse on a cliff at dusk",
   aspectRatio: "16:9",
 });
-const response = await fetch(toRequest("https://api.bfl.ai/v1", http, { headers: { "x-key": key } }));
+const response = await fetch(toRequest("https://api.bfl.ai", http, { headers: { "x-key": key } }));
 const body = await response.json();
 if (!response.ok) throw aiError(readError("bfl.flux", body, response.status));
 const task = readGenerationTask("bfl.flux", { status: response.status, body });
 ```
 
-- `writeGenerationRequest(api, request, options?)` returns `{ method, path, headers?, body? }`, or `multipart` parts for Stability; `readGenerationRequest(api, http)` reads one, and `fromRequest(request)` describes a `Request` that a panel passes to a device. `toRequest` adds the headers and the signal of its last argument, such as credentials, and never follows a redirect.
+- `writeGenerationRequest(api, request, options?)` returns `{ method, prefix?, path, headers?, body? }`, or `multipart` parts for Stability, with the API's version prefix, `/v1` for BFL, which `toRequest` puts after the URL, as [Endpoints](#endpoints) says; `readGenerationRequest(api, http)` reads one, and `fromRequest(request)` describes a `Request` that a panel passes to a device. `toRequest` adds the headers and the signal of its last argument, such as credentials, and never follows a redirect.
 - Every answer below 400 reads as a task: `readGenerationTask(api, http)` gives `{ id?, status?, progress?, outputs?, error?, usage? }`, a task that `succeeded` at once for the APIs that answer at once. An answer of 400 or above is an error, for `readError`.
 - `pollGeneration(api, task)` gives the request that asks for a task's state, and `cancelGeneration(api, task)` the one that cancels it, while it hasn't ended; each is `undefined` where the API has none.
 - A request's inputs are media with roles: `reference`, `first_frame`, `last_frame`, `source`, `mask`, and `style`. A mask says how it marks what to change, `maskMode: "alpha"` as OpenAI's do or `"white"` as Stability's and BFL's do.
@@ -459,7 +487,7 @@ export default device({
 });
 ```
 
-The rack mounts every device below the panel, each above what it needs, with the vendor's URL and model in the provider's configuration, and its key in `ANTHROPIC_API_KEY`:
+The rack mounts every device below the panel, each above what it needs, with the vendor's endpoint and model in the provider's configuration, and its key in `ANTHROPIC_API_KEY`. A gateway that serves Anthropic's format under a prefix of its own takes `{ url, versionPrefix: false }`, as [Endpoints](#endpoints) shows:
 
 ```ts
 // gateway/rack.ts
@@ -469,7 +497,7 @@ import { httpPanel } from "racku/std";
 export default rack("gateway", {
   slots: {
     1: slot("./devices/claude.ts", {
-      config: { url: "https://api.anthropic.com", model: "claude-opus-5-5" },
+      config: { endpoint: { url: "https://api.anthropic.com" }, model: "claude-opus-5-5" },
     }),
     2: slot("./devices/clock.ts"),
     3: slot("./devices/assistant.ts"),

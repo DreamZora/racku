@@ -176,6 +176,7 @@ describe("decisions", () => {
     const systemOne = convertDecisionRequest(OA, TS, openai);
     expect(systemOne).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/systemone",
       body: {
         model: "gpt-6-luna",
@@ -461,6 +462,7 @@ describe("TypeSafe's System One API", () => {
     expect(form.input).toEqual([{ type: "json", data: { door: "a3f1c2e8-door" } }]);
     expect(writeDecisionRequest(TS, form)).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/systemone",
       headers: { "typesafe-danger-zone-images": "true" },
       body: {

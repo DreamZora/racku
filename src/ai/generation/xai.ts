@@ -887,6 +887,7 @@ function idOf(task: GenerationTask, api: string): string {
 
 /** The module of `xai.images`. */
 export const xaiImages: GenerationModule = {
+  prefix: "/v1",
   readRequest: readImagesRequest,
   writeRequest: writeImagesRequest,
   readTask: readImagesTask,
@@ -903,6 +904,7 @@ export const xaiImages: GenerationModule = {
 
 /** The module of `xai.videos`. */
 export const xaiVideos: GenerationModule = {
+  prefix: "/v1",
   readRequest: readVideosRequest,
   writeRequest: writeVideosRequest,
   readTask: readVideosTask,

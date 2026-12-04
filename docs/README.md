@@ -33,7 +33,7 @@ Each guide covers one part of racku. Together they build one small app, a greete
 ## Reference
 
 - [API](reference/api.md): every export of `racku`, `racku/std`, `racku/bench`, and `racku/ai`.
-- [AI formats](reference/ai.md): what maps to what in `racku/ai`, API by API, the agent loop, and the container.
+- [AI formats](reference/ai.md): what maps to what in `racku/ai`, API by API, the endpoints that requests go to, the agent loop, and the container.
 - [The rack command](reference/cli.md): its commands, exit codes, flags, operations, and environment variables.
 - [Error codes](reference/errors.md): `RackError`, and the codes of the rack, of the standard devices, and of `racku/ai`.
 - [Reports](reference/reports.md): what `status()`, `metrics()`, `history()`, and the log report.

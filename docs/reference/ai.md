@@ -4,9 +4,58 @@ What maps to what in `racku/ai`, API by API: the common fields of each form and 
 
 Every field that a reader doesn't map stays in the form's `extensions`, under the API's id and in the vendor's shape, and goes back to that API unchanged. An item of a list that a reader can't map becomes a vendor item, `{ type: "vendor", api, value }`.
 
+## Endpoints
+
+Every request of `racku/ai` goes to its vendor, or to a gateway that serves the vendor's format, through `toRequest(endpoint, http, init?)`. The writers of generation and decisions, their polls and cancels, and `chatHttp(api, body)` for chat give descriptions that carry their API's version prefix apart from the path.
+
+- An endpoint is a URL, or `{ url, versionPrefix?, direct? }`; `AiEndpointSchema` checks one, such as in a device's configuration. An endpoint with other fields, or with fields of other types, fails with `AI_INVALID`.
+  - `versionPrefix`, `true` by default: whether the URL gets the description's prefix before its path. It matters only for a description with a prefix.
+  - `direct`, `false` by default: whether `url` is the request's whole URL. `toRequest` then appends neither the prefix nor the path, and `versionPrefix` doesn't matter; the parameters of the path's query still join the URL's. A direct endpoint suits an API whose requests go to one path; polls, cancels, and edits go to paths of their own.
+- The URL is an absolute `http` or `https` URL without a user name, a password, or a fragment; another fails with `AI_INVALID`, whose message doesn't repeat it. Credentials go in the headers of `init`.
+- `toRequest` appends the prefix and the path to the URL's path as text, after its trailing slashes, and never resolves the path against it, so a gateway's own prefix stays: `https://example/api` and `/v1` and `/chat/completions` give `https://example/api/v1/chat/completions`.
+- The URL's query goes on every request, such as Azure OpenAI's `api-version`: its parameters, then the path's, which replace the URL's of the same name.
+- An absolute path, which a vendor gave, is used as it is, whatever the endpoint says.
+- `toRequest` doesn't guess whether a URL ends with a version: `https://api.openai.com/v1` with the default gives `/v1/v1/chat/completions`, which the vendor answers with 404, `AI_VENDOR`.
+
+| API | URL | Prefix |
+|---|---|---|
+| `anthropic.messages` | `https://api.anthropic.com` | `/v1` |
+| `openai.chat` | `https://api.openai.com` | `/v1` |
+| `openai.responses` | `https://api.openai.com` | `/v1` |
+| `openai.images` | `https://api.openai.com` | `/v1` |
+| `google.images` | `https://generativelanguage.googleapis.com/v1beta`, or Vertex's | none |
+| `stability.images` | `https://api.stability.ai` | `/v2beta` |
+| `bfl.flux` | `https://api.bfl.ai`, or a regional host | `/v1` |
+| `xai.images` | `https://api.x.ai` | `/v1` |
+| `ark.images` | `https://ark.cn-beijing.volces.com/api`, or BytePlus's | `/v3` |
+| `google.veo` | `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google` | none |
+| `runway.videos` | `https://api.dev.runwayml.com` | `/v1` |
+| `kling.videos` | `https://api-singapore.klingai.com`, or Beijing's | none |
+| `minimax.videos` | `https://api.minimax.io` | `/v2` |
+| `luma.generations` | `https://agents.lumalabs.ai` | `/v1` |
+| `ark.videos` | as `ark.images` | `/v3` |
+| `alibaba.videos` | `https://dashscope-intl.aliyuncs.com/api`, or a workspace's | `/v1` |
+| `xai.videos` | `https://api.x.ai` | `/v1` |
+| `typesafe.systemone` | `https://api.typesafe.ai` | `/v1` |
+| `openai.decisions` | `https://api.openai.com` | `/v1` |
+| `openrouter.decisions` | `https://openrouter.ai/api` | `/alpha` |
+| `perplexity.decisions` | `https://api.perplexity.ai` | `/v1` |
+| `cloudflare.clef` | `https://api.cloudflare.com/client/v4/accounts/{account}/ai` | none |
+
+- The URLs are those of the vendors, for the default. With `versionPrefix: false`, a URL holds the version or a gateway's own prefix instead, such as `https://api.openai.com/v1`, the base of OpenAI's SDK, or `https://example/api/v3`.
+- An API without a prefix has a URL that holds its version, before a project, a location, or an account, or a version in none of its paths; `versionPrefix` doesn't change its requests.
+
+| Endpoint | Requests go to |
+|---|---|
+| `https://example/api` | `https://example/api/v1/chat/completions`, `https://example/api/v1/messages` |
+| `{ url: "https://example/api", versionPrefix: false }` | `https://example/api/chat/completions`, `https://example/api/messages` |
+| `{ url: "https://example/api/v3", versionPrefix: false }` | `https://example/api/v3/chat/completions` |
+| `{ url: "https://example/api/anthropic", versionPrefix: false }` | `https://example/api/anthropic/messages` |
+| `{ url: "https://example/api/v3/chat/completions", direct: true }` | `https://example/api/v3/chat/completions` |
+
 ## Chat
 
-Three APIs: `anthropic.messages`, Anthropic's Messages API; `openai.chat`, OpenAI's Chat Completions; and `openai.responses`, OpenAI's Responses API.
+Three APIs: `anthropic.messages`, Anthropic's Messages API; `openai.chat`, OpenAI's Chat Completions; and `openai.responses`, OpenAI's Responses API. Their functions take and return bodies; `chatHttp(api, body)` describes a request with one, for `toRequest`, as [Endpoints](#endpoints) says.
 
 ### Anthropic Messages
 
@@ -162,15 +211,15 @@ Fourteen APIs, which answer with a result at once or with a task to poll. Their 
 
 ### HTTP requests and responses
 
-- `AiHttpRequest` is `{ method, path, headers?, body? | multipart? }`: the path below the API's base URL, with its query, or an absolute URL that the vendor gave; protocol headers in lowercase, never credentials; a JSON body or multipart parts.
+- `AiHttpRequest` is `{ method, prefix?, path, headers?, body? | multipart? }`: the API's version prefix, as [Endpoints](#endpoints) lists them; the path below it, with its query, or an absolute URL that the vendor gave; protocol headers in lowercase, never credentials; a JSON body or multipart parts.
 - `AiHttpResponse` is `{ status, headers?, body }`, the body JSON or a `Uint8Array`.
-- `toRequest(base, http, init?)` makes a `Request`, with the headers and the signal of `init`, and `redirect: "error"`. An absolute path must be `https` and on the base's host, or below `bfl.ai`, where BFL's polling URLs point; others fail with `AI_INVALID`.
-- `fromRequest(request, options?)` keeps `content-type`, `accept`, and the protocol headers `x-runway-version`, `x-dashscope-async`, `x-dashscope-sse`, `x-dashscope-ossresourceresolve`, `typesafe-danger-zone-images`, and `typesafe-danger-zone-long-context`, and no others. `options.prefix` comes off the path.
+- `toRequest(endpoint, http, init?)` makes a `Request` at an endpoint, as [Endpoints](#endpoints) says, with the headers and the signal of `init`, and `redirect: "error"`. An absolute path must be `https` and on the host of the endpoint's URL, or below `bfl.ai`, where BFL's polling URLs point; others fail with `AI_INVALID`.
+- `fromRequest(request, options?)` keeps `content-type`, `accept`, and the protocol headers `x-runway-version`, `x-dashscope-async`, `x-dashscope-sse`, `x-dashscope-ossresourceresolve`, `typesafe-danger-zone-images`, and `typesafe-danger-zone-long-context`, and no others. `options.prefix` comes off the path, such as a gateway's own and the API's version prefix, so that the path is the one that readers read.
 - `fromRequest` and `fromResponse` read at most `maxBytes`, 64 MiB by default, and fail with `AI_LIMIT` beyond. A body is JSON when its content type says so, multipart for `multipart/form-data`, and bytes otherwise.
 
 ### OpenAI Images
 
-`openai.images`, base `https://api.openai.com/v1`: `POST /images/generations`, and `POST /images/edits` for a request with inputs, written as JSON; it answers at once.
+`openai.images`, URL `https://api.openai.com`, prefix `/v1`: `POST /images/generations`, and `POST /images/edits` for a request with inputs, written as JSON; it answers at once.
 
 | OpenAI | Form |
 |---|---|
@@ -189,7 +238,7 @@ Fourteen APIs, which answer with a result at once or with a task to poll. Their 
 
 ### Gemini images
 
-`google.images`, base `https://generativelanguage.googleapis.com/v1beta`, or Vertex's `…/v1/projects/{project}/locations/{location}/publishers/google`: `POST /models/{model}:generateContent`; it answers at once.
+`google.images`, URL `https://generativelanguage.googleapis.com/v1beta`, or Vertex's `…/v1/projects/{project}/locations/{location}/publishers/google`, without a prefix: `POST /models/{model}:generateContent`; it answers at once.
 
 | Gemini | Form |
 |---|---|
@@ -206,7 +255,7 @@ Fourteen APIs, which answer with a result at once or with a task to poll. Their 
 
 ### Stability AI
 
-`stability.images`, base `https://api.stability.ai/v2beta`: `POST /stable-image/{endpoint}`, multipart, with `accept: application/json`; some endpoints start a task, polled at `GET /results/{id}`.
+`stability.images`, URL `https://api.stability.ai`, prefix `/v2beta`: `POST /stable-image/{endpoint}`, multipart, with `accept: application/json`; some endpoints start a task, polled at `GET /results/{id}`.
 
 | Stability | Form |
 |---|---|
@@ -220,7 +269,7 @@ Fourteen APIs, which answer with a result at once or with a task to poll. Their 
 
 ### Black Forest Labs
 
-`bfl.flux`, base `https://api.bfl.ai/v1` or a regional host: `POST /{model}`, a task polled at the `polling_url` it answers with.
+`bfl.flux`, URL `https://api.bfl.ai` or a regional host, prefix `/v1`: `POST /{model}`, a task polled at the `polling_url` it answers with.
 
 | BFL | Form |
 |---|---|
@@ -235,7 +284,7 @@ BFL's polls don't repeat `polling_url`: a caller keeps it from the start's task,
 
 ### xAI images
 
-`xai.images`, base `https://api.x.ai/v1`: `POST /images/generations`, or `/images/edits` with references; at once, or a task when `deferred`, polled at `GET /images/{id}`.
+`xai.images`, URL `https://api.x.ai`, prefix `/v1`: `POST /images/generations`, or `/images/edits` with references; at once, or a task when `deferred`, polled at `GET /images/{id}`.
 
 | xAI | Form |
 |---|---|
@@ -248,7 +297,7 @@ Statuses: `pending` is `running`, `done` is `succeeded`, `failed` fails, and `ex
 
 ### Seedream
 
-`ark.images`, base `https://ark.cn-beijing.volces.com/api/v3` or `https://ark.ap-southeast.bytepluses.com/api/v3`: `POST /images/generations`; it answers at once.
+`ark.images`, URL `https://ark.cn-beijing.volces.com/api` or `https://ark.ap-southeast.bytepluses.com/api`, prefix `/v3`: `POST /images/generations`; it answers at once.
 
 | Ark | Form |
 |---|---|
@@ -260,7 +309,7 @@ Statuses: `pending` is `running`, `done` is `succeeded`, `failed` fails, and `ex
 
 ### Veo
 
-`google.veo`, base `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google`: `POST /models/{model}:predictLongRunning`, a task polled with `POST /models/{model}:fetchPredictOperation`.
+`google.veo`, URL `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google`, without a prefix: `POST /models/{model}:predictLongRunning`, a task polled with `POST /models/{model}:fetchPredictOperation`.
 
 | Veo | Form |
 |---|---|
@@ -275,7 +324,7 @@ A poll's answer without videos and with `raiMediaFilteredCount` above 0 fails wi
 
 ### Runway
 
-`runway.videos`, base `https://api.dev.runwayml.com/v1`, header `x-runway-version: 2024-11-06`: `POST /text_to_video`, `/image_to_video` with frames, `/video_to_video` with a source; a task polled at `GET /tasks/{id}` and cancelled with `DELETE /tasks/{id}`.
+`runway.videos`, URL `https://api.dev.runwayml.com`, prefix `/v1`, header `x-runway-version: 2024-11-06`: `POST /text_to_video`, `/image_to_video` with frames, `/video_to_video` with a source; a task polled at `GET /tasks/{id}` and cancelled with `DELETE /tasks/{id}`.
 
 | Runway | Form |
 |---|---|
@@ -291,7 +340,7 @@ Statuses: `PENDING` and `THROTTLED` are `queued`, `RUNNING` is `running`, then `
 
 ### Kling
 
-`kling.videos`, base `https://api-singapore.klingai.com` or `https://api-beijing.klingai.com`: `POST /text-to-video/{model}`, `/image-to-video/{model}` with frames only, `/omni-video/{model}` with other inputs; a task polled at `GET /tasks?task_ids={id}`.
+`kling.videos`, URL `https://api-singapore.klingai.com` or `https://api-beijing.klingai.com`, without a prefix: `POST /text-to-video/{model}`, `/image-to-video/{model}` with frames only, `/omni-video/{model}` with other inputs; a task polled at `GET /tasks?task_ids={id}`.
 
 | Kling | Form |
 |---|---|
@@ -306,7 +355,7 @@ Statuses: `submitted` is `queued`, `processing` is `running`, then `succeeded` a
 
 ### MiniMax
 
-`minimax.videos`, base `https://api.minimax.io`: `POST /v2/video_generation`, a task polled at `GET /v2/query/video_generation/{id}` and cancelled, while queued, with `DELETE /v2/video_generation/{id}`.
+`minimax.videos`, URL `https://api.minimax.io`, prefix `/v2`: `POST /video_generation`, a task polled at `GET /query/video_generation/{id}` and cancelled, while queued, with `DELETE /video_generation/{id}`.
 
 | MiniMax | Form |
 |---|---|
@@ -318,7 +367,7 @@ Statuses: `submitted` is `queued`, `processing` is `running`, then `succeeded` a
 
 ### Luma
 
-`luma.generations`, base `https://agents.lumalabs.ai/v1`: `POST /generations`, a task polled at `GET /generations/{id}`.
+`luma.generations`, URL `https://agents.lumalabs.ai`, prefix `/v1`: `POST /generations`, a task polled at `GET /generations/{id}`.
 
 | Luma | Form |
 |---|---|
@@ -332,7 +381,7 @@ Statuses: `queued`, `processing` is `running`, `completed` is `succeeded`, and `
 
 ### Seedance
 
-`ark.videos`, base as Seedream's: `POST /contents/generations/tasks`, a task polled at `GET /contents/generations/tasks/{id}` and cancelled, while queued, with `DELETE` on the same path.
+`ark.videos`, URL and prefix as Seedream's: `POST /contents/generations/tasks`, a task polled at `GET /contents/generations/tasks/{id}` and cancelled, while queued, with `DELETE` on the same path.
 
 | Ark | Form |
 |---|---|
@@ -346,7 +395,7 @@ Statuses: `queued`, `running`, `succeeded`, `failed`, `cancelled`, and `expired`
 
 ### Wan
 
-`alibaba.videos`, base `https://{workspace}.{region}.maas.aliyuncs.com/api/v1` or `https://dashscope-intl.aliyuncs.com/api/v1`, header `x-dashscope-async: enable`: `POST /services/aigc/video-generation/video-synthesis`, a task polled at `GET /tasks/{id}` and cancelled, while queued, with `POST /tasks/{id}/cancel`. The protocol is that of Wan 2.7 and later and of HappyHorse.
+`alibaba.videos`, URL `https://{workspace}.{region}.maas.aliyuncs.com/api` or `https://dashscope-intl.aliyuncs.com/api`, prefix `/v1`, header `x-dashscope-async: enable`: `POST /services/aigc/video-generation/video-synthesis`, a task polled at `GET /tasks/{id}` and cancelled, while queued, with `POST /tasks/{id}/cancel`. The protocol is that of Wan 2.7 and later and of HappyHorse.
 
 | Alibaba | Form |
 |---|---|
@@ -359,7 +408,7 @@ Statuses: `PENDING` is `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAIL
 
 ### xAI videos
 
-`xai.videos`, base `https://api.x.ai/v1`: `POST /videos/generations`, `/videos/edits` with a source, `/videos/extensions` with a source and `operation: "extend"`; a task polled at `GET /videos/{id}`.
+`xai.videos`, URL `https://api.x.ai`, prefix `/v1`: `POST /videos/generations`, `/videos/edits` with a source, `/videos/extensions` with a source and `operation: "extend"`; a task polled at `GET /videos/{id}`.
 
 | xAI | Form |
 |---|---|
@@ -407,7 +456,7 @@ Five APIs: `typesafe.systemone`, `openrouter.decisions`, `perplexity.decisions`,
 
 ### System One
 
-`typesafe.systemone`, base `https://api.typesafe.ai/v1`: `POST /systemone`.
+`typesafe.systemone`, URL `https://api.typesafe.ai`, prefix `/v1`: `POST /systemone`.
 
 | System One | Form |
 |---|---|
@@ -429,7 +478,7 @@ Five APIs: `typesafe.systemone`, `openrouter.decisions`, `perplexity.decisions`,
 
 ### OpenAI Decisions
 
-`openai.decisions`, base `https://api.openai.com/v1`: `POST /decisions`.
+`openai.decisions`, URL `https://api.openai.com`, prefix `/v1`: `POST /decisions`.
 
 | OpenAI | Form |
 |---|---|
@@ -444,15 +493,15 @@ Five APIs: `typesafe.systemone`, `openrouter.decisions`, `perplexity.decisions`,
 
 ### OpenRouter decisions
 
-`openrouter.decisions`, base `https://openrouter.ai/api/alpha`: `POST /decisions`. Its mapping is System One's, plus: the media parts `image_url`, `input_audio`, `video_url`, and `file`; `user` as `userId`; `refusal` answers; and `input_tokens_details.cached_tokens`. OpenRouter's API is in alpha, so its mapping may change in a patch version.
+`openrouter.decisions`, URL `https://openrouter.ai/api`, prefix `/alpha`: `POST /decisions`. Its mapping is System One's, plus: the media parts `image_url`, `input_audio`, `video_url`, and `file`; `user` as `userId`; `refusal` answers; and `input_tokens_details.cached_tokens`. OpenRouter's API is in alpha, so its mapping may change in a patch version.
 
 ### Perplexity decisions
 
-`perplexity.decisions`, base `https://api.perplexity.ai/v1`: `POST /decisions`. Its mapping is System One's, plus `image_url` parts; `locate` questions and answers are vendor items, and `mode` is an extension field that fails for other APIs.
+`perplexity.decisions`, URL `https://api.perplexity.ai`, prefix `/v1`: `POST /decisions`. Its mapping is System One's, plus `image_url` parts; `locate` questions and answers are vendor items, and `mode` is an extension field that fails for other APIs.
 
 ### Cloudflare Clef
 
-`cloudflare.clef`, base `https://api.cloudflare.com/client/v4/accounts/{account}/ai`: `POST /run/@cf/cloudflare/{model}`. Its mapping is System One's, with the model in the path and the body; `images`, `audio`, and `videos` as media parts after the rest of `input`; and answers in Cloudflare's envelope, `{ result, success, errors, messages }`, whose `success: false` fails with `AI_INVALID`.
+`cloudflare.clef`, URL `https://api.cloudflare.com/client/v4/accounts/{account}/ai`, without a prefix: `POST /run/@cf/cloudflare/{model}`. Its mapping is System One's, with the model in the path and the body; `images`, `audio`, and `videos` as media parts after the rest of `input`; and answers in Cloudflare's envelope, `{ result, success, errors, messages }`, whose `success: false` fails with `AI_INVALID`.
 
 ### Confidence
 

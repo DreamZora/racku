@@ -3,8 +3,10 @@
  * of each chat API, converting between them, and collecting a stream into its response.
  *
  * @decision .agents/decisions/261128_013446-ai-chat-formats.md#apis-and-functions
+ * @decision .agents/decisions/261203_194801-ai-endpoints.md#chat-requests-as-descriptions
  */
-import { type AiError, check, invalid, mergeInto, type VendorItem } from "../common.ts";
+import { type AiError, check, invalid, isRecord, mergeInto, type VendorItem } from "../common.ts";
+import type { AiHttpRequest } from "../http.ts";
 import { formatSse, type SseEvent, SseReader, type SseReadOptions } from "../sse.ts";
 import * as anthropic from "./anthropic.ts";
 import {
@@ -94,6 +96,30 @@ export function writeChatRequest(
   const found = moduleOf(api);
   check(ChatRequestSchema, request, "the chat request");
   return found.writeRequest(request, options);
+}
+
+/** The version prefix of the chat APIs, and the path of each one's requests below it. */
+const CHAT_PREFIX = "/v1";
+const CHAT_PATHS: Record<ChatApi, string> = {
+  "anthropic.messages": "/messages",
+  "openai.chat": "/chat/completions",
+  "openai.responses": "/responses",
+};
+
+/**
+ * Describes a request of a chat API, for `toRequest()`: `POST`, the prefix `/v1`, the API's path,
+ * and the body. Requests that stream go to the same path; the body's `stream` decides.
+ *
+ * @param api The API.
+ * @param body The body, as `writeChatRequest()` or `convertChatRequest()` gives it.
+ * @returns The description, without headers: the caller adds its credentials, and for
+ *   Anthropic's API its `anthropic-version`, in `toRequest()`'s `init`.
+ * @throws RackError `AI_INVALID` for a body that isn't an object, or an API that isn't a chat API.
+ */
+export function chatHttp(api: ChatApi, body: Record<string, unknown>): AiHttpRequest {
+  moduleOf(api);
+  if (!isRecord(body)) throw invalid(`the body of a request of ${api} is an object`, { api });
+  return { method: "POST", prefix: CHAT_PREFIX, path: CHAT_PATHS[api], body };
 }
 
 /**

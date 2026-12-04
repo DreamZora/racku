@@ -15,6 +15,7 @@ export const JPEG =
 /** The specification's example of a generation. */
 export const generation: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/images/generations",
   body: { model: "gpt-image-2.6-flare", prompt: "A cute baby sea otter", n: 1, size: "1024x1024" },
 };
@@ -22,6 +23,7 @@ export const generation: AiHttpRequest = {
 /** A generation with every common field, and fields of OpenAI's own. */
 export const fullGeneration: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/images/generations",
   body: {
     model: "gpt-image-2.6-sunburst",
@@ -41,6 +43,7 @@ export const fullGeneration: AiHttpRequest = {
 /** An edit as JSON: a URL, a file, and a mask as a data URL. */
 export const jsonEdit: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/images/edits",
   body: {
     model: "gpt-image-2.6-sunburst",
@@ -55,6 +58,7 @@ export const jsonEdit: AiHttpRequest = {
 /** The same kind of edit as multipart, as OpenAI's SDK sends it. */
 export const multipartEdit: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/images/edits",
   multipart: [
     { name: "model", value: "gpt-image-2.6-sunburst" },

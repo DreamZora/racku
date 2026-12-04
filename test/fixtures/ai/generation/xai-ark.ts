@@ -19,6 +19,7 @@ export const WAV = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=
 /** The reference's example of a generation. */
 export const xaiGeneration: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/images/generations",
   body: {
     model: "grok-imagine-image-2.0",
@@ -29,6 +30,7 @@ export const xaiGeneration: AiHttpRequest = {
 /** A generation with every field that maps, and fields of xAI's own. */
 export const xaiFullGeneration: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/images/generations",
   body: {
     model: "grok-imagine-image-2.0",
@@ -46,6 +48,7 @@ export const xaiFullGeneration: AiHttpRequest = {
 /** The reference's example of an edit with one image. */
 export const xaiEdit: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/images/edits",
   body: {
     model: "grok-imagine-image-2.0",
@@ -60,6 +63,7 @@ export const xaiEdit: AiHttpRequest = {
 /** An edit with several images, which the prompt cites by position: a URL, bytes, and a file. */
 export const xaiMultiEdit: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/images/edits",
   body: {
     model: "grok-imagine-image-2.0",
@@ -77,6 +81,7 @@ export const xaiMultiEdit: AiHttpRequest = {
 /** The guide's deferred generation. */
 export const xaiDeferred: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/images/generations",
   body: { model: "grok-imagine-image-2.0", prompt: "A serene Japanese garden", deferred: true },
 };
@@ -167,6 +172,7 @@ export const xaiExpired: AiHttpResponse = {
 /** The reference's example of a generation. */
 export const xaiVideoGeneration: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/videos/generations",
   body: {
     model: "grok-imagine-video-1.5",
@@ -177,6 +183,7 @@ export const xaiVideoGeneration: AiHttpRequest = {
 /** A generation with a first and a last frame, keyframes between them, and fields of xAI's own. */
 export const xaiVideoFrames: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/videos/generations",
   body: {
     model: "grok-imagine-video-1.5",
@@ -196,6 +203,7 @@ export const xaiVideoFrames: AiHttpRequest = {
 /** The guide's reference-to-video, with images, a clip of audio, and a preset voice. */
 export const xaiVideoReferences: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/videos/generations",
   body: {
     model: "grok-imagine-video-1.5",
@@ -211,6 +219,7 @@ export const xaiVideoReferences: AiHttpRequest = {
 /** The reference's example of an edit. */
 export const xaiVideoEdit: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/videos/edits",
   body: {
     model: "grok-imagine-video",
@@ -222,6 +231,7 @@ export const xaiVideoEdit: AiHttpRequest = {
 /** The reference's example of an extension. */
 export const xaiVideoExtension: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/videos/extensions",
   body: {
     prompt: "The camera slowly zooms out to reveal the city skyline",
@@ -305,6 +315,7 @@ export const xaiVideoWithheld: AiHttpResponse = {
 /** Volcengine's example of a layer decomposition, with a tier for its size. */
 export const seedreamTier: AiHttpRequest = {
   method: "POST",
+  prefix: "/v3",
   path: "/images/generations",
   body: {
     model: "doubao-seedream-5-5-261028",
@@ -323,6 +334,7 @@ export const seedreamTier: AiHttpRequest = {
 /** A generation from two references, with exact dimensions and every other field that maps. */
 export const seedreamPixels: AiHttpRequest = {
   method: "POST",
+  prefix: "/v3",
   path: "/images/generations",
   body: {
     model: "dola-seedream-5-5-261028",
@@ -341,6 +353,7 @@ export const seedreamPixels: AiHttpRequest = {
 /** BytePlus's example of a sequential generation, with the values it elides filled in. */
 export const seedreamSequential: AiHttpRequest = {
   method: "POST",
+  prefix: "/v3",
   path: "/images/generations",
   body: {
     model: "seedream-5-0-260128",
@@ -417,6 +430,7 @@ const TASKS = "/contents/generations/tasks";
 /** BytePlus's example of an image to video, whose image has no role. */
 export const seedanceFirstFrame: AiHttpRequest = {
   method: "POST",
+  prefix: "/v3",
   path: TASKS,
   body: {
     model: "dreamina-seedance-2-5-260628",
@@ -442,6 +456,7 @@ export const seedanceFirstFrame: AiHttpRequest = {
 /** BytePlus's example of a first and a last frame. */
 export const seedanceFrames: AiHttpRequest = {
   method: "POST",
+  prefix: "/v3",
   path: TASKS,
   body: {
     model: "dreamina-seedance-2-5-260628",
@@ -475,6 +490,7 @@ export const seedanceFrames: AiHttpRequest = {
 /** BytePlus's example of references, two images, a video, and audio, with its prompt shortened. */
 export const seedanceReferences: AiHttpRequest = {
   method: "POST",
+  prefix: "/v3",
   path: TASKS,
   body: {
     model: "dreamina-seedance-2-0-260128",
@@ -522,6 +538,7 @@ export const seedanceReferences: AiHttpRequest = {
 /** An extension of a video from Ark's assets, with every field that maps, and fields of its own. */
 export const seedanceExtend: AiHttpRequest = {
   method: "POST",
+  prefix: "/v3",
   path: TASKS,
   body: {
     model: "dreamina-seedance-2-5-260628",
@@ -562,6 +579,7 @@ export const seedanceExtend: AiHttpRequest = {
 /** An edit, whose duration is the model's choice, -1, which the form has no value for. */
 export const seedanceEdit: AiHttpRequest = {
   method: "POST",
+  prefix: "/v3",
   path: TASKS,
   body: {
     model: "dreamina-seedance-2-5-260628",
@@ -582,6 +600,7 @@ export const seedanceEdit: AiHttpRequest = {
 /** A final video from a draft, whose content item the form has no type for. */
 export const seedanceDraft: AiHttpRequest = {
   method: "POST",
+  prefix: "/v3",
   path: TASKS,
   body: {
     model: "dreamina-seedance-2-5-260628",

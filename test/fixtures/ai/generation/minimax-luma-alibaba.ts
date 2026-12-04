@@ -21,7 +21,8 @@ export const MINIMAX_ID = "424010985738629";
 /** The reference's example of a text-to-video request. */
 export const minimaxText: AiHttpRequest = {
   method: "POST",
-  path: "/v2/video_generation",
+  prefix: "/v2",
+  path: "/video_generation",
   body: {
     model: "MiniMax-H3",
     content: [{ type: "text", text: "A boy playing basketball by the sea" }],
@@ -34,7 +35,8 @@ export const minimaxText: AiHttpRequest = {
 /** The reference's example of a silent video. */
 export const minimaxSilent: AiHttpRequest = {
   method: "POST",
-  path: "/v2/video_generation",
+  prefix: "/v2",
+  path: "/video_generation",
   body: {
     model: "MiniMax-H3",
     content: [{ type: "text", text: "A small paper boat drifts across a calm pond." }],
@@ -51,7 +53,8 @@ export const minimaxSilent: AiHttpRequest = {
  */
 export const minimaxFrames: AiHttpRequest = {
   method: "POST",
-  path: "/v2/video_generation",
+  prefix: "/v2",
+  path: "/video_generation",
   body: {
     model: "MiniMax-H3-Max",
     content: [
@@ -87,7 +90,8 @@ export const minimaxFrames: AiHttpRequest = {
  */
 export const minimaxReferences: AiHttpRequest = {
   method: "POST",
-  path: "/v2/video_generation",
+  prefix: "/v2",
+  path: "/video_generation",
   body: {
     model: "MiniMax-H3",
     content: [
@@ -121,7 +125,8 @@ export const minimaxReferences: AiHttpRequest = {
 /** An image without a role, which MiniMax reads as the first frame. */
 export const minimaxBareImage: AiHttpRequest = {
   method: "POST",
-  path: "/v2/video_generation",
+  prefix: "/v2",
+  path: "/video_generation",
   body: {
     model: "MiniMax-H3",
     content: [
@@ -290,6 +295,7 @@ export const LUMA_ID = "d290f1ee-6c54-4b01-90e6-d701748f0851";
 /** The guide's example of a video. */
 export const lumaVideo: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/generations",
   body: {
     model: "ray-3.2",
@@ -303,6 +309,7 @@ export const lumaVideo: AiHttpRequest = {
 /** A video between two frames, one a URL and one bytes, with an end user and fields of Luma's own. */
 export const lumaFrames: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/generations",
   body: {
     model: "ray-3.2",
@@ -324,6 +331,7 @@ export const lumaFrames: AiHttpRequest = {
 /** The editing guide's video edit of a hosted video. */
 export const lumaEdit: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/generations",
   body: {
     model: "ray-3.2",
@@ -337,6 +345,7 @@ export const lumaEdit: AiHttpRequest = {
 /** The editing guide's video edit of an earlier generation, which no media holds. */
 export const lumaEditOfGeneration: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/generations",
   body: {
     model: "ray-3.2",
@@ -350,6 +359,7 @@ export const lumaEditOfGeneration: AiHttpRequest = {
 /** The reframing of a video, a type that the form doesn't know. */
 export const lumaReframe: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/generations",
   body: {
     model: "ray-3.2",
@@ -367,6 +377,7 @@ export const lumaReframe: AiHttpRequest = {
 /** The error guide's example of an image, with the format and the style of Luma's own. */
 export const lumaImage: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/generations",
   body: {
     model: "uni-1",
@@ -382,6 +393,7 @@ export const lumaImage: AiHttpRequest = {
 /** An edit of an uploaded image, with a reference image of Luma's own. */
 export const lumaImageEdit: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/generations",
   body: {
     model: "uni-1",
@@ -535,6 +547,7 @@ const ASYNC = { "x-dashscope-async": "enable" };
 /** The reference's example of Wan 2.7's text-to-video, with a negative prompt. */
 export const wanText: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/services/aigc/video-generation/video-synthesis",
   headers: ASYNC,
   body: {
@@ -547,6 +560,7 @@ export const wanText: AiHttpRequest = {
 /** Wan 3.0 with every parameter that the form maps, and the music of Wan 2.7's own. */
 export const wanFull: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/services/aigc/video-generation/video-synthesis",
   headers: ASYNC,
   body: {
@@ -570,6 +584,7 @@ export const wanFull: AiHttpRequest = {
 /** The reference's example of Wan 2.7's first and last frames. */
 export const wanFrames: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/services/aigc/video-generation/video-synthesis",
   headers: ASYNC,
   body: {
@@ -589,6 +604,7 @@ export const wanFrames: AiHttpRequest = {
 /** The reference's example of a first frame with the audio that drives it, a type of Wan's own. */
 export const wanDriving: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/services/aigc/video-generation/video-synthesis",
   headers: ASYNC,
   body: {
@@ -607,6 +623,7 @@ export const wanDriving: AiHttpRequest = {
 /** The reference's example of references with voices, and a reference audio of Wan 3.0's. */
 export const wanReferences: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/services/aigc/video-generation/video-synthesis",
   headers: ASYNC,
   body: {
@@ -634,6 +651,7 @@ export const wanReferences: AiHttpRequest = {
 /** A request of the older protocol, whose fields stay in the extensions. */
 export const wanLegacy: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/services/aigc/video-generation/video-synthesis",
   headers: ASYNC,
   body: {
@@ -646,6 +664,7 @@ export const wanLegacy: AiHttpRequest = {
 /** A first frame in Alibaba's temporary storage, which resolves only with its header. */
 export const wanUploaded: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/services/aigc/video-generation/video-synthesis",
   headers: { ...ASYNC, "x-dashscope-ossresourceresolve": "enable" },
   body: {

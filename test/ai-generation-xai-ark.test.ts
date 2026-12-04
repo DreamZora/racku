@@ -135,6 +135,7 @@ describe("xAI's images, xai.images", () => {
     });
     expect(one).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/images/edits",
       body: {
         model: "grok-imagine-image-2.0",
@@ -173,6 +174,7 @@ describe("xAI's images, xai.images", () => {
   test("an image it can't read is a vendor item, which goes back as it was", () => {
     const odd: AiHttpRequest = {
       method: "POST",
+      prefix: "/v1",
       path: "/images/edits",
       body: {
         model: "m",
@@ -313,6 +315,7 @@ describe("xAI's images, xai.images", () => {
     expect(pollGeneration(API, readGenerationTask(API, F.xaiAnswer))).toBeUndefined();
     expect(pollGeneration(API, readGenerationTask(API, F.xaiDeferredStart))).toEqual({
       method: "GET",
+      prefix: "/v1",
       path: `/images/${ID}`,
     });
     expect(pollGeneration(API, { id: "a/b c", status: "running" })?.path).toBe("/images/a%2Fb%20c");
@@ -392,6 +395,7 @@ describe("xAI's images, xai.images", () => {
     );
     expect(written).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/images/edits",
       body: {
         model: "grok-imagine-image-2.0",
@@ -477,6 +481,7 @@ describe("xAI's images, xai.images", () => {
     });
     expect(written).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/images/edits",
       body: {
         model: "grok-imagine-image-2.0",
@@ -582,6 +587,7 @@ describe("xAI's videos, xai.videos", () => {
     });
     expect(extension).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/videos/extensions",
       body: {
         model: "grok-imagine-video-1.5",
@@ -683,6 +689,7 @@ describe("xAI's videos, xai.videos", () => {
   test("a poll is GET /videos/{id}, which a task without its id can't make, and there is no cancel", () => {
     expect(pollGeneration(API, readGenerationTask(API, F.xaiVideoStart))).toEqual({
       method: "GET",
+      prefix: "/v1",
       path: `/videos/${ID}`,
     });
     expect(codeOf(() => pollGeneration(API, { status: "running" }))).toBe("AI_INVALID");
@@ -827,6 +834,7 @@ describe("xAI's videos, xai.videos", () => {
     });
     expect(written).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/videos/generations",
       body: {
         model: "dreamina-seedance-2-5-260628",
@@ -853,6 +861,7 @@ describe("xAI's videos, xai.videos", () => {
     });
     expect(written).toEqual({
       method: "POST",
+      prefix: "/v1",
       path: "/videos/edits",
       body: {
         model: "dreamina-seedance-2-5-260628",
@@ -1237,6 +1246,7 @@ describe("Seedance, ark.videos", () => {
   test("a task type that lets the model decide stays in the extensions, and its videos are references", () => {
     const auto: AiHttpRequest = {
       method: "POST",
+      prefix: "/v3",
       path: "/contents/generations/tasks",
       body: {
         model: "m",
@@ -1272,6 +1282,7 @@ describe("Seedance, ark.videos", () => {
     });
     expect(written).toEqual({
       method: "POST",
+      prefix: "/v3",
       path: "/contents/generations/tasks",
       body: {
         model: "dreamina-seedance-2-5-260628",
@@ -1473,6 +1484,7 @@ describe("Seedance, ark.videos", () => {
   test("a poll GETs the task, and a cancel DELETEs it only while it is queued", () => {
     expect(pollGeneration(API, readGenerationTask(API, F.seedanceStart))).toEqual({
       method: "GET",
+      prefix: "/v3",
       path: `/contents/generations/tasks/${ID}`,
     });
     expect(pollGeneration(API, { id: "cgt/1 2" })?.path).toBe(
@@ -1480,6 +1492,7 @@ describe("Seedance, ark.videos", () => {
     );
     expect(cancelGeneration(API, { id: ID, status: "queued" })).toEqual({
       method: "DELETE",
+      prefix: "/v3",
       path: `/contents/generations/tasks/${ID}`,
     });
     for (const status of ["running", "succeeded", "failed", "cancelled", undefined]) {

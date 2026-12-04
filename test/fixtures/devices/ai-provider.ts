@@ -3,12 +3,14 @@ import {
   AiChat,
   aiError,
   type ChatStreamEvent,
+  chatHttp,
   packStream,
   readChatResponse,
   readChatStream,
   readError,
   readSse,
   type SseEvent,
+  toRequest,
   writeChatRequest,
 } from "racku/ai";
 import * as v from "valibot";
@@ -22,13 +24,13 @@ export default device({
   config: v.object({ url: v.string() }),
   provides: { chat: AiChat },
   powerOn: (ctx) => {
-    const post = (body: unknown, signal: AbortSignal) =>
-      fetch(`${ctx.config.url}/v1/messages`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "anthropic-version": "2026-10-21" },
-        body: JSON.stringify(body),
-        signal,
-      });
+    const post = (body: Record<string, unknown>, signal: AbortSignal) =>
+      fetch(
+        toRequest(ctx.config.url, chatHttp("anthropic.messages", body), {
+          headers: { "anthropic-version": "2026-10-21" },
+          signal,
+        }),
+      );
     return {
       chat: {
         complete: async (request, call) => {

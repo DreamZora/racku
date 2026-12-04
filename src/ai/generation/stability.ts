@@ -651,6 +651,7 @@ function writeError(error: AiError): { status: number; body: Record<string, unkn
 
 /** The module of `stability.images`. */
 export const stability: GenerationModule = {
+  prefix: "/v2beta",
   readRequest,
   writeRequest,
   readTask,

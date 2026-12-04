@@ -20,6 +20,7 @@ const RUNWAY = { "x-runway-version": "2024-11-06" };
 /** The documentation's text-to-video example, with Seedance 2.5. */
 export const runwayTextToVideo: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/text_to_video",
   headers: RUNWAY,
   body: {
@@ -33,6 +34,7 @@ export const runwayTextToVideo: AiHttpRequest = {
 /** Veo 3.1 through Runway, with every field of a partner model that the mapping names. */
 export const runwayVeo: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/text_to_video",
   headers: RUNWAY,
   body: {
@@ -49,6 +51,7 @@ export const runwayVeo: AiHttpRequest = {
 /** Gen-4.5 with Runway's own fields: an output format, and content moderation. */
 export const runwayGen: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/text_to_video",
   headers: RUNWAY,
   body: {
@@ -68,6 +71,7 @@ export const runwayGen: AiHttpRequest = {
  */
 export const runwayReferences: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/text_to_video",
   headers: RUNWAY,
   body: {
@@ -85,6 +89,7 @@ export const runwayReferences: AiHttpRequest = {
 /** The documentation's image-to-video example, with a first frame as a string. */
 export const runwayImageToVideo: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/image_to_video",
   headers: RUNWAY,
   body: {
@@ -100,6 +105,7 @@ export const runwayImageToVideo: AiHttpRequest = {
 /** Veo 3.1 between a first and a last frame, the last one as a data URL. */
 export const runwayFrames: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/image_to_video",
   headers: RUNWAY,
   body: {
@@ -118,6 +124,7 @@ export const runwayFrames: AiHttpRequest = {
 /** Seedance 2.0 with reference images in promptImage, which have no position. */
 export const runwayImageReferences: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/image_to_video",
   headers: RUNWAY,
   body: {
@@ -130,6 +137,7 @@ export const runwayImageReferences: AiHttpRequest = {
 /** Aleph 2 editing a source, with keyframes, a ProRes output, and a target aspect ratio. */
 export const runwayAleph: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/video_to_video",
   headers: RUNWAY,
   body: {
@@ -151,6 +159,7 @@ export const runwayAleph: AiHttpRequest = {
 /** Seedance 2.5 editing a video that it takes as promptVideo, with a reference and a mode. */
 export const runwaySeedanceEdit: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/video_to_video",
   headers: RUNWAY,
   body: {

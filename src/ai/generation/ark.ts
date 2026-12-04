@@ -912,6 +912,7 @@ function taskPath(task: GenerationTask): string {
 
 /** The module of `ark.images`, Seedream. */
 export const arkImages: GenerationModule = {
+  prefix: "/v3",
   readRequest: readImagesRequest,
   writeRequest: writeImagesRequest,
   readTask: readImagesTask,
@@ -924,6 +925,7 @@ export const arkImages: GenerationModule = {
 
 /** The module of `ark.videos`, Seedance. */
 export const arkVideos: GenerationModule = {
+  prefix: "/v3",
   readRequest: readVideosRequest,
   writeRequest: writeVideosRequest,
   readTask: readVideosTask,

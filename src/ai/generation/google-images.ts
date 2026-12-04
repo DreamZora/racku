@@ -614,6 +614,8 @@ function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
 }
 
 /** The module of `google.images`. */
+// No version prefix: a Vertex base holds the version before a project and a location.
+// @decision .agents/decisions/261203_194801-ai-endpoints.md#version-prefixes-in-the-descriptions-of-requests
 export const googleImages: GenerationModule = {
   readRequest,
   writeRequest,

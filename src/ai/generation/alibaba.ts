@@ -451,6 +451,7 @@ function writeError(error: AiError): { status: number; body: Record<string, unkn
 
 /** The module of `alibaba.videos`. */
 export const alibaba: GenerationModule = {
+  prefix: "/v1",
   readRequest,
   writeRequest,
   readTask,

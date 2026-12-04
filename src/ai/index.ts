@@ -74,6 +74,7 @@ export {
   type ChatStreamReader,
   type ChatStreamWriter,
   chatEvents,
+  chatHttp,
   collectChat,
   convertChatRequest,
   convertChatResponse,
@@ -174,6 +175,8 @@ export {
   writeGenerationTask,
 } from "./generation/index.ts";
 export {
+  type AiEndpoint,
+  AiEndpointSchema,
   type AiHttpPart,
   type AiHttpRequest,
   type AiHttpResponse,

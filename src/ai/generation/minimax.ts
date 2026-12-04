@@ -63,8 +63,10 @@ import {
 } from "./shared.ts";
 
 const API = "minimax.videos";
-const GENERATION = "/v2/video_generation";
-const QUERY = "/v2/query/video_generation/";
+// The paths are below the version prefix, /v2.
+// @decision .agents/decisions/261203_194801-ai-endpoints.md#version-prefixes-in-the-descriptions-of-requests
+const GENERATION = "/video_generation";
+const QUERY = "/query/video_generation/";
 /** How MiniMax names a file of its own in a content item's URL. */
 const FILES = "mm_file://";
 
@@ -607,6 +609,7 @@ function writeError(error: AiError): { status: number; body: Record<string, unkn
 
 /** The module of `minimax.videos`. */
 export const minimax: GenerationModule = {
+  prefix: "/v2",
   readRequest,
   writeRequest,
   readTask,

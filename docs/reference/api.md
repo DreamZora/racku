@@ -282,6 +282,7 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 | Export | Kind | What it is |
 |---|---|---|
 | `readChatRequest(api, body)`, `writeChatRequest(api, request, options?)` | function | Read a request of a chat API into the chat form, and write one. |
+| `chatHttp(api, body)` | function | The HTTP description of a request of a chat API with a body that a writer gave: `POST`, the prefix `/v1`, and the API's path. |
 | `readChatResponse(api, body)`, `writeChatResponse(api, response, options?)` | function | The same for responses that don't stream. |
 | `convertChatRequest(from, to, body, options?)`, `convertChatResponse(from, to, body, options?)` | function | Read with one API and write with another. |
 | `readChatStream(api)`, `writeChatStream(api, options?)` | function | A reader of an API's server-sent events into the form's events, and a writer back. |
@@ -329,9 +330,11 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 
 | Export | Kind | What it is |
 |---|---|---|
-| `toRequest(base, http, init?)`, `fromRequest(request, options?)` | function | A `Request` from a description, and a description from a `Request`, without its credentials. |
+| `toRequest(endpoint, http, init?)`, `fromRequest(request, options?)` | function | A `Request` from a description, sent to an endpoint, and a description from a `Request`, without its credentials. |
 | `toResponse(http)`, `fromResponse(response, options?)` | function | The same for responses. |
-| `AiHttpRequest`, `AiHttpResponse`, `AiHttpPart` | type | The descriptions of HTTP messages. |
+| `AiHttpRequest`, `AiHttpResponse`, `AiHttpPart` | type | The descriptions of HTTP messages; a request's carries its API's version prefix apart from its path. |
+| `AiEndpoint` | type | Where requests go: `url`, and `versionPrefix`, `true` by default, and `direct`, `false` by default. |
+| `AiEndpointSchema` | constant | The schema of an endpoint, such as in a device's configuration. |
 | `HttpReadOptions` | type | The options of `fromRequest` and `fromResponse`: `maxBytes`, and for `fromRequest`, `prefix`. |
 
 ### Agents

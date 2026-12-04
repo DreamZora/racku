@@ -446,6 +446,7 @@ function writeError(error: AiError): { status: number; body: Record<string, unkn
 
 /** The module of `luma.generations`. */
 export const luma: GenerationModule = {
+  prefix: "/v1",
   readRequest,
   writeRequest,
   readTask,

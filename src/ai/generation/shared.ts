@@ -31,6 +31,13 @@ import type {
 
 /** What a module of one generation API implements; `index.ts` validates and finishes around it. */
 export interface GenerationModule {
+  /**
+   * The API's version prefix, such as `/v1`, which the descriptions of its requests carry; absent
+   * for an API without one.
+   *
+   * @decision .agents/decisions/261203_194801-ai-endpoints.md#version-prefixes-in-the-descriptions-of-requests
+   */
+  prefix?: string;
   /** Reads a request; the description's structure is checked already. */
   readRequest(http: AiHttpRequest): GenerationRequest;
   /** Writes a request that fits the form; unmapped items go through `out`. */

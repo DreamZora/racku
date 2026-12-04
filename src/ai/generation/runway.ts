@@ -602,6 +602,7 @@ function writeError(error: AiError): { status: number; body: Record<string, unkn
 
 /** The module of `runway.videos`. */
 export const runway: GenerationModule = {
+  prefix: "/v1",
   readRequest,
   writeRequest,
   readTask,

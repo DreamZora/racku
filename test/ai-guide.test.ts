@@ -47,6 +47,14 @@ beforeAll(() => {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
+      // The provider's endpoint is the vendor's URL, to which the version prefix and the path go.
+      // @decision .agents/decisions/261203_194801-ai-endpoints.md#endpoints
+      if (new URL(request.url).pathname !== "/v1/messages") {
+        return Response.json(
+          { type: "error", error: { type: "not_found_error", message: "Not found" } },
+          { status: 404 },
+        );
+      }
       const body = (await request.json()) as {
         tools?: { name: string }[];
         messages: { content: string | { type: string; content?: string | { text: string }[] }[] }[];

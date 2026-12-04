@@ -561,6 +561,8 @@ function poll(task: GenerationTask): AiHttpRequest {
 }
 
 /** The module of `google.veo`. */
+// No version prefix: Vertex's base holds the version before a project and a location.
+// @decision .agents/decisions/261203_194801-ai-endpoints.md#version-prefixes-in-the-descriptions-of-requests
 export const googleVeo: GenerationModule = {
   readRequest,
   writeRequest,

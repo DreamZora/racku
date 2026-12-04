@@ -443,6 +443,7 @@ function writeError(error: AiError): { status: number; body: Record<string, unkn
 
 /** The module of `openai.images`. */
 export const openaiImages: GenerationModule = {
+  prefix: "/v1",
   readRequest,
   writeRequest,
   readTask,

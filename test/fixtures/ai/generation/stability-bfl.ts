@@ -21,6 +21,7 @@ export const WEBP = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
 /** The reference's example of Stable Image Core, asking for JSON. */
 export const core: AiHttpRequest = {
   method: "POST",
+  prefix: "/v2beta",
   path: "/stable-image/generate/core",
   headers: { accept: "application/json" },
   multipart: [
@@ -32,6 +33,7 @@ export const core: AiHttpRequest = {
 /** Stable Diffusion 3.5 with a model, every common field, and fields of Stability's own. */
 export const sd3: AiHttpRequest = {
   method: "POST",
+  prefix: "/v2beta",
   path: "/stable-image/generate/sd3",
   headers: { accept: "application/json" },
   multipart: [
@@ -50,6 +52,7 @@ export const sd3: AiHttpRequest = {
 /** The reference's example of Inpaint, with its image and its mask, and a field of its own. */
 export const inpaint: AiHttpRequest = {
   method: "POST",
+  prefix: "/v2beta",
   path: "/stable-image/edit/inpaint",
   headers: { accept: "application/json" },
   multipart: [
@@ -74,6 +77,7 @@ export const inpaint: AiHttpRequest = {
 /** Style Transfer: `init_image` keeps its name as a part, and `style_image` is a style. */
 export const styleTransfer: AiHttpRequest = {
   method: "POST",
+  prefix: "/v2beta",
   path: "/stable-image/control/style-transfer",
   headers: { accept: "application/json" },
   multipart: [
@@ -93,6 +97,7 @@ export const styleTransfer: AiHttpRequest = {
 /** The reference's example of Replace Background and Relight, which answers later. */
 export const relight: AiHttpRequest = {
   method: "POST",
+  prefix: "/v2beta",
   path: "/stable-image/edit/replace-background-and-relight",
   headers: { accept: "application/json" },
   multipart: [
@@ -198,6 +203,7 @@ export const languageError = {
 /** FLUX.2 [pro] with two input images, a URL and base64, and fields of BFL's own. */
 export const flux2: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/flux-2-pro",
   body: {
     prompt: "Put the armchair of image 2 in the room of image 1",
@@ -218,6 +224,7 @@ export const flux2: AiHttpRequest = {
 /** The reference's example of FLUX 3 Image from a prompt alone. */
 export const flux3: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/flux-3-image",
   body: {
     prompt:
@@ -235,6 +242,7 @@ export const FLUX3_IMAGES = [
 /** That example, with fields of its schema. */
 export const flux3References: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/flux-3-image",
   body: {
     prompt: "Turn Image 1 in the Style of Image 2",
@@ -249,6 +257,7 @@ export const flux3References: AiHttpRequest = {
 /** FLUX.1 Fill [pro], its image and its mask as base64. */
 export const fill: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/flux-pro-1.0-fill",
   body: {
     image: PNG,
@@ -266,6 +275,7 @@ export const fill: AiHttpRequest = {
 /** FLUX1.1 [pro] Ultra with an image prompt. */
 export const ultra: AiHttpRequest = {
   method: "POST",
+  prefix: "/v1",
   path: "/flux-pro-1.1-ultra",
   body: {
     prompt: "A lighthouse in the style of the image",
