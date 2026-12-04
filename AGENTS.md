@@ -58,6 +58,7 @@ This file defines the project background, architectural constraints, and working
   - [Generation formats](.agents/decisions/261128_063814-ai-generation-formats.md): fourteen APIs of images and videos, from OpenAI's Images API to Veo, Runway, Kling, MiniMax, Luma, Seedance, Wan, and xAI, through descriptions of HTTP requests, tasks that callers poll, and `ai-generation/v1`;
   - [Decision formats](.agents/decisions/261128_064409-ai-decision-formats.md): TypeSafe's System One API for Jev, OpenRouter's, Perplexity's, Cloudflare's Clef, and OpenAI's Decisions API, and `ai-decision/v1`;
   - [The agent loop](.agents/decisions/261128_071210-ai-agent-loop.md): `agent()`, a chat model that calls tools in turns, with hooks, approvals, pauses, and states to resume from, `commandTools()` from `commands/v1`, and `agentHost()`, which serves runs as `ai-agent/v1` and carries them across a swap, with the code `AI_AGENT`.
+- [Endpoints of racku/ai](.agents/decisions/261203_194801-ai-endpoints.md), accepted by the user on 2026-12-03, sends every request of `racku/ai` through `toRequest` to an endpoint, `{ url, versionPrefix?, direct? }`: the descriptions of requests carry their API's version prefix, such as `/v1`, which the URL gets unless `versionPrefix` is `false`, `direct` makes the URL the request's whole URL, and `chatHttp` describes the requests of the chat APIs.
 - Do not assume that a module, command, or directory exists; trust the actual repository content.
 
 ## Project positioning
