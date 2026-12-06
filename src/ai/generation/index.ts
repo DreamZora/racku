@@ -5,7 +5,15 @@
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#apis-and-functions
  * @decision .agents/decisions/261203_194801-ai-endpoints.md#version-prefixes-in-the-descriptions-of-requests
  */
-import { type AiError, check, invalid, isRecord, Output } from "../common.ts";
+import {
+  type AiError,
+  check,
+  define,
+  type Extensions,
+  invalid,
+  isRecord,
+  Output,
+} from "../common.ts";
 import { type AiHttpRequest, type AiHttpResponse, prefixed } from "../http.ts";
 import { alibaba } from "./alibaba.ts";
 import { arkImages, arkVideos } from "./ark.ts";
@@ -174,6 +182,47 @@ export function pollGeneration(
   const module = moduleOf(api);
   const http = module.poll(checkTask(task, api));
   return http === undefined ? undefined : prefixed(http, module.prefix);
+}
+
+/**
+ * The task that a poll answered with, with what the API's next poll needs from the task that it
+ * polled where the answer lacks it: the id, which xAI's video polls don't repeat, and the fields
+ * of the API's extensions that its module names, such as BFL's `polling_url`. So a task that a
+ * poll answered with can be polled again, as the generation connector's `get` takes it.
+ *
+ * @param api The API's id.
+ * @param polled The task that was polled.
+ * @param task The task that the poll's answer reads as.
+ * @returns The task, with what it lacked; `task` itself when it lacked nothing.
+ * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
+ */
+export function continuedTask(
+  api: GenerationApi,
+  polled: GenerationTask,
+  task: GenerationTask,
+): GenerationTask {
+  const module = moduleOf(api);
+  const id = task.id === undefined && typeof polled.id === "string" ? polled.id : undefined;
+  const kept = isRecord(polled.extensions) ? polled.extensions[api] : undefined;
+  const own = isRecord(task.extensions) ? task.extensions[api] : undefined;
+  const missing = (module.pollFields ?? []).filter(
+    (field) => isRecord(kept) && kept[field] !== undefined && own?.[field] === undefined,
+  );
+  if (id === undefined && missing.length === 0) return task;
+  const result: GenerationTask = { ...task };
+  if (id !== undefined) result.id = id;
+  if (missing.length > 0 && isRecord(kept)) {
+    const fields: Record<string, unknown> = {};
+    if (isRecord(own)) for (const key of Object.keys(own)) define(fields, key, own[key]);
+    for (const field of missing) define(fields, field, kept[field]);
+    const extensions: Extensions = {};
+    for (const key of Object.keys(task.extensions ?? {})) {
+      define(extensions, key, task.extensions?.[key]);
+    }
+    define(extensions, api, fields);
+    result.extensions = extensions;
+  }
+  return result;
 }
 
 /**

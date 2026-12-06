@@ -637,6 +637,8 @@ export const bfl: GenerationModule = {
   readTask,
   writeTask,
   poll,
+  // Polls answer without the polling_url, which a task that ran in a region needs.
+  pollFields: ["polling_url"],
   cancel: () => undefined,
   readError,
   writeError,

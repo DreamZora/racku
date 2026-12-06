@@ -6,7 +6,7 @@
  *
  * @decision .agents/decisions/261203_231022-ai-vendors.md
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import {
   type AiApi,
   type AiVendor,
@@ -445,6 +445,45 @@ describe("the request functions", () => {
   test("a poll of an API that answers at once gives the task as it is", async () => {
     const task = { id: "t", status: "succeeded" as const };
     expect(await sendGenerationPoll({ api: "openai.images" }, task)).toBe(task);
+  });
+
+  // @doc docs/reference/ai.md#black-forest-labs
+  test("a task that a poll answered with polls again at BFL's polling URL, which polls don't repeat", async () => {
+    const polling = "https://api.eu1.bfl.ai/v1/get_result?id=t1";
+    const empty = { result: null, progress: null, details: null, preview: null };
+    const answers = [
+      { id: "t1", polling_url: polling },
+      { id: "t1", status: "Pending", ...empty },
+      { ...empty, id: "t1", status: "Ready", result: { sample: "https://delivery.bfl.ai/t1.png" } },
+    ];
+    const asked: { method: string; url: string; key: string | null }[] = [];
+    // BFL's polling URLs are on its hosts, over https, which no fake vendor on 127.0.0.1 is.
+    const answer = async (input: string | URL | Request): Promise<Response> => {
+      const request = input as Request;
+      asked.push({ method: request.method, url: request.url, key: request.headers.get("x-key") });
+      return Response.json(answers[asked.length - 1]);
+    };
+    // The fake answers requests only; fetch's preconnect isn't used.
+    const fake = spyOn(globalThis, "fetch").mockImplementation(answer as typeof fetch);
+    try {
+      const vendor: AiVendor = { api: "bfl.flux", key: "bfl-key" };
+      const start = await sendGeneration(vendor, {
+        output: "image",
+        model: "flux-2-pro",
+        prompt: "A lighthouse",
+      });
+      const pending = await sendGenerationPoll(vendor, start);
+      expect(pending.status).toBe("queued");
+      const ready = await sendGenerationPoll(vendor, pending);
+      expect(ready.status).toBe("succeeded");
+      expect(asked).toEqual([
+        { method: "POST", url: "https://api.bfl.ai/v1/flux-2-pro", key: "bfl-key" },
+        { method: "GET", url: polling, key: "bfl-key" },
+        { method: "GET", url: polling, key: "bfl-key" },
+      ]);
+    } finally {
+      fake.mockRestore();
+    }
   });
 });
 

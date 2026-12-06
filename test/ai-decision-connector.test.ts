@@ -64,6 +64,8 @@ beforeAll(() => {
       for (const key of Object.keys(questions).reverse()) {
         answers[key] = answerTo(questions[key] ?? {});
       }
+      // A vendor that leaves the second question without an answer.
+      if (body.model === "partial") delete answers[Object.keys(questions)[1] ?? ""];
       return Response.json({
         model: "jev-1.14.0",
         answers,
@@ -150,6 +152,23 @@ describe("the decision connector", () => {
       format: "png",
       data_base64: F.PNG,
     });
+  });
+
+  // @doc docs/reference/ai.md#request-functions
+  // @doc docs/reference/errors.md#codes-of-rackuai
+  test("an answer that leaves a question without one fails with AI_INVALID, rather than move the next answers up", async () => {
+    const { running } = await provider();
+    const error = await errorOf(
+      running.call(
+        "ai.decision",
+        "decide",
+        { vendor: vendor(), request: request("partial") },
+        { timeout: 10_000 },
+      ),
+    );
+    expect(error.code).toBe("AI_INVALID");
+    expect(error.message).toContain("questions[1]");
+    expect(error.data).toEqual({ api: "typesafe.systemone", path: "answers", questions: [1] });
   });
 
   test("a vendor's error reaches the caller as AI_VENDOR with the error form", async () => {

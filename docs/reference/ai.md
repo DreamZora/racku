@@ -111,7 +111,9 @@ A vendor's setting, `AiVendor`, names the vendor of a request: its API, where it
 | `fallback` | none | The writer's fallback. |
 
 - `sendChat` and `streamChat` set the request's `stream`. A stream's events end with those of the reader's end; a vendor's error event is its last, and bytes that end before the closing event fail with `AI_INVALID`.
+- A poll's task keeps what its next poll needs where the vendor's answer lacks it: the task's id, which xAI's video polls don't repeat, and BFL's `polling_url`. So a task that `sendGenerationPoll` answered with can be polled again.
 - A cancel polls first, sends the cancel only for a task that the API can still cancel, and polls again for its answer, which a `404` makes `cancelled`. An API without a cancel, or a task that it can no longer cancel, fails with `AI_UNMAPPED`, its one item at the path `cancel`.
+- `sendDecision` fails with `AI_INVALID` when the vendor's answer leaves a question without an answer, so that no answer moves onto another question. The error's message names the question's place in `questions`, and `data.questions` lists the places.
 - They don't retry: a retry, or a switch to another vendor, is a bounded loop of the caller's.
 
 ### Failures
@@ -375,7 +377,7 @@ Fourteen APIs, which answer with a result at once or with a task to poll. Their 
 | `images` (`flux-3-`), `image` with `mask` (fill and expand), `image_prompt` (`flux-pro-1.1`), `input_image` to `input_image_8` (others) | references, and a mask of the mode `white` |
 | `result.sample`, `progress` | an image output, `progress` |
 
-BFL's polls don't repeat `polling_url`: a caller keeps it from the start's task, in the extensions of the tasks it polls with. Statuses: `Pending` is `queued`; `Reasoning` and `Generating` are `running`; `Ready` is `succeeded`; `Request Moderated` and `Content Moderated` fail with `content_filter`; `Error`, `Failed`, and `No Card Generated` fail; `Task not found` fails with `not_found`. `flux-3-` models have no `seed`, `output_format`, or `webhook_url`.
+BFL's polls don't repeat `polling_url`: `sendGenerationPoll`, and with it the AI device's `get`, keeps it in the task it answers with, and a caller of `pollGeneration` keeps it from the start's task, in the extensions of the tasks it polls with. Statuses: `Pending` is `queued`; `Reasoning` and `Generating` are `running`; `Ready` is `succeeded`; `Request Moderated` and `Content Moderated` fail with `content_filter`; `Error`, `Failed`, and `No Card Generated` fail; `Task not found` fails with `not_found`. `flux-3-` models have no `seed`, `output_format`, or `webhook_url`.
 
 ### xAI images
 
@@ -512,6 +514,8 @@ Statuses: `PENDING` is `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAIL
 | `image`, `last_frame`, `reference_images`, `reference_audios`, `video` | a first frame, a last frame, references, a source |
 | `request_id`; `status`; `progress` from 0 to 100; `video` | the task, with `progress` from 0 to 1 |
 
+A poll's answer has no `request_id`: `sendGenerationPoll`, and with it the AI device's `get`, keeps the task's id, and a caller of `pollGeneration` keeps it from the start's task.
+
 ### Generation: what fails without a fallback
 
 - Requests fail on an `output` the API doesn't generate; `prompt`, `negativePrompt`, `count` above 1, `width`, `height`, `aspectRatio`, `resolution`, `duration`, `format`, `operation`, `audio`, `callbackUrl`, `background: "transparent"`, and `watermark: true` where the API has no field; inputs whose type, role, mask mode, or media the API can't take; vendor items of another API; and fields that the API requires. `count: 1`, `background` `"auto"` and `"opaque"`, and `watermark: false` need no field.
@@ -542,7 +546,7 @@ Statuses: `PENDING` is `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAIL
 `ai-generation/v1` has three members, each taking the vendor's setting with its input and answering with a `GenerationTask`:
 
 - `start({ vendor, request })`: `succeeded` or `failed` for an API that answers at once, and `queued` or `running`, with the id to poll, otherwise.
-- `get({ vendor, task })`: the task's state now, from its `id`, `model`, and `extensions`.
+- `get({ vendor, task })`: the task's state now, from its `id`, `model`, and `extensions`, keeping what its next poll needs where the vendor's answer lacks it, as `sendGenerationPoll` does.
 - `cancel({ vendor, task })`: cancels a task that hasn't ended. Runway's, MiniMax's, and Seedance's cancel deletes the record of a task that has ended, so `cancelGeneration` gives a request only for a task that is `queued` or `running`, and for MiniMax, Seedance, and Alibaba only `queued`. A provider whose vendor can't cancel fails with `AI_UNMAPPED`.
 
 ## Decisions
@@ -632,7 +636,7 @@ Otherwise, as for OpenAI and Clef, a missing confidence is a `required` item, wh
 
 ### The decision connector
 
-`ai-decision/v1` has one member, `decide`, which takes `{ vendor, request }` and answers the `DecisionRequest` with a `DecisionResponse`, its answers in the order of the questions; a vendor's error is `aiError(error)`, as for the other connectors.
+`ai-decision/v1` has one member, `decide`, which takes `{ vendor, request }` and answers the `DecisionRequest` with a `DecisionResponse`, its answers in the order of the questions; a vendor's error is `aiError(error)`, as for the other connectors, and a vendor's answer that leaves a question without an answer fails with `AI_INVALID`, as `sendDecision` does.
 
 ## Agents
 

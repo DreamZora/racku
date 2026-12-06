@@ -48,6 +48,11 @@ export interface GenerationModule {
   writeTask(task: GenerationTask, out: Output, options: GenerationWriteOptions): AiHttpResponse;
   /** The request that polls a task, or `undefined` for an API that answers at once. */
   poll(task: GenerationTask): AiHttpRequest | undefined;
+  /**
+   * The fields of the API's extensions that its next poll needs and its polls' answers don't
+   * repeat, such as BFL's `polling_url`, which a poll's task keeps from the task that it polled.
+   */
+  pollFields?: readonly string[];
   /** The request that cancels a task, or `undefined` when the API has none, or can't now. */
   cancel(task: GenerationTask): AiHttpRequest | undefined;
   readError(body: unknown, status?: number): AiError;

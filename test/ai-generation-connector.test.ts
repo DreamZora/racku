@@ -1,7 +1,8 @@
 /**
  * Tests of ai-generation/v1 in a rack: the AI device, with the setting of an API that answers at
- * once and of one that runs tasks, a caller that polls a task to its end, a cancel, a vendor
- * without one, and a vendor's error on a poll, which never reads as a task that failed.
+ * once and of one that runs tasks, a caller that polls a task to its end, also where the vendor's
+ * polls don't repeat the task's id, a cancel, a vendor without one, and a vendor's error on a
+ * poll, which never reads as a task that failed.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#tests
@@ -23,6 +24,8 @@ const PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 let upstream: ReturnType<typeof Bun.serve>;
 const tasks = new Map<string, { polls: number; status: string }>();
+/** The polls of each of xAI's video tasks, by its request id. */
+const videos = new Map<string, number>();
 let busy = false;
 
 beforeAll(() => {
@@ -44,6 +47,32 @@ beforeAll(() => {
         const id = `task-${tasks.size + 1}`;
         tasks.set(id, { polls: 0, status: "PENDING" });
         return Response.json({ id });
+      }
+      // xAI's videos: the start answers with the request id, which its polls don't repeat.
+      if (request.method === "POST" && url.pathname === "/v1/videos/generations") {
+        const id = `video-${videos.size + 1}`;
+        videos.set(id, 0);
+        return Response.json({ request_id: id });
+      }
+      const video = /^\/v1\/videos\/(.+)$/.exec(url.pathname);
+      if (request.method === "GET" && video !== null) {
+        const polls = videos.get(video[1] as string);
+        if (polls === undefined) return Response.json({ error: "Not found" }, { status: 404 });
+        videos.set(video[1] as string, polls + 1);
+        const model = "grok-imagine-video-1.5";
+        return Response.json(
+          polls + 1 >= 2
+            ? {
+                status: "done",
+                model,
+                video: {
+                  url: "https://cdn.example/xai.mp4",
+                  duration: 6,
+                  respect_moderation: true,
+                },
+              }
+            : { status: "pending", progress: 50, model },
+        );
       }
       const match = /^\/v1\/tasks\/(.+)$/.exec(url.pathname);
       const task = match === null ? undefined : tasks.get(match[1] as string);
@@ -121,6 +150,34 @@ describe("the generation connector", () => {
     expect(task.outputs?.[0]).toMatchObject({
       type: "video",
       media: { type: "url", url: "https://cdn.example/video.mp4" },
+    });
+  });
+
+  // @doc docs/reference/ai.md#xai-videos
+  test("a task that get answered with polls again, though xAI's polls don't repeat its id", async () => {
+    const xai = await generator("xai.videos");
+    let task = (await xai.start({
+      output: "video",
+      model: "grok-imagine-video-1.5",
+      prompt: "A lighthouse",
+    })) as GenerationTask;
+    expect(task).toMatchObject({ status: "queued" });
+    const id = task.id;
+    expect(id).toStartWith("video-");
+    const seen: (string | undefined)[] = [];
+    for (let polls = 0; polls < 5 && task.status !== "succeeded"; polls++) {
+      task = (await xai.get({
+        id: task.id,
+        model: task.model,
+        extensions: task.extensions,
+      })) as GenerationTask;
+      seen.push(task.status);
+      expect(task.id).toBe(id);
+    }
+    expect(seen).toEqual(["running", "succeeded"]);
+    expect(task.outputs?.[0]).toMatchObject({
+      type: "video",
+      media: { type: "url", url: "https://cdn.example/xai.mp4" },
     });
   });
 

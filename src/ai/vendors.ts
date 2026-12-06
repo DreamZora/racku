@@ -34,7 +34,7 @@ import {
   type DecisionResponse,
 } from "./decision/form.ts";
 import { readDecisionResponse, writeDecisionRequest } from "./decision/index.ts";
-import { arrange } from "./decision/shared.ts";
+import { arrange, type Slot } from "./decision/shared.ts";
 import { readError } from "./errors.ts";
 import {
   GENERATION_APIS,
@@ -44,6 +44,7 @@ import {
 } from "./generation/form.ts";
 import {
   cancelGeneration,
+  continuedTask,
   pollGeneration,
   readGenerationTask,
   writeGenerationRequest,
@@ -689,7 +690,9 @@ export async function sendGeneration(
  * @param vendor The vendor's setting, whose API is a generation API.
  * @param task The task, of which the poll needs its id, model, and extensions.
  * @param options As {@link sendChat}'s; the request adds headers, and no body.
- * @returns The task now; the task as it is for an API that answers at once.
+ * @returns The task now, which keeps the id and the fields that its next poll needs, such as
+ *   BFL's `polling_url`, where the vendor's answer lacks them; the task as it is for an API that
+ *   answers at once.
  * @throws RackError As {@link sendChat}; an answer of 400 or above, such as a `429`, is
  *   `AI_VENDOR`, never a task that failed.
  * @decision .agents/decisions/261203_231022-ai-vendors.md#request-functions
@@ -701,9 +704,13 @@ export async function sendGenerationPoll(
 ): Promise<GenerationTask> {
   optionsOf(options);
   const setting = settingOf(vendor, "generation");
-  const http = pollGeneration(setting.api as GenerationApi, task);
+  const api = setting.api as GenerationApi;
+  const http = pollGeneration(api, task);
   if (http === undefined) return task;
-  return taskOf(setting, http, options);
+  // A task that get answered with must poll again, though xAI's video polls repeat no id and
+  // BFL's no polling_url.
+  // @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
+  return continuedTask(api, task, await taskOf(setting, http, options));
 }
 
 /**
@@ -766,6 +773,18 @@ export async function sendGenerationCancel(
 
 // --- Decisions --------------------------------------------------------------------------------
 
+/** The error of a vendor's answer that leaves questions without an answer. */
+function unansweredError(api: DecisionApi, slots: readonly Slot[]): RackError {
+  const places = slots.map(
+    (slot) => `questions[${slot.index}]${slot.name === undefined ? "" : ` (${slot.name})`}`,
+  );
+  return invalid(`the answer of ${api} has no answer to ${places.join(", ")}`, {
+    api,
+    path: "answers",
+    questions: slots.map((slot) => slot.index),
+  });
+}
+
 /**
  * Sends a decision request to a vendor, and reads its answer.
  *
@@ -775,7 +794,8 @@ export async function sendGenerationCancel(
  * @returns The response, its answers in the order of the questions, by their names, the names
  *   that a writer gives questions without one, and their positions, and then any answer that
  *   answers none of them.
- * @throws RackError As {@link sendChat}.
+ * @throws RackError As {@link sendChat}, and `AI_INVALID` when the vendor's answer leaves a
+ *   question without an answer, naming its place in `questions`.
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#the-connector
  */
 export async function sendDecision(
@@ -800,6 +820,10 @@ export async function sendDecision(
       const decision = readDecisionResponse(api, await jsonOf(response, maxBytes));
       // A System One map may come in any order: the answers go in the order of the questions.
       const { slots, others } = arrange(decision.answers, request.questions);
+      // A question left without an answer would move the answers after it onto other questions.
+      // @decision .agents/decisions/261128_064409-ai-decision-formats.md#answers-and-questions
+      const unanswered = slots.filter((slot) => slot.answer === undefined);
+      if (unanswered.length > 0) throw unansweredError(api, unanswered);
       const answers = [...slots, ...others].flatMap((slot) =>
         slot.answer === undefined ? [] : [slot.answer],
       );
