@@ -781,8 +781,22 @@ function readVideo(value: Record<string, unknown>): GenerationMediaOutput | unde
   return output;
 }
 
+/** Whether an answer has no body: none, the `null` of JSON without bytes, or no bytes. */
+function bodiless(body: unknown): boolean {
+  return (
+    body === undefined ||
+    body === null ||
+    body === "" ||
+    (body instanceof Uint8Array && body.byteLength === 0)
+  );
+}
+
 function readVideosTask(http: AiHttpResponse): GenerationTask {
   checkAnswer(http, VIDEOS);
+  // A poll of a video that hasn't ended answers 202, with or without a body, and every answer
+  // below 400 reads as a task: one without a body is pending, as xAI's SDK reads it.
+  // @decision .agents/decisions/261128_063814-ai-generation-formats.md#apis-and-functions
+  if (http.status === 202 && bodiless(http.body)) return { status: "running" };
   const fields = new Fields(answerBody(http, VIDEOS), "body");
   const task: GenerationTask = {};
   const id = fields.string("request_id");

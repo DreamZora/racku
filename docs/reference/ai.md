@@ -514,7 +514,7 @@ Statuses: `PENDING` is `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAIL
 | `image`, `last_frame`, `reference_images`, `reference_audios`, `video` | a first frame, a last frame, references, a source |
 | `request_id`; `status`; `progress` from 0 to 100; `video` | the task, with `progress` from 0 to 1 |
 
-A poll's answer has no `request_id`: `sendGenerationPoll`, and with it the AI device's `get`, keeps the task's id, and a caller of `pollGeneration` keeps it from the start's task.
+A poll's answer has no `request_id`: `sendGenerationPoll`, and with it the AI device's `get`, keeps the task's id, and a caller of `pollGeneration` keeps it from the start's task. A poll of a video that hasn't ended may answer `202` without a body, which reads as `running`.
 
 ### Generation: what fails without a fallback
 
@@ -620,7 +620,7 @@ Otherwise, as for OpenAI and Clef, a missing confidence is a `required` item, wh
 
 ### Decisions: what fails without a fallback
 
-- Requests fail on `yes` and `no` for OpenAI; `box` for OpenAI, Perplexity, and Clef; vendor questions of another API, such as `locate`; boolean option values, and levels with both a label and a description or with neither, for the System One family; content an API can't hold, such as audio, video, and files for OpenAI, TypeSafe, and Perplexity, URLs for the APIs that take bytes, and JSON that isn't objects for OpenAI; vendor items of another API in content; the extension fields `assets` and Perplexity's `mode` for other APIs; and fields an API requires.
+- Requests fail on `yes` and `no` for OpenAI; `box` for OpenAI, Perplexity, and Clef; vendor questions of another API, such as `locate`; boolean option values, and levels with both a label and a description or with neither, for the System One family; content an API can't hold, such as audio, video, and files for OpenAI, TypeSafe, and Perplexity, URLs for the APIs that take bytes, and JSON that isn't objects for OpenAI; vendor items of another API in content; the extension fields `assets` and Perplexity's `mode` for other APIs; and fields an API requires, such as the instructions of each OpenAI question, with one part at least.
 - Responses fail on `refusal` for TypeSafe, Perplexity, and Clef; `box` for OpenAI, Perplexity, and Clef; boolean choices for the System One family; vendor answers of another API; and required fields.
 - Drop: `userId` and image `detail` where there's no field, usage details, OpenRouter's routing fields, `confidence` of other APIs, and other APIs' extension fields.
 

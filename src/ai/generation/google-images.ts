@@ -65,7 +65,8 @@ const BLOCK_REASONS = new Set([
 
 /**
  * The finish reasons that block an image: those that Google's documentation calls blocked
- * generations, and `NO_IMAGE`.
+ * generations, and `NO_IMAGE`. `ESCALATION` and `PUP_LIMITED_DISABLED` are the Gemini API's, and
+ * `MODEL_ARMOR` is Vertex's.
  */
 const BLOCKS_IMAGES = new Set([
   "IMAGE_SAFETY",
@@ -79,6 +80,9 @@ const BLOCKS_IMAGES = new Set([
   "BLOCKLIST",
   "SPII",
   "LANGUAGE",
+  "ESCALATION",
+  "PUP_LIMITED_DISABLED",
+  "MODEL_ARMOR",
 ]);
 
 /** Google's canonical codes, which its error bodies name as `status`. */

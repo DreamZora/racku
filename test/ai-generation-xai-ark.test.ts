@@ -655,6 +655,14 @@ describe("xAI's videos, xai.videos", () => {
     });
   });
 
+  test("a poll's 202 without a body reads as running, as xAI's SDK reads it as pending", () => {
+    for (const body of [undefined, null, "", new Uint8Array(0)]) {
+      expect(readGenerationTask(API, { status: 202, body })).toEqual({ status: "running" });
+    }
+    // An answer of 200 still needs its body.
+    expect(codeOf(() => readGenerationTask(API, { status: 200, body: null }))).toBe("AI_INVALID");
+  });
+
   test("a video that xAI's moderation withheld fails with content_filter", () => {
     expect(readGenerationTask(API, F.xaiVideoWithheld)).toEqual({
       status: "failed",

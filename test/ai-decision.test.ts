@@ -1796,6 +1796,30 @@ describe("what fails without a fallback", () => {
     expect(question(OR, { type: "boolean", name: "b" }).error).toBeUndefined();
   });
 
+  test("OpenAI's instructions without a part, or whose parts the fallback dropped, fail as required", () => {
+    expect(question(OA, { type: "boolean", name: "q", instructions: [] }).seen).toEqual([
+      "required questions[0].instructions fail",
+    ]);
+    const audio = {
+      type: "audio" as const,
+      source: { type: "data" as const, data: bytes(F.WAV), mediaType: "audio/wav" },
+    };
+    const dropped = attempt(
+      (options) =>
+        writeDecisionRequest(
+          OA,
+          asking("x", { type: "boolean", name: "q", instructions: [audio] }),
+          options,
+        ),
+      (item) => (item.kind === "required" ? undefined : "drop"),
+    );
+    expect(dropped.seen).toEqual([
+      "item questions[0].instructions[0] fail",
+      "required questions[0].instructions fail",
+    ]);
+    expect(dropped.error?.code).toBe("AI_UNMAPPED");
+  });
+
   test("responses fail on refusals and boxes where the API has none, and boolean choices for System One", () => {
     const box = { type: "box" as const, name: "b", box: { top: 0, bottom: 1, left: 0, right: 1 } };
     for (const api of [TS, PP, CF] as const) {

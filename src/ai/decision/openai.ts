@@ -377,8 +377,16 @@ class RequestWriter {
     // Boxes, other vendors' questions, and questions of types that this version lacks.
     else return undefined;
     if (question.name !== undefined) written.name = question.name;
-    if (question.instructions === undefined) required(this.out, `${path}.instructions`, written);
-    else written.instructions = this.instructions(question.instructions, `${path}.instructions`);
+    const instructions =
+      question.instructions === undefined
+        ? undefined
+        : this.instructions(question.instructions, `${path}.instructions`);
+    // OpenAI requires a question's instructions, with one part at least, so a list that is empty,
+    // or that the fallback emptied, is none.
+    // @decision .agents/decisions/261128_064409-ai-decision-formats.md#fields-that-an-api-requires
+    if (instructions === undefined || (Array.isArray(instructions) && instructions.length === 0)) {
+      required(this.out, `${path}.instructions`, written);
+    } else written.instructions = instructions;
     if (question.type === "boolean") {
       // A predicate has no description of its outcomes; a fallback may fold them into the instructions.
       if (question.yes !== undefined)

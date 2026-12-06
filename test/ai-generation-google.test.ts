@@ -577,6 +577,20 @@ describe("Gemini's generateContent with image models", () => {
         },
       });
       expect(noImage).toMatchObject({ status: "failed", error: { code: "NO_IMAGE" } });
+      // The Gemini API's escalation rules and its limits for policy violations, and Vertex's
+      // Model Armor, block too.
+      for (const reason of ["ESCALATION", "PUP_LIMITED_DISABLED", "MODEL_ARMOR"]) {
+        const blockedBy = readGenerationTask(IMAGES, {
+          status: 200,
+          body: { candidates: [{ content: { role: "model" }, finishReason: reason }] },
+        });
+        expect(blockedBy.status).toBe("failed");
+        expect(blockedBy.error).toEqual({
+          message: `Gemini generated no image: ${reason}`,
+          type: "content_filter",
+          code: reason,
+        });
+      }
       // A candidate with an image has succeeded, whatever another one's reason.
       const some = readGenerationTask(IMAGES, {
         status: 200,
