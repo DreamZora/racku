@@ -26,6 +26,7 @@ import {
   readGenerationRequest,
   readGenerationTask,
   type Unmapped,
+  type VendorItem,
   writeError,
   writeGenerationRequest,
   writeGenerationTask,
@@ -762,8 +763,16 @@ describe("Kling's API", () => {
       [KLING]: { settings: { audio: "original", multi_shot: true } },
     });
     expect(readGenerationRequest(KLING, F.klingFrames).audio).toBe(true);
+    // A value reads as audio only where the writer writes it back for the path's endpoint and
+    // model: Kling 4.0's text to video lists no settings.audio, and Kling 2.6's lists off.
+    // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-audio
     const off = withBody(F.klingTextToVideo, { prompt: "p", settings: { audio: "off" } });
-    expect(readGenerationRequest(KLING, off).audio).toBe(false);
+    expect(readGenerationRequest(KLING, off).audio).toBeUndefined();
+    expect(readGenerationRequest(KLING, off).extensions).toEqual({
+      [KLING]: { settings: { audio: "off" } },
+    });
+    const silent = { ...off, path: "/text-to-video/kling-2.6" };
+    expect(readGenerationRequest(KLING, silent).audio).toBe(false);
   });
 
   test("contents read as inputs with their ids, and other items as vendor items", () => {
@@ -878,33 +887,74 @@ describe("Kling's API", () => {
     });
   });
 
-  // Kling's pages of each model: settings.audio lists off for Kling 2.6, 3.0, 3.0 Omni, and O1,
-  // and native and original, or no audio, for the others.
+  // Kling's pages of each model, by endpoint: their row settings.audio, or none, as the decision's
+  // table holds them.
   // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
-  test("audio: false is off for the models whose pages list it, and fails for the others", () => {
-    const silent = (model: string): GenerationRequest => ({
-      output: "video",
-      model,
-      prompt: "p",
-      audio: false,
-    });
-    for (const model of ["kling-2.6", "kling-3.0", "kling-3.0-omni", "kling-o1"]) {
-      expect(writeGenerationRequest(KLING, silent(model)).body).toEqual({
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-audio
+  test("audio follows the values that the page of the endpoint and the model lists, and a pair that the table lacks takes native and no off", () => {
+    const frame: GenerationInput = {
+      type: "image",
+      role: "first_frame",
+      media: url("https://example.com/a.png"),
+    };
+    const base: GenerationInput = {
+      type: "video",
+      role: "source",
+      media: url("https://example.com/a.mp4"),
+    };
+    const inputs = { "text-to-video": [], "image-to-video": [frame], "omni-video": [base] };
+    type Endpoint = keyof typeof inputs;
+    const write = (endpoint: Endpoint, model: string, audio: boolean) =>
+      writeGenerationRequest(KLING, {
+        output: "video",
+        model,
         prompt: "p",
-        settings: { audio: "off" },
+        audio,
+        inputs: inputs[endpoint],
       });
+    // The endpoint, the model, and whether it takes native and off.
+    const pairs: [Endpoint, string, boolean, boolean][] = [
+      ["text-to-video", "kling-2.6", true, true],
+      ["image-to-video", "kling-2.6", true, true],
+      ["text-to-video", "kling-3.0", true, true],
+      ["image-to-video", "kling-3.0", true, true],
+      ["omni-video", "kling-3.0-omni", true, true],
+      ["omni-video", "kling-o1", false, true],
+      ["omni-video", "kling-4.0", true, false],
+      ["omni-video", "kling-4.0-flash", true, false],
+      ...["kling-4.0", "kling-4.0-flash", "kling-3.0-turbo", "kling-2.5-turbo"].flatMap(
+        (model): [Endpoint, string, boolean, boolean][] => [
+          ["text-to-video", model, false, false],
+          ["image-to-video", model, false, false],
+        ],
+      ),
+      // Pairs that the table lacks take native, as before, and no off, as the vendor check has it.
+      ["text-to-video", "kling-9.0", true, false],
+      ["omni-video", "kling-2.6", true, false],
+    ];
+    for (const [endpoint, model, native, off] of pairs) {
+      for (const [audio, takes, sound] of [
+        [true, native, "native"],
+        [false, off, "off"],
+      ] as const) {
+        if (takes) {
+          const written = write(endpoint, model, audio);
+          expect(written.path).toBe(`/${endpoint}/${model}`);
+          expect(written.body).toMatchObject({ settings: { audio: sound } });
+        } else {
+          expect(failuresOf(() => write(endpoint, model, audio))).toEqual([
+            { kind: "field", path: "audio" },
+          ]);
+        }
+      }
     }
-    for (const model of ["kling-4.0", "kling-4.0-flash", "kling-3.0-turbo", "kling-2.5-turbo"]) {
-      expect(failuresOf(() => writeGenerationRequest(KLING, silent(model)))).toEqual([
-        { kind: "field", path: "audio" },
-      ]);
-    }
-    expect(writeGenerationRequest(KLING, { ...silent("kling-4.0"), audio: true }).body).toEqual({
-      prompt: "p",
-      settings: { audio: "native" },
-    });
+    // A fallback that drops the value writes no field.
     expect(
-      writeGenerationRequest(KLING, silent("kling-4.0"), { fallback: () => "drop" }).body,
+      writeGenerationRequest(
+        KLING,
+        { output: "video", model: "kling-4.0", prompt: "p", audio: false },
+        { fallback: () => "drop" },
+      ).body,
     ).toEqual({ prompt: "p" });
     // Veo 3.1 without sound, through Runway, reaches Kling with a value that it can't take.
     expect(failuresOf(() => convertGenerationRequest(RUNWAY, KLING, F.runwayFrames))).toEqual([
@@ -912,6 +962,105 @@ describe("Kling's API", () => {
       { kind: "field", path: "width" },
       { kind: "field", path: "height" },
     ]);
+  });
+
+  // The table is read at the endpoint that the path gets, which Kling's own items choose too: an
+  // element makes an omni video, and a middle frame alone a video of images.
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-audio
+  test("the table is read at the endpoint that the contents choose, Kling's own items among them", () => {
+    const element: VendorItem = {
+      type: "vendor",
+      api: KLING,
+      value: { type: "element", element_id: "e-1" },
+    };
+    const middle: VendorItem = {
+      type: "vendor",
+      api: KLING,
+      value: { type: "middle_frame", url: "https://example.com/m.png" },
+    };
+    const base = { output: "video" as const, prompt: "p", audio: true };
+    const omni = writeGenerationRequest(KLING, { ...base, model: "kling-4.0", inputs: [element] });
+    expect(omni.path).toBe("/omni-video/kling-4.0");
+    expect(omni.body).toMatchObject({ settings: { audio: "native" } });
+    expect(
+      failuresOf(() =>
+        writeGenerationRequest(KLING, { ...base, model: "kling-4.0", inputs: [middle] }),
+      ),
+    ).toEqual([{ kind: "field", path: "audio" }]);
+    const frames = writeGenerationRequest(KLING, {
+      ...base,
+      model: "kling-2.6",
+      audio: false,
+      inputs: [middle],
+    });
+    expect(frames.path).toBe("/image-to-video/kling-2.6");
+    expect(frames.body).toMatchObject({ settings: { audio: "off" } });
+  });
+
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-audio
+  test("a value of settings.audio that the writer wouldn't write back stays in the extensions, and goes back as it came", () => {
+    const refer = { type: "refer_image", url: "https://example.com/a.png" };
+    for (const [path, body] of [
+      ["/text-to-video/kling-4.0", { prompt: "p", settings: { audio: "native" } }],
+      ["/text-to-video/kling-9.0", { prompt: "p", settings: { audio: "off" } }],
+      [
+        "/omni-video/kling-4.0",
+        { contents: [{ type: "prompt", text: "p" }, refer], settings: { audio: "off" } },
+      ],
+    ] as const) {
+      const http = { ...withBody(F.klingTextToVideo, body), path };
+      const form = readGenerationRequest(KLING, http);
+      expect(form.audio).toBeUndefined();
+      expect(writeGenerationRequest(KLING, form)).toEqual(http);
+    }
+  });
+
+  // Kling's pages of 4.0 and 4.0 Flash: "base_video is a video to be edited"; of 3.0 Omni: "When
+  // base video is used as a video to be edited".
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-edits
+  test("an edit of a base_video needs no field, and an extension, or an edit without one, fails", () => {
+    const source: GenerationInput = {
+      type: "video",
+      role: "source",
+      media: url("https://example.com/a.mp4"),
+    };
+    const edit: GenerationRequest = {
+      output: "video",
+      model: "kling-4.0",
+      prompt: "p",
+      operation: "edit",
+      inputs: [source],
+    };
+    expect(writeGenerationRequest(KLING, edit)).toEqual({
+      method: "POST",
+      path: "/omni-video/kling-4.0",
+      body: {
+        contents: [
+          { type: "prompt", text: "p" },
+          { type: "base_video", url: "https://example.com/a.mp4" },
+        ],
+      },
+    });
+    expect(
+      failuresOf(() => writeGenerationRequest(KLING, { ...edit, operation: "extend" })),
+    ).toEqual([{ kind: "field", path: "operation" }]);
+    const reference: GenerationInput = {
+      type: "image",
+      role: "reference",
+      media: url("https://example.com/a.png"),
+    };
+    expect(
+      failuresOf(() => writeGenerationRequest(KLING, { ...edit, inputs: [reference] })),
+    ).toEqual([{ kind: "field", path: "operation" }]);
+    // Kling's own base_video, as a vendor item, makes an edit too.
+    const own: VendorItem = {
+      type: "vendor",
+      api: KLING,
+      value: { type: "base_video", url: "https://example.com/b.mp4" },
+    };
+    expect(writeGenerationRequest(KLING, { ...edit, inputs: [own] }).path).toBe(
+      "/omni-video/kling-4.0",
+    );
   });
 
   test("the endpoint follows the inputs: none, frames only, or others", () => {

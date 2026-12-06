@@ -483,13 +483,25 @@ Statuses: `PENDING` and `THROTTLED` are `queued`, `RUNNING` is `running`, then `
 | Kling | Form |
 |---|---|
 | the path's model; `prompt`, or a `prompt` item of `contents` | `model`; `prompt` |
-| `settings.resolution`, `.aspect_ratio`, `.duration`, `.audio` (`native`, `off`) | `resolution`, `aspectRatio`, `duration`, `audio` |
+| `settings.resolution`, `.aspect_ratio`, `.duration`, `.audio` (`native`, `off`, by endpoint and model) | `resolution`, `aspectRatio`, `duration`, `audio` |
 | `options.callback_url`, `.watermark_info.enabled` | `callbackUrl`, `watermark` |
 | `contents`: `first_frame`, `last_frame`, `refer_image`, `feature_video`, `base_video` | frames, references, a source |
 | `middle_frame`, `element`, `voice` items | vendor items |
 | the envelope's `data`; `create_time`, `update_time` in milliseconds; `outputs[]`; `message` | the task |
 
-`audio: false` is `off` for `kling-2.6`, `kling-3.0`, `kling-3.0-omni`, and `kling-o1`, whose documentation lists it, and fails for the other models. Several references each get an `id` where they lack one, `image_1`, `image_2`, and so on in their order, skipping the ids that the other inputs hold, since Kling 4.0 requires one on each. Videos go by URL, so a video of bytes fails.
+`audio: true` is `native` and `audio: false` is `off` where Kling's page of the endpoint and the model lists the value, and fails where it doesn't:
+
+| Endpoints | Models | `native` | `off` |
+|---|---|---|---|
+| `text-to-video`, `image-to-video` | `kling-2.6`, `kling-3.0` | yes | yes |
+| `text-to-video`, `image-to-video` | `kling-4.0`, `kling-4.0-flash`, `kling-3.0-turbo`, `kling-2.5-turbo` | no | no |
+| `omni-video` | `kling-3.0-omni` | yes | yes |
+| `omni-video` | `kling-o1` | no | yes |
+| `omni-video` | `kling-4.0`, `kling-4.0-flash` | yes | no |
+
+An endpoint and a model that the table lacks take `native` and no `off`. A body's `settings.audio` reads as `audio` only where the writer writes it back for the path's endpoint and model, and stays in the extensions elsewhere, as `original` does. Conditions that the pages state beside their values, such as `native` for 2.6's image to video at 1080p only, are left to Kling.
+
+`operation: "edit"` needs no field with a `base_video`, which Kling's pages call the video to be edited; `extend`, and `edit` without one, fail. Several references each get an `id` where they lack one, `image_1`, `image_2`, and so on in their order, skipping the ids that the other inputs hold, since Kling 4.0 requires one on each. Videos go by URL, so a video of bytes fails.
 
 Statuses: `submitted` is `queued`, `processing` is `running`, then `succeeded` and `failed`; a poll with an empty list fails with `not_found`.
 
@@ -548,6 +560,8 @@ Statuses: `queued`, `running`, `succeeded`, `failed`, `cancelled`, and `expired`
 | `input.media` items `first_frame`, `last_frame`, `reference_image`, `reference_video`, `reference_audio`, and `video`, the video that an edit changes | inputs, `video` the source, which goes by URL; other types are vendor items |
 | `output.task_id`, `output.task_status`, `submit_time` in UTC+8, `video_url`, `actual_prompt`, `code`, `message` | the task |
 
+A request whose `input.media` holds an item of the type `video`, as an input, a vendor item, or a fallback's raw value, is an edit, which `wan2.7-videoedit` makes of that video: it reads with `operation: "edit"`, which needs no field, and it has no `audio`, which fails, so its `parameters.audio` stays in the extensions, as `parameters.audio_setting` does. `extend`, and `edit` without such an item, fail.
+
 Statuses: `PENDING` is `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAILED`, `CANCELED`, and `UNKNOWN`, which fails with `not_found`. The fields of the older protocol stay in the extensions, so `width` and `height` have no field.
 
 ### xAI videos
@@ -557,17 +571,17 @@ Statuses: `PENDING` is `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAIL
 | xAI | Form |
 |---|---|
 | `model`, `prompt`, `duration`, `resolution` | the same |
-| `aspect_ratio`, `generate_audio`, `user` | `aspectRatio`, `audio`, `userId` |
+| `aspect_ratio`, `user` | `aspectRatio`, `userId` |
 | `image`, `last_frame`, `reference_images`, `reference_audios`, `video` | a first frame, a last frame, references, a source |
 | `request_id`; `status`; `progress` from 0 to 100; `video` | the task, with `progress` from 0 to 1 |
 
-An edit and an extension take their source as `video`, and no frames, references, `aspect_ratio`, `resolution`, or `generate_audio`, which fail. An edit's `duration` fails, and an extension's is the seconds that it adds; an extension has no `user`, so `userId` drops there. The videos have no ratio for the model's choice: `aspectRatio: "auto"` fails, and a literal `auto` in a request stays in the extensions. Errors are as for [xAI images](#xai-images).
+No endpoint has a field for `audio`, which fails, and a body's `generate_audio` stays in the extensions. An edit and an extension take their source as `video`, and no frames, references, `aspect_ratio`, or `resolution`, which fail. An edit's `duration` fails, and an extension's is the seconds that it adds; an extension has no `user`, so `userId` drops there. The videos have no ratio for the model's choice: `aspectRatio: "auto"` fails, and a literal `auto` in a request stays in the extensions. Errors are as for [xAI images](#xai-images).
 
 A poll's answer has no `request_id`: `sendGenerationPoll`, and with it the AI device's `get`, keeps the task's id, and a caller of `pollGeneration` keeps it from the start's task. A poll of a video that hasn't ended may answer `202` without a body, which reads as `running`.
 
 ### Generation: what fails without a fallback
 
-- Requests fail on an `output` the API doesn't generate; `prompt`, `negativePrompt`, `count` above 1, `width`, `height`, `aspectRatio`, `resolution`, `duration`, `format`, `operation`, `audio`, `callbackUrl`, `background: "transparent"`, and `watermark: true` where the API has no field, which for BFL and xAI's videos is the endpoint's, and for Luma the image's or the video's; inputs whose type, role, mask mode, or media the API can't take, or more of them than it takes; values that the model or the endpoint can't take, such as Kling's `audio: false` for the models without `off`, and `aspectRatio: "auto"` for MiniMax's text-to-video and xAI's videos; vendor items of another API; and fields that the API requires, such as Stability's `strength` beside an image, and the media type of a video that Luma takes by URL. `count: 1`, `background` `"auto"` and `"opaque"`, and `watermark: false` need no field.
+- Requests fail on an `output` the API doesn't generate; `prompt`, `negativePrompt`, `count` above 1, `width`, `height`, `aspectRatio`, `resolution`, `duration`, `format`, `operation`, `audio`, `callbackUrl`, `background: "transparent"`, and `watermark: true` where the API has no field, which for BFL and xAI's videos is the endpoint's, and for Luma the image's or the video's; inputs whose type, role, mask mode, or media the API can't take, or more of them than it takes; values that the model or the endpoint can't take, such as a value of Kling's `audio` that the page of the endpoint and the model doesn't list, and `aspectRatio: "auto"` for MiniMax's text-to-video and xAI's videos; vendor items of another API; and fields that the API requires, such as Stability's `strength` beside an image, and the media type of a video that Luma takes by URL. `count: 1`, `background` `"auto"` and `"opaque"`, and `watermark: false` need no field.
 - Requests drop `seed`, `quality`, `enhancePrompt`, and `userId` where the API has no field, and extension fields of other APIs.
 - Tasks fail on a status the API can't express, outputs it can't hold, and an id or a status that its answer requires; they drop text outputs, vendor outputs of another API, `progress`, `revisedPrompt`, `seed`, dimensions, times, and usage where the API has no field.
 

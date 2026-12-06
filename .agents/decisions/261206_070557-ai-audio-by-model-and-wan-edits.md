@@ -94,3 +94,17 @@ Status: accepted
   - Wan's edits told by an item of the type `video` in the written body, for the reader and the writer alike, and Wan's `audio` failing for them, which the page of the edit model settles;
   - `edit` needing no field at Kling with a `base_video`, so that Wan's edits, read as edits, still convert to Kling, and the effect on Runway and BFL recorded;
   - the tests that the [Tests](#tests) section lists.
+
+## Implementation
+
+- Kling, in `src/ai/generation/kling.ts`:
+  - `SOUNDS_BY_ENDPOINT` is the table, from Kling's pages as the Agent read them on 2026-12-06, and `takesSound()`, which the reader and the writer share, applies it, with `native` and no `off` for an endpoint and a model that it lacks.
+  - `ENDPOINTS` names each endpoint, `pathOf()` gives the endpoint and the model of a request's path, and `endpointOf()` the endpoint that a body's `contents` choose. The writer reads the table at that endpoint before it merges the request's extensions, so an extension that adds `contents` may change the path without changing the endpoint that the audio was checked at.
+  - `editsBase()` tells an edit by an item of the type `base_video` in the written `contents`.
+- xAI, in `src/ai/generation/xai.ts`: `VIDEO_FIELDS` holds no `audio`, and the reader leaves `generate_audio` in the extensions.
+- Wan, in `src/ai/generation/alibaba.ts`: `isEdit()` tells an edit by an item of the type `video` in `input.media`, for the reader and the writer, and `EDIT_MAPPED` holds the fields that an edit maps, without `audio`.
+- Tests:
+  - `test/ai-generation-runway-kling.test.ts`: every row of the table, both values, and pairs that the table lacks; the endpoint that Kling's own items choose; values that the writer wouldn't write back, which go back as they came; and edits of a `base_video`, of Kling's own too, beside an extension and an edit without one.
+  - `test/ai-generation-xai-ark.test.ts`: `audio` on the three endpoints, with a fallback that drops it, and `generate_audio` on each, which goes back as it came.
+  - `test/ai-generation-minimax-luma-alibaba.test.ts`: Wan's edits, a `video` as a vendor item among them, their `audio`, an extension, and an edit without a `video`; and a Wan edit converted to Kling, Seedance, BFL's `flux-3-video`, and Runway.
+  - Tests that pinned the mappings that this decision replaces changed with them: Kling's `off` read at `kling-4.0`'s text to video, which stays in the extensions now, and the test of `audio: false` by model, which the table's tests replace; xAI's `generate_audio`, which `xaiVideoFrames` keeps in its extensions, and a conversion from Seedance, whose `audio` a fallback drops now; and the conversion from Luma to Wan, which needs no fallback for its operation now.

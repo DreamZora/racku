@@ -299,8 +299,10 @@ type VideoEndpoint = typeof VIDEO_GENERATIONS | typeof VIDEO_EDITS | typeof VIDE
 /**
  * The fields of the form that each video endpoint takes: an edit takes its prompt, model, source,
  * and user, and an extension its prompt, model, source, and duration, the seconds that it adds.
+ * None takes `audio`, since xAI's reference and SDK list no field of audio.
  *
  * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+ * @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#xai
  */
 const VIDEO_FIELDS: Readonly<Record<VideoEndpoint, readonly RequestField[]>> = {
   [VIDEO_GENERATIONS]: [
@@ -309,7 +311,6 @@ const VIDEO_FIELDS: Readonly<Record<VideoEndpoint, readonly RequestField[]>> = {
     "duration",
     "aspectRatio",
     "resolution",
-    "audio",
     "userId",
     "operation",
   ],
@@ -368,8 +369,8 @@ function readVideosRequest(http: AiHttpRequest): GenerationRequest {
     fields.take("duration");
     request.duration = duration;
   }
-  const audio = fields.boolean("generate_audio");
-  if (audio !== undefined) request.audio = audio;
+  // generate_audio, which xAI doesn't list, stays in the extensions, from which it goes back.
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#xai
 
   const inputs: (GenerationInput | VendorItem)[] = [];
   const single = (key: string, type: GenerationInput["type"], role: string): void => {
@@ -420,7 +421,6 @@ function writeVideosRequest(request: GenerationRequest, out: Output): AiHttpRequ
     body.resolution = writeTier(request.resolution, "lower");
   }
   if (request.duration !== undefined && takes("duration")) body.duration = request.duration;
-  if (request.audio !== undefined && takes("audio")) body.generate_audio = request.audio;
   if (request.userId !== undefined && takes("userId")) body.user = request.userId;
 
   const singles = new Map<string, unknown>();

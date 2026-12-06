@@ -5,6 +5,8 @@
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
  * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#kling
+ * @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-audio
+ * @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-edits
  */
 import {
   type AiError,
@@ -18,6 +20,7 @@ import {
   mergeInto,
   type Outcome,
   type Output,
+  table,
   type VendorItem,
 } from "../common.ts";
 import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
@@ -58,11 +61,14 @@ import {
 } from "./shared.ts";
 
 const API = "kling.videos";
+/** Kling's endpoints, each with the model in its path. */
 const ENDPOINTS = [
-  /^\/text-to-video\/([^/]+)$/,
-  /^\/image-to-video\/([^/]+)$/,
-  /^\/omni-video\/([^/]+)$/,
+  ["text-to-video", /^\/text-to-video\/([^/]+)$/],
+  ["image-to-video", /^\/image-to-video\/([^/]+)$/],
+  ["omni-video", /^\/omni-video\/([^/]+)$/],
 ] as const;
+
+type Endpoint = (typeof ENDPOINTS)[number][0];
 
 /** The items of `contents` that are inputs of the form, by their type. */
 const CONTENTS = new Map<string, { type: "image" | "video"; role: GenerationRole }>([
@@ -76,14 +82,51 @@ const CONTENTS = new Map<string, { type: "image" | "video"; role: GenerationRole
 /** The items that make a request one of images to video, which Kling calls keyframes. */
 const FRAMES = new Set(["first_frame", "middle_frame", "last_frame"]);
 
+/** The values of `settings.audio` that the form's `audio` writes: `native` for true, `off` for false. */
+type Sound = "native" | "off";
+
+const BOTH: readonly Sound[] = ["native", "off"];
+const NEITHER: readonly Sound[] = [];
+
 /**
- * The models whose documentation lists `settings.audio: "off"`: Kling 2.6, Kling 3.0 and 3.0
- * Omni, and Kling O1. The others, such as Kling 4.0 and 2.5 Turbo, list `native` and `original`,
- * or no audio at all.
+ * The values of `settings.audio`, of the two that the form writes, that Kling's pages list for
+ * each endpoint and model: none where a page lists only `original`, or no `settings.audio`. An
+ * endpoint and a model that the table lacks take `native` and no `off`.
  *
- * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#kling
+ * @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-audio
  */
-const SILENT = new Set(["kling-2.6", "kling-3.0", "kling-3.0-omni", "kling-o1"]);
+const SOUNDS_BY_ENDPOINT: Readonly<Record<Endpoint, Readonly<Record<string, readonly Sound[]>>>> = {
+  "text-to-video": table({
+    "kling-2.6": BOTH,
+    "kling-3.0": BOTH,
+    "kling-4.0": NEITHER,
+    "kling-4.0-flash": NEITHER,
+    "kling-3.0-turbo": NEITHER,
+    "kling-2.5-turbo": NEITHER,
+  }),
+  "image-to-video": table({
+    "kling-2.6": BOTH,
+    "kling-3.0": BOTH,
+    "kling-4.0": NEITHER,
+    "kling-4.0-flash": NEITHER,
+    "kling-3.0-turbo": NEITHER,
+    "kling-2.5-turbo": NEITHER,
+  }),
+  "omni-video": table({
+    "kling-3.0-omni": BOTH,
+    "kling-o1": ["off"],
+    "kling-4.0": ["native"],
+    "kling-4.0-flash": ["native"],
+  }),
+};
+
+/** Whether an endpoint and a model take a value of `settings.audio` that the form writes. */
+function takesSound(endpoint: Endpoint, model: string, sound: Sound): boolean {
+  const listed = SOUNDS_BY_ENDPOINT[endpoint][model];
+  // An endpoint and a model that the table lacks take native, as before, and no off, as the
+  // vendor check has it for the models whose pages don't list off.
+  return listed === undefined ? sound === "native" : listed.includes(sound);
+}
 
 const STATUSES = new Statuses([
   ["submitted", "queued"],
@@ -144,10 +187,11 @@ const SUCCEED = "SUCCEED";
 
 // --- Requests ---------------------------------------------------------------------------------
 
-function modelOf(path: string): string {
-  for (const endpoint of ENDPOINTS) {
-    const model = pathPart(path, endpoint);
-    if (model !== undefined) return model;
+/** The endpoint and the model of a path of Kling's API. */
+function pathOf(path: string): { endpoint: Endpoint; model: string } {
+  for (const [endpoint, pattern] of ENDPOINTS) {
+    const model = pathPart(path, pattern);
+    if (model !== undefined) return { endpoint, model };
   }
   throw invalid(`${path} isn't a path of Kling's API for videos`, { path });
 }
@@ -179,7 +223,7 @@ function isSeconds(value: unknown): value is number {
 }
 
 function readRequest(http: AiHttpRequest): GenerationRequest {
-  const model = modelOf(http.path);
+  const { endpoint, model } = pathOf(http.path);
   const fields = new Fields(jsonBody(http, API), "body");
   const request: GenerationRequest = { output: "video", model };
   const prompt = fields.string("prompt");
@@ -210,9 +254,14 @@ function readRequest(http: AiHttpRequest): GenerationRequest {
     fields.take("settings", "duration");
     request.duration = duration;
   }
-  // `original`, the sound of an input video, has no value of the form, so it stays.
-  const audio = fields.oneOf(["native", "off"], "settings", "audio");
-  if (audio !== undefined) request.audio = audio === "native";
+  // A value reads as audio only where the writer writes it back for the path's endpoint and
+  // model; `original`, the sound of an input video, has no value of the form. Both stay.
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-audio
+  const audio = fields.get("settings", "audio");
+  if ((audio === "native" || audio === "off") && takesSound(endpoint, model, audio)) {
+    fields.take("settings", "audio");
+    request.audio = audio === "native";
+  }
   const callback = fields.string("options", "callback_url");
   if (callback !== undefined) request.callbackUrl = callback;
   const watermark = fields.boolean("options", "watermark_info", "enabled");
@@ -299,15 +348,20 @@ function writeContents(inputs: readonly unknown[], out: Output): unknown[] {
   return contents;
 }
 
-/** The endpoint that the inputs call for: none, frames only, or others. */
-function endpointOf(body: Record<string, unknown>, model: string): string {
+/** The endpoint that the items of a body's `contents` call for: none, frames only, or others. */
+function endpointOf(body: Record<string, unknown>): Endpoint {
   const contents = Array.isArray(body.contents) ? body.contents : [];
   const inputs = contents.filter((item) => !isRecord(item) || item.type !== "prompt");
   const frames = inputs.every(
     (item) => isRecord(item) && typeof item.type === "string" && FRAMES.has(item.type),
   );
-  const endpoint = inputs.length === 0 ? "text-to-video" : frames ? "image-to-video" : "omni-video";
-  return `/${endpoint}/${segment(model)}`;
+  return inputs.length === 0 ? "text-to-video" : frames ? "image-to-video" : "omni-video";
+}
+
+/** Whether a body's `contents` hold a `base_video`, the video to be edited. */
+function editsBase(body: Record<string, unknown>): boolean {
+  const contents = Array.isArray(body.contents) ? body.contents : [];
+  return contents.some((item) => isRecord(item) && item.type === "base_video");
 }
 
 const MAPPED: readonly RequestField[] = [
@@ -343,11 +397,13 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   }
   if (request.duration !== undefined) put(body, ["settings", "duration"], request.duration);
   if (request.audio !== undefined) {
-    // A video without sound is off, which only some models list.
-    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#kling
+    // The endpoint that the contents choose, and the model, decide which values Kling takes.
+    // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-audio
+    const endpoint = endpointOf(body);
     mapValue(out, "audio", request.audio, "fail", body, (audio) => {
-      if (!audio && !SILENT.has(request.model ?? "")) return false;
-      put(body, ["settings", "audio"], audio ? "native" : "off");
+      const sound = audio ? "native" : "off";
+      if (!takesSound(endpoint, request.model ?? "", sound)) return false;
+      put(body, ["settings", "audio"], sound);
       return true;
     });
   }
@@ -356,9 +412,12 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   if (request.watermark !== undefined) {
     put(body, ["options", "watermark_info", "enabled"], request.watermark);
   }
-  unmappedFields(out, request, MAPPED, body);
+  // An edit of a base_video, which Kling's pages call the video to be edited, needs no field.
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-edits
+  const edit = request.operation === "edit" && editsBase(body);
+  unmappedFields(out, request, edit ? [...MAPPED, "operation"] : MAPPED, body);
   out.extensions(request.extensions, "", body);
-  return { method: "POST", path: endpointOf(body, request.model ?? ""), body };
+  return { method: "POST", path: `/${endpointOf(body)}/${segment(request.model ?? "")}`, body };
 }
 
 // --- Answers ----------------------------------------------------------------------------------

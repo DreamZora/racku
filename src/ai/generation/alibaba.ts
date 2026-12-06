@@ -9,6 +9,7 @@
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
  * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#minimax-and-wan
+ * @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#wan
  */
 import {
   type AiError,
@@ -136,6 +137,16 @@ function urlOf(input: GenerationInput): string | undefined {
   return input.media.type === "url" ? input.media.url : undefined;
 }
 
+/**
+ * Whether the items of `input.media` make an edit: one of the type `video`, which
+ * `wan2.7-videoedit` edits, whatever wrote it, an input, a vendor item, or a fallback.
+ *
+ * @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#wan
+ */
+function isEdit(media: readonly unknown[]): boolean {
+  return media.some((item) => isRecord(item) && item.type === "video");
+}
+
 /** Reads an item of `input.media` as an input, or as a vendor item when it doesn't map. */
 function readMedia(item: unknown, path: string): GenerationInput | VendorItem {
   if (isRecord(item) && typeof item.type === "string" && typeof item.url === "string") {
@@ -175,6 +186,9 @@ function readRequest(http: AiHttpRequest): GenerationRequest {
     fields.take("input", "media");
     request.inputs = media.map((item, index) => readMedia(item, `body.input.media[${index}]`));
   }
+  // An edit reads as one, so that a conversion edits its source too.
+  const edit = isEdit(media ?? []);
+  if (edit) request.operation = "edit";
   const resolution = fields.string("parameters", "resolution");
   if (resolution !== undefined) request.resolution = readTier(resolution);
   const ratio = fields.string("parameters", "ratio");
@@ -186,7 +200,8 @@ function readRequest(http: AiHttpRequest): GenerationRequest {
   }
   const seed = fields.integer("parameters", "seed");
   if (seed !== undefined) request.seed = seed;
-  const audio = fields.boolean("parameters", "audio");
+  // An edit's audio stays, since wan2.7-videoedit lists none, and the writer fails it there.
+  const audio = edit ? undefined : fields.boolean("parameters", "audio");
   if (audio !== undefined) request.audio = audio;
   const rewrite = fields.boolean("parameters", "prompt_extend");
   if (rewrite !== undefined) request.enhancePrompt = rewrite;
@@ -208,6 +223,9 @@ const MAPPED: readonly RequestField[] = [
   "enhancePrompt",
   "watermark",
 ];
+
+/** The fields that an edit maps: no audio, which the page of `wan2.7-videoedit` doesn't list. */
+const EDIT_MAPPED: readonly RequestField[] = MAPPED.filter((field) => field !== "audio");
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
@@ -245,6 +263,7 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   };
   for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
   if (media.length > 0) put(body, ["input", "media"], media);
+  const edit = isEdit(media);
 
   if (request.resolution !== undefined) {
     put(body, ["parameters", "resolution"], writeTier(request.resolution, "upper"));
@@ -260,10 +279,17 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
     });
   }
   put(body, ["parameters", "seed"], request.seed);
-  put(body, ["parameters", "audio"], request.audio);
+  if (!edit) put(body, ["parameters", "audio"], request.audio);
   put(body, ["parameters", "prompt_extend"], request.enhancePrompt);
   put(body, ["parameters", "watermark"], request.watermark);
-  unmappedFields(out, request, MAPPED, body);
+  // The video of an edit makes it one, so its operation of edit needs no field.
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#wan
+  const mapped: readonly RequestField[] = !edit
+    ? MAPPED
+    : request.operation === "edit"
+      ? [...EDIT_MAPPED, "operation"]
+      : EDIT_MAPPED;
+  unmappedFields(out, request, mapped, body);
   out.extensions(request.extensions, "", body);
 
   // Model Studio answers only asynchronously, and resolves its oss:// URLs only when asked to.

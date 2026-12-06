@@ -1176,6 +1176,80 @@ describe("Wan on Alibaba Cloud Model Studio", () => {
     ).toEqual([{ type: "vendor", api: ALIBABA, value: data }]);
   });
 
+  // Alibaba's reference of Wan2.7-Video Editing: the one video item is "The video to be edited",
+  // and its parameters list no audio.
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#wan
+  test("an item of the type video makes an edit, which reads with its operation and takes no audio", () => {
+    const form = readGenerationRequest(ALIBABA, F.wanEdit);
+    expect(form.operation).toBe("edit");
+    expect(writeGenerationRequest(ALIBABA, form)).toEqual(F.wanEdit);
+    const edit = (media: unknown[], parameters?: Record<string, unknown>): AiHttpRequest => ({
+      ...F.wanEdit,
+      body: {
+        model: "wan2.7-videoedit",
+        input: { prompt: "p", media },
+        ...(parameters === undefined ? {} : { parameters }),
+      },
+    });
+    // A video as a data URL is a vendor item of Wan's, which makes an edit too, and goes back.
+    const data = edit([{ type: "video", url: `data:video/mp4;base64,${F.PNG}` }]);
+    const vendor = readGenerationRequest(ALIBABA, data);
+    expect(vendor.operation).toBe("edit");
+    expect(vendor.inputs).toEqual([
+      {
+        type: "vendor",
+        api: ALIBABA,
+        value: { type: "video", url: `data:video/mp4;base64,${F.PNG}` },
+      },
+    ]);
+    expect(writeGenerationRequest(ALIBABA, vendor)).toEqual(data);
+    // An edit has no audio: the form's fails, and the body's stays in the extensions.
+    expect(failed(() => writeGenerationRequest(ALIBABA, { ...form, audio: true }))).toEqual([
+      { kind: "field", path: "audio" },
+    ]);
+    const audible = edit([{ type: "video", url: "https://e.com/v.mp4" }], { audio: true });
+    const kept = readGenerationRequest(ALIBABA, audible);
+    expect(kept.audio).toBeUndefined();
+    expect(kept.extensions).toEqual({ [ALIBABA]: { parameters: { audio: true } } });
+    expect(writeGenerationRequest(ALIBABA, kept)).toEqual(audible);
+    // An extension, and an edit without a video, have no field; other requests keep their audio.
+    expect(failed(() => writeGenerationRequest(ALIBABA, { ...form, operation: "extend" }))).toEqual(
+      [{ kind: "field", path: "operation" }],
+    );
+    const plain: GenerationRequest = { output: "video", model: "wan2.6-t2v", prompt: "p" };
+    expect(failed(() => writeGenerationRequest(ALIBABA, { ...plain, operation: "edit" }))).toEqual([
+      { kind: "field", path: "operation" },
+    ]);
+    expect(writeGenerationRequest(ALIBABA, { ...plain, audio: true }).body).toMatchObject({
+      parameters: { audio: true },
+    });
+  });
+
+  // A Wan edit, read as an edit, converts as one: Kling's pages call base_video the video to be
+  // edited, Seedance names its task, and BFL's flux-3-video and Runway take no edit's operation.
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#wan
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-edits
+  test("a Wan edit converts as an edit to Kling and Seedance, and fails at BFL's flux-3-video and at Runway", () => {
+    const source =
+      "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20260403/nlspwm/T2VA_22.mp4";
+    const kling = convertGenerationRequest(ALIBABA, "kling.videos", F.wanEdit);
+    expect(kling.path).toBe("/omni-video/wan2.7-videoedit");
+    expect((kling.body as { contents: unknown[] }).contents).toContainEqual({
+      type: "base_video",
+      url: source,
+    });
+    expect(convertGenerationRequest(ALIBABA, "ark.videos", F.wanEdit).body).toMatchObject({
+      omni_reference_task_type: "edit",
+    });
+    const form = readGenerationRequest(ALIBABA, F.wanEdit);
+    expect(
+      failed(() => writeGenerationRequest("bfl.flux", { ...form, model: "flux-3-video" })),
+    ).toContainEqual({ kind: "field", path: "operation" });
+    expect(
+      failed(() => writeGenerationRequest("runway.videos", { ...form, model: "aleph2" })),
+    ).toContainEqual({ kind: "field", path: "operation" });
+  });
+
   test("the fields of a request read as the mapping says", () => {
     expect(readGenerationRequest(ALIBABA, F.wanFull)).toEqual({
       output: "video",
@@ -1623,13 +1697,10 @@ describe("a conversion from Wan to MiniMax", () => {
 });
 
 describe("a conversion from Luma to Wan", () => {
-  test("a video edit's source becomes Wan's item of the type video, and the edit's operation has no field", () => {
-    expect(failed(() => convertGenerationRequest(LUMA, ALIBABA, F.lumaEdit))).toEqual([
-      { kind: "field", path: "operation" },
-    ]);
-    const written = convertGenerationRequest(LUMA, ALIBABA, F.lumaEdit, {
-      fallback: (item) => (item.path === "operation" ? "drop" : undefined),
-    });
+  // Alibaba's reference of Wan2.7-Video Editing: "video: Required. The video to be edited."
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#wan
+  test("a video edit's source becomes Wan's item of the type video, which makes the edit's operation need no field", () => {
+    const written = convertGenerationRequest(LUMA, ALIBABA, F.lumaEdit);
     expect(written.body).toEqual({
       model: "ray-3.2",
       input: {

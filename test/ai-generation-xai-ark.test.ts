@@ -523,7 +523,9 @@ describe("xAI's videos, xai.videos", () => {
     }
   });
 
-  test("the fields and frames of a generation read as the mapping says", () => {
+  // xAI's reference and its SDK list no generate_audio, which stays in the extensions.
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#xai
+  test("the fields and frames of a generation read as the mapping says, and generate_audio stays as it came", () => {
     expect(readGenerationRequest(API, F.xaiVideoFrames)).toEqual({
       output: "video",
       model: "grok-imagine-video-1.5",
@@ -531,7 +533,6 @@ describe("xAI's videos, xai.videos", () => {
       duration: 6,
       aspectRatio: "16:9",
       resolution: "1080p",
-      audio: false,
       userId: "user-42",
       inputs: [
         input("image", "first_frame", url("https://example.com/bud.jpg")),
@@ -540,6 +541,7 @@ describe("xAI's videos, xai.videos", () => {
       extensions: {
         [API]: {
           keyframes: [{ image: { url: "https://example.com/bloom.jpg" }, timestamp_s: 3 }],
+          generate_audio: false,
           output: { upload_url: "https://storage.example.com/bloom.mp4?sig=abc" },
         },
       },
@@ -599,6 +601,41 @@ describe("xAI's videos, xai.videos", () => {
     expect(codeOf(() => writeGenerationRequest(API, { ...base, operation: "extend" }))).toBe(
       "AI_UNMAPPED",
     );
+  });
+
+  // xAI's reference of its videos and its SDK, @grok/sdk 0.2.13, list no field of audio on any of
+  // the three endpoints.
+  // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#xai
+  test("audio fails on each video endpoint, a fallback that drops it writes no field, and generate_audio in a body goes back as it came", () => {
+    const source = input("video", "source", url("https://example.com/a.mp4"));
+    const base: GenerationRequest = { output: "video", model: "grok-imagine-video", prompt: "p" };
+    for (const request of [
+      { ...base, audio: true },
+      { ...base, audio: false, inputs: [source] },
+      { ...base, audio: true, inputs: [source], operation: "extend" as const },
+    ]) {
+      expect(unmapped((fallback) => writeGenerationRequest(API, request, { fallback }))).toEqual({
+        code: "AI_UNMAPPED",
+        items: ["field audio fail"],
+      });
+      const dropped = writeGenerationRequest(API, request, { fallback: () => "drop" });
+      expect(dropped.body).not.toHaveProperty("generate_audio");
+    }
+    for (const path of ["/videos/generations", "/videos/edits", "/videos/extensions"]) {
+      const video =
+        path === "/videos/generations" ? {} : { video: { url: "https://example.com/a.mp4" } };
+      const http: AiHttpRequest = {
+        method: "POST",
+        prefix: "/v1",
+        path,
+        body: { model: "grok-imagine-video", prompt: "p", ...video, generate_audio: true },
+      };
+      const form = readGenerationRequest(API, http);
+      expect(form.audio).toBeUndefined();
+      expect(form.extensions).toEqual({ [API]: { generate_audio: true } });
+      expect(writeGenerationRequest(API, form)).toEqual(http);
+    }
   });
 
   // xAI's reference lists no auto among the aspect ratios of its videos, which are 16:9 without one.
@@ -988,6 +1025,9 @@ describe("xAI's videos, xai.videos", () => {
     });
   });
 
+  // xAI's videos have no field of audio, so Seedance's generate_audio fails there, unless a
+  // fallback drops it.
+  // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#xai
   test("a request of Seedance converts, its settings dropped and its frames as xAI's", () => {
     const seedance: AiHttpRequest = {
       method: "POST",
@@ -1021,7 +1061,7 @@ describe("xAI's videos, xai.videos", () => {
     const written = convertGenerationRequest("ark.videos", API, seedance, {
       fallback: (item) => {
         seen.push(`${item.path} ${item.otherwise}`);
-        return undefined;
+        return item.path === "audio" ? "drop" : undefined;
       },
     });
     expect(written).toEqual({
@@ -1036,11 +1076,14 @@ describe("xAI's videos, xai.videos", () => {
         resolution: "720p",
         aspect_ratio: "16:9",
         duration: 5,
-        generate_audio: true,
         user: "user-42",
       },
     });
-    expect(seen).toEqual(["seed drop", 'extensions["ark.videos"].return_last_frame drop']);
+    expect(seen).toEqual([
+      "audio fail",
+      "seed drop",
+      'extensions["ark.videos"].return_last_frame drop',
+    ]);
     // Seedance's watermark is on by default in its examples, and xAI has no field for it.
     expect(codeOf(() => convertGenerationRequest("ark.videos", API, F.seedanceFirstFrame))).toBe(
       "AI_UNMAPPED",
