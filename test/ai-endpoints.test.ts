@@ -181,11 +181,9 @@ describe("the version prefixes of the APIs", () => {
       path: "/tasks/t-1",
     });
     expect(pollGeneration("kling.videos", { id: "t-1" })?.prefix).toBeUndefined();
-    expect(pollGeneration("bfl.flux", { id: "t-1" })).toEqual({
-      method: "GET",
-      prefix: "/v1",
-      path: "/get_result?id=t-1",
-    });
+    // BFL's tasks are polled at their polling_url only, so an id alone has no poll.
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#black-forest-labs
+    expect(failure(() => pollGeneration("bfl.flux", { id: "t-1" })).code).toBe("AI_UNMAPPED");
     const polled = pollGeneration("bfl.flux", readGenerationTask("bfl.flux", S.start));
     expect(polled).toEqual({ method: "GET", path: S.POLLING_URL });
   });

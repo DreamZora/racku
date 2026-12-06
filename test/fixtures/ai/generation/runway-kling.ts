@@ -1,11 +1,13 @@
 /**
  * Fixtures of Runway's API, `runway.videos`, and of Kling AI's API, `kling.videos`, after their
  * documentation as the decision's Evidence names it: Runway's API reference and `sdk-node` 4.29.0,
- * and Kling's pages of Kling 4.0, its error codes, and its callbacks. The examples marked as the
- * documentation's are its own, with only their hosts' prefixes removed; the others follow the
- * field lists of the same pages.
+ * and Kling's pages of Kling 4.0, its error codes, and its callbacks; and, for the mappings after
+ * the vendor check, the schemas of Runway's OpenAPI document of the version 2024-11-06. The
+ * examples marked as the documentation's are its own, with only their hosts' prefixes removed;
+ * the others follow the field lists of the same pages.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#tests
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#tests
  */
 import type { AiHttpRequest, AiHttpResponse } from "racku/ai";
 
@@ -156,6 +158,39 @@ export const runwayAleph: AiHttpRequest = {
   },
 };
 
+/**
+ * Kling 4.0 Flash through Runway, editing a source that it takes as videoUri, with a reference
+ * video of `{ uri }`, the fields of its schema in Runway's OpenAPI document.
+ */
+export const runwayKlingFlashEdit: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/video_to_video",
+  headers: RUNWAY,
+  body: {
+    model: "kling_4_flash",
+    videoUri: "https://example.com/street.mp4",
+    promptText: "Restyle the street with the camera motion of the reference",
+    ratio: "1280:720",
+    duration: 5,
+    referenceVideos: [{ uri: "https://example.com/motion.mp4" }],
+  },
+};
+
+/** Gemini Omni Flash 1.2 through Runway, with a reference video of `{ uri }`, as its schema has. */
+export const runwayGeminiReferences: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/text_to_video",
+  headers: RUNWAY,
+  body: {
+    model: "gemini_omni_flash_1.2",
+    promptText: "A dancer moving as the one in the reference",
+    ratio: "1920:1080",
+    referenceVideos: [{ uri: "https://example.com/dance.mp4" }],
+  },
+};
+
 /** Seedance 2.5 editing a video that it takes as promptVideo, with a reference and a mode. */
 export const runwaySeedanceEdit: AiHttpRequest = {
   method: "POST",
@@ -266,6 +301,29 @@ export const runwayCancelled: AiHttpResponse = {
     status: "CANCELLED",
     createdAt: "2024-06-27T19:49:32.334Z",
     cost: { credits: 0 },
+  },
+};
+
+/**
+ * A `400` that Runway's moderation refused, with the `reason` and `docUrl` of the error that its
+ * OpenAPI document gives a `400`.
+ */
+export const runwaySafetyError = {
+  status: 400,
+  body: {
+    error: "The prompt was rejected by content moderation.",
+    reason: "SAFETY.INPUT.TEXT",
+    docUrl: "https://docs.dev.runwayml.com/api",
+  },
+};
+
+/** A `400` for a model that has reached its sunset date, whose `reason` isn't moderation's. */
+export const runwaySunsetError = {
+  status: 400,
+  body: {
+    error: "The model has reached its sunset date.",
+    reason: "DEPRECATED_MODEL",
+    reasonCode: "sunset",
   },
 };
 

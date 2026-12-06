@@ -4,6 +4,7 @@
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#runway
  */
 import {
   type AiError,
@@ -87,12 +88,46 @@ const MIN_PIXELS = 100;
 /** The failure codes of Runway's moderation, such as `SAFETY.INPUT.TEXT`. */
 const MODERATED = /^(?:INPUT_PREPROCESSING\.)?SAFETY(?:\.|$)/;
 
+/** The `reason` of a `400` that Runway's moderation refused, such as `SAFETY.INPUT.TEXT`. */
+const REFUSED = /^(?:INPUT_PREPROCESSING\.)?SAFETY\./;
+
 /** The lists of references, with the type of the inputs in each. */
 const REFERENCES = [
   ["references", "image"],
   ["referenceVideos", "video"],
   ["referenceAudio", "audio"],
 ] as const;
+
+/**
+ * How a family of Runway's models takes a source, and the shape of the items of its
+ * `referenceVideos`: `{ uri }`, `{ type: "video", uri }`, or none, for a family that takes none.
+ */
+interface Family {
+  readonly source: "videoUri" | "promptVideo";
+  readonly videos: "uri" | "typed" | undefined;
+}
+
+/**
+ * The families by the start of their models' names, whose schemas refuse each other's fields;
+ * the models of the others, such as `seedance2`, `hailuo3`, `klingO3`, and `wan3`, take
+ * {@link OTHERS}.
+ *
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#runway
+ */
+const FAMILIES: readonly (readonly [string, Family])[] = [
+  ["aleph", { source: "videoUri", videos: undefined }],
+  ["gemini_omni", { source: "videoUri", videos: "uri" }],
+  ["kling_4", { source: "videoUri", videos: "uri" }],
+];
+const OTHERS: Family = { source: "promptVideo", videos: "typed" };
+
+/** The family of a model, by the start of its name. */
+function familyOf(model: unknown): Family {
+  if (typeof model === "string") {
+    for (const [start, family] of FAMILIES) if (model.startsWith(start)) return family;
+  }
+  return OTHERS;
+}
 
 function protocol(): Record<string, string> {
   return { "x-runway-version": VERSION };
@@ -151,7 +186,8 @@ function readReference(
   const media = readUri(fields.get("uri"));
   if (media === undefined) return undefined;
   fields.take("uri");
-  // The type of a reference video or sound is its list's, which the writer writes.
+  // The type of a reference video or sound is its list's, which the writer writes where the
+  // model's family takes it.
   if (type !== "image") fields.oneOf([type], "type");
   const input: GenerationInput = { type, role: "reference", media };
   extend(input, API, fields.rest());
@@ -164,21 +200,17 @@ function readReference(
  */
 function readInputs(fields: Fields): (GenerationInput | VendorItem)[] {
   const inputs: (GenerationInput | VendorItem)[] = [];
-  const source = fields.get("videoUri");
-  if (source !== undefined) {
-    fields.take("videoUri");
+  // A model takes the video to edit as videoUri or as promptVideo, by its family.
+  for (const key of ["videoUri", "promptVideo"]) {
+    const source = fields.get(key);
+    if (source === undefined) continue;
+    fields.take(key);
     const media = readUri(source);
     inputs.push(
       media === undefined
-        ? vendorInput("videoUri", source, "body.videoUri", false)
+        ? vendorInput(key, source, `body.${key}`, false)
         : { type: "video", role: "source", media },
     );
-  }
-  // Several of Runway's models take the video to edit as promptVideo; the mapping names videoUri.
-  const prompted = fields.get("promptVideo");
-  if (prompted !== undefined) {
-    fields.take("promptVideo");
-    inputs.push(vendorInput("promptVideo", prompted, "body.promptVideo", false));
   }
   // An empty list holds no input, so it stays in the extensions, from which it goes back.
   const image = fields.get("promptImage");
@@ -260,10 +292,14 @@ function readRequest(http: AiHttpRequest): GenerationRequest {
   return request;
 }
 
-/** The list and the item of an input in Runway's body, or `undefined` for one it can't take. */
+/**
+ * The list and the item of an input in Runway's body, or `undefined` for one that it can't take,
+ * such as a reference video for a family that takes none.
+ */
 function placeOf(
   input: GenerationInput,
   uri: string,
+  family: Family,
 ): { key: string; item: Record<string, unknown> } | undefined {
   if (input.type === "image" && input.role === "first_frame") {
     return { key: "promptImage", item: { uri, position: "first" } };
@@ -273,7 +309,11 @@ function placeOf(
   }
   if (input.role !== "reference") return undefined;
   if (input.type === "image") return { key: "references", item: { uri } };
-  if (input.type === "video") return { key: "referenceVideos", item: { type: "video", uri } };
+  if (input.type === "video") {
+    if (family.videos === undefined) return undefined;
+    const item = family.videos === "typed" ? { type: "video", uri } : { uri };
+    return { key: "referenceVideos", item };
+  }
   if (input.type === "audio") return { key: "referenceAudio", item: { type: "audio", uri } };
   return undefined;
 }
@@ -304,6 +344,9 @@ function bareFirstFrame(item: unknown): string | undefined {
 
 function writeInputs(inputs: readonly unknown[], out: Output, body: Record<string, unknown>): void {
   const lists = new Map<string, unknown[]>();
+  // The model's family names the field of the source and the shape of reference videos, which
+  // the other families' schemas refuse.
+  const family = familyOf(body.model);
   let source = false;
   /** Places Runway's own JSON: lists add to Runway's lists, other fields set its fields. */
   const place = (value: Record<string, unknown>): void => {
@@ -336,11 +379,11 @@ function writeInputs(inputs: readonly unknown[], out: Output, body: Record<strin
     const uri = media === undefined ? undefined : writeUri(media);
     if (uri !== undefined && known.type === "video" && known.role === "source" && !source) {
       source = true;
-      body.videoUri = uri;
+      define(body, family.source, uri);
       bareExtensions(out, known.extensions, path);
       return;
     }
-    const placed = uri === undefined ? undefined : placeOf(known, uri);
+    const placed = uri === undefined ? undefined : placeOf(known, uri, family);
     if (placed === undefined) {
       settleInput(out.unmapped("item", path, input, "fail"), path);
       return;
@@ -581,20 +624,33 @@ function readError(body: unknown, status?: number): AiError {
   const fields = new Fields(isRecord(body) ? body : {}, "body");
   const message = fields.string("error");
   if (message !== undefined) error.message = message;
-  const type = typeOfStatus(status);
-  if (type !== undefined) error.type = type;
+  // A 400 that Runway's moderation refused names its reason, which other reasons don't share.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#runway
+  const reason = status === 400 ? fields.get("reason") : undefined;
+  if (typeof reason === "string" && REFUSED.test(reason)) {
+    fields.take("reason");
+    error.code = reason;
+    error.type = "content_filter";
+  } else {
+    const type = typeOfStatus(status);
+    if (type !== undefined) error.type = type;
+  }
   if (status !== undefined) error.status = status;
   extend(error, API, fields.rest());
   return error;
 }
 
 function writeError(error: AiError): { status: number; body: Record<string, unknown> } {
+  const refused =
+    error.type === "content_filter" && error.code !== undefined && REFUSED.test(error.code);
+  let status: number;
+  if (refused) status = 400;
   // Runway sheds load with 502 and 503, which read as types whose status is another.
-  const status =
-    error.status !== undefined && typeOfStatus(error.status) === error.type
-      ? error.status
-      : statusOf(error);
+  else if (error.status !== undefined && typeOfStatus(error.status) === error.type) {
+    status = error.status;
+  } else status = statusOf(error);
   const body: Record<string, unknown> = { error: error.message };
+  if (refused) body.reason = error.code;
   const mine = error.extensions?.[API];
   if (mine !== undefined) mergeInto(body, mine);
   return { status, body };

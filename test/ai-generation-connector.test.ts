@@ -1,8 +1,9 @@
 /**
  * Tests of ai-generation/v1 in a rack: the AI device, with the setting of an API that answers at
- * once and of one that runs tasks, a caller that polls a task to its end, also where the vendor's
- * polls don't repeat the task's id, a cancel, a vendor without one, and a vendor's error on a
- * poll, which never reads as a task that failed.
+ * once and of one that runs tasks, a request that would answer with events, which fails before
+ * it is sent, a caller that polls a task to its end, also where the vendor's polls don't repeat
+ * the task's id, a cancel, a vendor without one, and a vendor's error on a poll, which never
+ * reads as a task that failed.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#tests
@@ -13,6 +14,7 @@ import {
   aiDevice,
   type GenerationApi,
   type GenerationPort,
+  type GenerationRequest,
   type GenerationTask,
   generationClient,
   pack,
@@ -26,6 +28,8 @@ let upstream: ReturnType<typeof Bun.serve>;
 const tasks = new Map<string, { polls: number; status: string }>();
 /** The polls of each of xAI's video tasks, by its request id. */
 const videos = new Map<string, number>();
+/** The requests that reached Seedream. */
+let seedreams = 0;
 let busy = false;
 
 beforeAll(() => {
@@ -47,6 +51,15 @@ beforeAll(() => {
         const id = `task-${tasks.size + 1}`;
         tasks.set(id, { polls: 0, status: "PENDING" });
         return Response.json({ id });
+      }
+      // Seedream, below Ark's version prefix, which answers at once.
+      if (request.method === "POST" && url.pathname === "/v3/images/generations") {
+        seedreams++;
+        return Response.json({
+          model: "seedream-5-0-260128",
+          created: 1789000000,
+          data: [{ url: "https://cdn.example/seedream.png", size: "2048x2048" }],
+        });
       }
       // xAI's videos: the start answers with the request id, which its polls don't repeat.
       if (request.method === "POST" && url.pathname === "/v1/videos/generations") {
@@ -151,6 +164,31 @@ describe("the generation connector", () => {
       type: "video",
       media: { type: "url", url: "https://cdn.example/video.mp4" },
     });
+  });
+
+  // BytePlus's page of Seedream's streaming answers: stream: true answers with server-sent events,
+  // which no task reads.
+  // @doc docs/reference/ai.md#seedream
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#seedream
+  test("start fails with AI_UNMAPPED before it sends Seedream's stream: true, and sends the request without it", async () => {
+    const seedream = await generator("ark.images");
+    const request: GenerationRequest = {
+      output: "image",
+      model: "seedream-5-0-260128",
+      prompt: "A lighthouse",
+    };
+    const error = await errorOf(
+      seedream.start({ ...request, extensions: { "ark.images": { stream: true } } }),
+    );
+    expect(error.code).toBe("AI_UNMAPPED");
+    expect(error.data).toEqual({
+      api: "ark.images",
+      items: [{ api: "ark.images", kind: "field", path: "stream", value: true, otherwise: "fail" }],
+    });
+    expect(seedreams).toBe(0);
+    const task = (await seedream.start(request)) as GenerationTask;
+    expect(task.status).toBe("succeeded");
+    expect(seedreams).toBe(1);
   });
 
   // @doc docs/reference/ai.md#xai-videos

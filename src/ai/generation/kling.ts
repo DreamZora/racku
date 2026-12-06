@@ -4,6 +4,7 @@
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#kling
  */
 import {
   type AiError,
@@ -13,6 +14,7 @@ import {
   invalid,
   isRecord,
   keep,
+  type Media,
   mergeInto,
   type Outcome,
   type Output,
@@ -34,6 +36,7 @@ import {
   fromMillis,
   type GenerationModule,
   jsonBody,
+  mapValue,
   mediaOf,
   own,
   pathPart,
@@ -72,6 +75,15 @@ const CONTENTS = new Map<string, { type: "image" | "video"; role: GenerationRole
 
 /** The items that make a request one of images to video, which Kling calls keyframes. */
 const FRAMES = new Set(["first_frame", "middle_frame", "last_frame"]);
+
+/**
+ * The models whose documentation lists `settings.audio: "off"`: Kling 2.6, Kling 3.0 and 3.0
+ * Omni, and Kling O1. The others, such as Kling 4.0 and 2.5 Turbo, list `native` and `original`,
+ * or no audio at all.
+ *
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#kling
+ */
+const SILENT = new Set(["kling-2.6", "kling-3.0", "kling-3.0-omni", "kling-o1"]);
 
 const STATUSES = new Statuses([
   ["submitted", "queued"],
@@ -217,8 +229,47 @@ function contentOf(input: GenerationInput): string | undefined {
   return undefined;
 }
 
+/**
+ * The `url` of an input's item: an image by URL or as base64, and a video by URL, since Kling
+ * takes videos by URL only.
+ *
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#kling
+ */
+function urlOf(type: "image" | "video", media: Media): string | undefined {
+  if (type === "image") return urlOrBase64(media);
+  return media.type === "url" ? media.url : undefined;
+}
+
+/**
+ * Gives each of several references that lacks an `id` one, `image_1`, `image_2`, and so on in
+ * their order, skipping the ids that the other items hold, since Kling 4.0 requires an id on each
+ * of several references.
+ *
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#kling
+ */
+function identify(
+  references: readonly Record<string, unknown>[],
+  contents: readonly unknown[],
+): void {
+  if (references.length < 2) return;
+  const held = new Set<string>();
+  for (const item of contents) {
+    if (isRecord(item) && typeof item.id === "string") held.add(item.id);
+  }
+  let next = 1;
+  for (const reference of references) {
+    if (reference.id !== undefined) continue;
+    while (held.has(`image_${next}`)) next++;
+    const id = `image_${next}`;
+    reference.id = id;
+    held.add(id);
+  }
+}
+
 function writeContents(inputs: readonly unknown[], out: Output): unknown[] {
   const contents: unknown[] = [];
+  /** The items of the form's image references, which may need ids. */
+  const references: Record<string, unknown>[] = [];
   const settleInput = (outcome: Outcome, path: string): void => {
     if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
     else if ("raw" in outcome) contents.push(outcome.raw);
@@ -232,7 +283,8 @@ function writeContents(inputs: readonly unknown[], out: Output): unknown[] {
     }
     const known = input as unknown as GenerationInput;
     const type = contentOf(known);
-    const url = type === undefined ? undefined : urlOrBase64(known.media);
+    const kind = type === undefined ? undefined : CONTENTS.get(type)?.type;
+    const url = kind === undefined ? undefined : urlOf(kind, known.media);
     if (type === undefined || url === undefined) {
       settleInput(out.unmapped("item", path, input, "fail"), path);
       return;
@@ -240,8 +292,10 @@ function writeContents(inputs: readonly unknown[], out: Output): unknown[] {
     const item: Record<string, unknown> = { type, url };
     out.extensions(known.extensions, path, item);
     contents.push(item);
+    if (type === "refer_image") references.push(item);
   };
   for (const [index, input] of inputs.entries()) write(input, `inputs[${index}]`);
+  identify(references, contents);
   return contents;
 }
 
@@ -288,8 +342,15 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
     put(body, ["settings", "aspect_ratio"], writeAspect(request.aspectRatio, "adaptive"));
   }
   if (request.duration !== undefined) put(body, ["settings", "duration"], request.duration);
-  if (request.audio !== undefined)
-    put(body, ["settings", "audio"], request.audio ? "native" : "off");
+  if (request.audio !== undefined) {
+    // A video without sound is off, which only some models list.
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#kling
+    mapValue(out, "audio", request.audio, "fail", body, (audio) => {
+      if (!audio && !SILENT.has(request.model ?? "")) return false;
+      put(body, ["settings", "audio"], audio ? "native" : "off");
+      return true;
+    });
+  }
   if (request.callbackUrl !== undefined)
     put(body, ["options", "callback_url"], request.callbackUrl);
   if (request.watermark !== undefined) {

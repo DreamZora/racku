@@ -1,11 +1,13 @@
 /**
- * Black Forest Labs' FLUX API, `bfl.flux`: requests to the endpoint of the model, whose fields
- * depend on the model, and the tasks they start, polled at the `polling_url` that the start
- * answers with once that URL is checked to be BFL's.
+ * Black Forest Labs' FLUX API, `bfl.flux`: requests to the endpoint of the model, with the fields
+ * of that endpoint's schema, and the tasks they start, polled only at the `polling_url` that the
+ * start answers with, once that URL is checked to be BFL's.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#http-requests-and-responses
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#black-forest-labs
  */
+import { RackError } from "../../errors.ts";
 import {
   type AiError,
   define,
@@ -18,6 +20,8 @@ import {
   mergeInto,
   type Outcome,
   type Output,
+  table,
+  type Unmapped,
   type VendorItem,
 } from "../common.ts";
 import { type AiHttpRequest, type AiHttpResponse, allowedUrl } from "../http.ts";
@@ -32,6 +36,7 @@ import {
   answerBody,
   checkAnswer,
   Fields,
+  fromRawBase64,
   type GenerationModule,
   jsonBody,
   mapValue,
@@ -66,6 +71,8 @@ const STATUSES = new Statuses([
   ["Pending", "queued"],
   ["Generating", "running"],
   ["Reasoning", "running"],
+  // The answer to a start with webhook_url, which has no polling_url.
+  ["processing", "running"],
   ["Ready", "succeeded"],
   ["Error", "failed"],
   ["Failed", "failed"],
@@ -79,45 +86,269 @@ const MODERATED = ["Content Moderated", "Request Moderated"] as const;
 const NOT_FOUND = ["Task not found"] as const;
 const FAILED = ["Error", "Failed", "No Card Generated"] as const;
 
-/** The fields of the references of the models that take them as `input_image` to `input_image_8`. */
+/** The fields of references from `input_image` to `input_image_8`. */
 const INPUT_IMAGES = [
   "input_image",
   ...Array.from({ length: 7 }, (_, index) => `input_image_${index + 2}`),
 ];
 
-const MAPPED: readonly RequestField[] = [
-  "model",
-  "prompt",
-  "width",
-  "height",
-  "aspectRatio",
-  "resolution",
-  "seed",
-  "format",
-  "userId",
-  "callbackUrl",
-  "enhancePrompt",
-];
+// --- Endpoints --------------------------------------------------------------------------------
 
-/** What a model's endpoint takes, which BFL fixes per model; the decision judges it by name. */
-interface Schema {
-  /** `flux-3-` models have no `seed`, `output_format`, or `webhook_url`. */
-  flux3: boolean;
-  /** FLUX.2 [pro] and [max] rewrite the prompt unless `disable_pup` says not to. */
-  pup: boolean;
-  /** Where the references go. */
-  references: "images" | "image" | "image_prompt" | "input_image";
+/** A field of an endpoint's schema that the form maps. */
+type Field =
+  | "prompt"
+  | "size"
+  | "aspect_ratio"
+  | "resolution"
+  | "duration"
+  | "seed"
+  | "output_format"
+  | "user"
+  | "webhook_url"
+  | "generate_audio";
+
+/** The fields of the form that each field of a schema maps; `size` is `width` and `height`. */
+const FORM_FIELDS: Readonly<Record<Field, readonly RequestField[]>> = {
+  prompt: ["prompt"],
+  size: ["width", "height"],
+  aspect_ratio: ["aspectRatio"],
+  resolution: ["resolution"],
+  duration: ["duration"],
+  seed: ["seed"],
+  output_format: ["format"],
+  user: ["userId"],
+  webhook_url: ["callbackUrl"],
+  generate_audio: ["audio"],
+};
+
+/** What an endpoint takes. */
+interface Endpoint {
+  /** What it generates. */
+  readonly output: "image" | "video";
+  /** The fields of its schema that the form maps. */
+  readonly fields: readonly Field[];
+  /** Its field of `enhancePrompt`: `disable_pup`, inverted, or `prompt_upsampling`. */
+  readonly enhance?: "disable_pup" | "prompt_upsampling";
+  /** The field of its references, and how many it takes. */
+  readonly references?: {
+    readonly field: "images" | "image" | "input_image" | "image_prompt";
+    readonly most: number;
+  };
+  /** How many references it takes beside a mask, which it takes as `mask` of the mode `white`. */
+  readonly mask?: number;
+  /** Its values of `output_format`. */
+  readonly formats?: readonly string[];
+  /** Its values of `resolution`, in its case. */
+  readonly tiers?: readonly string[];
+  /** Whether it takes frames as `keyframes`, and so has a `mode` that follows its inputs. */
+  readonly keyframes?: boolean;
+  /** Its field of a source video. */
+  readonly source?: "start_video" | "video" | "input_video";
 }
 
-function schemaOf(model: string | undefined): Schema {
-  const name = model ?? "";
+/** The values of `OutputFormat` in BFL's `openapi.json`. */
+const OUTPUT_FORMATS = ["jpeg", "png", "webp"];
+/** The values of `output_format` of FLUX 3.1 Image and FLUX 3 Image [klein]. */
+const FLUX3_FORMATS = ["jpeg", "png"];
+const IMAGE = { field: "image", most: 1 } as const;
+const IMAGE_PROMPT = { field: "image_prompt", most: 1 } as const;
+const IMAGES = { field: "images", most: 10 } as const;
+const FOUR = { field: "input_image", most: 4 } as const;
+const EIGHT = { field: "input_image", most: 8 } as const;
+
+/** The fields of the endpoints with dimensions, from FLUX.1 [dev] to FLUX.2. */
+const SIZED: readonly Field[] = ["prompt", "size", "seed", "output_format", "user", "webhook_url"];
+/** The fields of the endpoints with an aspect ratio in place of dimensions. */
+const RATIOED: readonly Field[] = [
+  "prompt",
+  "aspect_ratio",
+  "seed",
+  "output_format",
+  "user",
+  "webhook_url",
+];
+/** The fields of the endpoints that edit an image in place. */
+const EDITS: readonly Field[] = ["prompt", "seed", "output_format", "user", "webhook_url"];
+
+const DEV: Endpoint = {
+  output: "image",
+  fields: SIZED,
+  enhance: "prompt_upsampling",
+  references: IMAGE_PROMPT,
+  formats: OUTPUT_FORMATS,
+};
+const ULTRA: Endpoint = {
+  output: "image",
+  fields: RATIOED,
+  enhance: "prompt_upsampling",
+  references: IMAGE_PROMPT,
+  formats: OUTPUT_FORMATS,
+};
+const KONTEXT: Endpoint = {
+  output: "image",
+  fields: RATIOED,
+  enhance: "prompt_upsampling",
+  references: FOUR,
+  formats: OUTPUT_FORMATS,
+};
+const KLEIN: Endpoint = {
+  output: "image",
+  fields: SIZED,
+  references: FOUR,
+  formats: OUTPUT_FORMATS,
+};
+const FLUX2: Endpoint = {
+  output: "image",
+  fields: SIZED,
+  enhance: "disable_pup",
+  references: EIGHT,
+  formats: OUTPUT_FORMATS,
+};
+
+/**
+ * The endpoints by their path, after their schemas in BFL's `openapi.json` of 2026-12-05. An
+ * endpoint that the table lacks takes what {@link byName} says.
+ */
+const ENDPOINTS = table<Endpoint>({
+  "flux-3.1-image": {
+    output: "image",
+    fields: [
+      "prompt",
+      "size",
+      "aspect_ratio",
+      "resolution",
+      "output_format",
+      "user",
+      "webhook_url",
+    ],
+    references: IMAGES,
+    mask: 9,
+    formats: FLUX3_FORMATS,
+    tiers: [
+      ...["1MP", "2MP", "4MP", "8MP", "12MP", "16MP", "1k", "2k", "4k"],
+      ...["hd", "fhd", "qhd", "uhd", "match_first_image", "auto"],
+    ],
+  },
+  "flux-3-image": {
+    output: "image",
+    fields: ["prompt", "size", "aspect_ratio", "resolution", "user"],
+    references: IMAGES,
+    tiers: ["768sq", "1k", "1.5k", "2k", "4k", "match_input"],
+  },
+  "flux-3-image-klein": {
+    output: "image",
+    fields: ["prompt", "size", "aspect_ratio", "resolution", "seed", "output_format", "user"],
+    references: IMAGES,
+    formats: FLUX3_FORMATS,
+    tiers: ["768sq", "1k", "1.5k", "2k", "4k"],
+  },
+  "flux-3-video": {
+    output: "video",
+    fields: ["prompt", "aspect_ratio", "resolution", "duration", "user", "generate_audio"],
+    tiers: ["hd", "fhd", "qhd", "uhd"],
+    keyframes: true,
+    source: "start_video",
+  },
+  "flux-tools/video-edit-v1": { output: "video", fields: ["prompt", "user"], source: "video" },
+  "flux-tools/video-upscale-v1": {
+    output: "video",
+    fields: ["prompt", "user", "webhook_url"],
+    source: "input_video",
+  },
+  "flux-tools/erase-v1": {
+    output: "image",
+    fields: ["seed", "output_format", "user", "webhook_url"],
+    references: IMAGE,
+    mask: 1,
+    formats: OUTPUT_FORMATS,
+  },
+  "flux-tools/deblur-v1": {
+    output: "image",
+    fields: ["seed", "output_format", "user", "webhook_url"],
+    references: IMAGE,
+    formats: OUTPUT_FORMATS,
+  },
+  "flux-tools/outpainting-v1": {
+    output: "image",
+    fields: ["prompt", "size", "output_format", "user"],
+    enhance: "disable_pup",
+    references: { field: "input_image", most: 1 },
+    formats: OUTPUT_FORMATS,
+  },
+  "flux-pro-1.0-fill": {
+    output: "image",
+    fields: EDITS,
+    enhance: "prompt_upsampling",
+    references: IMAGE,
+    mask: 1,
+    formats: OUTPUT_FORMATS,
+  },
+  "flux-pro-1.0-expand": {
+    output: "image",
+    fields: EDITS,
+    enhance: "prompt_upsampling",
+    references: IMAGE,
+    formats: OUTPUT_FORMATS,
+  },
+  "flux-dev": DEV,
+  "flux-pro-1.1": DEV,
+  "flux-pro-1.1-ultra": ULTRA,
+  "flux-pro-1.1-ultra-finetuned": ULTRA,
+  "flux-kontext-pro": KONTEXT,
+  "flux-kontext-max": KONTEXT,
+  "flux-2-klein-4b": KLEIN,
+  "flux-2-klein-9b": KLEIN,
+  "flux-2-klein-9b-preview": KLEIN,
+  "flux-2-pro": FLUX2,
+  "flux-2-pro-preview": FLUX2,
+  "flux-2-max": FLUX2,
+  "flux-2-flex": { ...FLUX2, enhance: "prompt_upsampling" },
+});
+
+/**
+ * What an endpoint that the table lacks takes, by the start of its name, as before the table:
+ * BFL's answer says whether it takes the request.
+ */
+function byName(name: string): Endpoint {
   const flux3 = name.startsWith("flux-3-");
-  let references: Schema["references"] = "input_image";
-  if (flux3) references = "images";
-  else if (name.startsWith("flux-pro-1.0-fill") || name.startsWith("flux-pro-1.0-expand")) {
-    references = "image";
-  } else if (name.startsWith("flux-pro-1.1")) references = "image_prompt";
-  return { flux3, pup: name.startsWith("flux-2-pro") || name.startsWith("flux-2-max"), references };
+  const pup = name.startsWith("flux-2-pro") || name.startsWith("flux-2-max");
+  const endpoint: Endpoint = {
+    output: "image",
+    // flux-3- models have no seed, output_format, or webhook_url.
+    fields: flux3
+      ? ["prompt", "size", "aspect_ratio", "resolution", "user"]
+      : [
+          "prompt",
+          "size",
+          "aspect_ratio",
+          "resolution",
+          "seed",
+          "output_format",
+          "user",
+          "webhook_url",
+        ],
+    enhance: pup ? "disable_pup" : "prompt_upsampling",
+    references: EIGHT,
+    formats: OUTPUT_FORMATS,
+  };
+  if (flux3)
+    return { ...endpoint, references: { field: "images", most: Number.POSITIVE_INFINITY } };
+  if (name.startsWith("flux-pro-1.0-fill") || name.startsWith("flux-pro-1.0-expand")) {
+    return { ...endpoint, references: IMAGE, mask: 1 };
+  }
+  if (name.startsWith("flux-pro-1.1")) return { ...endpoint, references: IMAGE_PROMPT };
+  return endpoint;
+}
+
+function endpointOf(model: string | undefined): Endpoint {
+  const name = model ?? "";
+  return ENDPOINTS[name] ?? byName(name);
+}
+
+/** A tier in the case of the endpoint's values, and in lowercase where it has none of them. */
+function tierOf(endpoint: Endpoint, tier: string): string {
+  const lower = tier.toLowerCase();
+  return endpoint.tiers?.find((value) => value.toLowerCase() === lower) ?? writeTier(tier, "lower");
 }
 
 /** Whether a model's name can be the path of an endpoint: no empty or dot segments. */
@@ -131,10 +362,16 @@ function isPixels(value: unknown): value is number {
 
 // --- Requests ---------------------------------------------------------------------------------
 
+/** A video from a URL or base64, which BFL takes as an MP4. */
+function videoOf(text: string): Media | undefined {
+  return mediaOf(text) ?? fromRawBase64(text, "video/mp4");
+}
+
 /** Media from a field that holds a URL or base64, which it marks as mapped. */
-function mediaField(fields: Fields, key: string): Media | undefined {
+function mediaField(fields: Fields, key: string, video = false): Media | undefined {
   const value = fields.get(key);
-  const media = typeof value === "string" ? mediaOf(value, true) : undefined;
+  let media: Media | undefined;
+  if (typeof value === "string") media = video ? videoOf(value) : mediaOf(value, true);
   if (media !== undefined) fields.take(key);
   return media;
 }
@@ -143,9 +380,46 @@ function reference(media: Media): GenerationInput {
   return { type: "image", role: "reference", media };
 }
 
-function readInputs(fields: Fields, schema: Schema): (GenerationInput | VendorItem)[] {
+/**
+ * Reads flux-3-video's mode with its inputs: i2v's `keyframes` as a first frame, or as a first
+ * and a last frame, and v2v's `start_video` as a source that the output extends. Keyframes of
+ * another shape, such as `[seconds, image]` pairs, stay as they came, with the mode.
+ */
+function readMode(
+  fields: Fields,
+  inputs: (GenerationInput | VendorItem)[],
+  request: GenerationRequest,
+): void {
+  const mode = fields.get("mode");
+  if (mode === "t2v") fields.take("mode");
+  else if (mode === "i2v") {
+    const keyframes = fields.get("keyframes");
+    let frames: unknown[] | undefined;
+    if (typeof keyframes === "string") frames = [keyframes];
+    else if (Array.isArray(keyframes) && keyframes.length === 2) frames = keyframes;
+    const media = (frames ?? []).map((frame) =>
+      typeof frame === "string" ? mediaOf(frame, true) : undefined,
+    );
+    if (media.length === 0 || media.some((item) => item === undefined)) return;
+    fields.take("mode");
+    fields.take("keyframes");
+    for (const [index, item] of media.entries()) {
+      const role = index === 0 ? "first_frame" : "last_frame";
+      if (item !== undefined) inputs.push({ type: "image", role, media: item });
+    }
+  } else if (mode === "v2v") {
+    const video = mediaField(fields, "start_video", true);
+    if (video === undefined) return;
+    fields.take("mode");
+    inputs.push({ type: "video", role: "source", media: video });
+    request.operation = "extend";
+  }
+}
+
+function readInputs(fields: Fields, endpoint: Endpoint, request: GenerationRequest): void {
   const inputs: (GenerationInput | VendorItem)[] = [];
-  if (schema.references === "images") {
+  const field = endpoint.references?.field;
+  if (field === "images") {
     const images = fields.get("images");
     if (typeof images === "string") {
       const media = mediaField(fields, "images");
@@ -161,24 +435,32 @@ function readInputs(fields: Fields, schema: Schema): (GenerationInput | VendorIt
         }
       }
     }
-  } else if (schema.references === "image") {
-    const image = mediaField(fields, "image");
+  } else if (field === "image" || field === "image_prompt") {
+    const image = mediaField(fields, field);
     if (image !== undefined) inputs.push(reference(image));
-    const mask = mediaField(fields, "mask");
-    if (mask !== undefined)
-      inputs.push({ type: "image", role: "mask", media: mask, maskMode: "white" });
-  } else if (schema.references === "image_prompt") {
-    const image = mediaField(fields, "image_prompt");
-    if (image !== undefined) inputs.push(reference(image));
-  } else {
+  } else if (field === "input_image") {
     // The numbered fields map up to the first one missing, so that the others keep their numbers.
-    for (const key of INPUT_IMAGES) {
+    for (const key of INPUT_IMAGES.slice(0, endpoint.references?.most)) {
       const media = mediaField(fields, key);
       if (media === undefined) break;
       inputs.push(reference(media));
     }
   }
-  return inputs;
+  if (endpoint.mask !== undefined) {
+    const mask = mediaField(fields, "mask");
+    if (mask !== undefined) {
+      inputs.push({ type: "image", role: "mask", media: mask, maskMode: "white" });
+    }
+  }
+  if (endpoint.keyframes === true) readMode(fields, inputs, request);
+  else if (endpoint.source !== undefined) {
+    const video = mediaField(fields, endpoint.source, true);
+    if (video !== undefined) {
+      inputs.push({ type: "video", role: "source", media: video });
+      if (endpoint.source === "video") request.operation = "edit";
+    }
+  }
+  if (inputs.length > 0) request.inputs = inputs;
 }
 
 function readRequest(http: AiHttpRequest): GenerationRequest {
@@ -189,46 +471,72 @@ function readRequest(http: AiHttpRequest): GenerationRequest {
     });
   }
   const fields = new Fields(jsonBody(http, API), "body");
-  const schema = schemaOf(model);
-  const request: GenerationRequest = { output: "image", model };
-  const prompt = fields.string("prompt");
-  if (prompt !== undefined) request.prompt = prompt;
-  const width = fields.get("width");
-  const height = fields.get("height");
-  // FLUX.2 takes 0 for dimensions it chooses, which stays as it came.
-  if (isPixels(width) && isPixels(height)) {
-    fields.take("width");
-    fields.take("height");
-    request.width = width;
-    request.height = height;
+  const endpoint = endpointOf(model);
+  const takes = (field: Field): boolean => endpoint.fields.includes(field);
+  const request: GenerationRequest = { output: endpoint.output, model };
+  if (takes("prompt")) {
+    const prompt = fields.string("prompt");
+    if (prompt !== undefined) request.prompt = prompt;
   }
-  const ratio = fields.string("aspect_ratio");
-  if (ratio !== undefined) request.aspectRatio = readAspect(ratio);
-  const resolution = fields.string("resolution");
-  if (resolution !== undefined) request.resolution = readTier(resolution);
-  if (!schema.flux3) {
+  if (takes("size")) {
+    const width = fields.get("width");
+    const height = fields.get("height");
+    // FLUX.2 takes 0 for dimensions it chooses, which stays as it came.
+    if (isPixels(width) && isPixels(height)) {
+      fields.take("width");
+      fields.take("height");
+      request.width = width;
+      request.height = height;
+    }
+  }
+  if (takes("aspect_ratio")) {
+    const ratio = fields.string("aspect_ratio");
+    if (ratio !== undefined) request.aspectRatio = readAspect(ratio);
+  }
+  if (takes("resolution")) {
+    const resolution = fields.string("resolution");
+    if (resolution !== undefined) request.resolution = readTier(resolution);
+  }
+  if (takes("duration")) {
+    // flux-3-video's "auto" stays as it came.
+    const duration = fields.integer("duration");
+    if (duration !== undefined) request.duration = duration;
+  }
+  if (takes("seed")) {
     const seed = fields.integer("seed");
     if (seed !== undefined) request.seed = seed;
+  }
+  if (takes("output_format")) {
     const format = fields.get("output_format");
-    const type = typeof format === "string" ? FORMATS.get(format) : undefined;
+    const type =
+      typeof format === "string" && (endpoint.formats ?? []).includes(format)
+        ? FORMATS.get(format)
+        : undefined;
     if (type !== undefined) {
       fields.take("output_format");
       request.format = type;
     }
+  }
+  if (takes("webhook_url")) {
     const webhook = fields.string("webhook_url");
     if (webhook !== undefined) request.callbackUrl = webhook;
   }
-  const user = fields.string("user");
-  if (user !== undefined) request.userId = user;
-  if (schema.pup) {
+  if (takes("user")) {
+    const user = fields.string("user");
+    if (user !== undefined) request.userId = user;
+  }
+  if (takes("generate_audio")) {
+    const audio = fields.boolean("generate_audio");
+    if (audio !== undefined) request.audio = audio;
+  }
+  if (endpoint.enhance === "disable_pup") {
     const disabled = fields.boolean("disable_pup");
     if (disabled !== undefined) request.enhancePrompt = !disabled;
-  } else {
+  } else if (endpoint.enhance === "prompt_upsampling") {
     const upsampling = fields.boolean("prompt_upsampling");
     if (upsampling !== undefined) request.enhancePrompt = upsampling;
   }
-  const inputs = readInputs(fields, schema);
-  if (inputs.length > 0) request.inputs = inputs;
+  readInputs(fields, endpoint, request);
   extend(request, API, fields.rest());
   return request;
 }
@@ -249,24 +557,68 @@ function pathOf(model: string): string {
   return `/${model.split("/").map(segment).join("/")}`;
 }
 
+/** Whether an input is a frame of a role that an endpoint can write. */
+function writableFrame(input: unknown, role: string): boolean {
+  if (!isRecord(input)) return false;
+  const known = input as unknown as GenerationInput;
+  return known.type === "image" && known.role === role && urlOrBase64(known.media) !== undefined;
+}
+
+/** Whether an input is a mask that an endpoint takes, of the mode `white`. */
+function writableMask(input: unknown, endpoint: Endpoint): boolean {
+  if (endpoint.mask === undefined || !isRecord(input)) return false;
+  const known = input as unknown as GenerationInput;
+  return (
+    known.type === "image" &&
+    known.role === "mask" &&
+    known.maskMode !== "alpha" &&
+    urlOrBase64(known.media) !== undefined
+  );
+}
+
+/**
+ * Writes a request's inputs into the fields of the endpoint, and for flux-3-video its `mode`.
+ *
+ * @returns Whether it wrote a source video.
+ */
 function writeInputs(
   request: GenerationRequest,
   out: Output,
   body: Record<string, unknown>,
-  schema: Schema,
-): void {
+  endpoint: Endpoint,
+): boolean {
+  const inputs = request.inputs ?? [];
   const images: unknown[] = [];
   const used = new Set<string>();
-  let numbered = 0;
+  let references = 0;
+  // flux-3.1-image takes one reference fewer beside a mask.
+  const masked = inputs.some((input) => writableMask(input, endpoint));
+  const most = (masked ? endpoint.mask : endpoint.references?.most) ?? 0;
+  // flux-3-video's keyframes begin with the first frame: a last frame needs one, and its i2v
+  // takes no source.
+  const framed =
+    endpoint.keyframes === true && inputs.some((input) => writableFrame(input, "first_frame"));
+  const frames: string[] = [];
+  let source: string | undefined;
   const placeOf = (input: GenerationInput): string | undefined => {
-    if (input.role === "mask") {
-      const fits = schema.references === "image" && input.maskMode !== "alpha";
+    const { role, type } = input;
+    if (role === "mask") {
+      const fits = type === "image" && endpoint.mask !== undefined && input.maskMode !== "alpha";
       return fits && !used.has("mask") ? "mask" : undefined;
     }
-    if (input.role !== "reference") return undefined;
-    if (schema.references === "images") return "images";
-    if (schema.references === "input_image") return INPUT_IMAGES[numbered];
-    return used.has(schema.references) ? undefined : schema.references;
+    if (role === "reference") {
+      const field = endpoint.references?.field;
+      if (type !== "image" || field === undefined || references >= most) return undefined;
+      return field === "input_image" ? INPUT_IMAGES[references] : field;
+    }
+    if (role === "first_frame" || role === "last_frame") {
+      return type === "image" && framed && !used.has(role) ? role : undefined;
+    }
+    if (role === "source") {
+      const fits = type === "video" && endpoint.source !== undefined && !framed;
+      return fits && !used.has("source") ? "source" : undefined;
+    }
+    return undefined;
   };
   const write = (input: unknown, at: string): void => {
     if (!isRecord(input)) return;
@@ -278,7 +630,11 @@ function writeInputs(
       const value = input.value as Record<string, unknown>;
       const others: Record<string, unknown> = {};
       for (const key of Object.keys(value)) {
-        if (key === "images" && schema.references === "images" && Array.isArray(value.images)) {
+        if (
+          key === "images" &&
+          endpoint.references?.field === "images" &&
+          Array.isArray(value.images)
+        ) {
           images.push(...value.images);
         } else define(others, key, value[key]);
       }
@@ -286,17 +642,23 @@ function writeInputs(
       return;
     }
     const known = input as unknown as GenerationInput;
-    const text = known.type === "image" ? urlOrBase64(known.media) : undefined;
+    const media = known.type === "image" || known.type === "video" ? known.media : undefined;
+    const text = media === undefined ? undefined : urlOrBase64(media);
     const place = text === undefined ? undefined : placeOf(known);
-    if (place === undefined) {
+    if (text === undefined || place === undefined) {
       settleItem(out.unmapped("item", at, input, "fail"), at);
       return;
     }
-    if (place === "images") images.push(text);
-    else {
+    used.add(place);
+    if (place === "first_frame") frames[0] = text;
+    else if (place === "last_frame") frames[1] = text;
+    else if (place === "source") source = text;
+    else if (place === "images") {
+      images.push(text);
+      references++;
+    } else {
       body[place] = text;
-      used.add(place);
-      if (place.startsWith("input_image")) numbered++;
+      if (place !== "mask") references++;
     }
     // A reference is a string in BFL's request, so its fields go into the request.
     out.extensions(known.extensions, at, body);
@@ -312,50 +674,78 @@ function writeInputs(
       mergeInto(body, outcome.raw);
     }
   };
-  for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
+  for (const [index, input] of inputs.entries()) write(input, `inputs[${index}]`);
   if (images.length > 0) body.images = images;
+  if (endpoint.keyframes === true) {
+    const [first, last] = frames;
+    if (first !== undefined) {
+      body.mode = "i2v";
+      body.keyframes = last === undefined ? first : [first, last];
+    } else if (source !== undefined) {
+      body.mode = "v2v";
+      body.start_video = source;
+    } else body.mode = "t2v";
+  } else if (source !== undefined && endpoint.source !== undefined) body[endpoint.source] = source;
+  return source !== undefined;
 }
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  if (request.output !== "image") settle(out, "output", request.output, "fail", body);
+  const endpoint = endpointOf(request.model);
+  if (request.output !== endpoint.output) settle(out, "output", request.output, "fail", body);
   let path = "/";
   if (request.model === undefined) required(out, "model", body);
   else path = pathOf(request.model);
-  const schema = schemaOf(request.model);
-  if (request.prompt !== undefined) body.prompt = request.prompt;
-  if (request.width !== undefined && request.height !== undefined) {
+  // A field of the form that the endpoint's schema lacks is unmapped, as for any API.
+  const takes = (field: Field): boolean => endpoint.fields.includes(field);
+  const mapped: RequestField[] = [
+    "model",
+    ...endpoint.fields.flatMap((field) => FORM_FIELDS[field]),
+  ];
+  if (endpoint.enhance !== undefined) mapped.push("enhancePrompt");
+  if (endpoint.source === "start_video" || endpoint.source === "video") mapped.push("operation");
+  if (takes("prompt") && request.prompt !== undefined) body.prompt = request.prompt;
+  if (takes("size") && request.width !== undefined && request.height !== undefined) {
     body.width = request.width;
     body.height = request.height;
   }
-  if (request.aspectRatio !== undefined) body.aspect_ratio = writeAspect(request.aspectRatio);
-  if (request.resolution !== undefined) body.resolution = writeTier(request.resolution, "lower");
-  if (request.seed !== undefined) {
-    if (schema.flux3) settle(out, "seed", request.seed, "drop", body);
-    else body.seed = request.seed;
+  if (takes("aspect_ratio") && request.aspectRatio !== undefined) {
+    body.aspect_ratio = writeAspect(request.aspectRatio);
   }
-  if (request.format !== undefined) {
-    if (schema.flux3) settle(out, "format", request.format, "fail", body);
-    else {
-      mapValue(out, "format", request.format, "fail", body, (type) => {
-        const name = FORMAT_OF.get(type);
-        if (name === undefined) return false;
-        body.output_format = name;
-        return true;
-      });
+  if (takes("resolution") && request.resolution !== undefined) {
+    body.resolution = tierOf(endpoint, request.resolution);
+  }
+  if (takes("duration") && request.duration !== undefined) body.duration = request.duration;
+  if (takes("seed") && request.seed !== undefined) body.seed = request.seed;
+  if (takes("output_format") && request.format !== undefined) {
+    mapValue(out, "format", request.format, "fail", body, (type) => {
+      const name = FORMAT_OF.get(type);
+      if (name === undefined || !(endpoint.formats ?? []).includes(name)) return false;
+      body.output_format = name;
+      return true;
+    });
+  }
+  if (takes("user") && request.userId !== undefined) body.user = request.userId;
+  if (takes("webhook_url") && request.callbackUrl !== undefined) {
+    body.webhook_url = request.callbackUrl;
+  }
+  if (takes("generate_audio") && request.audio !== undefined) body.generate_audio = request.audio;
+  if (request.enhancePrompt !== undefined) {
+    if (endpoint.enhance === "disable_pup") body.disable_pup = !request.enhancePrompt;
+    else if (endpoint.enhance === "prompt_upsampling") {
+      body.prompt_upsampling = request.enhancePrompt;
     }
   }
-  if (request.userId !== undefined) body.user = request.userId;
-  if (request.callbackUrl !== undefined) {
-    if (schema.flux3) settle(out, "callbackUrl", request.callbackUrl, "fail", body);
-    else body.webhook_url = request.callbackUrl;
+  const source = writeInputs(request, out, body, endpoint);
+  if (request.operation !== undefined && mapped.includes("operation")) {
+    // flux-3-video's v2v continues its source, and video-edit-v1 edits it.
+    const fits =
+      endpoint.source === "start_video"
+        ? request.operation === "extend" && source
+        : request.operation === "edit";
+    if (!fits) settle(out, "operation", request.operation, "fail", body);
   }
-  if (request.enhancePrompt !== undefined) {
-    if (schema.pup) body.disable_pup = !request.enhancePrompt;
-    else body.prompt_upsampling = request.enhancePrompt;
-  }
-  writeInputs(request, out, body, schema);
-  unmappedFields(out, request, MAPPED, body);
+  unmappedFields(out, request, mapped, body);
   out.extensions(request.extensions, "", body);
   return { method: "POST", path, body };
 }
@@ -375,7 +765,20 @@ function errorOf(status: string, details: unknown): AiError {
   return error;
 }
 
-/** The image of a poll's `result`, with the result's other fields in its extensions. */
+/** Whether a sample is a video's: its URL's path ends with `.mp4` or `.mov`. */
+function isVideo(media: Media): boolean {
+  if (media.type !== "url") return false;
+  let path: string;
+  try {
+    path = new URL(media.url).pathname.toLowerCase();
+  } catch {
+    // A URL that doesn't parse names no file, so it isn't a video's.
+    return false;
+  }
+  return path.endsWith(".mp4") || path.endsWith(".mov");
+}
+
+/** The image or video of a poll's `result`, with the result's other fields in its extensions. */
 function readResult(fields: Fields): GenerationMediaOutput | undefined {
   if (fields.isNull("result")) return undefined;
   const result = fields.record("result");
@@ -385,13 +788,24 @@ function readResult(fields: Fields): GenerationMediaOutput | undefined {
   fields.take("result");
   const inner = new Fields(result, "body.result");
   inner.take("sample");
-  const output: GenerationMediaOutput = { type: "image", media };
+  // The samples of BFL's video endpoints are MP4s.
+  const output: GenerationMediaOutput = { type: isVideo(media) ? "video" : "image", media };
   extend(output, API, inner.rest());
   return output;
 }
 
+/**
+ * Whether an answer of 400 or above is a task: BFL answers a poll of a task that failed with
+ * `503` and the task as its body, with an `id` and a status of its table.
+ */
+function answersTask(http: AiHttpResponse): boolean {
+  if (http.status !== 503 || !isRecord(http.body)) return false;
+  return typeof http.body.id === "string" && STATUSES.parse(http.body.status).status !== undefined;
+}
+
 function readTask(http: AiHttpResponse): GenerationTask {
-  checkAnswer(http, API);
+  // BFL's guide says to read the status of a 503's body before taking it for an outage.
+  if (!answersTask(http)) checkAnswer(http, API);
   const fields = new Fields(answerBody(http, API), "body");
   const task: GenerationTask = {};
   const id = fields.string("id");
@@ -423,8 +837,8 @@ function readTask(http: AiHttpResponse): GenerationTask {
 const OUTPUT_DROPS = ["seed", "width", "height", "duration", "revisedPrompt"] as const;
 
 /**
- * Writes the outputs of a task into the `result` of an answer, which holds one image URL as
- * `sample` when `holds`.
+ * Writes the outputs of a task into the `result` of an answer, which holds the URL of one image
+ * or video as `sample` when `holds`.
  *
  * @returns The result, or `undefined` for none.
  */
@@ -444,7 +858,8 @@ function writeResult(
       return;
     }
     const item = output as unknown as GenerationMediaOutput;
-    const url = item.type === "image" && item.media?.type === "url" ? item.media.url : undefined;
+    const media = item.type === "image" || item.type === "video" ? item.media : undefined;
+    const url = media?.type === "url" ? media.url : undefined;
     if (!holds || sampled || url === undefined) {
       // Text and other vendors' outputs are commentary and details; media it can't hold fail.
       const otherwise = output.type === "text" || output.type === "vendor" ? "drop" : "fail";
@@ -567,12 +982,33 @@ function writeTask(
   return { status: 200, body };
 }
 
+/**
+ * The poll of a task, at its `polling_url` only, which points at the region that holds the task.
+ *
+ * @throws RackError `AI_INVALID` for a task without an id, or a `polling_url` that isn't on BFL's
+ *   hosts; `AI_UNMAPPED` for a task without a `polling_url`, its one item of the kind `field` at
+ *   the path `polling_url`.
+ */
 function poll(task: GenerationTask): AiHttpRequest {
   if (typeof task.id !== "string" || task.id === "") {
     throw invalid(`a task of ${API} without an id can't be polled`, { api: API });
   }
   const url = task.extensions?.[API]?.polling_url;
-  if (url === undefined) return { method: "GET", path: `/get_result?id=${segment(task.id)}` };
+  if (url === undefined) {
+    // BFL says not to build the URL of a poll: another host may answer "Task not found" for a
+    // task that still runs, and the result of one started with webhook_url goes to the webhook.
+    const item: Unmapped = {
+      api: API,
+      kind: "field",
+      path: "polling_url",
+      value: undefined,
+      otherwise: "fail",
+    };
+    throw new RackError("AI_UNMAPPED", `a task of ${API} without a polling_url has no poll`, {
+      api: API,
+      items: [item],
+    });
+  }
   // A caller of get hands the provider the task's extensions: the URL must be BFL's before the
   // provider sends its key there.
   if (typeof url !== "string" || !allowedUrl(url)) {
@@ -636,6 +1072,7 @@ export const bfl: GenerationModule = {
   writeRequest,
   readTask,
   writeTask,
+  answersTask,
   poll,
   // Polls answer without the polling_url, which a task that ran in a region needs.
   pollFields: ["polling_url"],

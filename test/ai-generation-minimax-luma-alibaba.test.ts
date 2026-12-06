@@ -9,6 +9,9 @@
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#what-fails-without-a-fallback
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#normalizations
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#luma
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#minimax-and-wan
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import {
@@ -91,12 +94,14 @@ const png = { type: "data" as const, data: PNG_BYTES, mediaType: "image/png" };
 
 // @doc docs/reference/ai.md#minimax
 describe("MiniMax's video generation", () => {
+  // A text-to-video request, which MiniMax requires a ratio for.
   const base: GenerationRequest = {
     output: "video",
     model: "MiniMax-H3",
     prompt: "p",
     resolution: "768p",
     duration: 6,
+    aspectRatio: "16:9",
   };
 
   test("requests come back as they were", () => {
@@ -215,10 +220,12 @@ describe("MiniMax's video generation", () => {
       { kind: "required", path: "model" },
       { kind: "required", path: "resolution" },
       { kind: "required", path: "duration" },
+      // A request of text alone is text-to-video, which requires a ratio.
+      { kind: "required", path: "aspectRatio" },
     ]);
     const written = writeGenerationRequest(
       MINIMAX,
-      { output: "video", model: "MiniMax-H3", prompt: "p" },
+      { output: "video", model: "MiniMax-H3", prompt: "p", aspectRatio: "16:9" },
       {
         fallback: (item) =>
           item.path === "resolution" ? { raw: { resolution: "768P" } } : { raw: { duration: 6 } },
@@ -229,7 +236,67 @@ describe("MiniMax's video generation", () => {
       content: [{ type: "text", text: "p" }],
       resolution: "768P",
       duration: 6,
+      ratio: "16:9",
     });
+  });
+
+  // MiniMax's reference of its video generation, version 2: "Every request must include one
+  // non-empty `text` item (the prompt is required)".
+  // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
+  test("every request needs the prompt, which an item of text of MiniMax's own can hold", () => {
+    expect(failed(() => writeGenerationRequest(MINIMAX, { ...base, prompt: undefined }))).toEqual([
+      { kind: "required", path: "prompt" },
+    ]);
+    const text = { type: "text", text: "p", weight: 1 };
+    expect(
+      writeGenerationRequest(MINIMAX, {
+        ...base,
+        prompt: undefined,
+        inputs: [{ type: "vendor", api: MINIMAX, value: text }],
+      }).body?.content,
+    ).toEqual([text]);
+  });
+
+  // MiniMax's reference: "Text-to-video (t2va, content contains only `text`): `ratio` is required
+  // and cannot be `adaptive`", and image-to-video and reference-to-video take `adaptive`.
+  // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
+  test("text-to-video requires a ratio, and not the model's choice, which frames and references take", () => {
+    expect(
+      failed(() => writeGenerationRequest(MINIMAX, { ...base, aspectRatio: undefined })),
+    ).toEqual([{ kind: "required", path: "aspectRatio" }]);
+    expect(failed(() => writeGenerationRequest(MINIMAX, { ...base, aspectRatio: "auto" }))).toEqual(
+      [{ kind: "field", path: "aspectRatio" }],
+    );
+    const replaced = writeGenerationRequest(
+      MINIMAX,
+      { ...base, aspectRatio: "auto" },
+      { fallback: () => ({ replace: "9:16" }) },
+    );
+    expect(replaced.body?.ratio).toBe("9:16");
+    const kept = writeGenerationRequest(MINIMAX, {
+      ...base,
+      aspectRatio: undefined,
+      extensions: { [MINIMAX]: { ratio: "1:1" } },
+    });
+    expect(kept.body?.ratio).toBe("1:1");
+    const frame: GenerationInput = {
+      type: "image",
+      role: "first_frame",
+      media: url("https://e.com/a.png"),
+    };
+    const reference: GenerationInput = { ...frame, role: "reference" };
+    for (const input of [frame, reference]) {
+      expect(
+        writeGenerationRequest(MINIMAX, { ...base, aspectRatio: "auto", inputs: [input] }).body
+          ?.ratio,
+      ).toBe("adaptive");
+      const without = writeGenerationRequest(MINIMAX, {
+        ...base,
+        aspectRatio: undefined,
+        inputs: [input],
+      });
+      expect(without.body?.ratio).toBeUndefined();
+    }
   });
 
   test("fields it has no field for fail or drop, through the fallback", () => {
@@ -271,14 +338,13 @@ describe("MiniMax's video generation", () => {
       count: 1,
       watermark: false,
       seed: 7,
-      aspectRatio: "auto",
     });
     expect(kept.body).toEqual({
       model: "MiniMax-H3",
       content: [{ type: "text", text: "p" }],
       resolution: "768P",
       duration: 6,
-      ratio: "adaptive",
+      ratio: "16:9",
       aigc_watermark: false,
     });
   });
@@ -564,6 +630,7 @@ describe("Luma's Agents API", () => {
       F.lumaReframe,
       F.lumaImage,
       F.lumaImageEdit,
+      F.lumaImageReferences,
     ]) {
       roundTrip(LUMA, fixture);
     }
@@ -599,6 +666,7 @@ describe("Luma's Agents API", () => {
       ],
       extensions: { [LUMA]: { video: { edit: { strength: "flex_2" } } } },
     });
+    // An image's source is what the edit changes, and image_ref holds references.
     expect(readGenerationRequest(LUMA, F.lumaImageEdit)).toEqual({
       output: "image",
       model: "uni-1",
@@ -606,11 +674,24 @@ describe("Luma's Agents API", () => {
       inputs: [
         {
           type: "image",
-          role: "reference",
+          role: "source",
           media: { type: "file", id: "a1b2c3d4-e5f6-7890-abcd-ef0123456789", vendor: "luma" },
         },
+        { type: "image", role: "reference", media: url("https://example.com/style.jpg") },
       ],
-      extensions: { [LUMA]: { image_ref: [{ url: "https://example.com/style.jpg" }] } },
+    });
+    expect(readGenerationRequest(LUMA, F.lumaImageReferences)).toEqual({
+      output: "image",
+      prompt: "The product on a beach at golden hour, lit as in the references",
+      format: "image/jpeg",
+      inputs: [
+        { type: "image", role: "reference", media: url("https://example.com/product.jpg") },
+        { type: "image", role: "reference", media: png },
+      ],
+    });
+    expect(readGenerationRequest(LUMA, F.lumaImage)).toMatchObject({
+      format: "image/png",
+      extensions: { [LUMA]: { style: "auto" } },
     });
   });
 
@@ -632,9 +713,16 @@ describe("Luma's Agents API", () => {
     expect(typeOf({ ...base, inputs: [source] })).toBe("video_edit");
     expect(typeOf({ ...base, operation: "edit" })).toBe("video_edit");
     expect(typeOf({ ...base, output: "image", model: "uni-1" })).toBe("image");
-    expect(typeOf({ ...base, output: "image", model: "uni-1", inputs: [reference] })).toBe(
-      "image_edit",
-    );
+    // A reference guides a new image; a source makes an edit.
+    expect(typeOf({ ...base, output: "image", model: "uni-1", inputs: [reference] })).toBe("image");
+    expect(
+      typeOf({
+        ...base,
+        output: "image",
+        model: "uni-1",
+        inputs: [{ ...reference, role: "source" }],
+      }),
+    ).toBe("image_edit");
     const bare = readGenerationRequest(LUMA, {
       method: "POST",
       path: "/generations",
@@ -700,6 +788,154 @@ describe("Luma's Agents API", () => {
       [{ ...frame, media: { type: "file" as const, id: "f", vendor: "minimax" } }],
     ]) {
       expect(codeOf(() => writeGenerationRequest(LUMA, { ...base, inputs }))).toBe("AI_UNMAPPED");
+    }
+  });
+
+  // Luma's guides: "source.url and source.data both require a video/* source.media_type".
+  // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
+  // @doc docs/reference/ai.md#generation-normalizations
+  test("a video's media type is its media's own or its URL's extension, and required otherwise", () => {
+    const sourceOf = (
+      media: GenerationInput["media"],
+      options?: Parameters<typeof writeGenerationRequest>[2],
+    ) =>
+      writeGenerationRequest(
+        LUMA,
+        { ...base, inputs: [{ type: "video", role: "source", media }] },
+        options,
+      ).body?.source;
+    expect(sourceOf(url("https://e.com/v.mp4"))).toEqual({
+      url: "https://e.com/v.mp4",
+      media_type: "video/mp4",
+    });
+    expect(sourceOf(url("https://e.com/v.mov"))).toEqual({
+      url: "https://e.com/v.mov",
+      media_type: "video/quicktime",
+    });
+    expect(sourceOf(url("https://e.com/clip.WEBM?sig=1#t=2"))).toEqual({
+      url: "https://e.com/clip.WEBM?sig=1#t=2",
+      media_type: "video/webm",
+    });
+    expect(sourceOf({ type: "url", url: "https://e.com/stream", mediaType: "video/mp4" })).toEqual({
+      url: "https://e.com/stream",
+      media_type: "video/mp4",
+    });
+    expect(sourceOf({ ...png, mediaType: "video/mp4" })).toEqual({
+      data: F.PNG,
+      media_type: "video/mp4",
+    });
+    expect(sourceOf({ type: "file", id: "f-1", vendor: "luma" })).toEqual({ file_id: "f-1" });
+    // Only the path counts, and only the extensions of the videos that Luma takes.
+    for (const address of [
+      "https://e.com/stream",
+      "https://e.com/v.mkv",
+      "https://v.mp4.example/watch",
+      "https://e.com/watch?file=v.mp4",
+    ]) {
+      expect(failed(() => sourceOf(url(address)))).toEqual([
+        { kind: "required", path: "inputs[0].media.mediaType" },
+      ]);
+    }
+    expect(
+      sourceOf(url("https://e.com/stream"), {
+        fallback: () => ({ raw: { media_type: "video/mp4" } }),
+      }),
+    ).toEqual({ url: "https://e.com/stream", media_type: "video/mp4" });
+  });
+
+  // Luma's guides: "`image_ref` is not image editing", with up to 9 references.
+  // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
+  test("an image's references guide it in image_ref, up to 9 or 8 beside a source", () => {
+    const image = (index: number): GenerationInput => ({
+      type: "image",
+      role: "reference",
+      media: url(`https://e.com/${index}.png`),
+    });
+    const request: GenerationRequest = { output: "image", prompt: "p" };
+    const nine = Array.from({ length: 9 }, (_, index) => image(index));
+    expect(writeGenerationRequest(LUMA, { ...request, inputs: nine }).body).toEqual({
+      prompt: "p",
+      type: "image",
+      image_ref: nine.map((_, index) => ({ url: `https://e.com/${index}.png` })),
+    });
+    expect(
+      failed(() => writeGenerationRequest(LUMA, { ...request, inputs: [...nine, image(9)] })),
+    ).toEqual([{ kind: "item", path: "inputs[9]" }]);
+    const source: GenerationInput = {
+      type: "image",
+      role: "source",
+      media: { type: "file", id: "f-1", vendor: "luma" },
+    };
+    const edit = writeGenerationRequest(LUMA, { ...request, inputs: [source, ...nine.slice(1)] });
+    expect(edit.body).toEqual({
+      prompt: "p",
+      type: "image_edit",
+      source: { file_id: "f-1" },
+      image_ref: nine.slice(1).map((_, index) => ({ url: `https://e.com/${index + 1}.png` })),
+    });
+    expect(
+      failed(() => writeGenerationRequest(LUMA, { ...request, inputs: [...nine, source] })),
+    ).toEqual([{ kind: "item", path: "inputs[8]" }]);
+    // A list with an item that isn't the media of an image, such as a generation, stays whole.
+    const listed = [{ url: "https://e.com/a.png" }, { generation_id: F.LUMA_ID }];
+    const kept = readGenerationRequest(LUMA, {
+      method: "POST",
+      path: "/generations",
+      body: { type: "image", prompt: "p", image_ref: listed },
+    });
+    expect(kept.inputs).toBeUndefined();
+    expect(kept.extensions?.[LUMA]?.image_ref).toEqual(listed);
+  });
+
+  // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
+  test("an image's format is its output_format, png or jpeg, and resolution and duration have no field", () => {
+    const image: GenerationRequest = { output: "image", prompt: "p" };
+    expect(writeGenerationRequest(LUMA, { ...image, format: "image/jpeg" }).body).toEqual({
+      prompt: "p",
+      type: "image",
+      output_format: "jpeg",
+    });
+    expect(failed(() => writeGenerationRequest(LUMA, { ...image, format: "image/webp" }))).toEqual([
+      { kind: "field", path: "format" },
+    ]);
+    expect(
+      failed(() => writeGenerationRequest(LUMA, { ...image, resolution: "2k", duration: 5 })),
+    ).toEqual([
+      { kind: "field", path: "resolution" },
+      { kind: "field", path: "duration" },
+    ]);
+    // A video's format has no field.
+    expect(failed(() => writeGenerationRequest(LUMA, { ...base, format: "video/mp4" }))).toEqual([
+      { kind: "field", path: "format" },
+    ]);
+    // A video's options in a request of an image, and formats the form doesn't map, stay.
+    expect(
+      readGenerationRequest(LUMA, {
+        method: "POST",
+        path: "/generations",
+        body: { type: "image", prompt: "p", video: { resolution: "720p" }, output_format: "webp" },
+      }),
+    ).toEqual({
+      output: "image",
+      prompt: "p",
+      extensions: { [LUMA]: { video: { resolution: "720p" }, output_format: "webp" } },
+    });
+  });
+
+  // Luma's guides: uni-1 is the default model of images, and a prompt is required.
+  // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
+  test("an image may leave the model to Luma's default, and every request needs a prompt", () => {
+    expect(writeGenerationRequest(LUMA, { output: "image", prompt: "p" }).body).toEqual({
+      prompt: "p",
+      type: "image",
+    });
+    expect(failed(() => writeGenerationRequest(LUMA, { output: "video", prompt: "p" }))).toEqual([
+      { kind: "required", path: "model" },
+    ]);
+    for (const output of ["image", "video"]) {
+      expect(failed(() => writeGenerationRequest(LUMA, { output, model: "m" }))).toEqual([
+        { kind: "required", path: "prompt" },
+      ]);
     }
   });
 
@@ -887,9 +1123,57 @@ describe("Wan on Alibaba Cloud Model Studio", () => {
       F.wanReferences,
       F.wanLegacy,
       F.wanUploaded,
+      F.wanEdit,
     ]) {
       roundTrip(ALIBABA, fixture);
     }
+  });
+
+  // Alibaba's reference of Wan 2.7's video edits: "`video`: Required. The video to be edited.",
+  // an item of input.media given by a public URL.
+  test("a source is an item of the type video, by URL, as Alibaba's video edits take it", () => {
+    expect(readGenerationRequest(ALIBABA, F.wanEdit).inputs).toEqual([
+      {
+        type: "video",
+        role: "source",
+        media: url(
+          "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20260403/nlspwm/T2VA_22.mp4",
+        ),
+      },
+      {
+        type: "image",
+        role: "reference",
+        media: url(
+          "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20260402/fwjpqf/wan2.7-videoedit-change-clothes.png",
+        ),
+      },
+    ]);
+    const source: GenerationInput = {
+      type: "video",
+      role: "source",
+      media: url("https://e.com/v.mp4"),
+    };
+    expect(writeGenerationRequest(ALIBABA, { ...base, inputs: [source] }).body?.input).toEqual({
+      prompt: "p",
+      media: [{ type: "video", url: "https://e.com/v.mp4" }],
+    });
+    // A video as bytes has no item, and one as a data URL reads as a vendor item.
+    expect(
+      failed(() =>
+        writeGenerationRequest(ALIBABA, {
+          ...base,
+          inputs: [{ ...source, media: { ...png, mediaType: "video/mp4" } }],
+        }),
+      ),
+    ).toEqual([{ kind: "item", path: "inputs[0]" }]);
+    const data = { type: "video", url: `data:video/mp4;base64,${F.PNG}` };
+    expect(
+      readGenerationRequest(ALIBABA, {
+        method: "POST",
+        path: "/services/aigc/video-generation/video-synthesis",
+        body: { model: "wan2.7-videoedit", input: { prompt: "p", media: [data] } },
+      }).inputs,
+    ).toEqual([{ type: "vendor", api: ALIBABA, value: data }]);
   });
 
   test("the fields of a request read as the mapping says", () => {
@@ -1028,7 +1312,8 @@ describe("Wan on Alibaba Cloud Model Studio", () => {
       { type: "video" as const, role: "reference", media: { ...png, mediaType: "video/mp4" } },
       { type: "audio" as const, role: "reference", media: { ...png, mediaType: "audio/wav" } },
       { type: "image" as const, role: "mask", media: png, maskMode: "white" as const },
-      { type: "video" as const, role: "source", media: url("https://e.com/v.mp4") },
+      // A source goes by URL, as Alibaba's video edits take it.
+      { type: "video" as const, role: "source", media: { ...png, mediaType: "video/mp4" } },
       {
         type: "image" as const,
         role: "reference",
@@ -1312,6 +1597,90 @@ describe("a conversion from MiniMax to Wan", () => {
         video_url:
           "https://video-product.cdn.minimax.io/inference_output/rollout/2026-07-27/6c68f487-4b33-48cb-8c92-1631f63f6682/output.mp4",
       },
+    });
+  });
+});
+
+describe("a conversion from Wan to MiniMax", () => {
+  // MiniMax's reference: text-to-video "`ratio` is required and cannot be `adaptive`".
+  test("text-to-video with the model's choice of ratio fails at MiniMax, and a fallback replaces it", () => {
+    expect(failed(() => convertGenerationRequest(ALIBABA, MINIMAX, F.wanFull))).toEqual([
+      { kind: "field", path: "aspectRatio" },
+    ]);
+    const written = convertGenerationRequest(ALIBABA, MINIMAX, F.wanFull, {
+      fallback: (item) => (item.path === "aspectRatio" ? { replace: "16:9" } : undefined),
+    });
+    expect(written.body).toEqual({
+      model: "wan3.0-video",
+      content: [{ type: "text", text: "A detective walks through a rainy street at night" }],
+      resolution: "1080P",
+      duration: 15,
+      ratio: "16:9",
+      generate_audio: true,
+      aigc_watermark: false,
+    });
+  });
+});
+
+describe("a conversion from Luma to Wan", () => {
+  test("a video edit's source becomes Wan's item of the type video, and the edit's operation has no field", () => {
+    expect(failed(() => convertGenerationRequest(LUMA, ALIBABA, F.lumaEdit))).toEqual([
+      { kind: "field", path: "operation" },
+    ]);
+    const written = convertGenerationRequest(LUMA, ALIBABA, F.lumaEdit, {
+      fallback: (item) => (item.path === "operation" ? "drop" : undefined),
+    });
+    expect(written.body).toEqual({
+      model: "ray-3.2",
+      input: {
+        prompt: "Transform the scene into moonlit 35mm film footage",
+        media: [{ type: "video", url: "https://example.com/source.mp4" }],
+      },
+      parameters: { resolution: "720P" },
+    });
+  });
+});
+
+// @doc docs/reference/ai.md#luma
+describe("a conversion from OpenAI's Images API to Luma", () => {
+  const edit: AiHttpRequest = {
+    method: "POST",
+    prefix: "/v1",
+    path: "/images/edits",
+    body: {
+      model: "gpt-image-2",
+      prompt: "Put the otter in a teacup",
+      images: [
+        { image_url: "https://example.com/otter.png" },
+        { image_url: "https://example.com/cup.png" },
+      ],
+      output_format: "jpeg",
+    },
+  };
+
+  // Luma's guides: "`image_ref` is not image editing".
+  test("an edit's images guide a new image, unless the caller gives one the role of the source", () => {
+    expect(convertGenerationRequest("openai.images", LUMA, edit).body).toEqual({
+      model: "gpt-image-2",
+      prompt: "Put the otter in a teacup",
+      image_ref: [{ url: "https://example.com/otter.png" }, { url: "https://example.com/cup.png" }],
+      output_format: "jpeg",
+      type: "image",
+    });
+    const form = readGenerationRequest("openai.images", edit);
+    const [otter, cup] = form.inputs as GenerationInput[];
+    expect(
+      writeGenerationRequest(LUMA, {
+        ...form,
+        inputs: [{ ...(otter as GenerationInput), role: "source" }, cup as GenerationInput],
+      }).body,
+    ).toEqual({
+      model: "gpt-image-2",
+      prompt: "Put the otter in a teacup",
+      source: { url: "https://example.com/otter.png" },
+      image_ref: [{ url: "https://example.com/cup.png" }],
+      output_format: "jpeg",
+      type: "image_edit",
     });
   });
 });

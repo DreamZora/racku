@@ -601,6 +601,190 @@ describe("xAI's videos, xai.videos", () => {
     );
   });
 
+  // xAI's reference lists no auto among the aspect ratios of its videos, which are 16:9 without one.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+  // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
+  test("aspectRatio auto fails, since xAI's videos have no auto, and a literal auto stays as it came", () => {
+    expect(
+      unmapped((fallback) =>
+        writeGenerationRequest(API, { ...base, aspectRatio: "auto" }, { fallback }),
+      ),
+    ).toEqual({ code: "AI_UNMAPPED", items: ["field aspectRatio fail"] });
+    const replaced = writeGenerationRequest(
+      API,
+      { ...base, aspectRatio: "auto" },
+      { fallback: () => ({ replace: "16:9" }) },
+    );
+    expect(replaced.body).toEqual({
+      model: "grok-imagine-video-1.5",
+      prompt: "p",
+      aspect_ratio: "16:9",
+    });
+    const literal: AiHttpRequest = {
+      method: "POST",
+      prefix: "/v1",
+      path: "/videos/generations",
+      body: { model: "grok-imagine-video-1.5", prompt: "p", aspect_ratio: "auto" },
+    };
+    const read = readGenerationRequest(API, literal);
+    expect(read).toEqual({
+      output: "video",
+      model: "grok-imagine-video-1.5",
+      prompt: "p",
+      extensions: { [API]: { aspect_ratio: "auto" } },
+    });
+    expect(writeGenerationRequest(API, read)).toEqual(literal);
+    // Seedance's adaptive reads as auto, which has no equivalent here.
+    const seedance: AiHttpRequest = {
+      method: "POST",
+      path: "/contents/generations/tasks",
+      body: {
+        model: "dreamina-seedance-2-5-260628",
+        content: [{ type: "text", text: "A lighthouse at dusk" }],
+        ratio: "adaptive",
+      },
+    };
+    expect(
+      unmapped((fallback) => convertGenerationRequest("ark.videos", API, seedance, { fallback })),
+    ).toEqual({ code: "AI_UNMAPPED", items: ["field aspectRatio fail"] });
+  });
+
+  // xAI's reference lists model, prompt, user, and video for /videos/edits, and no duration,
+  // aspect_ratio, resolution, generate_audio, frames, or references.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+  // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
+  test("an edit takes its prompt, model, source, and user, and its duration, ratio, resolution, audio, frames, and references fail", () => {
+    const edit: GenerationRequest = {
+      ...base,
+      operation: "edit",
+      duration: 6,
+      aspectRatio: "16:9",
+      resolution: "720p",
+      audio: true,
+      userId: "user-42",
+      inputs: [
+        source,
+        input("image", "first_frame", url("https://example.com/f.png")),
+        input("image", "last_frame", url("https://example.com/l.png")),
+        input("image", "reference", url("https://example.com/r.png")),
+        input("audio", "reference", wav),
+      ],
+    };
+    expect(unmapped((fallback) => writeGenerationRequest(API, edit, { fallback }))).toEqual({
+      code: "AI_UNMAPPED",
+      items: [
+        "item inputs[1] fail",
+        "item inputs[2] fail",
+        "item inputs[3] fail",
+        "item inputs[4] fail",
+        "field aspectRatio fail",
+        "field resolution fail",
+        "field duration fail",
+        "field audio fail",
+      ],
+    });
+    expect(writeGenerationRequest(API, edit, { fallback: () => "drop" })).toEqual({
+      method: "POST",
+      prefix: "/v1",
+      path: "/videos/edits",
+      body: {
+        model: "grok-imagine-video-1.5",
+        prompt: "p",
+        user: "user-42",
+        video: { url: "https://example.com/v.mp4" },
+      },
+    });
+  });
+
+  // xAI's reference lists model, prompt, video, and duration, the seconds that it adds, for
+  // /videos/extensions, and no user, aspect_ratio, resolution, generate_audio, frames, or
+  // references.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+  test("an extension takes its prompt, model, source, and duration, its ratio, resolution, audio, frames, and references fail, and its user drops", () => {
+    const extension: GenerationRequest = {
+      ...base,
+      operation: "extend",
+      duration: 4,
+      aspectRatio: "16:9",
+      resolution: "720p",
+      audio: false,
+      userId: "user-42",
+      inputs: [source, input("image", "reference", url("https://example.com/r.png"))],
+    };
+    expect(unmapped((fallback) => writeGenerationRequest(API, extension, { fallback }))).toEqual({
+      code: "AI_UNMAPPED",
+      items: [
+        "item inputs[1] fail",
+        "field aspectRatio fail",
+        "field resolution fail",
+        "field audio fail",
+        "field userId drop",
+      ],
+    });
+    const added = { ...base, operation: "extend" as const, duration: 4, userId: "user-42" };
+    expect(writeGenerationRequest(API, { ...added, inputs: [source] })).toEqual({
+      method: "POST",
+      prefix: "/v1",
+      path: "/videos/extensions",
+      body: {
+        model: "grok-imagine-video-1.5",
+        prompt: "p",
+        duration: 4,
+        video: { url: "https://example.com/v.mp4" },
+      },
+    });
+    // An extension of Seedance converts without what xAI's extensions don't take.
+    const seedance: AiHttpRequest = {
+      method: "POST",
+      path: "/contents/generations/tasks",
+      body: {
+        model: "dreamina-seedance-2-5-260628",
+        content: [
+          { type: "text", text: "Extend Video 1 forward: the train leaves the station at dusk" },
+          {
+            type: "video_url",
+            video_url: { url: "https://example.com/train.mp4" },
+            role: "reference_video",
+          },
+          {
+            type: "image_url",
+            image_url: { url: "https://example.com/station.png" },
+            role: "reference_image",
+          },
+        ],
+        omni_reference_task_type: "extend",
+        resolution: "1080p",
+        ratio: "16:9",
+        duration: 8,
+        safety_identifier: "user-42",
+      },
+    };
+    const seen: string[] = [];
+    const written = convertGenerationRequest("ark.videos", API, seedance, {
+      fallback: (item) => {
+        seen.push(`${item.kind} ${item.path} ${item.otherwise}`);
+        return "drop";
+      },
+    });
+    expect(written).toEqual({
+      method: "POST",
+      prefix: "/v1",
+      path: "/videos/extensions",
+      body: {
+        model: "dreamina-seedance-2-5-260628",
+        prompt: "Extend Video 1 forward: the train leaves the station at dusk",
+        duration: 8,
+        video: { url: "https://example.com/train.mp4" },
+      },
+    });
+    expect(seen).toEqual([
+      "item inputs[1] fail",
+      "field aspectRatio fail",
+      "field resolution fail",
+      "field userId drop",
+    ]);
+  });
+
   test("starts and polls come back as they were", () => {
     expect(asStart(API, readGenerationTask(API, F.xaiVideoStart))).toEqual(F.xaiVideoStart);
     for (const fixture of [
@@ -863,9 +1047,15 @@ describe("xAI's videos, xai.videos", () => {
     );
   });
 
-  test("an edit of Seedance converts to xAI's edit of its source", () => {
+  // xAI's reference lists no aspect_ratio for /videos/edits, and its videos have no auto.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+  test("an edit of Seedance converts to xAI's edit of its source, without its ratio", () => {
+    const seen: string[] = [];
     const written = convertGenerationRequest("ark.videos", API, F.seedanceEdit, {
-      fallback: () => "drop",
+      fallback: (item) => {
+        seen.push(`${item.kind} ${item.path} ${item.otherwise}`);
+        return "drop";
+      },
     });
     expect(written).toEqual({
       method: "POST",
@@ -874,10 +1064,13 @@ describe("xAI's videos, xai.videos", () => {
       body: {
         model: "dreamina-seedance-2-5-260628",
         prompt: "Replace the red car in Video 1 with a blue bicycle",
-        aspect_ratio: "auto",
         video: { url: "https://example.com/street.mp4" },
       },
     });
+    expect(seen).toEqual([
+      "field aspectRatio fail",
+      'extension extensions["ark.videos"].duration drop',
+    ]);
   });
 
   test("a task of Seedance converts to a poll, its video passing xAI's moderation", () => {
@@ -1565,24 +1758,103 @@ describe("errors of xAI and Ark", () => {
     }
   });
 
-  test("xAI's errors read and write with OpenAI's shape, and content_filter is an invalid request", () => {
+  // xAI's SDK, @grok/sdk 0.2.13, reads an error body's message from a string `error` beside its
+  // `code`, or from OpenAI's `error` object, and reads 529 as an overload.
+  // @doc docs/reference/ai.md#xai-images
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+  test("xAI's errors read in its shape, { code, error }, and in OpenAI's, and write in xAI's", () => {
     for (const api of ["xai.images", "xai.videos"] as const) {
       const error = readError(api, F.xaiError.body, 400);
       expect(error).toEqual({
+        message: "Unsupported aspect ratio 7:3",
+        code: "Client specified an invalid argument",
+        type: "invalid_request",
+        status: 400,
+      });
+      expect(writeError(api, error)).toEqual(F.xaiError);
+      // OpenAI's shape reads as before, and writes in xAI's, which has no field for the parameter.
+      const openai = readError(api, F.xaiOpenAiError.body, 400);
+      expect(openai).toEqual({
         message: "Unsupported aspect ratio 7:3",
         type: "invalid_request",
         code: "invalid_argument",
         param: "aspect_ratio",
         status: 400,
       });
-      expect(writeError(api, error)).toEqual(F.xaiError);
+      expect(writeError(api, openai)).toEqual({
+        status: 400,
+        body: { code: "invalid_argument", error: "Unsupported aspect ratio 7:3" },
+      });
+      // A field of its own goes back, but no extension takes the place of the message.
+      const kept = readError(api, { code: "c", error: "m", request_id: "r-1" }, 404);
+      expect(kept).toEqual({
+        message: "m",
+        code: "c",
+        type: "not_found",
+        status: 404,
+        extensions: { [api]: { request_id: "r-1" } },
+      });
+      expect(writeError(api, kept)).toEqual({
+        status: 404,
+        body: { code: "c", error: "m", request_id: "r-1" },
+      });
+      const odd = readError(api, { error: { message: "m", type: "odd_error" } }, 400);
+      expect(odd.extensions).toEqual({ [api]: { error: { type: "odd_error" } } });
+      expect(writeError(api, odd)).toEqual({ status: 400, body: { error: "m" } });
+      // content_filter is an invalid request, and an error without a code is written without one.
       expect(writeError(api, { message: "blocked", type: "content_filter" })).toEqual({
         status: 400,
-        body: {
-          error: { message: "blocked", type: "invalid_request_error", param: null, code: null },
-        },
+        body: { error: "blocked" },
       });
     }
+  });
+
+  // @doc docs/reference/ai.md#xai-images
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+  test("529 reads as overloaded in either shape, as xAI's SDK reads it, and keeps its status", () => {
+    for (const api of ["xai.images", "xai.videos"] as const) {
+      const error = readError(api, F.xaiOverloaded.body, 529);
+      expect(error).toEqual({
+        message: "The service is overloaded, try again later",
+        code: "Service overloaded",
+        type: "overloaded",
+        status: 529,
+      });
+      expect(writeError(api, error)).toEqual(F.xaiOverloaded);
+      expect(readError(api, { error: { message: "Busy" } }, 529).type).toBe("overloaded");
+      expect(readError(api, "Busy", 529)).toEqual({
+        message: "Busy",
+        type: "overloaded",
+        status: 529,
+      });
+      // An overload without a status of its own is written with 503.
+      expect(writeError(api, { message: "Busy", type: "overloaded" }).status).toBe(503);
+    }
+  });
+
+  // @doc docs/reference/ai.md#xai-images
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+  test("an error of OpenAI's Images API converts to xAI's shape", () => {
+    const moderated = readError(
+      "openai.images",
+      {
+        error: {
+          message: "Your request was rejected by the safety system.",
+          type: "image_generation_user_error",
+          param: null,
+          code: "moderation_blocked",
+        },
+      },
+      400,
+    );
+    expect(moderated.type).toBe("content_filter");
+    expect(writeError("xai.images", moderated)).toEqual({
+      status: 400,
+      body: {
+        code: "moderation_blocked",
+        error: "Your request was rejected by the safety system.",
+      },
+    });
   });
 
   test("Ark's moderation codes read as content_filter, which is its moderation error, with 400", () => {

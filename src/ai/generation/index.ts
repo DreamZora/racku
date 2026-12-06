@@ -131,10 +131,37 @@ export function writeGenerationRequest(
  * @param http The answer, as `fromResponse()` describes it.
  * @returns The task.
  * @throws RackError `AI_INVALID` for an answer with a status of 400 or above, which `readError`
- *   reads, or one that isn't the structure of the API's answers at all.
+ *   reads, other than BFL's `503` with a task as its body, which reads as that task; or for one
+ *   that isn't the structure of the API's answers at all.
  */
 export function readGenerationTask(api: GenerationApi, http: AiHttpResponse): GenerationTask {
   return moduleOf(api).readTask(checkResponse(http, api));
+}
+
+/**
+ * Whether an answer with a status of 400 or above reads as a task, as BFL's `503` with a task as
+ * its body does, which is the one such answer.
+ *
+ * @param api The API's id.
+ * @param http The answer, its body read.
+ * @returns Whether `readGenerationTask` reads it as a task.
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#black-forest-labs
+ */
+export function isTaskAnswer(api: GenerationApi, http: AiHttpResponse): boolean {
+  return http.status >= 400 && moduleOf(api).answersTask?.(http) === true;
+}
+
+/**
+ * The path of a field of a written request that asks for an answer that `readGenerationTask`
+ * can't read, such as Seedream's `stream: true`, which answers with server-sent events.
+ *
+ * @param api The API's id.
+ * @param http The request, as `writeGenerationRequest` wrote it.
+ * @returns The field's path, or `undefined` when the answer is one that reads as a task.
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#seedream
+ */
+export function unreadableField(api: GenerationApi, http: AiHttpRequest): string | undefined {
+  return moduleOf(api).unreadable?.(http);
 }
 
 /**
@@ -173,7 +200,8 @@ function checkTask(task: unknown, api: string): GenerationTask {
  * @param task The task, of which the poll uses its id, model, and extensions.
  * @returns The HTTP request, or `undefined` for an API that answers at once.
  * @throws RackError `AI_INVALID` for a task without the id that the API polls with, or a polling
- *   URL on a host that isn't the API's.
+ *   URL on a host that isn't the API's; `AI_UNMAPPED` for a task of BFL without a `polling_url`,
+ *   its one item of the kind `field` at the path `polling_url`, since BFL is polled only there.
  */
 export function pollGeneration(
   api: GenerationApi,

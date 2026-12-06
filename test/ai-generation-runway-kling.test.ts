@@ -8,6 +8,9 @@
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#normalizations
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#what-fails-without-a-fallback
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#runway
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#kling
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import {
@@ -159,7 +162,7 @@ describe("Runway's API", () => {
     ]);
   });
 
-  test("a source is videoUri, and what has no role of the form stays a vendor item", () => {
+  test("a source is videoUri or promptVideo, and what has no role of the form stays a vendor item", () => {
     const aleph = readGenerationRequest(RUNWAY, F.runwayAleph);
     expect(aleph.inputs).toEqual([
       { type: "video", role: "source", media: url("https://example.com/source.mp4") },
@@ -184,10 +187,11 @@ describe("Runway's API", () => {
     });
     const seedance = readGenerationRequest(RUNWAY, F.runwaySeedanceEdit);
     expect(seedance.format).toBe("video/quicktime");
+    // Seedance takes its source as promptVideo, in the schema of Runway's OpenAPI document.
     expect(seedance.inputs?.[0]).toEqual({
-      type: "vendor",
-      api: RUNWAY,
-      value: { promptVideo: "https://example.com/clip.mp4" },
+      type: "video",
+      role: "source",
+      media: url("https://example.com/clip.mp4"),
     });
     expect(seedance.extensions).toEqual({ [RUNWAY]: { mode: "edit" } });
     expect(readGenerationRequest(RUNWAY, F.runwayImageReferences).inputs).toEqual([
@@ -202,6 +206,73 @@ describe("Runway's API", () => {
         value: { promptImage: [{ uri: "https://example.com/sofa.png" }] },
       },
     ]);
+  });
+
+  // The schemas of each model in Runway's OpenAPI document, version 2024-11-06: the field of the
+  // source in video_to_video, and the items of referenceVideos, which refuse other fields.
+  // @doc docs/reference/ai.md#generation-normalizations
+  test("the source and reference videos follow the model's family, as Runway's OpenAPI document has them", () => {
+    const source: GenerationInput = {
+      type: "video",
+      role: "source",
+      media: url("https://example.com/a.mp4"),
+    };
+    const reference: GenerationInput = {
+      type: "video",
+      role: "reference",
+      media: url("https://example.com/m.mp4"),
+    };
+    const body = (model: string, input: GenerationInput) =>
+      writeGenerationRequest(RUNWAY, { output: "video", model, prompt: "p", inputs: [input] }).body;
+    for (const model of ["aleph2", "gemini_omni_flash_1.2", "kling_4", "kling_4_flash"]) {
+      expect(body(model, source)).toEqual({
+        model,
+        promptText: "p",
+        videoUri: "https://example.com/a.mp4",
+      });
+    }
+    for (const model of ["seedance2_5", "hailuo3_lite", "klingO3_pro"]) {
+      expect(body(model, source)).toEqual({
+        model,
+        promptText: "p",
+        promptVideo: "https://example.com/a.mp4",
+      });
+    }
+    for (const model of ["gemini_omni_flash_1.1", "kling_4", "kling_4_flash"]) {
+      expect(body(model, reference)).toEqual({
+        model,
+        promptText: "p",
+        referenceVideos: [{ uri: "https://example.com/m.mp4" }],
+      });
+    }
+    for (const model of ["seedance2", "hailuo3", "wan3"]) {
+      expect(body(model, reference)).toEqual({
+        model,
+        promptText: "p",
+        referenceVideos: [{ type: "video", uri: "https://example.com/m.mp4" }],
+      });
+    }
+    // Aleph takes no reference videos.
+    expect(failuresOf(() => body("aleph2", reference))).toEqual([
+      { kind: "item", path: "inputs[0]" },
+    ]);
+    // Both fields read as the source, and each request goes back in its family's fields.
+    for (const fixture of [F.runwayKlingFlashEdit, F.runwayGeminiReferences]) {
+      const form = readGenerationRequest(RUNWAY, fixture);
+      expect(writeGenerationRequest(RUNWAY, form)).toEqual(structuredClone(fixture));
+    }
+    expect(readGenerationRequest(RUNWAY, F.runwayKlingFlashEdit).inputs).toEqual([
+      { type: "video", role: "source", media: url("https://example.com/street.mp4") },
+      { type: "video", role: "reference", media: url("https://example.com/motion.mp4") },
+    ]);
+    // A reference video with the type that the others take loses it for a family that refuses it.
+    const typed = withBody(F.runwayGeminiReferences, {
+      ...(F.runwayGeminiReferences.body as Record<string, unknown>),
+      referenceVideos: [{ type: "video", uri: "https://example.com/dance.mp4" }],
+    });
+    expect(writeGenerationRequest(RUNWAY, readGenerationRequest(RUNWAY, typed)).body).toEqual(
+      F.runwayGeminiReferences.body,
+    );
   });
 
   test("the endpoint follows the inputs, and every request names the API's version", () => {
@@ -429,6 +500,45 @@ describe("Runway's API", () => {
     expect(writeError(RUNWAY, { message: "blocked", type: "content_filter" })).toEqual({
       status: 400,
       body: { error: "blocked" },
+    });
+  });
+
+  // @doc docs/reference/ai.md#errors-of-the-generation-apis
+  // The reason of a 400 in Runway's OpenAPI document, whose values that begin with SAFETY. and
+  // INPUT_PREPROCESSING.SAFETY. are its moderation's.
+  test("a 400 whose reason is moderation's reads as content_filter with the reason as its code, and goes back", () => {
+    const refused = readError(RUNWAY, F.runwaySafetyError.body, 400);
+    expect(refused).toEqual({
+      message: "The prompt was rejected by content moderation.",
+      code: "SAFETY.INPUT.TEXT",
+      type: "content_filter",
+      status: 400,
+      extensions: { [RUNWAY]: { docUrl: "https://docs.dev.runwayml.com/api" } },
+    });
+    expect(writeError(RUNWAY, refused)).toEqual({ status: 400, body: F.runwaySafetyError.body });
+    const preprocessing = readError(
+      RUNWAY,
+      { error: "The image was rejected.", reason: "INPUT_PREPROCESSING.SAFETY.IMAGE" },
+      400,
+    );
+    expect(preprocessing.type).toBe("content_filter");
+    expect(preprocessing.code).toBe("INPUT_PREPROCESSING.SAFETY.IMAGE");
+    // Other reasons, and a reason with another status, stay Runway's own.
+    const sunset = readError(RUNWAY, F.runwaySunsetError.body, 400);
+    expect(sunset).toEqual({
+      message: "The model has reached its sunset date.",
+      type: "invalid_request",
+      status: 400,
+      extensions: { [RUNWAY]: { reason: "DEPRECATED_MODEL", reasonCode: "sunset" } },
+    });
+    expect(writeError(RUNWAY, sunset)).toEqual({ status: 400, body: F.runwaySunsetError.body });
+    expect(readError(RUNWAY, F.runwaySafetyError.body, 422).type).toBe("invalid_request");
+    // Kling's moderation has no reason of Runway's, and Runway's reaches Kling as its moderation.
+    const kling = readError(KLING, F.klingContentError.body, 400);
+    expect(writeError(RUNWAY, kling)).toEqual({ status: 400, body: { error: kling.message } });
+    expect(writeError(KLING, refused)).toMatchObject({
+      status: 400,
+      body: { code: 1301, message: refused.message },
     });
   });
 });
@@ -709,6 +819,99 @@ describe("Kling's API", () => {
       api: KLING,
       value: { type: "voice", voice_id: "829837252279803904", id: "1" },
     });
+  });
+
+  // Kling 4.0's page of omni video: "The id field is required when multiple middle_frame or
+  // refer_image inputs are provided."
+  // @doc docs/reference/ai.md#generation-normalizations
+  test("several references get the ids image_1, image_2, and so on, skipping the ids that others hold", () => {
+    const reference = (name: string, id?: string): GenerationInput => ({
+      type: "image",
+      role: "reference",
+      media: url(`https://example.com/${name}.png`),
+      ...(id === undefined ? {} : { extensions: { [KLING]: { id } } }),
+    });
+    const contents = (inputs: GenerationInput[]): unknown =>
+      (
+        writeGenerationRequest(KLING, { output: "video", model: "kling-4.0", prompt: "p", inputs })
+          .body as { contents: unknown[] }
+      ).contents;
+    expect(contents([reference("a"), reference("b")])).toEqual([
+      { type: "prompt", text: "p" },
+      { type: "refer_image", url: "https://example.com/a.png", id: "image_1" },
+      { type: "refer_image", url: "https://example.com/b.png", id: "image_2" },
+    ]);
+    const first: GenerationInput = {
+      type: "image",
+      role: "first_frame",
+      media: url("https://example.com/f.png"),
+      extensions: { [KLING]: { id: "image_1" } },
+    };
+    expect(contents([first, reference("a"), reference("b", "image_3"), reference("c")])).toEqual([
+      { type: "prompt", text: "p" },
+      { type: "first_frame", url: "https://example.com/f.png", id: "image_1" },
+      { type: "refer_image", url: "https://example.com/a.png", id: "image_2" },
+      { type: "refer_image", url: "https://example.com/b.png", id: "image_3" },
+      { type: "refer_image", url: "https://example.com/c.png", id: "image_4" },
+    ]);
+    // One reference needs no id.
+    expect(contents([reference("a")])).toEqual([
+      { type: "prompt", text: "p" },
+      { type: "refer_image", url: "https://example.com/a.png" },
+    ]);
+    // Runway's references, which have no ids, reach Kling 4.0 with them.
+    const runway = withBody(F.runwayTextToVideo, {
+      model: "kling-4.0",
+      promptText: "p",
+      references: [{ uri: "https://example.com/a.png" }, { uri: "https://example.com/b.png" }],
+    });
+    expect(convertGenerationRequest(RUNWAY, KLING, runway)).toEqual({
+      method: "POST",
+      path: "/omni-video/kling-4.0",
+      body: {
+        contents: [
+          { type: "prompt", text: "p" },
+          { type: "refer_image", url: "https://example.com/a.png", id: "image_1" },
+          { type: "refer_image", url: "https://example.com/b.png", id: "image_2" },
+        ],
+      },
+    });
+  });
+
+  // Kling's pages of each model: settings.audio lists off for Kling 2.6, 3.0, 3.0 Omni, and O1,
+  // and native and original, or no audio, for the others.
+  // @doc docs/reference/ai.md#generation-what-fails-without-a-fallback
+  test("audio: false is off for the models whose pages list it, and fails for the others", () => {
+    const silent = (model: string): GenerationRequest => ({
+      output: "video",
+      model,
+      prompt: "p",
+      audio: false,
+    });
+    for (const model of ["kling-2.6", "kling-3.0", "kling-3.0-omni", "kling-o1"]) {
+      expect(writeGenerationRequest(KLING, silent(model)).body).toEqual({
+        prompt: "p",
+        settings: { audio: "off" },
+      });
+    }
+    for (const model of ["kling-4.0", "kling-4.0-flash", "kling-3.0-turbo", "kling-2.5-turbo"]) {
+      expect(failuresOf(() => writeGenerationRequest(KLING, silent(model)))).toEqual([
+        { kind: "field", path: "audio" },
+      ]);
+    }
+    expect(writeGenerationRequest(KLING, { ...silent("kling-4.0"), audio: true }).body).toEqual({
+      prompt: "p",
+      settings: { audio: "native" },
+    });
+    expect(
+      writeGenerationRequest(KLING, silent("kling-4.0"), { fallback: () => "drop" }).body,
+    ).toEqual({ prompt: "p" });
+    // Veo 3.1 without sound, through Runway, reaches Kling with a value that it can't take.
+    expect(failuresOf(() => convertGenerationRequest(RUNWAY, KLING, F.runwayFrames))).toEqual([
+      { kind: "field", path: "audio" },
+      { kind: "field", path: "width" },
+      { kind: "field", path: "height" },
+    ]);
   });
 
   test("the endpoint follows the inputs: none, frames only, or others", () => {
@@ -1122,6 +1325,32 @@ describe("what Kling's API has no equivalent for", () => {
     });
   });
 
+  // @doc docs/reference/ai.md#kling
+  // Kling's pages give feature_video and base_video by their URLs; images may be base64.
+  test("a video of bytes fails, since Kling takes videos by URL", () => {
+    const bytes = {
+      type: "data" as const,
+      data: new Uint8Array([0, 0, 0, 24]),
+      mediaType: "video/mp4",
+    };
+    const inputs: GenerationInput[] = [
+      { type: "video", role: "source", media: bytes },
+      { type: "video", role: "reference", media: bytes },
+    ];
+    expect(
+      failuresOf(() => writeGenerationRequest(KLING, { ...base, inputs })).map((f) => f.path),
+    ).toEqual(["inputs[0]", "inputs[1]"]);
+    // Runway's source given as a data URL reaches Kling as bytes.
+    const runway = withBody(F.runwaySeedanceEdit, {
+      model: "seedance2_5",
+      promptText: "p",
+      promptVideo: "data:video/mp4;base64,AAAAGA==",
+    });
+    expect(failuresOf(() => convertGenerationRequest(RUNWAY, KLING, runway))).toEqual([
+      { kind: "item", path: "inputs[0]" },
+    ]);
+  });
+
   test("tasks: cancelled and bytes fail, an id is required, and text and progress drop", () => {
     expect(failuresOf(() => writeGenerationTask(KLING, { id: "t", status: "cancelled" }))).toEqual([
       { kind: "field", path: "status" },
@@ -1214,10 +1443,12 @@ describe("conversions from Kling's API to Runway's", () => {
     });
   });
 
-  test("a base video becomes the source of Runway's video to video", () => {
+  // @doc docs/reference/ai.md#runway
+  test("a base video becomes the source of Runway's video to video, in the field of the model's family", () => {
     const written = convertGenerationRequest(KLING, RUNWAY, F.klingEdit, {
       fallback: (item) => (item.path === "aspectRatio" ? "drop" : undefined),
     });
+    // kling-4.0, Kling's own name, isn't kling_4 of Runway, so it is of the others' family.
     expect(written).toEqual({
       method: "POST",
       prefix: "/v1",
@@ -1227,10 +1458,25 @@ describe("conversions from Kling's API to Runway's", () => {
         model: "kling-4.0",
         promptText:
           "Edit @Video1. Remove the foreground person from the video. Keep everything else unchanged.",
-        videoUri:
+        promptVideo:
           "https://p2-kling.klingai.com/kcdn/cdn-kcdn112452/kling-tob-release-note/ch12_5_guitar_foreground_source.mp4",
         resolution: "4k",
       },
+    });
+    // A model of the aleph family, which a caller names for Runway, takes the source as videoUri.
+    const aleph = convertGenerationRequest(
+      KLING,
+      RUNWAY,
+      { ...F.klingEdit, path: "/omni-video/aleph2" },
+      { fallback: (item) => (item.path === "aspectRatio" ? "drop" : undefined) },
+    );
+    expect(aleph.body).toEqual({
+      model: "aleph2",
+      promptText:
+        "Edit @Video1. Remove the foreground person from the video. Keep everything else unchanged.",
+      videoUri:
+        "https://p2-kling.klingai.com/kcdn/cdn-kcdn112452/kling-tob-release-note/ch12_5_guitar_foreground_source.mp4",
+      resolution: "4k",
     });
     // A middle frame is Kling's own, which Runway's writer can't take.
     expect(failuresOf(() => convertGenerationRequest(KLING, RUNWAY, F.klingKeyframes))).toEqual([

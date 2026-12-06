@@ -2,10 +2,12 @@
  * Fixtures of xAI's images and videos, `xai.images` and `xai.videos`, and of Seedream and Seedance
  * on Volcengine Ark and BytePlus ModelArk, `ark.images` and `ark.videos`: the verbatim examples of
  * the vendors' references and guides where they give them, completed where they elide values, and
- * their documented fields otherwise. The HTTP error bodies of both vendors are unverified, and
- * take the shape of OpenAI's, as the decision says.
+ * their documented fields otherwise. xAI's HTTP error bodies take its own shape, `{ code, error }`,
+ * as xAI's SDK `@grok/sdk` 0.2.13 reads them, or OpenAI's; Seedance's are unverified, and take the
+ * shape of OpenAI's, as the decision says.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#tests
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
  */
 import type { AiHttpRequest, AiHttpResponse } from "racku/ai";
 
@@ -739,8 +741,20 @@ export const seedanceExpired: AiHttpResponse = {
 
 // --- Errors -----------------------------------------------------------------------------------
 
-/** An error of xAI, in OpenAI's shape. */
+/**
+ * An error of xAI in its own shape: the message in `error`, beside its `code`, as xAI's SDK reads
+ * them. The values are the fixture's own, since xAI's reference shows no error body.
+ */
 export const xaiError = {
+  status: 400,
+  body: {
+    code: "Client specified an invalid argument",
+    error: "Unsupported aspect ratio 7:3",
+  },
+};
+
+/** An error of xAI in OpenAI's shape, which xAI's SDK reads too. */
+export const xaiOpenAiError = {
   status: 400,
   body: {
     error: {
@@ -750,6 +764,12 @@ export const xaiError = {
       code: "invalid_argument",
     },
   },
+};
+
+/** xAI's overload, `529`, in its own shape; the values are the fixture's own. */
+export const xaiOverloaded = {
+  status: 529,
+  body: { code: "Service overloaded", error: "The service is overloaded, try again later" },
 };
 
 /** Ark's moderation of a prompt, in OpenAI's shape with Ark's type and code. */

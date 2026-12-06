@@ -8,6 +8,7 @@
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#minimax-and-wan
  */
 import {
   type AiError,
@@ -78,6 +79,9 @@ const MEDIA = table<{ type: MediaKind; role: GenerationRole }>({
   reference_image: { type: "image", role: "reference" },
   reference_video: { type: "video", role: "reference" },
   reference_audio: { type: "audio", role: "reference" },
+  // The video that Alibaba's video edits change.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#minimax-and-wan
+  video: { type: "video", role: "source" },
 });
 
 /** The codes of Alibaba's errors whose type their HTTP status doesn't tell. */

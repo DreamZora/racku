@@ -4,6 +4,7 @@
  * answer later, polled at `GET /results/{id}`.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#stability-ai
  */
 import {
   type AiError,
@@ -198,6 +199,9 @@ function readRequest(http: AiHttpRequest): GenerationRequest {
   const parts = partsOf(http);
   const fields = new Fields(textFields(parts), "multipart");
   const request: GenerationRequest = { output: "image", model: modelOf(endpoint, fields) };
+  // sd3's mode follows the inputs, which the writer gives it from.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#stability-ai
+  if (endpoint === "generate/sd3") fields.oneOf(["text-to-image", "image-to-image"], "mode");
   const prompt = fields.string("prompt");
   if (prompt !== undefined) request.prompt = prompt;
   const negative = fields.string("negative_prompt");
@@ -240,6 +244,15 @@ function endpointOf(model: string, fields: Record<string, unknown>): string {
   );
 }
 
+/** Whether a request's inputs give the file `image`, as the writer places them. */
+function givesImage(inputs: GenerationRequest["inputs"]): boolean {
+  return (inputs ?? []).some((input) => {
+    if (input.type !== "image" || input.media.type !== "data") return false;
+    const part = input.extensions?.[API]?.part;
+    return typeof part === "string" ? part === "image" : input.role === "reference";
+  });
+}
+
 /** A value of a text field as text; `undefined` for `null`, which leaves the field out. */
 function textOf(value: unknown, name: string): string | undefined {
   if (value === undefined || value === null) return undefined;
@@ -271,15 +284,23 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   let path = PREFIX;
   if (request.model === undefined) required(out, "model", fields);
   else path = endpointOf(request.model, fields);
+  // An image makes a request to ultra or sd3 one of image to image, which Stability takes with a
+  // strength, and for sd3 with its mode and no aspect ratio.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#stability-ai
+  const sd3 = path === `${PREFIX}generate/sd3`;
+  const toImage = (sd3 || path === `${PREFIX}generate/ultra`) && givesImage(request.inputs);
   if (request.prompt !== undefined) fields.prompt = request.prompt;
   if (request.negativePrompt !== undefined) fields.negative_prompt = request.negativePrompt;
   if (request.aspectRatio !== undefined) {
-    // Stability has no ratio for the model's choice: without one, it makes 1:1.
-    mapValue(out, "aspectRatio", request.aspectRatio, "fail", fields, (ratio) => {
-      if (ratio === "auto") return false;
-      fields.aspect_ratio = ratio;
-      return true;
-    });
+    if (sd3 && toImage) settle(out, "aspectRatio", request.aspectRatio, "fail", fields);
+    else {
+      // Stability has no ratio for the model's choice: without one, it makes 1:1.
+      mapValue(out, "aspectRatio", request.aspectRatio, "fail", fields, (ratio) => {
+        if (ratio === "auto") return false;
+        fields.aspect_ratio = ratio;
+        return true;
+      });
+    }
   }
   if (request.seed !== undefined) fields.seed = request.seed;
   if (request.format !== undefined) {
@@ -289,6 +310,11 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
       fields.output_format = name;
       return true;
     });
+  }
+  if (toImage) {
+    if (sd3) fields.mode = "image-to-image";
+    // The form has no strength, and Stability documents no default for it.
+    if (request.extensions?.[API]?.strength === undefined) required(out, "strength", fields);
   }
 
   const files: AiHttpPart[] = [];

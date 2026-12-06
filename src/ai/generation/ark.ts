@@ -917,6 +917,9 @@ export const arkImages: GenerationModule = {
   writeRequest: writeImagesRequest,
   readTask: readImagesTask,
   writeTask: (task, out) => writeImagesTask(task, out),
+  // stream: true, which stays in the extensions, answers with server-sent events, not a result.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#seedream
+  unreadable: (http) => (isRecord(http.body) && http.body.stream === true ? "stream" : undefined),
   poll: () => undefined,
   cancel: () => undefined,
   readError: (body, status) => readArkError(IMAGES, body, status),

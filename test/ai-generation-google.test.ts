@@ -8,6 +8,7 @@
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#what-fails-without-a-fallback
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#normalizations
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#gemini-images-and-veo
  */
 import { describe, expect, test } from "bun:test";
 import {
@@ -117,12 +118,12 @@ describe("Gemini's generateContent with image models", () => {
         count: 2,
         aspectRatio: "5:4",
         resolution: "2k",
-        seed: 42,
         extensions: {
           [IMAGES]: {
             contents: [{ role: "user" }],
             generationConfig: {
               responseModalities: ["TEXT", "IMAGE"],
+              seed: 42,
               thinkingConfig: { thinkingLevel: "HIGH", includeThoughts: true },
             },
             safetySettings: [
@@ -167,7 +168,6 @@ describe("Gemini's generateContent with image models", () => {
           ],
           generationConfig: {
             candidateCount: 1,
-            seed: 9,
             imageConfig: { aspectRatio: "3:2", imageSize: "512" },
           },
         },
@@ -337,7 +337,7 @@ describe("Gemini's generateContent with image models", () => {
       });
     });
 
-    test("a video, an aspect ratio of auto, a visible mark, and no model fail", () => {
+    test("a video, a visible mark, and no model fail", () => {
       const base: GenerationRequest = {
         output: "image",
         model: "gemini-3.1-flash-image",
@@ -345,7 +345,6 @@ describe("Gemini's generateContent with image models", () => {
       };
       for (const request of [
         { ...base, output: "video" },
-        { ...base, aspectRatio: "auto" },
         { ...base, watermark: true },
         { ...base, background: "transparent" as const },
         { ...base, format: "image/png" },
@@ -353,14 +352,83 @@ describe("Gemini's generateContent with image models", () => {
       ]) {
         expect(codeOf(() => writeGenerationRequest(IMAGES, request))).toBe("AI_UNMAPPED");
       }
-      const replaced = writeGenerationRequest(
+      const none = writeGenerationRequest(IMAGES, {
+        ...base,
+        watermark: false,
+        background: "opaque",
+      });
+      expect(none.body).toEqual({ contents: [{ parts: [{ text: "p" }] }] });
+    });
+
+    // Vertex's page of gemini-nano-banana-2.1: "Setting any of these parameters returns an API
+    // error.", of seed among others.
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#gemini-images-and-veo
+    test("the form's seed drops, and Gemini's own seed stays in the extensions, as Vertex documents that gemini-nano-banana-2.1 refuses one", () => {
+      const own = readGenerationRequest(IMAGES, G.fullRequest);
+      expect(own.seed).toBeUndefined();
+      const config = own.extensions?.[IMAGES]?.generationConfig as Record<string, unknown>;
+      expect(config.seed).toBe(42);
+      requestRoundTrip(IMAGES, G.fullRequest);
+
+      const { seen, fallback } = recorder();
+      const written = writeGenerationRequest(
         IMAGES,
-        { ...base, aspectRatio: "auto", watermark: false, background: "opaque" },
-        { fallback: (item) => (item.path === "aspectRatio" ? { replace: "1:1" } : undefined) },
+        { output: "image", model: "gemini-nano-banana-2.1", prompt: "p", seed: 7 },
+        { fallback },
       );
-      expect(replaced.body).toEqual({
-        contents: [{ parts: [{ text: "p" }] }],
-        generationConfig: { imageConfig: { aspectRatio: "1:1" } },
+      expect(seen).toEqual([["field", "seed", "drop"]]);
+      expect(written.body).toEqual({ contents: [{ parts: [{ text: "p" }] }] });
+
+      // BFL's seed reads into the form, and reaches Gemini as no seed.
+      const converted = recorder();
+      const fromBfl = convertGenerationRequest(
+        "bfl.flux",
+        IMAGES,
+        { method: "POST", path: "/flux-2-pro", body: { prompt: "A lighthouse", seed: 42 } },
+        { fallback: converted.fallback },
+      );
+      expect(converted.seen).toEqual([["field", "seed", "drop"]]);
+      expect(fromBfl).toEqual({
+        method: "POST",
+        path: "/models/flux-2-pro:generateContent",
+        body: { contents: [{ parts: [{ text: "A lighthouse" }] }] },
+      });
+    });
+
+    // Google's guide to image generation with Gemini: without a ratio, the model follows the
+    // references it's given.
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#gemini-images-and-veo
+    // @doc docs/reference/ai.md#generation-normalizations
+    test("an aspect ratio of auto is written by leaving aspectRatio out, so that the model chooses one from the references", () => {
+      const { seen, fallback } = recorder();
+      const written = writeGenerationRequest(
+        IMAGES,
+        {
+          output: "image",
+          model: "gemini-3.1-flash-image",
+          prompt: "p",
+          inputs: [{ type: "image", role: "reference", media: png() }],
+          aspectRatio: "auto",
+        },
+        { fallback },
+      );
+      expect(seen).toEqual([]);
+      expect(written.body).toEqual({
+        contents: [
+          { parts: [{ text: "p" }, { inlineData: { mimeType: "image/png", data: G.PNG } }] },
+        ],
+      });
+
+      // xAI's images take auto, the model's choice, which converts as no ratio.
+      const fromXai = convertGenerationRequest("xai.images", IMAGES, {
+        method: "POST",
+        path: "/images/generations",
+        body: { model: "grok-imagine-image", prompt: "A lighthouse", aspect_ratio: "auto" },
+      });
+      expect(fromXai).toEqual({
+        method: "POST",
+        path: "/models/grok-imagine-image:generateContent",
+        body: { contents: [{ parts: [{ text: "A lighthouse" }] }] },
       });
     });
 
@@ -1153,6 +1221,68 @@ describe("Veo on Vertex AI", () => {
               { image: { gcsUri: "gs://b/r.png" }, referenceType: "asset" },
             ],
             referenceAudio: { gcsUri: "gs://b/voice.wav" },
+          },
+        ],
+      });
+    });
+
+    // @google/genai 3.7.0 sends the SDK's ASSET and STYLE unchanged, and Vertex's REST reference
+    // names asset and style.
+    // @doc docs/reference/ai.md#generation-normalizations
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#gemini-images-and-veo
+    test("referenceType reads in any case, as Google's SDK sends ASSET and STYLE, and is written in lowercase, as the REST reference has it", () => {
+      const sdk: AiHttpRequest = {
+        method: "POST",
+        path: "/models/veo-3.1-generate-001:predictLongRunning",
+        body: {
+          instances: [
+            {
+              prompt: "p",
+              referenceImages: [
+                {
+                  image: { gcsUri: "gs://b/ref.png", mimeType: "image/png" },
+                  referenceType: "ASSET",
+                },
+                {
+                  image: { gcsUri: "gs://b/look.png", mimeType: "image/png" },
+                  referenceType: "Style",
+                },
+                { image: { gcsUri: "gs://b/subject.png" }, referenceType: "SUBJECT" },
+              ],
+            },
+          ],
+        },
+      };
+      const form = readGenerationRequest(VEO, sdk);
+      expect(form.inputs).toEqual([
+        { type: "image", role: "reference", media: gcs("gs://b/ref.png", "image/png") },
+        { type: "image", role: "style", media: gcs("gs://b/look.png", "image/png") },
+        {
+          type: "vendor",
+          api: VEO,
+          value: {
+            referenceImages: [
+              { image: { gcsUri: "gs://b/subject.png" }, referenceType: "SUBJECT" },
+            ],
+          },
+        },
+      ]);
+      // Normalization: the types that map are written in lowercase, and a vendor item as it came.
+      expect(writeGenerationRequest(VEO, form).body).toEqual({
+        instances: [
+          {
+            prompt: "p",
+            referenceImages: [
+              {
+                image: { gcsUri: "gs://b/ref.png", mimeType: "image/png" },
+                referenceType: "asset",
+              },
+              {
+                image: { gcsUri: "gs://b/look.png", mimeType: "image/png" },
+                referenceType: "style",
+              },
+              { image: { gcsUri: "gs://b/subject.png" }, referenceType: "SUBJECT" },
+            ],
           },
         ],
       });

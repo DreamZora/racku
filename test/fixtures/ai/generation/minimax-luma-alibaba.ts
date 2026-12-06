@@ -6,6 +6,7 @@
  * the readers keep.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#tests
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#tests
  */
 import type { AiHttpRequest, AiHttpResponse } from "racku/ai";
 
@@ -390,7 +391,7 @@ export const lumaImage: AiHttpRequest = {
   },
 };
 
-/** An edit of an uploaded image, with a reference image of Luma's own. */
+/** An edit of an uploaded image, as its source, with a reference image that guides it. */
 export const lumaImageEdit: AiHttpRequest = {
   method: "POST",
   prefix: "/v1",
@@ -401,6 +402,22 @@ export const lumaImageEdit: AiHttpRequest = {
     prompt: "Make the sky purple",
     source: { file_id: "a1b2c3d4-e5f6-7890-abcd-ef0123456789" },
     image_ref: [{ url: "https://example.com/style.jpg" }],
+  },
+};
+
+/**
+ * A new image from references, which guide it and make no edit, one by URL and one as bytes, in
+ * the output format of Luma's that the form maps, and without a model, for Luma's default.
+ */
+export const lumaImageReferences: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/generations",
+  body: {
+    type: "image",
+    prompt: "The product on a beach at golden hour, lit as in the references",
+    image_ref: [{ url: "https://example.com/product.jpg" }, { data: PNG, media_type: "image/png" }],
+    output_format: "jpeg",
   },
 };
 
@@ -554,6 +571,33 @@ export const wanText: AiHttpRequest = {
     model: "wan2.7-t2v-2026-06-12",
     input: { prompt: "一只小猫在月光下奔跑", negative_prompt: "花朵" },
     parameters: { resolution: "720P", ratio: "16:9" },
+  },
+};
+
+/**
+ * After the reference's example of Wan 2.7's video edits, which swaps an outfit: the video to
+ * edit, an item of the type `video`, and a reference image.
+ */
+export const wanEdit: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/services/aigc/video-generation/video-synthesis",
+  headers: ASYNC,
+  body: {
+    model: "wan2.7-videoedit",
+    input: {
+      prompt: "将视频中女孩的衣服替换为图片中的衣服",
+      media: [
+        {
+          type: "video",
+          url: "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20260403/nlspwm/T2VA_22.mp4",
+        },
+        {
+          type: "reference_image",
+          url: "https://help-static-aliyun-doc.aliyuncs.com/file-manage-files/zh-CN/20260402/fwjpqf/wan2.7-videoedit-change-clothes.png",
+        },
+      ],
+    },
   },
 };
 

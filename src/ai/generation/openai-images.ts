@@ -3,6 +3,7 @@
  * multipart, and its answers, which come at once.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#openai-images
  */
 
 import { readOpenAiError, writeOpenAiError } from "../chat/openai-errors.ts";
@@ -156,6 +157,12 @@ function readRequest(http: AiHttpRequest): GenerationRequest {
   if (background !== undefined) request.background = background;
   const user = fields.string("safety_identifier");
   if (user !== undefined) request.userId = user;
+  // OpenAI uses user when safety_identifier is absent; beside one, user stays in the extensions.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#openai-images
+  else if (fields.get("safety_identifier") === undefined) {
+    const legacy = fields.string("user");
+    if (legacy !== undefined) request.userId = legacy;
+  }
 
   const inputs: (GenerationInput | VendorItem)[] = [];
   const images = fields.list("images");
@@ -284,6 +291,9 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   };
   for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
   if (images.length > 0) body.images = images;
+  // An edit requires the images that a mask or a markup applies to.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#openai-images
+  else if (edit && !Array.isArray(body.images)) required(out, "images", body);
 
   unmappedFields(out, request, MAPPED, body);
   out.extensions(request.extensions, "", body);

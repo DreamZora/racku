@@ -45,8 +45,10 @@ import {
 import {
   cancelGeneration,
   continuedTask,
+  isTaskAnswer,
   pollGeneration,
   readGenerationTask,
+  unreadableField,
   writeGenerationRequest,
 } from "./generation/index.ts";
 import {
@@ -474,17 +476,21 @@ async function exchange(
   return { response, host };
 }
 
-/** Reads a vendor's error answer, as JSON or as text, into `AI_VENDOR`. */
-async function vendorError(api: AiApi, response: Response, maxBytes: number): Promise<RackError> {
+/** Reads the body of a vendor's error answer, as JSON or as text. */
+async function errorBody(response: Response, maxBytes: number): Promise<unknown> {
   const bytes = await readBody(response.body, maxBytes);
   const text = new TextDecoder().decode(bytes);
-  let body: unknown = text;
   try {
-    body = JSON.parse(text);
+    return JSON.parse(text);
   } catch {
     // An answer that isn't JSON, such as a proxy's page, is read as text.
+    return text;
   }
-  return aiError(readError(api, body, response.status));
+}
+
+/** Reads a vendor's error answer, as JSON or as text, into `AI_VENDOR`. */
+async function vendorError(api: AiApi, response: Response, maxBytes: number): Promise<RackError> {
+  return aiError(readError(api, await errorBody(response, maxBytes), response.status));
 }
 
 /** Reads an answer's JSON body. */
@@ -636,11 +642,12 @@ export async function streamChat(
 
 // --- Generation -------------------------------------------------------------------------------
 
-/** Sends a generation request, and reads its answer as a task. */
+/** Sends a generation request, a start or a poll, and reads its answer as a task. */
 async function taskOf(
   setting: AiVendor,
   http: AiHttpRequest,
   options: AiSendOptions,
+  poll = false,
 ): Promise<GenerationTask> {
   const { timeout, maxBytes } = optionsOf(options);
   const api = setting.api as GenerationApi;
@@ -649,8 +656,15 @@ async function taskOf(
   try {
     const { response, host } = await exchange(setting, http, headers, wait);
     return await within(wait, host, async () => {
-      if (response.status >= 400) throw await vendorError(api, response, maxBytes);
-      return readGenerationTask(api, await fromResponse(response, { maxBytes }));
+      if (response.status < 400) {
+        return readGenerationTask(api, await fromResponse(response, { maxBytes }));
+      }
+      if (!poll) throw await vendorError(api, response, maxBytes);
+      // BFL answers a poll of a task that failed with 503 and the task as its body.
+      // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#black-forest-labs
+      const answer = { status: response.status, body: await errorBody(response, maxBytes) };
+      if (isTaskAnswer(api, answer)) return readGenerationTask(api, answer);
+      throw aiError(readError(api, answer.body, answer.status));
     });
   } finally {
     wait.end();
@@ -665,7 +679,9 @@ async function taskOf(
  * @param options As {@link sendChat}'s.
  * @returns The task: `succeeded` or `failed` for an API that answers at once, and `queued` or
  *   `running`, with the id to poll, otherwise.
- * @throws RackError As {@link sendChat}.
+ * @throws RackError As {@link sendChat}, and `AI_UNMAPPED` before sending a request that asks
+ *   for an answer that doesn't read as a task, such as Seedream's with `stream: true`, its one
+ *   item of the kind `field` at the field's path.
  * @decision .agents/decisions/261203_231022-ai-vendors.md#request-functions
  */
 export async function sendGeneration(
@@ -681,6 +697,21 @@ export async function sendGeneration(
     withAdditions(request, setting, options),
     writeOptionsOf(options),
   );
+  // Seedream answers stream: true with server-sent events, after it has generated and billed the
+  // images, and the request would read none of them.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#seedream
+  const unreadable = unreadableField(api, http);
+  if (unreadable !== undefined) {
+    const item: Unmapped = {
+      api,
+      kind: "field",
+      path: unreadable,
+      value: (http.body as Record<string, unknown> | undefined)?.[unreadable],
+      otherwise: "fail",
+    };
+    const message = `${api} answers a request with ${unreadable} with no task, so it isn't sent`;
+    throw new RackError("AI_UNMAPPED", message, { api, items: [item] });
+  }
   return taskOf(setting, http, options);
 }
 
@@ -692,9 +723,10 @@ export async function sendGeneration(
  * @param options As {@link sendChat}'s; the request adds headers, and no body.
  * @returns The task now, which keeps the id and the fields that its next poll needs, such as
  *   BFL's `polling_url`, where the vendor's answer lacks them; the task as it is for an API that
- *   answers at once.
- * @throws RackError As {@link sendChat}; an answer of 400 or above, such as a `429`, is
- *   `AI_VENDOR`, never a task that failed.
+ *   answers at once. BFL's `503` with a task as its body is that task, which failed.
+ * @throws RackError As {@link sendChat}; any other answer of 400 or above, such as a `429`, is
+ *   `AI_VENDOR`, never a task that failed. As {@link pollGeneration}, `AI_UNMAPPED` for a task
+ *   of BFL without a `polling_url`.
  * @decision .agents/decisions/261203_231022-ai-vendors.md#request-functions
  */
 export async function sendGenerationPoll(
@@ -710,7 +742,7 @@ export async function sendGenerationPoll(
   // A task that get answered with must poll again, though xAI's video polls repeat no id and
   // BFL's no polling_url.
   // @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
-  return continuedTask(api, task, await taskOf(setting, http, options));
+  return continuedTask(api, task, await taskOf(setting, http, options, true));
 }
 
 /**

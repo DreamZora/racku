@@ -20,6 +20,8 @@ import {
   type DecisionPort,
   decisionClient,
   type GenerationPort,
+  type GenerationRequest,
+  type GenerationTask,
   generationClient,
   readChatResponse,
   readChatStream,
@@ -29,6 +31,7 @@ import {
   sendGeneration,
   sendGenerationPoll,
   streamChat,
+  writeGenerationRequest,
 } from "racku/ai";
 import * as v from "valibot";
 import type { RackError } from "../src/errors.ts";
@@ -255,7 +258,10 @@ function requestOf(api: AiApi): () => Promise<unknown> {
       output: video ? "video" : "image",
       model: "m",
       prompt: "p",
-      ...(api === "minimax.videos" ? { resolution: "1080p", duration: 6 } : {}),
+      // MiniMax requires these, and a ratio for text to video.
+      ...(api === "minimax.videos"
+        ? { resolution: "1080p", duration: 6, aspectRatio: "16:9" }
+        : {}),
     });
 }
 
@@ -484,6 +490,87 @@ describe("the request functions", () => {
     } finally {
       fake.mockRestore();
     }
+  });
+
+  // BFL's FLUX 3 guide: "A failed task can come back as HTTP 503 with a normal JSON body. Read
+  // status from the body before treating a 503 as a retryable outage."
+  // @doc docs/reference/ai.md#black-forest-labs
+  // @doc docs/reference/ai.md#request-functions
+  // @doc docs/reference/ai.md#failures
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#black-forest-labs
+  test("a poll that BFL answers with 503 and the task gives the task, which failed; any other 503 is AI_VENDOR", async () => {
+    const polling = "https://api.eu1.bfl.ai/v1/get_result?id=t2";
+    const failed = { id: "t2", status: "Error", result: null, progress: null, details: null };
+    const answers = [
+      () => Response.json({ ...failed, preview: null }, { status: 503 }),
+      () => Response.json({ detail: "Service Unavailable" }, { status: 503 }),
+      // A start isn't a poll: its 503 is an error, whatever its body.
+      () => Response.json({ ...failed, preview: null }, { status: 503 }),
+    ];
+    let asked = 0;
+    // BFL's polling URLs are on its hosts, over https, which no fake vendor on 127.0.0.1 is.
+    const answer = async (): Promise<Response> => {
+      const next = answers[asked++];
+      if (next === undefined) throw new Error("a request that the test doesn't expect");
+      return next();
+    };
+    const fake = spyOn(globalThis, "fetch").mockImplementation(answer as unknown as typeof fetch);
+    try {
+      const vendor: AiVendor = { api: "bfl.flux", key: "bfl-key" };
+      const task: GenerationTask = {
+        id: "t2",
+        status: "running",
+        extensions: { "bfl.flux": { polling_url: polling } },
+      };
+      expect(await sendGenerationPoll(vendor, task)).toEqual({
+        id: "t2",
+        status: "failed",
+        error: { message: "Error", code: "Error" },
+        extensions: { "bfl.flux": { polling_url: polling } },
+      });
+      const outage = await errorOf(sendGenerationPoll(vendor, task));
+      expect(outage.code).toBe("AI_VENDOR");
+      expect(outage.data).toEqual({
+        error: { message: "Service Unavailable", type: "overloaded", status: 503 },
+      });
+      const start = await errorOf(
+        sendGeneration(vendor, { output: "image", model: "flux-2-pro", prompt: "p" }),
+      );
+      expect(start.code).toBe("AI_VENDOR");
+      expect(asked).toBe(3);
+    } finally {
+      fake.mockRestore();
+    }
+  });
+
+  // BytePlus's page of Seedream's streaming answers: stream: true answers with server-sent events.
+  // @doc docs/reference/ai.md#seedream
+  // @doc docs/reference/ai.md#request-functions
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#seedream
+  test("sendGeneration fails with AI_UNMAPPED before it sends Seedream's stream: true", async () => {
+    const sent = received.length;
+    const request: GenerationRequest = {
+      output: "image",
+      model: "seedream-5-0-260128",
+      prompt: "A lighthouse",
+    };
+    const streamed = { ...request, extensions: { "ark.images": { stream: true } } };
+    for (const [setting, form] of [
+      [{ api: "ark.images", url: upstream.url.origin }, streamed],
+      [{ api: "ark.images", url: upstream.url.origin, body: { stream: true } }, request],
+    ] as [AiVendor, GenerationRequest][]) {
+      const error = await errorOf(sendGeneration(setting, form));
+      expect(error.code).toBe("AI_UNMAPPED");
+      expect(error.data).toEqual({
+        api: "ark.images",
+        items: [
+          { api: "ark.images", kind: "field", path: "stream", value: true, otherwise: "fail" },
+        ],
+      });
+    }
+    expect(received.length).toBe(sent);
+    // The writer keeps the field, for a caller that reads the stream itself.
+    expect(writeGenerationRequest("ark.images", streamed).body).toMatchObject({ stream: true });
   });
 });
 

@@ -6,9 +6,11 @@
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#tests
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#what-fails-without-a-fallback
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#openai-images
  */
 import { describe, expect, test } from "bun:test";
 import {
+  convertGenerationRequest,
   type GenerationRequest,
   type GenerationTask,
   readError,
@@ -134,6 +136,42 @@ describe("round trips through OpenAI's Images API", () => {
     const output = task.outputs?.[0] as { media: { mediaType: string } };
     expect(output.media.mediaType).toBe("image/png");
   });
+
+  // OpenAI's reference of the Images API: user is replaced by safety_identifier, and used when
+  // safety_identifier is absent.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#openai-images
+  test("user reads as userId where safety_identifier is absent, as OpenAI uses it then", () => {
+    const legacy = readGenerationRequest(API, F.legacyUser);
+    expect(legacy).toEqual({
+      output: "image",
+      model: "gpt-image-2.6-flare",
+      prompt: "A cute baby sea otter",
+      userId: "user-7",
+    });
+    // Normalization: it's written as safety_identifier.
+    expect(writeGenerationRequest(API, legacy).body).toEqual({
+      model: "gpt-image-2.6-flare",
+      prompt: "A cute baby sea otter",
+      safety_identifier: "user-7",
+    });
+    // Beside safety_identifier, user stays in the extensions, and both go back as they came.
+    const both = readGenerationRequest(API, F.bothUsers);
+    expect(both.userId).toBe("user-42");
+    expect(both.extensions).toEqual({ [API]: { user: "user-7" } });
+    expect(writeGenerationRequest(API, both)).toEqual(structuredClone(F.bothUsers));
+    // Converted, it's the form's userId, which Gemini has no field for.
+    const seen: Unmapped[] = [];
+    const written = convertGenerationRequest(API, "google.images", F.legacyUser, {
+      fallback: (item) => {
+        seen.push(item);
+        return undefined;
+      },
+    });
+    expect(seen.map(({ kind, path, otherwise }) => [kind, path, otherwise])).toEqual([
+      ["field", "userId", "drop"],
+    ]);
+    expect(written.body).toEqual({ contents: [{ parts: [{ text: "A cute baby sea otter" }] }] });
+  });
 });
 
 describe("what OpenAI's Images API has no equivalent for", () => {
@@ -215,6 +253,56 @@ describe("what OpenAI's Images API has no equivalent for", () => {
     ]) {
       expect(codeOf(() => writeGenerationRequest(API, request))).toBe("AI_UNMAPPED");
     }
+  });
+
+  // OpenAI's reference of POST /images/edits requires images, which a mask and a markup apply to.
+  // @doc docs/reference/ai.md#openai-images
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#openai-images
+  test("an edit of only a mask or a markup fails as required at images, which OpenAI's edits require", () => {
+    const mask = {
+      type: "image" as const,
+      role: "mask",
+      maskMode: "alpha" as const,
+      media: { type: "file" as const, id: "file-mask", vendor: "openai" },
+    };
+    const markup = { type: "vendor" as const, api: API, value: { markup: { strokes: [] } } };
+    for (const inputs of [[mask], [markup], [mask, markup]]) {
+      const seen: Unmapped[] = [];
+      const fallback = (item: Unmapped) => {
+        seen.push(item);
+        return undefined;
+      };
+      expect(codeOf(() => writeGenerationRequest(API, { ...base, inputs }, { fallback }))).toBe(
+        "AI_UNMAPPED",
+      );
+      expect(seen.map(({ kind, path, otherwise }) => [kind, path, otherwise])).toEqual([
+        ["required", "images", "fail"],
+      ]);
+    }
+    // OpenAI's own edit of a mask alone reads, and fails when it's written.
+    const read = readGenerationRequest(API, F.maskOnlyEdit);
+    expect(read.inputs).toEqual([mask]);
+    expect(codeOf(() => writeGenerationRequest(API, read))).toBe("AI_UNMAPPED");
+    // A fallback may give the images.
+    const given = writeGenerationRequest(
+      API,
+      { ...base, inputs: [mask] },
+      {
+        fallback: (item) =>
+          item.path === "images" ? { raw: { images: [{ file_id: "file-image" }] } } : undefined,
+      },
+    );
+    expect(given).toEqual({
+      method: "POST",
+      prefix: "/v1",
+      path: "/images/edits",
+      body: {
+        model: "gpt-image-2.6-flare",
+        prompt: "p",
+        mask: { file_id: "file-mask" },
+        images: [{ file_id: "file-image" }],
+      },
+    });
   });
 
   test("a request without a model fails as a required item, and width without height doesn't fit", () => {

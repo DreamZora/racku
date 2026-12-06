@@ -40,6 +40,35 @@ export const fullGeneration: AiHttpRequest = {
   },
 };
 
+/** A generation with `user`, which OpenAI uses when `safety_identifier` is absent. */
+export const legacyUser: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/images/generations",
+  body: { model: "gpt-image-2.6-flare", prompt: "A cute baby sea otter", user: "user-7" },
+};
+
+/** A generation with both `safety_identifier` and `user`. */
+export const bothUsers: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/images/generations",
+  body: {
+    model: "gpt-image-2.6-flare",
+    prompt: "A cute baby sea otter",
+    safety_identifier: "user-42",
+    user: "user-7",
+  },
+};
+
+/** An edit with a mask and no images, which OpenAI's edits refuse, since they require images. */
+export const maskOnlyEdit: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/images/edits",
+  body: { model: "gpt-image-2.6-flare", prompt: "Fill the pool", mask: { file_id: "file-mask" } },
+};
+
 /** An edit as JSON: a URL, a file, and a mask as a data URL. */
 export const jsonEdit: AiHttpRequest = {
   method: "POST",

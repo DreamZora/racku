@@ -10,6 +10,7 @@
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#fields-that-an-api-requires
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-connector
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#minimax-and-wan
  */
 import {
   type AiError,
@@ -152,6 +153,11 @@ function writeMedia(media: Media): string | undefined {
   return file === undefined ? urlOrDataUrl(media) : `${FILES}${file}`;
 }
 
+/** Whether a content item is text, whatever fields of its own it has. */
+function isText(item: unknown): boolean {
+  return isRecord(item) && item.type === "text";
+}
+
 /** Whether a content item is the text item of the prompt, with no fields of its own. */
 function isPrompt(item: unknown): item is { type: "text"; text: string } {
   return (
@@ -278,6 +284,9 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   };
   for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
   if (content.length > 0) body.content = content;
+  // Every request of MiniMax's needs a text item, the prompt.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#minimax-and-wan
+  if (request.prompt === undefined && !content.some(isText)) required(out, "prompt", body);
 
   if (request.resolution === undefined) required(out, "resolution", body);
   else body.resolution = writeTier(request.resolution, "upper");
@@ -289,8 +298,18 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
       return true;
     });
   }
+  // Text-to-video, whose content is text alone, requires a ratio and has no adaptive one; with
+  // frames or references, the ratio may follow the inputs.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#minimax-and-wan
+  const textOnly = content.every(isText);
   if (request.aspectRatio !== undefined) {
-    body.ratio = writeAspect(request.aspectRatio, "adaptive");
+    mapValue(out, "aspectRatio", request.aspectRatio, "fail", body, (ratio) => {
+      if (textOnly && ratio === "auto") return false;
+      body.ratio = writeAspect(ratio, "adaptive");
+      return true;
+    });
+  } else if (textOnly && at(request.extensions?.[API], ["ratio"]) === undefined) {
+    required(out, "aspectRatio", body);
   }
   if (request.audio !== undefined) body.generate_audio = request.audio;
   if (request.watermark !== undefined) body.aigc_watermark = request.watermark;

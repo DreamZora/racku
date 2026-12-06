@@ -43,9 +43,42 @@ export const sd3: AiHttpRequest = {
     { name: "aspect_ratio", value: "16:9" },
     { name: "seed", value: "343940597" },
     { name: "output_format", value: "jpeg" },
-    { name: "mode", value: "text-to-image" },
     { name: "cfg_scale", value: "1.5" },
     { name: "style_preset", value: "cinematic" },
+  ],
+};
+
+/** Stable Diffusion 3.5 from an image: its strength, and the mode that the image gives. */
+export const sd3Image: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v2beta",
+  path: "/stable-image/generate/sd3",
+  headers: { accept: "application/json" },
+  multipart: [
+    {
+      name: "image",
+      data: Uint8Array.fromBase64(PNG),
+      mediaType: "image/png",
+      filename: "lighthouse.png",
+    },
+    { name: "model", value: "sd3.5-large" },
+    { name: "prompt", value: "The lighthouse at night" },
+    { name: "output_format", value: "png" },
+    { name: "mode", value: "image-to-image" },
+    { name: "strength", value: "0.6" },
+  ],
+};
+
+/** Stable Image Ultra from an image, with its strength. */
+export const ultraImage: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v2beta",
+  path: "/stable-image/generate/ultra",
+  headers: { accept: "application/json" },
+  multipart: [
+    { name: "image", data: Uint8Array.fromBase64(PNG), mediaType: "image/png" },
+    { name: "prompt", value: "The lighthouse in winter" },
+    { name: "strength", value: "0.35" },
   ],
 };
 
@@ -287,6 +320,104 @@ export const ultra: AiHttpRequest = {
   },
 };
 
+/** FLUX 3.1 Image's local edit of image 1 with a reference and a mask, with fields of its schema. */
+export const flux31: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/flux-3.1-image",
+  body: {
+    prompt: "Put the lamp of image 2 on the table of image 1",
+    images: ["https://example.com/room.png", "https://example.com/lamp.png"],
+    mask: PNG,
+    resolution: "4MP",
+    output_format: "png",
+    mode: "quality",
+    grounding: "off",
+    webhook_url: "https://hooks.example.com/bfl",
+    user: "user-42",
+  },
+};
+
+/** FLUX 3 Video from a prompt alone, after `Flux3VideoT2VInputs`. */
+export const flux3Video: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/flux-3-video",
+  body: {
+    mode: "t2v",
+    prompt: "A lighthouse at dawn, waves breaking below",
+    duration: 8,
+    aspect_ratio: "16:9",
+    resolution: "fhd",
+    generate_audio: false,
+    safety_tolerance: 2,
+    user: "user-42",
+  },
+};
+
+/** FLUX 3 Video from a first and a last frame, after `Flux3VideoI2VInputs`. */
+export const flux3Frames: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/flux-3-video",
+  body: {
+    mode: "i2v",
+    prompt: "The door opens",
+    keyframes: ["https://example.com/closed.png", "https://example.com/open.png"],
+    duration: 5,
+  },
+};
+
+/** FLUX 3 Video that continues a video, after `Flux3VideoV2VInputs`. */
+export const flux3Extend: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/flux-3-video",
+  body: {
+    mode: "v2v",
+    prompt: "The car drives on into the fog",
+    start_video: "https://example.com/drive.mp4",
+    duration: 6,
+  },
+};
+
+/** FLUX 3 Video with its frames at the seconds that the request sets, and a duration of `auto`. */
+export const flux3Timed: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/flux-3-video",
+  body: {
+    mode: "i2v",
+    prompt: "A flower opens",
+    keyframes: [
+      [0, "https://example.com/bud.png"],
+      [3.5, "https://example.com/bloom.png"],
+    ],
+    duration: "auto",
+  },
+};
+
+/** An edit of a video, after `Flux3VideoVE2VNamedInputs`. */
+export const videoEdit: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/flux-tools/video-edit-v1",
+  body: { prompt: "Make it snow", video: "https://example.com/street.mp4", safety_tolerance: 2 },
+};
+
+/** An upscale of a video, after `Flux3VideoUpscaleInputs`. */
+export const videoUpscale: AiHttpRequest = {
+  method: "POST",
+  prefix: "/v1",
+  path: "/flux-tools/video-upscale-v1",
+  body: {
+    input_video: "https://example.com/clip.mp4",
+    upscale_factor: 2,
+    creativity: 0,
+    webhook_url: "https://hooks.example.com/bfl",
+  },
+};
+
 /** The id of a task, and the regional URL that BFL answers with for polling it. */
 export const TASK_ID = "4c0f6c4b-7a7e-4b8e-9d3c-2f1e0a9b8c7d";
 export const POLLING_URL = `https://api.eu2.bfl.ai/v1/get_result?id=${TASK_ID}`;
@@ -297,10 +428,19 @@ export const start: AiHttpResponse = {
   body: { id: TASK_ID, polling_url: POLLING_URL, cost: 3, input_mp: 0, output_mp: 1.17 },
 };
 
-/** The start of a task with a webhook, after `AsyncWebhookResponse`; its status is assumed. */
+/**
+ * The start of a task with a webhook, after `AsyncWebhookResponse`, with the status that BFL's
+ * page of FLUX 3.1 Image gives it: "submit returns `status: "processing"` without a
+ * `polling_url`".
+ */
 export const webhookStart: AiHttpResponse = {
   status: 200,
-  body: { id: TASK_ID, status: "Pending", webhook_url: "https://hooks.example.com/bfl", cost: 3 },
+  body: {
+    id: TASK_ID,
+    status: "processing",
+    webhook_url: "https://hooks.example.com/bfl",
+    cost: 3,
+  },
 };
 
 /** A poll's answer, after `ResultResponse`, in a status. */
@@ -344,7 +484,19 @@ export const requestModerated: AiHttpResponse = {
 export const contentModerated = polled("Content Moderated", {
   details: { "Moderation Reasons": ["Sexual Content"] },
 });
+/** A video task that is ready, its sample an MP4, as BFL's video endpoints answer. */
+export const readyVideo = polled("Ready", {
+  result: {
+    sample: `https://delivery-eu2.bfl.ai/results/ab/${TASK_ID}/sample.mp4?se=2026-12-05T10%3A10%3A00Z&sig=abc`,
+  },
+  cost: 12,
+});
 export const error = polled("Error");
+/**
+ * A poll of a task that failed, as BFL's FLUX 3 guide says: "A failed task can come back as HTTP
+ * `503` with a normal JSON body."
+ */
+export const failedWith503: AiHttpResponse = { ...polled("Error"), status: 503 };
 export const failed = polled("Failed");
 export const noCard = polled("No Card Generated");
 export const notFound = polled("Task not found");

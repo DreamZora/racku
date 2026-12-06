@@ -3,6 +3,7 @@
  * and the long-running operation that `:fetchPredictOperation` reports, with its videos.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#gemini-images-and-veo
  */
 import {
   type AiError,
@@ -162,7 +163,11 @@ const SLOTS = [
 function readReference(item: unknown, path: string): GenerationInput | undefined {
   if (!isRecord(item)) return undefined;
   const fields = new Fields(item, path);
-  const kind = fields.get("referenceType");
+  // Google's SDK sends ASSET and STYLE, which the writer writes in lowercase, as the REST
+  // reference has them.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#gemini-images-and-veo
+  const value = fields.get("referenceType");
+  const kind = typeof value === "string" ? value.toLowerCase() : undefined;
   const role = kind === "asset" ? "reference" : kind === "style" ? "style" : undefined;
   const image = readMedia(fields.get("image"), `${path}.image`);
   if (role === undefined || image === undefined) return undefined;

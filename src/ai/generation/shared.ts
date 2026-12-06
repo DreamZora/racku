@@ -42,8 +42,22 @@ export interface GenerationModule {
   readRequest(http: AiHttpRequest): GenerationRequest;
   /** Writes a request that fits the form; unmapped items go through `out`. */
   writeRequest(request: GenerationRequest, out: Output): AiHttpRequest;
-  /** Reads an answer whose status is below 400. */
+  /** Reads an answer whose status is below 400, or one that `answersTask` takes for a task. */
   readTask(http: AiHttpResponse): GenerationTask;
+  /**
+   * Whether an answer of 400 or above is a task, as BFL answers a poll of a task that failed with
+   * `503` and the task as its body; every other such answer is an error.
+   *
+   * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#black-forest-labs
+   */
+  answersTask?(http: AiHttpResponse): boolean;
+  /**
+   * The path of a field of a written request that asks for an answer that `readTask` can't read,
+   * such as Seedream's `stream: true`, which `sendGeneration` refuses to send.
+   *
+   * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#seedream
+   */
+  unreadable?(http: AiHttpRequest): string | undefined;
   /** Writes a task that fits the form as the answer of `options.answer`. */
   writeTask(task: GenerationTask, out: Output, options: GenerationWriteOptions): AiHttpResponse;
   /** The request that polls a task, or `undefined` for an API that answers at once. */

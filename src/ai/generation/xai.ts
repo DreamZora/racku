@@ -1,12 +1,13 @@
 /**
  * xAI's images and videos, `xai.images` and `xai.videos`: generations, edits, and extensions; the
  * answers that come at once, deferred requests, and the answers to their polls; and error bodies,
- * which are read and written with the shape of OpenAI's, since xAI's own are unverified.
+ * which are read in xAI's shape and in OpenAI's, and written in xAI's.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#errors
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
  */
-import { readOpenAiError, writeOpenAiError } from "../chat/openai-errors.ts";
+import { readOpenAiError } from "../chat/openai-errors.ts";
 import {
   type AiError,
   type AiErrorType,
@@ -36,6 +37,7 @@ import {
   fromRawBase64,
   type GenerationModule,
   jsonBody,
+  mapValue,
   mediaOf,
   type RequestField,
   readAspect,
@@ -44,6 +46,8 @@ import {
   Statuses,
   segment,
   settle,
+  statusOf,
+  typeOfStatus,
   unmappedFields,
   urlOrDataUrl,
   without,
@@ -161,22 +165,34 @@ function settleItem(
 
 // --- Requests ---------------------------------------------------------------------------------
 
-/** Reads the fields that the images and the videos share. */
-function readShared(fields: Fields, request: GenerationRequest): void {
+/**
+ * Reads the fields that the images and the videos share.
+ *
+ * @param auto Whether the API has a ratio for the model's choice; without one, a literal `auto`
+ *   stays in the extensions, as it came.
+ */
+function readShared(fields: Fields, request: GenerationRequest, auto: boolean): void {
   const model = fields.string("model");
   if (model !== undefined) request.model = model;
   const prompt = fields.string("prompt");
   if (prompt !== undefined) request.prompt = prompt;
-  const ratio = fields.string("aspect_ratio");
-  if (ratio !== undefined) request.aspectRatio = readAspect(ratio);
+  const ratio = fields.get("aspect_ratio");
+  if (typeof ratio === "string" && (auto || ratio !== "auto")) {
+    fields.take("aspect_ratio");
+    request.aspectRatio = readAspect(ratio);
+  }
   const resolution = fields.string("resolution");
   if (resolution !== undefined) request.resolution = readTier(resolution);
   const user = fields.string("user");
   if (user !== undefined) request.userId = user;
 }
 
-/** Writes the fields that the images and the videos share. */
-function writeShared(request: GenerationRequest, out: Output, body: Record<string, unknown>): void {
+/** Writes the common fields of an image request; the videos write theirs by endpoint. */
+function writeImageFields(
+  request: GenerationRequest,
+  out: Output,
+  body: Record<string, unknown>,
+): void {
   if (request.model === undefined) required(out, "model", body);
   else body.model = request.model;
   if (request.prompt !== undefined) body.prompt = request.prompt;
@@ -192,7 +208,7 @@ function readImagesRequest(http: AiHttpRequest): GenerationRequest {
   }
   const fields = new Fields(jsonBody(http, IMAGES), "body");
   const request: GenerationRequest = { output: "image" };
-  readShared(fields, request);
+  readShared(fields, request, true);
   const count = fields.positive("n");
   if (count !== undefined) request.count = count;
   const quality = fields.string("quality");
@@ -230,7 +246,7 @@ const IMAGE_FIELDS: readonly RequestField[] = [
 function writeImagesRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
   if (request.output !== "image") settle(out, "output", request.output, "fail", body);
-  writeShared(request, out, body);
+  writeImageFields(request, out, body);
   if (request.count !== undefined) body.n = request.count;
   if (request.quality !== undefined) body.quality = request.quality;
 
@@ -278,15 +294,60 @@ function writeImagesRequest(request: GenerationRequest, out: Output): AiHttpRequ
 const SINGLE_INPUTS = ["image", "last_frame", "video"] as const;
 const LIST_INPUTS = ["reference_images", "reference_audios"] as const;
 
-/** The field of a video request that takes an input, or `undefined` for one that none takes. */
-function slotOf(input: GenerationInput): string | undefined {
+type VideoEndpoint = typeof VIDEO_GENERATIONS | typeof VIDEO_EDITS | typeof VIDEO_EXTENSIONS;
+
+/**
+ * The fields of the form that each video endpoint takes: an edit takes its prompt, model, source,
+ * and user, and an extension its prompt, model, source, and duration, the seconds that it adds.
+ *
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+ */
+const VIDEO_FIELDS: Readonly<Record<VideoEndpoint, readonly RequestField[]>> = {
+  [VIDEO_GENERATIONS]: [
+    "model",
+    "prompt",
+    "duration",
+    "aspectRatio",
+    "resolution",
+    "audio",
+    "userId",
+    "operation",
+  ],
+  [VIDEO_EDITS]: ["model", "prompt", "userId", "operation"],
+  [VIDEO_EXTENSIONS]: ["model", "prompt", "duration", "operation"],
+};
+
+/**
+ * The endpoint of a video request, which follows its source and its operation: a source that xAI
+ * can take, or a vendor item's `video`, makes an edit, or with `extend` an extension.
+ */
+function videoEndpoint(request: GenerationRequest): VideoEndpoint {
+  const source = (request.inputs ?? []).some((input) =>
+    input.type === "vendor"
+      ? input.api === VIDEOS && isRecord(input.value) && Object.hasOwn(input.value, "video")
+      : input.type === "video" && input.role === "source" && writeMedia(input.media) !== undefined,
+  );
+  if (!source) return VIDEO_GENERATIONS;
+  return request.operation === "extend" ? VIDEO_EXTENSIONS : VIDEO_EDITS;
+}
+
+/**
+ * The field of a video request that takes an input at an endpoint, or `undefined` for one that
+ * none takes there: a generation takes frames and references, and an edit and an extension take
+ * their source only.
+ *
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+ */
+function slotOf(input: GenerationInput, endpoint: VideoEndpoint): string | undefined {
+  if (endpoint !== VIDEO_GENERATIONS) {
+    return input.type === "video" && input.role === "source" ? "video" : undefined;
+  }
   if (input.type === "image") {
     if (input.role === "first_frame") return "image";
     if (input.role === "last_frame") return "last_frame";
     if (input.role === "reference") return "reference_images";
   }
   if (input.type === "audio" && input.role === "reference") return "reference_audios";
-  if (input.type === "video" && input.role === "source") return "video";
   return undefined;
 }
 
@@ -299,7 +360,9 @@ function readVideosRequest(http: AiHttpRequest): GenerationRequest {
   const request: GenerationRequest = { output: "video" };
   if (path === VIDEO_EDITS) request.operation = "edit";
   else if (path === VIDEO_EXTENSIONS) request.operation = "extend";
-  readShared(fields, request);
+  // xAI's videos have no ratio for the model's choice.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+  readShared(fields, request, false);
   const duration = fields.get("duration");
   if (typeof duration === "number" && Number.isFinite(duration) && duration >= 0) {
     fields.take("duration");
@@ -334,23 +397,31 @@ function readVideosRequest(http: AiHttpRequest): GenerationRequest {
   return request;
 }
 
-const VIDEO_FIELDS: readonly RequestField[] = [
-  "model",
-  "prompt",
-  "duration",
-  "aspectRatio",
-  "resolution",
-  "audio",
-  "userId",
-  "operation",
-];
-
 function writeVideosRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
   if (request.output !== "video") settle(out, "output", request.output, "fail", body);
-  writeShared(request, out, body);
-  if (request.duration !== undefined) body.duration = request.duration;
-  if (request.audio !== undefined) body.generate_audio = request.audio;
+  // The endpoint follows the source and the operation, and decides the fields that it takes.
+  const endpoint = videoEndpoint(request);
+  const mapped = VIDEO_FIELDS[endpoint];
+  const takes = (field: RequestField): boolean => mapped.includes(field);
+  if (request.model === undefined) required(out, "model", body);
+  else body.model = request.model;
+  if (request.prompt !== undefined) body.prompt = request.prompt;
+  if (request.aspectRatio !== undefined && takes("aspectRatio")) {
+    // xAI's videos have no ratio for the model's choice, and use 16:9 without one.
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+    mapValue(out, "aspectRatio", request.aspectRatio, "fail", body, (ratio) => {
+      if (ratio === "auto") return false;
+      body.aspect_ratio = ratio;
+      return true;
+    });
+  }
+  if (request.resolution !== undefined && takes("resolution")) {
+    body.resolution = writeTier(request.resolution, "lower");
+  }
+  if (request.duration !== undefined && takes("duration")) body.duration = request.duration;
+  if (request.audio !== undefined && takes("audio")) body.generate_audio = request.audio;
+  if (request.userId !== undefined && takes("userId")) body.user = request.userId;
 
   const singles = new Map<string, unknown>();
   const lists = new Map<string, unknown[]>(LIST_INPUTS.map((key) => [key, []]));
@@ -371,7 +442,7 @@ function writeVideosRequest(request: GenerationRequest, out: Output): AiHttpRequ
     }
     const known = input as unknown as GenerationInput;
     // Another API's vendor item has a type that no field takes.
-    const slot = slotOf(known);
+    const slot = slotOf(known, endpoint);
     const media = slot === undefined || singles.has(slot) ? undefined : writeMedia(known.media);
     if (slot === undefined || media === undefined) {
       settleItem(out, path, input, "fail", (replacement) => write(replacement, path), vendor);
@@ -386,15 +457,12 @@ function writeVideosRequest(request: GenerationRequest, out: Output): AiHttpRequ
   for (const [key, value] of singles) body[key] = value;
   for (const [key, list] of lists) if (list.length > 0) body[key] = list;
 
-  // The endpoint follows the source and the operation; an operation without a source has none.
-  const source = singles.has("video");
-  if (request.operation !== undefined && !source) {
+  // An operation without a source has no endpoint.
+  if (request.operation !== undefined && endpoint === VIDEO_GENERATIONS) {
     settle(out, "operation", request.operation, "fail", body);
   }
-  unmappedFields(out, request, VIDEO_FIELDS, body);
+  unmappedFields(out, request, mapped, body);
   out.extensions(request.extensions, "", body);
-  let endpoint = VIDEO_GENERATIONS;
-  if (source) endpoint = request.operation === "extend" ? VIDEO_EXTENSIONS : VIDEO_EDITS;
   return { method: "POST", path: endpoint, body };
 }
 
@@ -899,6 +967,56 @@ function idOf(task: GenerationTask, api: string): string {
   return task.id;
 }
 
+// --- Errors -----------------------------------------------------------------------------------
+
+/**
+ * Reads an error body of xAI: its own shape, `{ code, error }` with the message in `error`, or
+ * OpenAI's, which reads as for OpenAI. `529` reads as `overloaded`, as xAI's SDK reads it.
+ *
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+ */
+function readError(api: string, body: unknown, status?: number): AiError {
+  if (!isRecord(body) || typeof body.error !== "string") {
+    const error = readOpenAiError(api, body, status);
+    if (error.type === undefined && status === 529) error.type = "overloaded";
+    return error;
+  }
+  const fields = new Fields(body, "body");
+  const error: AiError = { message: fields.string("error") ?? "" };
+  const code = fields.string("code");
+  if (code !== undefined) error.code = code;
+  const type = typeOfStatus(status);
+  if (type !== undefined) error.type = type;
+  if (status !== undefined) error.status = status;
+  extend(error, api, fields.rest());
+  return error;
+}
+
+/**
+ * Writes an error in xAI's shape, with the error's own status where it reads as the error's type,
+ * and the type's status otherwise.
+ *
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#xai
+ */
+function writeError(
+  api: string,
+  error: AiError,
+): { status: number; body: Record<string, unknown> } {
+  const status =
+    error.status !== undefined && typeOfStatus(error.status) === error.type
+      ? error.status
+      : statusOf(error);
+  const body: Record<string, unknown> = {};
+  if (error.code !== undefined) body.code = error.code;
+  body.error = error.message;
+  // The fields that the writer writes itself, which an extension mustn't replace, such as the
+  // `error` object that an error read in OpenAI's shape keeps.
+  const own = error.extensions?.[api];
+  const rest = own === undefined ? undefined : without(own, ...Object.keys(body));
+  if (rest !== undefined) mergeInto(body, rest);
+  return { status, body };
+}
+
 /** The module of `xai.images`. */
 export const xaiImages: GenerationModule = {
   prefix: "/v1",
@@ -912,8 +1030,8 @@ export const xaiImages: GenerationModule = {
       ? undefined
       : { method: "GET", path: `/images/${segment(idOf(task, IMAGES))}` },
   cancel: () => undefined,
-  readError: (body, status) => readOpenAiError(IMAGES, body, status),
-  writeError: (error) => writeOpenAiError(IMAGES, error),
+  readError: (body, status) => readError(IMAGES, body, status),
+  writeError: (error) => writeError(IMAGES, error),
 };
 
 /** The module of `xai.videos`. */
@@ -925,6 +1043,6 @@ export const xaiVideos: GenerationModule = {
   writeTask: writeVideosTask,
   poll: (task) => ({ method: "GET", path: `/videos/${segment(idOf(task, VIDEOS))}` }),
   cancel: () => undefined,
-  readError: (body, status) => readOpenAiError(VIDEOS, body, status),
-  writeError: (error) => writeOpenAiError(VIDEOS, error),
+  readError: (body, status) => readError(VIDEOS, body, status),
+  writeError: (error) => writeError(VIDEOS, error),
 };

@@ -111,7 +111,9 @@ A vendor's setting, `AiVendor`, names the vendor of a request: its API, where it
 | `fallback` | none | The writer's fallback. |
 
 - `sendChat` and `streamChat` set the request's `stream`. A stream's events end with those of the reader's end; a vendor's error event is its last, and bytes that end before the closing event fail with `AI_INVALID`.
+- `sendGeneration` fails with `AI_UNMAPPED`, before it sends anything, on a request whose answer wouldn't read as a task: Seedream's with `stream: true`, its one item at the path `stream`.
 - A poll's task keeps what its next poll needs where the vendor's answer lacks it: the task's id, which xAI's video polls don't repeat, and BFL's `polling_url`. So a task that `sendGenerationPoll` answered with can be polled again.
+- `sendGenerationPoll` reads BFL's `503` whose body is a task as that task, which failed; every other answer of 400 or above fails, as [Failures](#failures) says.
 - A cancel polls first, sends the cancel only for a task that the API can still cancel, and polls again for its answer, which a `404` makes `cancelled`. An API without a cancel, or a task that it can no longer cancel, fails with `AI_UNMAPPED`, its one item at the path `cancel`.
 - `sendDecision` fails with `AI_INVALID` when the vendor's answer leaves a question without an answer, so that no answer moves onto another question. The error's message names the question's place in `questions`, and `data.questions` lists the places.
 - They don't retry: a retry, or a switch to another vendor, is a bounded loop of the caller's.
@@ -120,7 +122,7 @@ A vendor's setting, `AiVendor`, names the vendor of a request: its API, where it
 
 | What happens | Error |
 |---|---|
-| The vendor answers with 400 or above | `AI_VENDOR`, from `readError`, with the body read as JSON or as text |
+| The vendor answers with 400 or above, other than BFL's `503` with a task to a poll | `AI_VENDOR`, from `readError`, with the body read as JSON or as text |
 | The vendor can't be reached, or redirects | `AI_VENDOR` of the type `server`, whose message names the host, never the URL's path or query |
 | The timeout passes | `AI_VENDOR` of the type `timeout` |
 | The caller's signal aborts | the signal's reason |
@@ -324,13 +326,15 @@ Fourteen APIs, which answer with a result at once or with a task to poll. Their 
 | `n` | `count` |
 | `size` `"WxH"` | `width`, `height` |
 | `output_format` `png`, `jpeg`, `webp`, `gif`, `svg` | `format`, as media types |
-| `safety_identifier` | `userId` |
+| `safety_identifier`, or `user` without it | `userId` |
 | `images[]`, `{ image_url }` or `{ file_id }`; multipart `image` and `image[]` | references |
 | `mask` | a mask, of the mode `alpha` |
 | `markup` | a vendor item |
 | answer: `created`; `data[]` with `b64_json` or `url`, and `revised_prompt`; `size`; `output_format`; `usage` | `createdAt`; image outputs with `revisedPrompt`, their dimensions, and their media type; usage |
 
 - The reader reads multipart edits too, with numbers and booleans parsed and names such as `svg[model]` nested; the writer writes them as JSON, with files as data URLs.
+- `user`, which OpenAI uses where `safety_identifier` is absent, reads as `userId` then, and `userId` is written as `safety_identifier`; beside `safety_identifier`, `user` stays in the extensions.
+- An edit requires images, which its mask and its markup apply to: an edit whose inputs are only a mask or a markup is a `required` item at `images`, which fails.
 - A moderation block, `moderation_blocked`, reads as the type `content_filter`. The API reports failures only as errors: a task that hasn't succeeded can't be its answer.
 
 ### Gemini images
@@ -343,11 +347,13 @@ Fourteen APIs, which answer with a result at once or with a task to poll. Their 
 | the text part of the one user content of `contents` | `prompt` |
 | its `inlineData` and `fileData` parts | references |
 | `generationConfig.imageConfig.aspectRatio`, `.imageSize` | `aspectRatio`, `resolution` |
-| `generationConfig.seed`, `.candidateCount` | `seed`, `count` |
+| `generationConfig.candidateCount` | `count` |
 | answer: the parts of every candidate | outputs, images and text, each with its candidate's index as `candidate` in its extensions |
 | `usageMetadata` | usage |
 
 - `contents` of more than one content, or with more than one text part, stays whole in the extensions.
+- The form's `seed` drops, and a request's `generationConfig.seed` stays in its extensions, since Vertex documents that `gemini-nano-banana-2.1` refuses a seed.
+- `aspectRatio: "auto"` is written by leaving `aspectRatio` out, so that the model chooses the ratio from the references.
 - Parts with `thought: true` are vendor items. A blocked prompt, or no image and a first candidate that ends with a reason that blocks images, such as `IMAGE_SAFETY`, fails with `content_filter`.
 
 ### Stability AI
@@ -362,22 +368,45 @@ Fourteen APIs, which answer with a result at once or with a task to poll. Their 
 | answer `{ image, finish_reason, seed }`, or bytes with those headers | one image output, its type from its bytes |
 | `{ id }`; a poll's `202` | `queued`; `running` |
 
+An image, the file `image`, makes a request to `ultra`, or to `sd3` and its `sd3.` models, one of image to image, which Stability takes with a `strength` from 0 to 1. The form has no such field: it comes from the request's extensions, and without it the request has a `required` item at `strength`, which fails. `sd3` then gets `mode: "image-to-image"`, and takes no `aspectRatio`. The reader keeps no `mode` of `sd3`, which follows the inputs.
+
 `finish_reason: "CONTENT_FILTERED"` fails with `content_filter`, its blurred image kept in `outputs`.
 
 ### Black Forest Labs
 
-`bfl.flux`, URL `https://api.bfl.ai` or a regional host, prefix `/v1`: `POST /{model}`, a task polled at the `polling_url` it answers with.
+`bfl.flux`, URL `https://api.bfl.ai` or a regional host, prefix `/v1`: `POST /{model}`, a task polled only at the `polling_url` it answers with.
 
 | BFL | Form |
 |---|---|
 | the path | `model` |
 | `prompt`, `width`, `height`, `aspect_ratio`, `resolution`, `seed`, `output_format` | `prompt`, `width`, `height`, `aspectRatio`, `resolution`, `seed`, `format` |
-| `prompt_upsampling`, or `disable_pup` inverted for `flux-2-pro` and `flux-2-max` models | `enhancePrompt` |
+| `disable_pup`, inverted, or `prompt_upsampling` | `enhancePrompt` |
 | `user`, `webhook_url` | `userId`, `callbackUrl` |
-| `images` (`flux-3-`), `image` with `mask` (fill and expand), `image_prompt` (`flux-pro-1.1`), `input_image` to `input_image_8` (others) | references, and a mask of the mode `white` |
-| `result.sample`, `progress` | an image output, `progress` |
+| `duration`, `generate_audio` | `duration`, `audio` |
+| `result.sample`, `progress` | an image output, or a video output where the sample's path ends with `.mp4` or `.mov`; `progress` |
 
-BFL's polls don't repeat `polling_url`: `sendGenerationPoll`, and with it the AI device's `get`, keeps it in the task it answers with, and a caller of `pollGeneration` keeps it from the start's task, in the extensions of the tasks it polls with. Statuses: `Pending` is `queued`; `Reasoning` and `Generating` are `running`; `Ready` is `succeeded`; `Request Moderated` and `Content Moderated` fail with `content_filter`; `Error`, `Failed`, and `No Card Generated` fail; `Task not found` fails with `not_found`. `flux-3-` models have no `seed`, `output_format`, or `webhook_url`.
+Each endpoint takes the fields of its schema in BFL's `openapi.json`, and a field of the form that its schema lacks has no field: it fails, and `seed`, `enhancePrompt`, and `userId` drop. `resolution` is written in the case of the endpoint's values, such as `4MP` and `2k` for `flux-3.1-image`. The endpoints take their inputs as this table says:
+
+| Endpoints | References | Mask, of the mode `white` |
+|---|---|---|
+| `flux-3.1-image` | `images`, up to 10, or 9 beside a mask | `mask` |
+| `flux-3-image`, `flux-3-image-klein` | `images`, up to 10 | none |
+| `flux-tools/erase-v1`, `flux-pro-1.0-fill` | one, `image` | `mask` |
+| `flux-tools/deblur-v1`, `flux-pro-1.0-expand` | one, `image` | none |
+| `flux-tools/outpainting-v1` | one, `input_image` | none |
+| `flux-dev`, `flux-pro-1.1`, `flux-pro-1.1-ultra`, `flux-pro-1.1-ultra-finetuned` | one, `image_prompt` | none |
+| `flux-kontext-pro`, `flux-kontext-max`, `flux-2-klein-4b`, `flux-2-klein-9b`, `flux-2-klein-9b-preview` | `input_image` to `input_image_4` | none |
+| `flux-2-pro`, `flux-2-pro-preview`, `flux-2-max`, `flux-2-flex` | `input_image` to `input_image_8` | none |
+
+An endpoint that the tables lack is written by the start of its name, as before them: `flux-3-` models take `images`, and have no `seed`, `output_format`, or `webhook_url`; `flux-pro-1.0-fill` and `flux-pro-1.0-expand` take `image` and `mask`; `flux-pro-1.1` takes `image_prompt`; `flux-2-pro` and `flux-2-max` take `disable_pup`; and the others take `input_image` to `input_image_8` and `prompt_upsampling`.
+
+The video endpoints answer with a video, from a request whose `output` is `video`:
+
+- `flux-3-video`: `mode` follows the inputs. A first frame, or a first and a last frame, make `i2v`, with `keyframes`, one image or a list of two; a source makes `v2v`, with `start_video`, which the output continues, so its `operation` is `extend` or absent; and otherwise it is `t2v`. Keyframes as `[seconds, image]` pairs stay in the extensions, with the mode.
+- `flux-tools/video-edit-v1`: a source → `video`, with `operation` `edit` or absent. `flux-tools/video-upscale-v1`: a source → `input_video`.
+- A video given as base64 is an MP4.
+
+BFL's polls don't repeat `polling_url`: `sendGenerationPoll`, and with it the AI device's `get`, keeps it in the task it answers with, and a caller of `pollGeneration` keeps it from the start's task, in the extensions of the tasks it polls with. A task without a `polling_url`, such as one started with `webhook_url`, whose result BFL sends to the webhook, has no poll: `pollGeneration` fails with `AI_UNMAPPED`, its one item at the path `polling_url`. A poll's answer of `503` whose body is a task, with an `id` and a status of BFL's, reads as that task, as BFL's guide says; another `503` is an error. Statuses: `Pending` is `queued`; `Reasoning`, `Generating`, and a start's `processing` are `running`; `Ready` is `succeeded`; `Request Moderated` and `Content Moderated` fail with `content_filter`; `Error`, `Failed`, and `No Card Generated` fail; `Task not found` fails with `not_found`.
 
 ### xAI images
 
@@ -392,6 +421,8 @@ BFL's polls don't repeat `polling_url`: `sendGenerationPoll`, and with it the AI
 
 Statuses: `pending` is `running`, `done` is `succeeded`, `failed` fails, and `expired` fails with the type `timeout` and the code `expired`.
 
+Errors: xAI's bodies, `{ code, error }`, read with `error` as the message, and bodies in OpenAI's shape read as OpenAI's do; `529` reads as `overloaded`. `writeError` writes xAI's shape, with `code` where the error has one, and the error's own status where it reads as the error's type.
+
 ### Seedream
 
 `ark.images`, URL `https://ark.cn-beijing.volces.com/api` or `https://ark.ap-southeast.bytepluses.com/api`, prefix `/v3`: `POST /images/generations`; it answers at once.
@@ -404,6 +435,8 @@ Statuses: `pending` is `running`, `done` is `succeeded`, `failed` fails, and `ex
 | `output_format`, `safety_identifier` | `format`, `userId` |
 | `data[]` with `url` or `b64_json`, and `size` | image outputs with their dimensions; an item with an `error` is a vendor item |
 
+Seedream answers a request with `stream: true`, from its extensions or from a setting's or a call's `body`, with server-sent events, which `readGenerationTask` doesn't read. `sendGeneration`, and with it the AI device's `start`, fail with `AI_UNMAPPED` before sending such a request, its one item at the path `stream`; `writeGenerationRequest` keeps the field, for a caller that reads the stream itself.
+
 ### Veo
 
 `google.veo`, URL `https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google`, without a prefix: `POST /models/{model}:predictLongRunning`, a task polled with `POST /models/{model}:fetchPredictOperation`.
@@ -412,12 +445,12 @@ Statuses: `pending` is `running`, `done` is `succeeded`, `failed` fails, and `ex
 |---|---|
 | `instances[0].prompt` | `prompt` |
 | `instances[0].image`, `.lastFrame`, `.video`, `.mask` | a first frame, a last frame, a source, a mask |
-| `instances[0].referenceImages`, `referenceType` `asset` or `style` | references, styles |
+| `instances[0].referenceImages`, `referenceType` `asset` or `style`, in any case | references, styles |
 | `parameters.sampleCount`, `.durationSeconds`, `.aspectRatio`, `.resolution`, `.seed`, `.negativePrompt`, `.enhancePrompt`, `.generateAudio`, `.task` | `count`, `duration`, `aspectRatio`, `resolution`, `seed`, `negativePrompt`, `enhancePrompt`, `audio`, `operation` |
 | media `{ bytesBase64Encoded, mimeType }`, `{ gcsUri, mimeType }` | bytes, `gs://` URLs |
 | the start's `name`; `done`; `response.videos[]` | `id`; `running` or the end; video outputs |
 
-A poll's answer without videos and with `raiMediaFilteredCount` above 0 fails with `content_filter`.
+`referenceType` reads in any case, since Google's SDK sends `ASSET` and `STYLE`, and is written in lowercase, as Vertex's REST reference has it. A poll's answer without videos and with `raiMediaFilteredCount` above 0 fails with `content_filter`.
 
 ### Runway
 
@@ -430,10 +463,18 @@ A poll's answer without videos and with `raiMediaFilteredCount` above 0 fails wi
 | `ratio` `"W:H"` in pixels | `width`, `height` |
 | `outputFormat` `mp4`, `mov` | `format` |
 | `promptImage`, a string or `[{ uri, position }]` | a first frame, or frames |
-| `references`, `referenceVideos`, `referenceAudio`; `videoUri` | references; a source |
+| `references`, `referenceVideos`, `referenceAudio`; `videoUri` or `promptVideo` | references; a source |
 | `status`, `createdAt`, `progress`, `output[]`, `failure`, `failureCode` | the task |
 
-Statuses: `PENDING` and `THROTTLED` are `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAILED`, and `CANCELLED`.
+A model's family, by the start of its name, decides the field of a source and the items of `referenceVideos`, since each model's schema refuses the others' fields:
+
+| Family | Source | Reference videos |
+|---|---|---|
+| `aleph` | `videoUri` | none, so they fail |
+| `gemini_omni`, `kling_4` | `videoUri` | `{ uri }` |
+| the others, such as `seedance2`, `hailuo3`, `klingO3`, and `wan3` | `promptVideo` | `{ type: "video", uri }` |
+
+Statuses: `PENDING` and `THROTTLED` are `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAILED`, and `CANCELLED`. A `400` whose `reason` begins with `SAFETY.` or `INPUT_PREPROCESSING.SAFETY.` reads as `content_filter`, with the reason as its code, and `content_filter` with such a code is written as that `400`.
 
 ### Kling
 
@@ -448,6 +489,8 @@ Statuses: `PENDING` and `THROTTLED` are `queued`, `RUNNING` is `running`, then `
 | `middle_frame`, `element`, `voice` items | vendor items |
 | the envelope's `data`; `create_time`, `update_time` in milliseconds; `outputs[]`; `message` | the task |
 
+`audio: false` is `off` for `kling-2.6`, `kling-3.0`, `kling-3.0-omni`, and `kling-o1`, whose documentation lists it, and fails for the other models. Several references each get an `id` where they lack one, `image_1`, `image_2`, and so on in their order, skipping the ids that the other inputs hold, since Kling 4.0 requires one on each. Videos go by URL, so a video of bytes fails.
+
 Statuses: `submitted` is `queued`, `processing` is `running`, then `succeeded` and `failed`; a poll with an empty list fails with `not_found`.
 
 ### MiniMax
@@ -457,10 +500,12 @@ Statuses: `submitted` is `queued`, `processing` is `running`, then `succeeded` a
 | MiniMax | Form |
 |---|---|
 | `model`, `resolution`, `duration` | the same; `resolution` and `duration` are required |
-| the `text` item of `content` | `prompt` |
+| the `text` item of `content` | `prompt`, which every request requires |
 | `ratio`, `generate_audio`, `aigc_watermark`, `callback_url` | `aspectRatio`, `audio`, `watermark`, `callbackUrl` |
 | `content` items `image_url`, `video_url`, `audio_url` with roles `first_frame`, `last_frame`, `reference_image`, `reference_video`, `reference_audio` | inputs; an image without a role is a first frame |
 | the start's `task_id`; `task`, or its fields with `response_format: "flat"` | the task |
+
+Text-to-video, a request whose `content` is text alone, requires `aspectRatio`, and `auto` is unmapped there, since MiniMax's text-to-video takes no `adaptive`; with frames or references, `auto` is written as `adaptive`.
 
 ### Luma
 
@@ -468,13 +513,15 @@ Statuses: `submitted` is `queued`, `processing` is `running`, then `succeeded` a
 
 | Luma | Form |
 |---|---|
-| `type` `video`, `video_edit`, `image`, `image_edit` | `output`, and whether a source or a reference comes with it |
-| `model`, `prompt`, `aspect_ratio`, `user_id` | `model`, `prompt`, `aspectRatio`, `userId` |
-| `video.resolution`, `video.duration` (`"5s"`) | `resolution`, `duration` |
-| `video.start_frame`, `video.end_frame`, `source` | a first frame, a last frame, a source or a reference |
+| `type` `video`, `video_edit`, `image`, `image_edit` | `output`, and whether a source comes with it |
+| `model`, `prompt`, `aspect_ratio`, `user_id` | `model`, `prompt`, `aspectRatio`, `userId`; `prompt` is required, and `model` for a video |
+| `video.resolution`, `video.duration` (`"5s"`) | a video's `resolution`, `duration` |
+| `output_format` `png`, `jpeg` | an image's `format` |
+| `video.start_frame`, `video.end_frame`, `source` | a first frame, a last frame, a source |
+| `image_ref`, up to 9, or 8 beside a source | an image's references, which guide a new image |
 | `state`, `created_at`, `output[]`, `failure_reason`, `failure_code` | the task; `content_moderated` with `content_filter` |
 
-Statuses: `queued`, `processing` is `running`, `completed` is `succeeded`, and `failed`.
+An image without `model` gets Luma's default, `uni-1`, and an image's `resolution` and `duration` have no field. A video's `media_type` is its media's own, or the one that its URL's path ends with, `.mp4`, `.mov`, or `.webm`; a video by URL without either is a `required` item. Statuses: `queued`, `processing` is `running`, `completed` is `succeeded`, and `failed`.
 
 ### Seedance
 
@@ -498,7 +545,7 @@ Statuses: `queued`, `running`, `succeeded`, `failed`, `cancelled`, and `expired`
 |---|---|
 | `model`; `input.prompt`, `input.negative_prompt` | `model`, `prompt`, `negativePrompt` |
 | `parameters.resolution`, `.ratio`, `.duration`, `.seed`, `.audio`, `.prompt_extend`, `.watermark` | `resolution`, `aspectRatio`, `duration`, `seed`, `audio`, `enhancePrompt`, `watermark` |
-| `input.media` items `first_frame`, `last_frame`, `reference_image`, `reference_video`, `reference_audio` | inputs; other types are vendor items |
+| `input.media` items `first_frame`, `last_frame`, `reference_image`, `reference_video`, `reference_audio`, and `video`, the video that an edit changes | inputs, `video` the source, which goes by URL; other types are vendor items |
 | `output.task_id`, `output.task_status`, `submit_time` in UTC+8, `video_url`, `actual_prompt`, `code`, `message` | the task |
 
 Statuses: `PENDING` is `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAILED`, `CANCELED`, and `UNKNOWN`, which fails with `not_found`. The fields of the older protocol stay in the extensions, so `width` and `height` have no field.
@@ -514,21 +561,25 @@ Statuses: `PENDING` is `queued`, `RUNNING` is `running`, then `SUCCEEDED`, `FAIL
 | `image`, `last_frame`, `reference_images`, `reference_audios`, `video` | a first frame, a last frame, references, a source |
 | `request_id`; `status`; `progress` from 0 to 100; `video` | the task, with `progress` from 0 to 1 |
 
+An edit and an extension take their source as `video`, and no frames, references, `aspect_ratio`, `resolution`, or `generate_audio`, which fail. An edit's `duration` fails, and an extension's is the seconds that it adds; an extension has no `user`, so `userId` drops there. The videos have no ratio for the model's choice: `aspectRatio: "auto"` fails, and a literal `auto` in a request stays in the extensions. Errors are as for [xAI images](#xai-images).
+
 A poll's answer has no `request_id`: `sendGenerationPoll`, and with it the AI device's `get`, keeps the task's id, and a caller of `pollGeneration` keeps it from the start's task. A poll of a video that hasn't ended may answer `202` without a body, which reads as `running`.
 
 ### Generation: what fails without a fallback
 
-- Requests fail on an `output` the API doesn't generate; `prompt`, `negativePrompt`, `count` above 1, `width`, `height`, `aspectRatio`, `resolution`, `duration`, `format`, `operation`, `audio`, `callbackUrl`, `background: "transparent"`, and `watermark: true` where the API has no field; inputs whose type, role, mask mode, or media the API can't take; vendor items of another API; and fields that the API requires. `count: 1`, `background` `"auto"` and `"opaque"`, and `watermark: false` need no field.
+- Requests fail on an `output` the API doesn't generate; `prompt`, `negativePrompt`, `count` above 1, `width`, `height`, `aspectRatio`, `resolution`, `duration`, `format`, `operation`, `audio`, `callbackUrl`, `background: "transparent"`, and `watermark: true` where the API has no field, which for BFL and xAI's videos is the endpoint's, and for Luma the image's or the video's; inputs whose type, role, mask mode, or media the API can't take, or more of them than it takes; values that the model or the endpoint can't take, such as Kling's `audio: false` for the models without `off`, and `aspectRatio: "auto"` for MiniMax's text-to-video and xAI's videos; vendor items of another API; and fields that the API requires, such as Stability's `strength` beside an image, and the media type of a video that Luma takes by URL. `count: 1`, `background` `"auto"` and `"opaque"`, and `watermark: false` need no field.
 - Requests drop `seed`, `quality`, `enhancePrompt`, and `userId` where the API has no field, and extension fields of other APIs.
 - Tasks fail on a status the API can't express, outputs it can't hold, and an id or a status that its answer requires; they drop text outputs, vendor outputs of another API, `progress`, `revisedPrompt`, `seed`, dimensions, times, and usage where the API has no field.
 
 ### Generation: normalizations
 
-- Tiers are written in the vendor's case, such as `"1K"` and `"720P"`, and read in lowercase; `adaptive` reads as `auto`.
+- Tiers are written in the vendor's case, such as `"1K"` and `"720P"`, and BFL's in the case of the endpoint's values, such as `"4MP"` and `"2k"`, and read in lowercase; `adaptive` reads as `auto`.
 - An image without a role, for MiniMax and Seedance, is written with the role `first_frame`.
 - OpenAI's multipart edits are written as JSON, and its answers with `output_format` and `size` from their outputs.
 - Gemini's prompt is written before its images.
-- The endpoint of Runway, Kling, and xAI follows the inputs and `operation`.
+- The endpoint of Runway, Kling, and xAI follows the inputs and `operation`, as does the `mode` of BFL's `flux-3-video`, and the field of Runway's source and the items of its reference videos follow the model's family.
+- Several references of Kling's without an `id` are written with the ids `image_1`, `image_2`, and so on, and Veo's `referenceType` in lowercase.
+- `aspectRatio: "auto"` is written by leaving the ratio out, for Luma and Gemini, and a video that Luma takes by URL with the media type that its path's extension gives, where its media has none.
 - Times are written in the API's format and unit, rounded to it.
 - Bytes without a media type take the type that their first bytes show: PNG, JPEG, GIF, or WebP, and `application/octet-stream` otherwise.
 - One reference given in a list is written as one value, for xAI and Seedream; text items and prompts are written first, for MiniMax, Seedance, and Kling; Runway's first frame given alone as a list is written as a string.
@@ -538,8 +589,8 @@ A poll's answer has no `request_id`: `sendGenerationPoll`, and with it the AI de
 
 ### Errors of the generation APIs
 
-- An answer with a status of 400 or above isn't a task: `readGenerationTask` fails with `AI_INVALID`, and `readError` reads it.
-- Each API's errors read into the error form and write back with the statuses the API gives its types. `content_filter` is written as the API's moderation error where it has one, such as OpenAI's `moderation_blocked` with 400 and Stability's `content_moderation` with 403, and as its error of an invalid request otherwise.
+- An answer with a status of 400 or above isn't a task: `readGenerationTask` fails with `AI_INVALID`, and `readError` reads it. The one exception is BFL's `503` whose body is a task, which reads as that task.
+- Each API's errors read into the error form and write back with the statuses the API gives its types. `content_filter` is written as the API's moderation error where it has one, such as OpenAI's `moderation_blocked` with 400, Stability's `content_moderation` with 403, and Runway's `400` with the code as its `reason` where the code is one of its moderation's, and as its error of an invalid request otherwise.
 
 ### The generation connector
 

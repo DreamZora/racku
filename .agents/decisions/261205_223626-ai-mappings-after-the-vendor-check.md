@@ -194,3 +194,39 @@ Status: accepted
 
 - The user accepted this decision on 2026-12-06, answering the request to review the draft, which the Agent would implement once the user confirmed it: "决策允许" ("the decision is allowed"). The Agent recorded the draft as accepted without revising it.
 - The same answer leaves live calls to the vendors, with keys of the user's, for the user to decide later, so what [Impact](#impact) leaves as it is until a live call settles it stays so.
+
+## Implementation
+
+- Black Forest Labs, in `src/ai/generation/bfl.ts`:
+  - `ENDPOINTS` is the table of endpoints, from BFL's `openapi.json`, version `0.0.1`, as the Agent read it on 2026-12-05: each endpoint's fields, its field of `enhancePrompt`, its references and how many it takes, with a mask and without, its formats and tiers, and for the video endpoints the keyframes and the field of the source.
+  - `byName()` writes an endpoint that the table lacks by the rules by name of before this decision, as [What changes](#what-changes) says. The last row of the inputs table, "the endpoints that the table lacks", is read with it: their references go to `input_image` to `input_image_8`, and those of endpoints whose names begin with `flux-3-` to `images`.
+  - `tierOf()` writes a tier in the case of the endpoint's values. `readMode()` and `writeInputs()`, with `writableFrame()` and `writableMask()`, read and write the modes of `flux-3-video`, and `isVideo()` tells a video's sample by its URL's path.
+  - `answersTask()` takes a `503` whose body has a string `id` and a status of BFL's table for a task, and `poll()` fails with `AI_UNMAPPED` for a task without a `polling_url`.
+- `GenerationModule`, in `src/ai/generation/shared.ts`, gains `answersTask()` and `unreadable()`, which `isTaskAnswer()` and `unreadableField()` of `src/ai/generation/index.ts` call for `src/ai/vendors.ts`:
+  - `taskOf()` reads a poll's answer of 400 or above that `answersTask()` takes as the task, and any other as an error, as before;
+  - `sendGeneration()` fails before sending a request whose body holds a field that `unreadable()` names: Seedream's `stream: true`, from the request's extensions or the setting's `body`.
+- Stability: `givesImage()`, in `src/ai/generation/stability.ts`, decides whether an image makes a request image to image. `writeRequest()` then writes `sd3`'s `mode`, settles its `aspectRatio` as unmapped, and requires `strength` unless the extensions give it.
+- xAI, in `src/ai/generation/xai.ts`:
+  - `readError()` and `writeError()` read and write `{ code, error }`, and read OpenAI's shape as before.
+  - `VIDEO_FIELDS` holds the fields of each video endpoint, which `videoEndpoint()` chooses before anything is written; `slotOf()` places an input at the endpoint.
+  - The lists of what an edit and an extension take are read as whole lists, so `audio`, which neither names, fails there too.
+- Luma, in `src/ai/generation/luma.ts`: `IMAGE_MAPPED` and `VIDEO_MAPPED` are the fields of an image and of a video; `readReferences()` reads `image_ref`; `FORMATS` holds the values of `output_format`; and `videoTypeOf()` gives a video's media type from its URL's extension, in any case.
+- MiniMax, in `src/ai/generation/minimax.ts`: text-to-video is a request whose `content` is text alone. The decision's "without frames" is read as without frames or references, since MiniMax's reference defines text-to-video by its text alone, and its reference-to-video takes `adaptive`, as MiniMax's own example in the fixture `minimaxReferences` does.
+- Wan: the table `MEDIA` of `src/ai/generation/alibaba.ts` holds `video`, the source.
+- Runway, in `src/ai/generation/runway.ts`: `FAMILIES`, `OTHERS`, and `familyOf()` hold the table of model families, from Runway's `openapi.json`, version `2024-11-06`, and `placeOf()` writes reference videos by family. `REFUSED`, `readError()`, and `writeError()` read and write moderation's `400`.
+- Kling, in `src/ai/generation/kling.ts`:
+  - `SILENT` holds the models whose pages list `off`, as the Agent read them again on 2026-12-06: `kling-2.6`, `kling-3.0`, `kling-3.0-omni`, and `kling-o1`. The decision names Kling 2.6 and 3.0 Omni; the pages of 3.0 Omni hold the text-to-video of `kling-3.0`, which lists `off`, and the page of O1 lists `off` beside `original`. Kling 4.0's page lists `native` and `original`.
+  - `urlOf()` refuses a video of bytes, and `identify()` gives several references their ids.
+- Gemini and Veo: `src/ai/generation/google-images.ts` neither reads nor writes `generationConfig.seed`, and leaves out `aspectRatio: "auto"`; `readReference()`, in `src/ai/generation/google-veo.ts`, lowercases `referenceType`.
+- OpenAI Images, in `src/ai/generation/openai-images.ts`: `readRequest()` reads `user` without `safety_identifier`. `writeRequest()` fails an edit without images as a `required` item at `images`, whatever its other inputs are, as [Fields that an API requires](261128_063814-ai-generation-formats.md#fields-that-an-api-requires) says of every field that an API requires; an edit whose inputs are only a mask or a markup is one.
+- Tests:
+  - Each API's tests, in the test file of its module, name the documentation that they follow. `test/ai-vendors.test.ts` and `test/ai-generation-connector.test.ts` hold the tests through `sendGenerationPoll()`, `sendGeneration()`, and the AI device.
+  - BFL's `503` is tested through `sendGenerationPoll()` with a `fetch` of the test's own, and not against a vendor that a test serves, since a poll of BFL goes only to a `polling_url` on BFL's hosts over HTTPS, which no served vendor is; the AI device's `get` calls `sendGenerationPoll()`. Seedream's stream is tested through `sendGeneration()`, and through the AI device against a served vendor.
+  - The tests that pinned the mappings that this decision replaces changed with them: BFL's fields, inputs, and polls by an id alone, also in `test/ai-endpoints.test.ts`; Stability's `mode`, which the reader no longer keeps; xAI's errors and video fields; Luma's image edits and its types; MiniMax's requests without a ratio, also the request of `minimax.videos` in the test of the keys' headers in `test/ai-vendors.test.ts`; Wan's sources by URL; Runway's `promptVideo`; and Gemini's `seed` and its `auto`.
+  - Fixtures: `F.sd3` lost its part `mode: text-to-image`, since the writer writes `mode` only with an image, and the status of `F.webhookStart` is `processing`, as BFL's page of FLUX 3.1 Image gives it.
+- Found while implementing, and left as they are, since no section above decides them:
+  - Kling's `audio: true` is written as `native` for every model, though O1's page lists no `native`, and the pages of 3.0 Turbo, 2.5 Turbo, and the text and image to video of 4.0 and 4.0 Flash list no `settings.audio`.
+  - xAI's reference lists no `generate_audio` for its generations either, which the writer writes there as [Generation formats](261128_063814-ai-generation-formats.md#the-mappings) maps it; a source that only a fallback's replacement adds doesn't make an edit, since the endpoint is chosen first, so the replacement fails; and the `param` of an error in OpenAI's shape has no place in xAI's.
+  - A converted edit carries `operation: "edit"`, which has no field at Wan, and fails there.
+  - Luma's frames are written to `video.start_frame` and `video.end_frame` for images too.
+  - Readers read some of what the writers refuse: Kling's video as base64 reads as bytes, and a Runway body with both `videoUri` and `promptVideo`, which no schema allows, reads as two sources, of which the writer fails the second.

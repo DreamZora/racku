@@ -4,6 +4,7 @@
  * come at once, with the parts of every candidate as outputs.
  *
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#gemini-images-and-veo
  */
 import {
   type AiError,
@@ -35,7 +36,6 @@ import {
   type GenerationModule,
   jsonBody,
   listOfOne,
-  mapValue,
   mergeListOfOne,
   pathPart,
   put,
@@ -319,22 +319,18 @@ function readRequest(http: AiHttpRequest): GenerationRequest {
   }
   const size = fields.string("generationConfig", "imageConfig", "imageSize");
   if (size !== undefined) request.resolution = readTier(size);
-  const seed = fields.integer("generationConfig", "seed");
-  if (seed !== undefined) request.seed = seed;
+  // generationConfig.seed stays in the extensions, since the writer drops the form's seed, which
+  // Vertex documents that gemini-nano-banana-2.1 refuses; a request's own seed goes back as it came.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#gemini-images-and-veo
   const count = fields.positive("generationConfig", "candidateCount");
   if (count !== undefined) request.count = count;
   extend(request, API, fields.rest());
   return request;
 }
 
-const MAPPED: readonly RequestField[] = [
-  "model",
-  "prompt",
-  "count",
-  "aspectRatio",
-  "resolution",
-  "seed",
-];
+// Without seed, which drops: generationConfig.seed comes only from a request's extensions.
+// @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#gemini-images-and-veo
+const MAPPED: readonly RequestField[] = ["model", "prompt", "count", "aspectRatio", "resolution"];
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
@@ -375,12 +371,10 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
 
   if (request.count !== undefined) put(body, ["generationConfig", "candidateCount"], request.count);
-  if (request.aspectRatio !== undefined) {
-    mapValue(out, "aspectRatio", request.aspectRatio, "fail", body, (ratio) => {
-      if (ratio === "auto") return false;
-      put(body, ["generationConfig", "imageConfig", "aspectRatio"], ratio);
-      return true;
-    });
+  // Without a ratio, the models choose one from the references, so auto leaves it out.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#gemini-images-and-veo
+  if (request.aspectRatio !== undefined && request.aspectRatio !== "auto") {
+    put(body, ["generationConfig", "imageConfig", "aspectRatio"], request.aspectRatio);
   }
   if (request.resolution !== undefined) {
     put(
@@ -389,7 +383,6 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
       writeTier(request.resolution, "upper"),
     );
   }
-  if (request.seed !== undefined) put(body, ["generationConfig", "seed"], request.seed);
   unmappedFields(out, request, MAPPED, body);
 
   const own = request.extensions?.[API];
