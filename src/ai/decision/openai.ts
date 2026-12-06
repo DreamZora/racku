@@ -6,6 +6,7 @@
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#fields-that-an-api-requires
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#what-fails-without-a-fallback
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#normalizations
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
  */
 import { readOpenAiError, writeOpenAiError } from "../chat/openai-errors.ts";
 import { check, extend, invalid, isRecord, keep, type VendorItem } from "../common.ts";
@@ -656,9 +657,15 @@ function writeUsage(
       ? usage.inputTokens + usage.outputTokens
       : undefined);
   if (total !== undefined) written.total_tokens = total;
-  if (usage.cacheReadTokens !== undefined) {
-    written.input_tokens_details = { cached_tokens: usage.cacheReadTokens };
-  }
+  // OpenAI's reference requires both details. A count that neither the form nor the extensions
+  // give is 0, as the writer of OpenAI's Responses API writes it; the extensions' own counts,
+  // merged below, take the place of the zeros.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+  written.input_tokens_details = {
+    cached_tokens: usage.cacheReadTokens ?? 0,
+    cache_write_tokens: 0,
+  };
+  written.output_tokens_details = { reasoning_tokens: 0 };
   out.extensions(usage.extensions, "usage", written);
   body.usage = written;
 }

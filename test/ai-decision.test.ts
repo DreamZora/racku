@@ -12,6 +12,8 @@
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#fields-that-an-api-requires
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#what-fails-without-a-fallback
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#normalizations
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import {
@@ -200,7 +202,15 @@ describe("decisions", () => {
         { type: "predicate", name: null, probability: 0.95 },
         { type: "predicate", name: "refund", probability: 0.2 },
       ],
-      usage: { input_tokens: 40, output_tokens: 2, total_tokens: 42 },
+      // OpenAI's reference requires the details, whose counts TypeSafe doesn't give.
+      // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+      usage: {
+        input_tokens: 40,
+        input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+        output_tokens: 2,
+        output_tokens_details: { reasoning_tokens: 0 },
+        total_tokens: 42,
+      },
     });
   });
 
@@ -650,6 +660,33 @@ describe("TypeSafe's System One API", () => {
     expect(codeOf(() => readDecisionResponse(TS, { answers: [] }))).toBe("AI_INVALID");
     expect(codeOf(() => readDecisionResponse(TS, "no"))).toBe("AI_INVALID");
   });
+
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+  test("token counts that TypeSafe's SDK gives as null are written back as null, and are missing for other APIs", () => {
+    const answer = {
+      model: "jev-1.14.0",
+      answers: { late: { type: "noul", noul: 0.4 } },
+      usage: { input_tokens: null, output_tokens: null },
+    };
+    expect(readDecisionResponse(TS, answer).usage).toEqual({
+      extensions: { [TS]: { input_tokens: null, output_tokens: null } },
+    });
+    const run = attempt((options) =>
+      writeDecisionResponse(TS, readDecisionResponse(TS, answer), options),
+    );
+    expect(run.seen).toEqual([]);
+    expect(run.value).toEqual(structuredClone(answer));
+    const partial = { ...answer, usage: { input_tokens: 120, output_tokens: null } };
+    expect(answerTrip(TS, partial)).toEqual(structuredClone(partial));
+    // OpenAI and Perplexity require the counts, which a null leaves missing.
+    for (const api of [OA, PP] as const) {
+      const converted = attempt((options) => convertDecisionResponse(TS, api, answer, options));
+      expect(failed(converted.error)).toEqual([
+        "required usage.inputTokens",
+        "required usage.outputTokens",
+      ]);
+    }
+  });
 });
 
 // @doc docs/reference/ai.md#openai-decisions
@@ -824,7 +861,48 @@ describe("OpenAI's Decisions API", () => {
   test("an answer without a name is written with name: null", () => {
     const written = writeDecisionResponse(OA, answering({ type: "boolean", probability: 0.4 }));
     expect(written.answers).toEqual([{ type: "predicate", name: null, probability: 0.4 }]);
-    expect(written.usage).toEqual({ input_tokens: 1, output_tokens: 0, total_tokens: 1 });
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+    expect(written.usage).toEqual({
+      input_tokens: 1,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+      output_tokens: 0,
+      output_tokens_details: { reasoning_tokens: 0 },
+      total_tokens: 1,
+    });
+  });
+
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+  test("usage always has the details that OpenAI's reference requires, 0 for a count that nothing gives", () => {
+    const usageOf = (usage: DecisionResponse["usage"]) =>
+      writeDecisionResponse(OA, { ...answering({ type: "boolean", probability: 0.4 }), usage })
+        .usage;
+    // The form's cached count, and zeros for the counts that it has no field for.
+    expect(usageOf({ inputTokens: 10, outputTokens: 2, cacheReadTokens: 4 })).toEqual({
+      input_tokens: 10,
+      input_tokens_details: { cached_tokens: 4, cache_write_tokens: 0 },
+      output_tokens: 2,
+      output_tokens_details: { reasoning_tokens: 0 },
+      total_tokens: 12,
+    });
+    // OpenAI's own counts, which its extensions keep, come back in place of the zeros.
+    const own = structuredClone(F.openaiConversationAnswer);
+    own.usage.input_tokens_details.cache_write_tokens = 256;
+    own.usage.output_tokens_details.reasoning_tokens = 64;
+    expect(answerTrip(OA, own).usage).toEqual(own.usage);
+    // An answer of another vendor, which has none of them, reaches a client that reads
+    // usage.input_tokens_details.cached_tokens, as OpenAI's guide does.
+    const converted = convertDecisionResponse(OR, OA, F.openrouterRefusal);
+    expect(
+      (converted.usage as { input_tokens_details: { cached_tokens: number } }).input_tokens_details
+        .cached_tokens,
+    ).toBe(0);
+    expect(converted.usage).toEqual({
+      input_tokens: 50,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+      output_tokens: 0,
+      output_tokens_details: { reasoning_tokens: 0 },
+      total_tokens: 50,
+    });
   });
 
   test("a body without a list of questions or answers fails with AI_INVALID", () => {
@@ -932,6 +1010,129 @@ describe("OpenRouter's Decisions API", () => {
       },
     });
   });
+
+  // @doc docs/reference/ai.md#decisions-what-fails-without-a-fallback
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+  test("audio, video, and files fail in instructions and criteria, as OpenRouter's multimodal guide says, and images there are written", () => {
+    const audio = {
+      type: "audio" as const,
+      source: { type: "data" as const, data: bytes(F.WAV), mediaType: "audio/wav" },
+    };
+    const video = {
+      type: "video" as const,
+      source: { type: "data" as const, data: bytes(F.MP4), mediaType: "video/mp4" },
+    };
+    const file = {
+      type: "file" as const,
+      source: { type: "data" as const, data: bytes(F.PDF), mediaType: "application/pdf" },
+    };
+    const run = attempt((options) =>
+      writeDecisionRequest(
+        OR,
+        {
+          model: "m",
+          // state takes them, as before.
+          input: [audio, video, file],
+          questions: [
+            { type: "boolean", name: "b", instructions: [audio], yes: [video], no: [file] },
+            { type: "choice", name: "c", options: [{ value: "a", description: [audio] }] },
+            { type: "score", name: "s", levels: [{ description: [video] }, { label: "High" }] },
+          ],
+        },
+        options,
+      ),
+    );
+    expect(run.seen).toEqual([
+      "item questions[0].instructions[0] fail",
+      "item questions[0].yes[0] fail",
+      "item questions[0].no[0] fail",
+      "item questions[1].options[0].description[0] fail",
+      "item questions[2].levels[0].description[0] fail",
+    ]);
+    // Some of OpenRouter's models read images there.
+    const image = { type: "image_url", image_url: { url: `data:image/png;base64,${F.PNG}` } };
+    const images = writeDecisionRequest(
+      OR,
+      asking("x", {
+        type: "boolean",
+        name: "b",
+        instructions: [{ type: "text", text: "Does it match?" }, pngPart],
+        yes: [pngPart],
+      }),
+    );
+    expect((body(images).questions as Record<string, unknown>).b).toEqual({
+      type: "noul",
+      instructions: ["Does it match?", image],
+      criteria: { true: [image] },
+    });
+    // OpenRouter's own request with audio in its instructions doesn't come back.
+    const own = attempt((options) =>
+      convertDecisionRequest(
+        OR,
+        OR,
+        {
+          method: "POST",
+          path: "/decisions",
+          body: {
+            model: "m",
+            state: "A call.",
+            questions: {
+              b: {
+                type: "noul",
+                instructions: [
+                  "Is the caller angry?",
+                  { type: "input_audio", input_audio: { data: F.WAV, format: "wav" } },
+                ],
+              },
+            },
+          },
+        },
+        options,
+      ),
+    );
+    expect(failed(own.error)).toEqual(["item questions[0].instructions[1]"]);
+  });
+
+  // @doc docs/reference/ai.md#decisions-what-fails-without-a-fallback
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+  test("an image's detail that OpenRouter's guide doesn't list, such as OpenAI's original, drops", () => {
+    const url = `data:image/png;base64,${F.PNG}`;
+    const run = attempt((options) =>
+      writeDecisionRequest(
+        OR,
+        asking([
+          { ...pngPart, detail: "original" },
+          { ...pngPart, detail: "low" },
+        ]),
+        options,
+      ),
+    );
+    expect(run.seen).toEqual(["field input[0].detail drop"]);
+    expect(body(run.value as AiHttpRequest).state).toEqual([
+      { type: "image_url", image_url: { url } },
+      { type: "image_url", image_url: { url, detail: "low" } },
+    ]);
+    // OpenAI's input_image with the detail original.
+    const openai: AiHttpRequest = {
+      method: "POST",
+      path: "/decisions",
+      body: {
+        model: "gpt-6-luna",
+        input: [
+          {
+            role: "user",
+            content: [{ type: "input_image", image_url: url, detail: "original" }],
+          },
+        ],
+        questions: [{ type: "predicate", instructions: "Is the square red?" }],
+      },
+    };
+    const converted = attempt((options) => convertDecisionRequest(OA, OR, openai, options));
+    expect(converted.seen).toEqual(["field input[0].detail drop"]);
+    expect(body(converted.value as AiHttpRequest).state).toEqual([
+      { type: "image_url", image_url: { url } },
+    ]);
+  });
 });
 
 // @doc docs/reference/ai.md#perplexity-decisions
@@ -964,10 +1165,12 @@ describe("Perplexity's Decisions API", () => {
 
   test("a state that is one image part is that part, written back as a list of one", () => {
     const part = { type: "image_url", image_url: { url: `data:image/png;base64,${F.PNG}` } };
+    // A noul with instructions, which Perplexity requires without criteria.
+    const question = { type: "noul", instructions: "Is the square red?" };
     const form = readDecisionRequest(PP, {
       method: "POST",
       path: "/decisions",
-      body: { model: "pplx-decider-latest", state: part, questions: { q: { type: "noul" } } },
+      body: { model: "pplx-decider-latest", state: part, questions: { q: question } },
     });
     expect(form.input).toEqual([pngPart]);
     expect(body(writeDecisionRequest(PP, form)).state).toEqual([part]);
@@ -1014,6 +1217,102 @@ describe("Perplexity's Decisions API", () => {
       { type: "image_url", image_url: { url: `data:image/png;base64,${F.PNG}` } },
     ]);
   });
+
+  // @doc docs/reference/ai.md#decisions-what-fails-without-a-fallback
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+  test("a noul needs instructions, yes, or no, which Perplexity's decisions.md requires of it", () => {
+    const write = (question: DecisionQuestion) =>
+      attempt((options) => writeDecisionRequest(PP, asking("x", question), options));
+    const bare = write({ type: "boolean", name: "b" });
+    expect(bare.seen).toEqual(["required questions[0].instructions fail"]);
+    expect(failed(bare.error)).toEqual(["required questions[0].instructions"]);
+    expect(write({ type: "boolean", name: "b", yes: "Ads." }).error).toBeUndefined();
+    expect(write({ type: "boolean", name: "b", no: "Mail." }).error).toBeUndefined();
+    expect(write({ type: "boolean", name: "b", instructions: "Spam?" }).error).toBeUndefined();
+    // Choices and scores take none, and TypeSafe and OpenRouter take a bare noul.
+    expect(
+      write({ type: "choice", name: "c", options: [{ value: "a" }, { value: "b" }] }).error,
+    ).toBeUndefined();
+    for (const api of [TS, OR] as const) {
+      expect(
+        attempt((options) =>
+          writeDecisionRequest(api, asking("x", { type: "boolean", name: "b" }), options),
+        ).error,
+      ).toBeUndefined();
+    }
+    // OpenRouter's bare noul, converted for Perplexity, fails, unless the fallback gives it
+    // instructions.
+    const openrouter: AiHttpRequest = {
+      method: "POST",
+      path: "/decisions",
+      body: { model: "m", state: "Buy now!", questions: { spam: { type: "noul" } } },
+    };
+    const converted = attempt((options) => convertDecisionRequest(OR, PP, openrouter, options));
+    expect(failed(converted.error)).toEqual(["required questions[0].instructions"]);
+    const given = convertDecisionRequest(OR, PP, openrouter, {
+      fallback: (item) =>
+        item.kind === "required" ? { raw: { instructions: "Is it spam?" } } : undefined,
+    });
+    expect(body(given).questions).toEqual({
+      spam: { type: "noul", instructions: "Is it spam?" },
+    });
+  });
+});
+
+// @doc docs/reference/ai.md#perplexity-decisions
+// @doc docs/reference/ai.md#cloudflare-clef
+// @doc docs/reference/ai.md#decisions-what-fails-without-a-fallback
+// @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+describe("the images that Perplexity and Clef take", () => {
+  const gif = {
+    type: "image" as const,
+    source: { type: "data" as const, data: bytes(F.GIF), mediaType: "image/gif" },
+  };
+  const webp = {
+    type: "image" as const,
+    source: { type: "data" as const, data: bytes(F.WEBP), mediaType: "image/webp" },
+  };
+
+  test("images of PNG, JPEG, and WebP bytes are written, as their documentation lists them", () => {
+    expect(body(writeDecisionRequest(PP, asking([pngPart, jpegPart(1), webp]))).state).toEqual([
+      { type: "image_url", image_url: { url: `data:image/png;base64,${F.PNG}` } },
+      { type: "image_url", image_url: { url: `data:image/jpeg;base64,${F.jpeg(1)}` } },
+      { type: "image_url", image_url: { url: `data:image/webp;base64,${F.WEBP}` } },
+    ]);
+    expect(body(writeDecisionRequest(CF, asking([pngPart, jpegPart(1), webp]))).images).toEqual([
+      `data:image/png;base64,${F.PNG}`,
+      `data:image/jpeg;base64,${F.jpeg(1)}`,
+      `data:image/webp;base64,${F.WEBP}`,
+    ]);
+  });
+
+  test("other images fail, such as a GIF that OpenRouter takes", () => {
+    for (const api of [PP, CF] as const) {
+      const run = attempt((options) => writeDecisionRequest(api, asking([gif]), options));
+      expect(run.seen).toEqual(["item input[0] fail"]);
+      expect(failed(run.error)).toEqual(["item input[0]"]);
+    }
+    const openrouter: AiHttpRequest = {
+      method: "POST",
+      path: "/decisions",
+      body: {
+        model: "m",
+        state: [
+          "Which animal is it?",
+          { type: "image_url", image_url: { url: `data:image/gif;base64,${F.GIF}` } },
+        ],
+        questions: { cat: { type: "noul", instructions: "Is it a cat?" } },
+      },
+    };
+    expect(readDecisionRequest(OR, openrouter).input).toEqual([
+      { type: "text", text: "Which animal is it?" },
+      gif,
+    ]);
+    for (const api of [PP, CF] as const) {
+      const run = attempt((options) => convertDecisionRequest(OR, api, openrouter, options));
+      expect(failed(run.error)).toEqual(["item input[1]"]);
+    }
+  });
 });
 
 // @doc docs/reference/ai.md#cloudflare-clef
@@ -1043,11 +1342,34 @@ describe("Cloudflare's Clef", () => {
     expect(writeDecisionRequest(CF, form)).toEqual(http);
   });
 
-  test("images, audio, and videos are media parts after the rest of input", () => {
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+  test("images are media parts before the rest of input, where Clef's schemas place them, and audio and videos after it", () => {
+    const text = "A doorbell camera's clip, its sound, and two stills from it.";
+    const jpeg = {
+      type: "image" as const,
+      source: { type: "data" as const, data: bytes(F.JPEG), mediaType: "image/jpeg" },
+    };
     expect(readDecisionRequest(CF, F.clefOmni).input).toEqual([
-      { type: "text", text: "A doorbell camera's clip, its sound, and two stills from it." },
       pngPart,
-      { type: "image", source: { type: "data", data: bytes(F.JPEG), mediaType: "image/jpeg" } },
+      jpeg,
+      { type: "text", text },
+      { type: "audio", source: { type: "data", data: bytes(F.WAV), mediaType: "audio/wav" } },
+      { type: "video", source: { type: "data", data: bytes(F.MP4), mediaType: "video/mp4" } },
+    ]);
+    // For OpenRouter, whose state holds its media in their places, the images come first.
+    expect(body(convertDecisionRequest(CF, OR, F.clefOmni)).state).toEqual([
+      { type: "image_url", image_url: { url: `data:image/png;base64,${F.PNG}` } },
+      { type: "image_url", image_url: { url: `data:image/jpeg;base64,${F.JPEG}` } },
+      text,
+      { type: "input_audio", input_audio: { data: F.WAV, format: "wav" } },
+      { type: "video_url", video_url: { url: `data:video/mp4;base64,${F.MP4}` } },
+    ]);
+    // A state without text is the media alone.
+    const media = structuredClone(F.clefOmni);
+    body(media).state = "";
+    expect(readDecisionRequest(CF, media).input).toEqual([
+      pngPart,
+      jpeg,
       { type: "audio", source: { type: "data", data: bytes(F.WAV), mediaType: "audio/wav" } },
       { type: "video", source: { type: "data", data: bytes(F.MP4), mediaType: "video/mp4" } },
     ]);
@@ -1057,7 +1379,7 @@ describe("Cloudflare's Clef", () => {
     const http = structuredClone(F.clefOmni);
     body(http).images = [{ content_type: "image/png", base64: F.PNG }];
     const form = readDecisionRequest(CF, http);
-    expect((form.input as unknown[])[1]).toEqual(pngPart);
+    expect((form.input as unknown[])[0]).toEqual(pngPart);
     expect(body(writeDecisionRequest(CF, form)).images).toEqual([`data:image/png;base64,${F.PNG}`]);
   });
 
@@ -1541,7 +1863,14 @@ describe("conversions between System One and OpenAI", () => {
         confidence: 0.7,
       },
     ]);
-    expect(without.usage).toEqual({ input_tokens: 120, output_tokens: 12, total_tokens: 132 });
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+    expect(without.usage).toEqual({
+      input_tokens: 120,
+      input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+      output_tokens: 12,
+      output_tokens_details: { reasoning_tokens: 0 },
+      total_tokens: 132,
+    });
     const asked = readDecisionRequest(OA, {
       method: "POST",
       path: "/decisions",

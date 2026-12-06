@@ -6,6 +6,7 @@
  * of an answer, or cuts its base64 short, the fixture fills it in and says so.
  *
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#tests
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#tests
  */
 import type { AiHttpRequest } from "racku/ai";
 
@@ -22,6 +23,8 @@ export const MP4 = "AAAAIGZ0eXBpc29tAAACAGlzb21pc28y";
 export const PDF = "JVBERi0xLjQK";
 /** A WebP image, which TypeSafe doesn't take. */
 export const WEBP = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
+/** A GIF image of one pixel, which Perplexity and Clef don't take. */
+export const GIF = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 /** A JPEG whose bytes differ from {@link JPEG} and from each other's by `n`. */
 export function jpeg(n: number): string {

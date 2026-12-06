@@ -10,6 +10,7 @@
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#fields-that-an-api-requires
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#what-fails-without-a-fallback
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#normalizations
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
  */
 import {
   type AiError,
@@ -103,37 +104,57 @@ interface MediaCodec {
   type: string;
   /** The type of the form's part. */
   form: "image" | "audio" | "video" | "file";
-  /** Whether the part has an image's `detail`. */
-  detail: boolean;
+  /** The values of an image's `detail` that the part takes, or `undefined` when it has none. */
+  details: ReadonlySet<string> | undefined;
   /** Reads a part, or gives `undefined` when it can't be mapped. */
   read(value: Record<string, unknown>, path: string, api: string): DecisionPart | undefined;
   /** Writes a part, or gives `undefined` for media that the API can't take. */
   write(part: DecisionImagePart | DecisionMediaPart): Record<string, unknown> | undefined;
 }
 
-/** The parts `{ type: "image_url", image_url: { url, detail? } }`. */
-function imageUrl(urls: boolean, detail: boolean): MediaCodec {
+/** The media types of the image bytes that Perplexity and Clef take. */
+const WEB_IMAGES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/webp"]);
+
+/**
+ * The parts `{ type: "image_url", image_url: { url, detail? } }`.
+ *
+ * @param urls Whether the API takes URLs that the vendor fetches.
+ * @param details The values of `detail` that the API lists, or `undefined` when it has none.
+ * @param types The media types of the image bytes that the API takes, or `undefined` for any.
+ */
+function imageUrl(
+  urls: boolean,
+  details: ReadonlySet<string> | undefined,
+  types?: ReadonlySet<string>,
+): MediaCodec {
   return {
     type: "image_url",
     form: "image",
-    detail,
+    details,
     read(value, path, api) {
       const fields = new Fields(value, path);
       const url = fields.string("image_url", "url");
       const source = url === undefined ? undefined : mediaFromUrl(url, urls);
       if (source === undefined) return undefined;
       const part: DecisionImagePart = { type: "image", source };
-      const level = detail ? fields.string("image_url", "detail") : undefined;
+      const level = details === undefined ? undefined : fields.string("image_url", "detail");
       if (level !== undefined) part.detail = level;
       fields.take("type");
       extend(part, api, fields.rest());
       return part;
     },
     write(part) {
-      const url = urlOfMedia(part.source, urls);
+      // Bytes of another type would reach a vendor that refuses them.
+      // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+      const source = part.source;
+      if (types !== undefined && source.type === "data" && !types.has(source.mediaType)) {
+        return undefined;
+      }
+      const url = urlOfMedia(source, urls);
       if (url === undefined) return undefined;
       const image: Record<string, unknown> = { url };
-      if (detail && part.type === "image" && part.detail !== undefined) image.detail = part.detail;
+      const level = part.type === "image" ? part.detail : undefined;
+      if (level !== undefined && details?.has(level)) image.detail = level;
       return { type: "image_url", image_url: image };
     },
   };
@@ -179,7 +200,7 @@ const AUDIO_FORMATS: Readonly<Record<string, string>> = {
 const inputAudio: MediaCodec = {
   type: "input_audio",
   form: "audio",
-  detail: false,
+  details: undefined,
   read(value, path, api) {
     const fields = new Fields(value, path);
     const data = fields.string("input_audio", "data");
@@ -210,7 +231,7 @@ function urlPart(type: string, form: "video" | "file", outer: string, inner: str
   return {
     type,
     form,
-    detail: false,
+    details: undefined,
     read(value, path, api) {
       const fields = new Fields(value, path);
       const url = fields.string(outer, inner);
@@ -251,8 +272,13 @@ interface Profile {
   confidence: Confidence;
   /** Whether choice and score answers require probabilities, and scores the labels of a legend. */
   strict: boolean;
-  /** The questions that require instructions. */
-  instructions: "all" | "box" | "none";
+  /**
+   * The questions that require instructions: all of them, boxes, booleans without `yes` or `no`,
+   * or none.
+   */
+  instructions: "all" | "box" | "boolean" | "none";
+  /** The media that instructions and criteria may hold, where they hold less than `state`. */
+  questionMedia?: readonly MediaCodec["form"][];
   /** OpenRouter's `user` and cached tokens. */
   openrouter: boolean;
 }
@@ -274,7 +300,9 @@ const PROFILES: Readonly<Record<SystemOneApi, Profile>> = {
     api: OPENROUTER,
     path: () => "/decisions",
     media: [
-      imageUrl(true, true),
+      // The details that OpenRouter's guide lists; another, such as OpenAI's original, drops.
+      // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+      imageUrl(true, new Set(["auto", "low", "high"])),
       inputAudio,
       urlPart("video_url", "video", "video_url", "url"),
       urlPart("file", "file", "file", "file_data"),
@@ -285,18 +313,24 @@ const PROFILES: Readonly<Record<SystemOneApi, Profile>> = {
     confidence: "optional",
     strict: false,
     instructions: "box",
+    // OpenRouter refuses audio, video, and files in instructions and criteria, on every model;
+    // some of its models take images there.
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+    questionMedia: ["image"],
     openrouter: true,
   },
   [PERPLEXITY]: {
     api: PERPLEXITY,
     path: () => "/decisions",
-    media: [imageUrl(false, false)],
+    media: [imageUrl(false, undefined, WEB_IMAGES)],
     assets: false,
     box: false,
     refusal: false,
     confidence: { choice: choiceConfidence, score: (levels) => scoreConfidence(levels, "top") },
     strict: true,
-    instructions: "none",
+    // Perplexity refuses a noul with neither instructions nor criteria.
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+    instructions: "boolean",
     openrouter: false,
   },
   [CLEF]: {
@@ -599,13 +633,20 @@ function clefSource(item: unknown): Media | undefined {
   return data === undefined ? undefined : { type: "data", data, mediaType };
 }
 
-/** Clef's `images`, `audio`, and `videos`, as media parts after the rest of `input`. */
+/**
+ * Clef's `images`, `audio`, and `videos`, as media parts: the images before the rest of `input`,
+ * where Clef's schemas place them, and the audio and videos after it.
+ *
+ * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+ */
 function readClefMedia(fields: Fields, request: DecisionRequest): void {
-  const parts: (DecisionPart | VendorItem)[] = [];
+  const before: (DecisionPart | VendorItem)[] = [];
+  const after: (DecisionPart | VendorItem)[] = [];
   for (const [key, type] of CLEF_LISTS) {
     const list = fields.list(key);
     if (list === undefined || list.length === 0) continue;
     fields.take(key);
+    const parts = type === "image" ? before : after;
     for (const [index, item] of list.entries()) {
       const source = clefSource(item);
       if (source === undefined) {
@@ -615,11 +656,15 @@ function readClefMedia(fields: Fields, request: DecisionRequest): void {
       }
     }
   }
-  if (parts.length === 0) return;
+  if (before.length === 0 && after.length === 0) return;
   const input = request.input;
-  if (input === undefined || input === "") request.input = parts;
-  else if (typeof input === "string") request.input = [{ type: "text", text: input }, ...parts];
-  else request.input = [...input, ...parts];
+  const rest: (DecisionPart | VendorItem)[] =
+    input === undefined || input === ""
+      ? []
+      : typeof input === "string"
+        ? [{ type: "text", text: input }]
+        : input;
+  request.input = [...before, ...rest, ...after];
 }
 
 function readRequest(profile: Profile, http: AiHttpRequest): DecisionRequest {
@@ -743,7 +788,7 @@ class Writer {
     }
     const list: unknown[] = [];
     for (const [index, item] of remaining) {
-      const written = this.item(item, `${path}[${index}]`);
+      const written = this.item(item, `${path}[${index}]`, input);
       if (written !== undefined) list.push(written);
     }
     return list;
@@ -767,6 +812,9 @@ class Writer {
     if (item.type !== "image" && item.type !== "audio" && item.type !== "video") return false;
     // URLs stay, and fail: Clef doesn't fetch them.
     if (item.source.type !== "data") return false;
+    // So do images of types that Clef doesn't take.
+    // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+    if (item.type === "image" && !WEB_IMAGES.has(item.source.mediaType)) return false;
     if (item.type === "image" && item.detail !== undefined) {
       dropBare(this.out, `${path}.detail`, item.detail);
     }
@@ -776,16 +824,16 @@ class Writer {
     return true;
   }
 
-  /** An item of a list; `undefined` when it is left out. */
-  private item(item: DecisionPart | VendorItem, path: string): unknown {
-    const written = this.known(item, path);
+  /** An item of a list, of `state` when `input`; `undefined` when it is left out. */
+  private item(item: DecisionPart | VendorItem, path: string, input: boolean): unknown {
+    const written = this.known(item, path, input);
     if (written !== NONE) return written;
     return settleItem(this.out, path, item, "fail", DecisionPartSchema, (replacement) =>
-      this.item(replacement, path),
+      this.item(replacement, path, input),
     );
   }
 
-  private known(item: DecisionPart | VendorItem, path: string): unknown {
+  private known(item: DecisionPart | VendorItem, path: string, input: boolean): unknown {
     switch (item.type) {
       case "text":
         bareExtensions(this.out, item.extensions, path);
@@ -801,20 +849,26 @@ class Writer {
       case "audio":
       case "video":
       case "file":
-        return this.media(item, path);
+        return this.media(item, path, input);
       default:
         // Parts of types that this version lacks.
         return NONE;
     }
   }
 
-  private media(part: DecisionImagePart | DecisionMediaPart, path: string): unknown {
+  private media(
+    part: DecisionImagePart | DecisionMediaPart,
+    path: string,
+    input: boolean,
+  ): unknown {
     if (this.profile.assets === "write")
       return part.type === "image" ? this.asset(part, path) : NONE;
+    const questionMedia = this.profile.questionMedia;
+    if (!input && questionMedia !== undefined && !questionMedia.includes(part.type)) return NONE;
     const codec = this.profile.media.find((entry) => entry.form === part.type);
     const written = codec?.write(part);
     if (codec === undefined || written === undefined) return NONE;
-    if (part.type === "image" && part.detail !== undefined && !codec.detail) {
+    if (part.type === "image" && part.detail !== undefined && !codec.details?.has(part.detail)) {
       settle(this.out, `${path}.detail`, part.detail, "drop", written);
     }
     this.out.extensions(part.extensions, path, written);
@@ -932,7 +986,11 @@ class Writer {
     }
     const needed =
       this.profile.instructions === "all" ||
-      (this.profile.instructions === "box" && question.type === "box");
+      (this.profile.instructions === "box" && question.type === "box") ||
+      (this.profile.instructions === "boolean" &&
+        question.type === "boolean" &&
+        question.yes === undefined &&
+        question.no === undefined);
     if (needed) required(this.out, `${path}.instructions`, written);
   }
 
@@ -1378,10 +1436,15 @@ function writeUsage(
     return;
   }
   const written: Record<string, unknown> = {};
-  if (usage.inputTokens === undefined) required(out, "usage.inputTokens", written);
-  else written.input_tokens = usage.inputTokens;
-  if (usage.outputTokens === undefined) required(out, "usage.outputTokens", written);
-  else written.output_tokens = usage.outputTokens;
+  // TypeSafe's SDK types its counts as numbers or null: a null count stays in TypeSafe's
+  // extensions, which write it back, and for another API it is missing.
+  // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+  const own = profile.api === TYPESAFE ? usage.extensions?.[TYPESAFE] : undefined;
+  const isNull = (key: string) => own !== undefined && Object.hasOwn(own, key) && own[key] === null;
+  if (usage.inputTokens !== undefined) written.input_tokens = usage.inputTokens;
+  else if (!isNull("input_tokens")) required(out, "usage.inputTokens", written);
+  if (usage.outputTokens !== undefined) written.output_tokens = usage.outputTokens;
+  else if (!isNull("output_tokens")) required(out, "usage.outputTokens", written);
   if (usage.totalTokens !== undefined) {
     settle(out, "usage.totalTokens", usage.totalTokens, "drop", written);
   }

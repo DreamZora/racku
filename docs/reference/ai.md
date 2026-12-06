@@ -625,6 +625,7 @@ Five APIs: `typesafe.systemone`, `openrouter.decisions`, `perplexity.decisions`,
 - A value with a media part nested inside it is a vendor item. Assets that strings refer to inside longer text or JSON stay in the extensions.
 - The writer gives image parts new asset keys, `<image:` and 32 hexadecimal digits and `>`, and sends `typesafe-danger-zone-images: true` with images and boxes. `typesafe-danger-zone-long-context` goes back as a header from the request's extension field `headers`.
 - Questions without a name get `q1`, `q2`, and so on.
+- A token count that TypeSafe gives as `null` stays in the usage's extensions and is written back as `null` for TypeSafe. For another API it is a missing count, which fails where that API requires one.
 
 ### OpenAI Decisions
 
@@ -641,17 +642,19 @@ Five APIs: `typesafe.systemone`, `openrouter.decisions`, `perplexity.decisions`,
 | `confidence` | each answer's extensions |
 | `usage` with `cached_tokens` | usage, with `cacheReadTokens` |
 
+A response's `usage` always has `input_tokens_details`, with `cached_tokens` and `cache_write_tokens`, and `output_tokens_details`, with `reasoning_tokens`, as OpenAI's reference requires. A count that neither the form nor the extensions give is written as 0.
+
 ### OpenRouter decisions
 
-`openrouter.decisions`, URL `https://openrouter.ai/api`, prefix `/alpha`: `POST /decisions`. Its mapping is System One's, plus: the media parts `image_url`, `input_audio`, `video_url`, and `file`; `user` as `userId`; `refusal` answers; and `input_tokens_details.cached_tokens`. OpenRouter's API is in alpha, so its mapping may change in a patch version.
+`openrouter.decisions`, URL `https://openrouter.ai/api`, prefix `/alpha`: `POST /decisions`. Its mapping is System One's, plus: the media parts `image_url`, `input_audio`, `video_url`, and `file`; `user` as `userId`; `refusal` answers; and `input_tokens_details.cached_tokens`. Audio, video, and file parts go in `state` only, since OpenRouter refuses them in instructions and criteria on every model; image parts are written there too, since some of its models read them. An image's `detail` is written when it is `auto`, `low`, or `high`, the values that OpenRouter lists. OpenRouter's API is in alpha, so its mapping may change in a patch version.
 
 ### Perplexity decisions
 
-`perplexity.decisions`, URL `https://api.perplexity.ai`, prefix `/v1`: `POST /decisions`. Its mapping is System One's, plus `image_url` parts; `locate` questions and answers are vendor items, and `mode` is an extension field that fails for other APIs.
+`perplexity.decisions`, URL `https://api.perplexity.ai`, prefix `/v1`: `POST /decisions`. Its mapping is System One's, plus `image_url` parts, of PNG, JPEG, and WebP bytes; a `noul` needs `instructions` or criteria, so a `boolean` question needs `instructions`, `yes`, or `no`; `locate` questions and answers are vendor items, and `mode` is an extension field that fails for other APIs.
 
 ### Cloudflare Clef
 
-`cloudflare.clef`, URL `https://api.cloudflare.com/client/v4/accounts/{account}/ai`, without a prefix: `POST /run/@cf/cloudflare/{model}`. Its mapping is System One's, with the model in the path and the body; `images`, `audio`, and `videos` as media parts after the rest of `input`; and answers in Cloudflare's envelope, `{ result, success, errors, messages }`, whose `success: false` fails with `AI_INVALID`.
+`cloudflare.clef`, URL `https://api.cloudflare.com/client/v4/accounts/{account}/ai`, without a prefix: `POST /run/@cf/cloudflare/{model}`. Its mapping is System One's, with the model in the path and the body; `images` as media parts before the rest of `input`, where Clef's schemas place them, of PNG, JPEG, and WebP bytes, and `audio` and `videos` as media parts after it; and answers in Cloudflare's envelope, `{ result, success, errors, messages }`, whose `success: false` fails with `AI_INVALID`.
 
 ### Confidence
 
@@ -671,9 +674,9 @@ Otherwise, as for OpenAI and Clef, a missing confidence is a `required` item, wh
 
 ### Decisions: what fails without a fallback
 
-- Requests fail on `yes` and `no` for OpenAI; `box` for OpenAI, Perplexity, and Clef; vendor questions of another API, such as `locate`; boolean option values, and levels with both a label and a description or with neither, for the System One family; content an API can't hold, such as audio, video, and files for OpenAI, TypeSafe, and Perplexity, URLs for the APIs that take bytes, and JSON that isn't objects for OpenAI; vendor items of another API in content; the extension fields `assets` and Perplexity's `mode` for other APIs; and fields an API requires, such as the instructions of each OpenAI question, with one part at least.
+- Requests fail on `yes` and `no` for OpenAI; `box` for OpenAI, Perplexity, and Clef; vendor questions of another API, such as `locate`; boolean option values, and levels with both a label and a description or with neither, for the System One family; content an API can't hold, such as audio, video, and files for OpenAI, TypeSafe, and Perplexity, and in instructions and criteria for OpenRouter, images other than PNG, JPEG, and WebP bytes for Perplexity and Clef, URLs for the APIs that take bytes, and JSON that isn't objects for OpenAI; vendor items of another API in content; the extension fields `assets` and Perplexity's `mode` for other APIs; and fields an API requires, such as the instructions of each OpenAI question, with one part at least, and of a Perplexity `boolean` question without `yes` or `no`.
 - Responses fail on `refusal` for TypeSafe, Perplexity, and Clef; `box` for OpenAI, Perplexity, and Clef; boolean choices for the System One family; vendor answers of another API; and required fields.
-- Drop: `userId` and image `detail` where there's no field, usage details, OpenRouter's routing fields, `confidence` of other APIs, and other APIs' extension fields.
+- Drop: `userId` and image `detail` where there's no field, a `detail` that OpenRouter doesn't list, such as OpenAI's `original`, usage details, OpenRouter's routing fields, `confidence` of other APIs, and other APIs' extension fields.
 
 ### Decisions: normalizations
 
