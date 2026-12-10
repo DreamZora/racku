@@ -66,6 +66,9 @@ This file defines the project background, architectural constraints, and working
 
 ## Project positioning
 
+- **Direction**: racku aims at software that AI agents change while it runs, like changing an engine in flight. An agent replaces one device while the others keep serving, and a change that fails stays in its device, is reported, and falls back to the firmware that worked. The user set this direction on 2026-12-10.
+  - It sets priorities, not scope: the core stays free of application logic, and the builder still decides what a rack holds.
+  - When work competes, prefer what makes such changes safe and visible to an agent: a change confined to one device file, contracts with schemas, probation with fallback and rollback, faults that stay in their device, results an agent can read as plain data, and documentation and a skill that an agent can build from alone.
 - The framework provides only the rack runtime and standard base components. Which devices go into the rack, and whether they form a backend, a frontend, a desktop application, or something else, is up to the builder ([Project scope](.agents/decisions/261112_035941-project-scope.md)).
 - The core contains no logic for a specific application type; such capability can only be a device.
 - The technology stack is Bun, with TypeScript and ESM. Bun is the runtime, the package manager, and the test runner, and its built-in capabilities are preferred.
