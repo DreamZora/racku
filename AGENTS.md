@@ -235,6 +235,7 @@ Read [Decision records](.agents/decisions/261112_035939-decision-records.md) bef
 - **Comments**: state only the constraints and reasons a reader needs, never restate the code. Link to the decision when the reason is long.
 - **Errors**: use structured errors with codes that survive the backplane; every empty `catch` explains why it is empty.
 - **Temporary files**: tests remove the temporary files and directories they create promptly. When the files still have value, removal can wait, such as for a directory that later tests of the same run share, or what a failing test leaves for examination.
+- **Scratch files**: agents and scripts do not put files under `/tmp` at will, and never many or large ones. Remove each scratch file and directory as soon as its use ends, not at the end of the task; keeping a task's scratch files in one directory lets one removal clear them. `/tmp` is often held in memory, so what stays there takes memory from the whole machine.
 - **Dependencies**: a new runtime dependency needs a decision first; do not add a third-party package when Bun built-ins suffice.
 - **Naming**: use the words in the glossary; do not invent synonyms.
 
