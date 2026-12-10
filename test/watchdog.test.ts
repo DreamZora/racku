@@ -9,7 +9,9 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { type RackHandle, slot } from "racku";
+import { checkTicks } from "../src/instance.ts";
 import { crashWindow } from "../src/rack.ts";
+import { LONGEST_TIMER } from "../src/streams.ts";
 import {
   Cli,
   errorOf,
@@ -397,6 +399,39 @@ describe("configuration and observation", () => {
     const error = await errorOf(running.call("probe.probe", "hang", "busy", { timeout: 1_500 }));
     expect(error.code).toBe("RACK_TIMEOUT");
     expect(probeStatus(running)).toMatchObject({ state: "online", crashes: 0, watchdogs: [] });
+  });
+
+  // @doc docs/reference/limits.md#timeouts
+  test("a timeout longer than four of a timer's longest delays doesn't bite soon after a hang", async () => {
+    // About 116 days. A quarter of it is longer than a timer can wait, and a timer given such a
+    // delay runs after 1 ms, so a timer that waited a quarter for each check would bite within
+    // milliseconds.
+    const long = 10_000_000_000;
+    const created = await app(probe({ activate: `    scope.watchdog(${long}, "long");` }));
+    const { running } = await startRack(RACK, { baseDir: created.dir, watchdog: long });
+    expect(await running.call("probe.probe", "block", 300)).toBe(300);
+    await Bun.sleep(100);
+    expect(probeStatus(running)).toMatchObject({ state: "online", crashes: 0 });
+    expect(probeStatus(running).watchdogs.map(({ name, timeout }) => [name, timeout])).toEqual([
+      ["event loop", long],
+      ["long", long],
+    ]);
+  });
+
+  // @doc docs/reference/limits.md#timeouts
+  test("every check of a watchdog waits a quarter of its timeout, in ticks that a timer can wait", () => {
+    // Up to four of a timer's longest delays, a quarter passes in one tick, as it always did.
+    expect(checkTicks(10_000)).toEqual({ ticks: 1, every: 2_500 });
+    expect(checkTicks(4 * LONGEST_TIMER)).toEqual({ ticks: 1, every: LONGEST_TIMER });
+    expect(checkTicks(10_000_000_000)).toEqual({ ticks: 2, every: 1_250_000_000 });
+    const timeouts = [1_000, 4 * LONGEST_TIMER + 4, 1e12, 3.3e14, Number.MAX_SAFE_INTEGER];
+    for (const timeout of timeouts) {
+      const { ticks, every } = checkTicks(timeout);
+      expect(Number.isInteger(ticks) && ticks >= 1).toBe(true);
+      expect(every).toBeLessThanOrEqual(LONGEST_TIMER);
+      // Four checks span the timeout, so the watchdog bites between 1 and 1.25 times it.
+      expect(Math.abs(4 * ticks * every - timeout) / timeout).toBeLessThan(1e-9);
+    }
   });
 
   // @doc docs/reference/api.md#start

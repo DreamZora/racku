@@ -43,6 +43,7 @@ import {
   type WatchdogNotice,
 } from "./protocol.ts";
 import type { WatchdogStatus } from "./reports.ts";
+import { LONGEST_TIMER } from "./streams.ts";
 
 const WORKER_URL = new URL("./worker.ts", import.meta.url).href;
 
@@ -162,6 +163,20 @@ interface WatchdogState {
 
 /** The checks without a feed after which a watchdog bites; they run four times per timeout. */
 const CHECKS_PER_TIMEOUT = 4;
+
+/**
+ * How the timer of a watchdog with this timeout waits from one check to the next: a quarter of
+ * the timeout, in `ticks` ticks `every` ms apart, the last of which checks. A timer runs a delay
+ * longer than it can wait after 1 ms, so a quarter that is longer passes in equal ticks; rounding
+ * can't put a tick past that delay.
+ *
+ * @decision .agents/decisions/261117_062959-watchdog.md#feeding-and-checking
+ */
+export function checkTicks(timeout: number): { ticks: number; every: number } {
+  const quarter = timeout / CHECKS_PER_TIMEOUT;
+  const ticks = Math.ceil(quarter / LONGEST_TIMER);
+  return { ticks, every: Math.min(quarter / ticks, LONGEST_TIMER) };
+}
 
 /** The errors of requests that the Worker didn't answer in time. */
 const UNANSWERED = new WeakSet<object>();
@@ -704,7 +719,14 @@ export class Instance {
     watchdog.fedAt = Date.now();
     // Counting checks instead of comparing clocks keeps a change of the system clock, or a busy
     // main thread, from making a watchdog bite early.
-    const timer = setInterval(() => this.#check(watchdog), watchdog.timeout / CHECKS_PER_TIMEOUT);
+    const { ticks, every } = checkTicks(watchdog.timeout);
+    let ticked = 0;
+    const timer = setInterval(() => {
+      ticked++;
+      if (ticked < ticks) return;
+      ticked = 0;
+      this.#check(watchdog);
+    }, every);
     timer.unref();
     watchdog.timer = timer;
   }
