@@ -19,12 +19,16 @@ import {
   type AskNotice,
   type ControlNotice,
   type ControlPayload,
+  type ControlRequest,
   type DataFromWorker,
   type DataToWorker,
   type Fru,
+  fruProblem,
   type InheritedListener,
   type InjectedFault,
   isControlNotice,
+  isReplyValue,
+  LISTENER_LIMIT,
   type ListenerReport,
   type LogNotice,
   type Marker,
@@ -35,6 +39,7 @@ import {
   SHARED_LOOP,
   SHARED_SERVING,
   SHARED_WATCHDOGS,
+  WATCHDOG_LIMIT,
   type WatchdogNotice,
 } from "./protocol.ts";
 import type { WatchdogStatus } from "./reports.ts";
@@ -131,6 +136,10 @@ export interface RoutedCall {
 }
 
 interface Request {
+  /** The kind of request, which decides what the value of its reply must be. */
+  op: ControlRequest["op"];
+  /** For a hook, which; the Worker host asks the main thread only in `powerOn`. */
+  hook: HookName | undefined;
   resolve(value: unknown): void;
   reject(error: unknown): void;
   timer: ReturnType<typeof setTimeout>;
@@ -218,6 +227,8 @@ export class Instance {
   #lastError = "";
   /** The Worker posted a message that isn't the host's, and the log said so. */
   #foreign = false;
+  /** The asks the main thread took from the Worker: the host asks once for each listener. */
+  #asks = 0;
 
   /**
    * Starts a Worker for the firmware. The Worker gets a copy of the environment as it is now.
@@ -305,7 +316,9 @@ export class Instance {
   /**
    * Loads the firmware in the Worker and reads its FRU data.
    *
-   * @throws RackError from the Worker, or `RACK_INVALID_CONFIG` when the config cannot be cloned.
+   * @throws RackError from the Worker; `RACK_INVALID_CONFIG` when the config cannot be cloned;
+   *   `RACK_MANIFEST` when the FRU data is malformed, or names another device than `name`, or
+   *   without one, its model.
    */
   async boot(options: {
     name: string | undefined;
@@ -321,7 +334,7 @@ export class Instance {
   }): Promise<Fru> {
     this.#loopTimeout = options.watchdog;
     if (options.watchdog > 0) this.#addWatchdog(SHARED_LOOP, "event loop", options.watchdog);
-    const fru = (await this.request(
+    const value = await this.request(
       {
         op: "boot",
         firmware: this.firmware.url,
@@ -340,7 +353,9 @@ export class Instance {
       options.timeout,
       "boot",
       [this.#bootPort],
-    )) as Fru;
+    );
+    // The rack keys the instance's supervision by the name, so it must be the one asked for.
+    const fru = this.#fru(value, options.name, "boot");
     this.fru = fru;
     this.slot = fru.name;
     return fru;
@@ -354,11 +369,12 @@ export class Instance {
    * @param baseDir The rack's base directory.
    * @param config For needs computed from the configuration, the configuration to compute them
    *   from.
-   * @throws RackError `RACK_MANIFEST` when the firmware does not default-export a device, or
-   *   `RACK_HOOK_FAILED` when the Worker does not answer within `timeout` ms.
+   * @throws RackError `RACK_MANIFEST` when the firmware does not default-export a device, or its
+   *   FRU data is malformed; `RACK_HOOK_FAILED` when the Worker does not answer within `timeout`
+   *   ms.
    */
   async describe(timeout: number, baseDir: string, config?: unknown): Promise<Fru> {
-    return (await this.request(
+    const value = await this.request(
       {
         op: "describe",
         firmware: this.firmware.url,
@@ -368,7 +384,21 @@ export class Instance {
       },
       timeout,
       "describe",
-    )) as Fru;
+    );
+    return this.#fru(value, undefined, "describe");
+  }
+
+  /**
+   * The FRU data that a boot or a describe answered with, which {@link fruProblem} checks. Data
+   * that fails it fails the request at once, as the host's own answer can.
+   *
+   * @throws RackError `RACK_MANIFEST` that says what is wrong with the data.
+   * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
+   */
+  #fru(value: unknown, name: string | undefined, what: string): Fru {
+    const problem = fruProblem(value, name);
+    if (problem === undefined) return value as Fru;
+    throw new RackError("RACK_MANIFEST", `${this.slot}: ${what} answered with ${problem}`);
   }
 
   /**
@@ -428,7 +458,8 @@ export class Instance {
         UNANSWERED.add(error);
         reject(error);
       }, timeout);
-      this.#requests.set(id, { resolve, reject, timer });
+      const hook = message.op === "hook" ? message.hook : undefined;
+      this.#requests.set(id, { op: message.op, hook, resolve, reject, timer });
       try {
         this.#worker.postMessage({ ...message, id }, transfer);
       } catch {
@@ -573,14 +604,41 @@ export class Instance {
     }
     const request = this.#requests.get(notice.id);
     if (request === undefined) return;
+    // A value that the host doesn't answer the request with came from device code, and the
+    // host's own reply still follows.
+    if (notice.ok && !isReplyValue(request.op, notice.value)) {
+      this.#dropForeign();
+      return;
+    }
     this.#requests.delete(notice.id);
     clearTimeout(request.timer);
     if (notice.ok) request.resolve(notice.value);
     else request.reject(fromWireError(notice.error));
   }
 
-  /** Answers a request of the Worker host, unless the instance is gone. */
+  /**
+   * Answers a request of the Worker host, unless the instance is gone. The host asks once for each
+   * listener that `ctx.serve` opens, which it can only while `powerOn` runs, so the rack's table
+   * of listeners takes at most {@link LISTENER_LIMIT} addresses of an instance.
+   *
+   * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
+   */
   #onAsk(notice: AskNotice): void {
+    if (!this.#poweringOn()) {
+      this.#dropForeign();
+      return;
+    }
+    // The host checks its own limit before it awaits, which serve() calls made at once all pass.
+    if (this.#asks >= LISTENER_LIMIT) {
+      const { hostname, declared } = notice.ask;
+      const message = `${this.slot}: ctx.serve: an instance has at most ${LISTENER_LIMIT} listeners`;
+      const error = new RackError("RACK_HOOK_FAILED", message, {
+        listener: `${hostname}:${declared}`,
+      });
+      this.#answer({ op: "answer", id: notice.id, ok: false, error: toWireError(error) });
+      return;
+    }
+    this.#asks++;
     this.#host.onAsk(this, notice.ask).then(
       (value) => this.#answer({ op: "answer", id: notice.id, ok: true, value }),
       (error: unknown) =>
@@ -593,11 +651,20 @@ export class Instance {
     this.#worker.postMessage(message);
   }
 
+  /** Whether the instance's `powerOn` waits for its reply, which comes after the host's asks. */
+  #poweringOn(): boolean {
+    for (const request of this.#requests.values()) if (request.hook === "powerOn") return true;
+    return false;
+  }
+
   // ---- Watchdogs ----
 
   /** The device armed a watchdog, or cancelled one. */
   #onWatchdog(notice: WatchdogNotice): void {
-    const counter = SHARED_WATCHDOGS + notice.index;
+    // Only the counters of device watchdogs: below them is the event loop's, above, listeners'.
+    const { index } = notice;
+    if (!(Number.isInteger(index) && index >= 0 && index < WATCHDOG_LIMIT)) return;
+    const counter = SHARED_WATCHDOGS + index;
     this.#stopChecking(this.#watchdogs.get(counter));
     this.#watchdogs.delete(counter);
     if (notice.armed === undefined || this.#loopTimeout === 0 || this.dead) return;

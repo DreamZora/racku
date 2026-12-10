@@ -17,6 +17,7 @@
 import type { ConnectorInfo } from "./connector.ts";
 import type { HookName, LogLevel } from "./device.ts";
 import type { WireError } from "./errors.ts";
+import type { InstanceMetrics } from "./metrics.ts";
 import type { CertificateInfo } from "./reports.ts";
 import type { StreamMessage, StreamSlot } from "./streams.ts";
 
@@ -445,40 +446,276 @@ export type ControlNotice = ControlReply | LogNotice | WatchdogNotice | AskNotic
 
 const LOG_LEVELS: ReadonlySet<unknown> = new Set(["debug", "info", "warn", "error"]);
 
+/** The highest port number. */
+const PORT_MAX = 65_535;
+
 /**
- * Whether a message on the control channel has the shape of one that the Worker host posts.
- * Device code can post on that channel too, with `postMessage`, so the main thread checks each
- * message before it reads one.
+ * Whether a message on the control channel is one that the Worker host posts: of a kind it
+ * posts, with every field that the main thread reads of the type, and within the range, that the
+ * host gives it. Device code can post on that channel too, with `postMessage`, so the main thread
+ * checks each message before it reads one. A message that would make it throw, read past the
+ * instance's shared counters, or touch the event-loop watchdog fails.
+ *
+ * The value of a reply that succeeded depends on its request; {@link isReplyValue} checks it.
  *
  * @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
+ * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
  */
 export function isControlNotice(value: unknown): value is ControlNotice {
-  if (typeof value !== "object" || value === null) return false;
-  const notice = value as Record<string, unknown>;
-  const object = (field: unknown) => typeof field === "object" && field !== null;
-  switch (notice.op) {
+  if (!isRecord(value)) return false;
+  switch (value.op) {
     case undefined:
+      // A reply carries no `op` at all; one that names it as undefined would pass for a log.
       return (
-        typeof notice.id === "number" &&
-        (notice.ok === true || (notice.ok === false && object(notice.error)))
+        !("op" in value) &&
+        Number.isSafeInteger(value.id) &&
+        (value.ok === true || (value.ok === false && isWireError(value.error)))
       );
     case "log":
-      return LOG_LEVELS.has(notice.level) && typeof notice.message === "string";
-    case "watchdog": {
-      const armed = notice.armed as Record<string, unknown> | undefined;
+      return LOG_LEVELS.has(value.level) && typeof value.message === "string";
+    case "watchdog":
       return (
-        Number.isInteger(notice.index) &&
-        (armed === undefined ||
-          (object(armed) && typeof armed.name === "string" && typeof armed.timeout === "number"))
+        isIndex(value.index, WATCHDOG_LIMIT) &&
+        (value.armed === undefined || isArmedWatchdog(value.armed))
       );
-    }
     case "ask":
-      return typeof notice.id === "number" && object(notice.ask);
+      return Number.isSafeInteger(value.id) && isReserveAsk(value.ask);
     case "listeners":
-      return Array.isArray(notice.listeners);
+      return isListenerReports(value.listeners);
     default:
       return false;
   }
+}
+
+/**
+ * Whether `value`, the value of a reply that succeeded, is one that the Worker host answers a
+ * request of kind `op` with. Only the values that the main thread reads are checked: it ignores
+ * the values of the other requests, and hands a snapshot's state to the next instance as it is.
+ * The FRU data of a boot or a describe passes here, for {@link fruProblem} to check, because the
+ * host can answer with data that fails.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
+ */
+export function isReplyValue(op: ControlRequest["op"], value: unknown): boolean {
+  switch (op) {
+    case "listen":
+    case "unlisten":
+      return isListOf(value, isListenerUrl);
+    case "metrics":
+      return isInstanceMetrics(value);
+    default:
+      return true;
+  }
+}
+
+/**
+ * What is wrong with `value` as the FRU data that a boot or a describe answers with, or
+ * `undefined` when nothing is. FRU data has the types and ranges that `device()` checks, and
+ * names the device `name`, or its model when `name` is `undefined`, as the Worker host names it.
+ *
+ * The host answers with data that fails when a device file's default export carries the device
+ * brand without coming from `device()`, and device code can answer ahead of the host.
+ *
+ * @returns The answer's fault, to follow "answered with".
+ * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
+ */
+export function fruProblem(value: unknown, name: string | undefined): string | undefined {
+  if (!isRecord(value)) return "FRU data that isn't an object";
+  const field = FRU_FIELDS.find(([, check]) => !check(value))?.[0];
+  if (field !== undefined) return `FRU data whose ${field} is malformed`;
+  const expected = name ?? (value.model as string);
+  if (value.name === expected) return undefined;
+  return `FRU data that names ${JSON.stringify(value.name)}, not ${JSON.stringify(expected)}`;
+}
+
+/** The fields of FRU data, each with its check. */
+const FRU_FIELDS: readonly (readonly [string, (fru: Record<string, unknown>) => boolean])[] = [
+  ["model", (fru) => typeof fru.model === "string" && fru.model !== ""],
+  ["name", (fru) => typeof fru.name === "string"],
+  ["height", (fru) => Number.isInteger(fru.height) && (fru.height as number) >= 1],
+  ["needs", (fru) => isRecordOf(fru.needs, (need) => isPortInfo(need, true))],
+  ["provides", (fru) => isRecordOf(fru.provides, (port) => isPortInfo(port, false))],
+  ["snapshot", (fru) => typeof fru.snapshot === "boolean"],
+  ["restore", (fru) => typeof fru.restore === "boolean"],
+  ["priority", (fru) => Number.isSafeInteger(fru.priority)],
+  ["swap", (fru) => fru.swap === "hot" || fru.swap === "cold"],
+  ["computedNeeds", (fru) => typeof fru.computedNeeds === "boolean"],
+];
+
+/** Whether `value` is an object, not an array, whose fields can be read. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Whether `value` is an object whose every field passes `check`. */
+function isRecordOf(value: unknown, check: (field: unknown) => boolean): boolean {
+  return isRecord(value) && Object.values(value).every(check);
+}
+
+/**
+ * Whether `value` is an array whose every item passes `check`. A clone keeps the holes of an
+ * array, which `every()` skips, so each item is read by its index, and a hole reads `undefined`.
+ */
+function isListOf(value: unknown, check: (item: unknown) => boolean): boolean {
+  if (!Array.isArray(value)) return false;
+  for (let index = 0; index < value.length; index++) {
+    if (!check(value[index])) return false;
+  }
+  return true;
+}
+
+/** Whether `value` is a whole number from 0 up to, but not including, `limit`. */
+function isIndex(value: unknown, limit: number): boolean {
+  return Number.isInteger(value) && (value as number) >= 0 && (value as number) < limit;
+}
+
+/** Whether every one of `fields` of `value` is a number. */
+function hasNumbers(value: Record<string, unknown>, fields: readonly string[]): boolean {
+  return fields.every((field) => typeof value[field] === "number");
+}
+
+/**
+ * Whether `value` is a {@link WireError} that a `RackError` can be made of: its message must be
+ * text, which the `Error` constructor converts, and fails to for some objects.
+ */
+function isWireError(value: unknown): value is WireError {
+  return isRecord(value) && typeof value.code === "string" && typeof value.message === "string";
+}
+
+/** Whether `value` names a watchdog and a timeout that `scope.watchdog()` takes. */
+function isArmedWatchdog(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.name === "string" &&
+    typeof value.timeout === "number" &&
+    Number.isFinite(value.timeout) &&
+    value.timeout >= WATCHDOG_MIN
+  );
+}
+
+/**
+ * Whether `value` is a {@link ReserveAsk} for an address that `ctx.serve` takes, with the port that
+ * the listener got. Its order is only a key of the address, and has no bound: the host counts it
+ * after the checks of TLS, so `ctx.serve` calls that run at once can count past the limit of an
+ * instance's listeners, which the main thread holds by counting the asks instead.
+ */
+function isReserveAsk(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    value.kind === "reserve" &&
+    typeof value.hostname === "string" &&
+    value.hostname !== "" &&
+    isIndex(value.declared, PORT_MAX + 1) &&
+    isIndex(value.ordinal, Number.MAX_SAFE_INTEGER) &&
+    isIndex(value.port, PORT_MAX + 1) &&
+    value.port !== 0
+  );
+}
+
+/** Whether `value` is the URL of a listener: HTTP or HTTPS. */
+function isListenerUrl(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const protocol = URL.parse(value)?.protocol;
+  return protocol === "http:" || protocol === "https:";
+}
+
+/**
+ * Whether `value` lists at most {@link LISTENER_LIMIT} listeners, each a {@link ListenerReport}
+ * with an index of its own, whose counters the main thread reads.
+ */
+function isListenerReports(value: unknown): value is ListenerReport[] {
+  if (!Array.isArray(value) || value.length > LISTENER_LIMIT) return false;
+  const indexes = new Set<number>();
+  for (const report of value) {
+    if (!isListenerReport(report) || indexes.has(report.index)) return false;
+    indexes.add(report.index);
+  }
+  return true;
+}
+
+function isListenerReport(value: unknown): value is ListenerReport {
+  return (
+    isRecord(value) &&
+    isIndex(value.index, LISTENER_LIMIT) &&
+    isListenerUrl(value.url) &&
+    typeof value.listening === "boolean" &&
+    isListOf(value.certificates, isCertificateInfo)
+  );
+}
+
+/**
+ * Whether `value` is a certificate as `status()` shows it. Its subject can be missing: Bun reads
+ * none from a certificate whose subject is empty, which names its host in its subjectAltName only.
+ */
+function isCertificateInfo(value: unknown): value is CertificateInfo {
+  return (
+    isRecord(value) &&
+    (value.subject === undefined || typeof value.subject === "string") &&
+    typeof value.notAfter === "number" &&
+    (value.serverName === undefined || typeof value.serverName === "string")
+  );
+}
+
+/** Whether `value` is a {@link ConnectorInfo}, or with `need`, a {@link NeedInfo}. */
+function isPortInfo(value: unknown, need: boolean): boolean {
+  if (!isRecord(value) || typeof value.id !== "string") return false;
+  if (!isRecordOf(value.members, (kind) => kind === "rpc" || kind === "event")) return false;
+  return (
+    !need ||
+    (typeof value.own === "boolean" &&
+      (value.every === undefined || typeof value.every === "boolean") &&
+      (value.patched === undefined || typeof value.patched === "string"))
+  );
+}
+
+/**
+ * The fields of an instance's metrics. The rack puts them after the device's name and firmware
+ * in its own, so no other field may come along to replace those.
+ */
+const METRICS_FIELDS: ReadonlySet<string> = new Set(["since", "loop", "provides", "needs"]);
+
+/** Whether `value` is an instance's metrics, as {@link InstanceMetrics} describes them. */
+function isInstanceMetrics(value: unknown): value is InstanceMetrics {
+  return (
+    isRecord(value) &&
+    Object.keys(value).every((field) => METRICS_FIELDS.has(field)) &&
+    typeof value.since === "number" &&
+    isRecord(value.loop) &&
+    hasNumbers(value.loop, ["delayMs", "maxDelayMs"]) &&
+    isRecordOf(value.provides, (port) =>
+      isRecordOf(port, (member) =>
+        isMemberMetrics(member, ["calls", "ok", "active", "timeMs"], ["emitted", "dropped"]),
+      ),
+    ) &&
+    isRecordOf(value.needs, (need) =>
+      isRecordOf(need, (member) =>
+        isMemberMetrics(member, ["calls", "ok", "pending", "queued", "timeMs"], ["received"]),
+      ),
+    )
+  );
+}
+
+/** Whether `value` is the counters of an RPC member, or of an event, with these numbers. */
+function isMemberMetrics(
+  value: unknown,
+  rpc: readonly string[],
+  event: readonly string[],
+): boolean {
+  if (!isRecord(value)) return false;
+  if (value.kind === "event") return hasNumbers(value, event);
+  return (
+    value.kind === "rpc" &&
+    hasNumbers(value, rpc) &&
+    isRecordOf(value.errors, isNumber) &&
+    (value.streams === undefined ||
+      (isRecord(value.streams) &&
+        hasNumbers(value.streams, ["opened", "open", "bytesSent", "bytesReceived"]) &&
+        isRecordOf(value.streams.errors, isNumber)))
+  );
+}
+
+function isNumber(value: unknown): value is number {
+  return typeof value === "number";
 }
 
 /** Backplane to provider, on the data channel: a call from outside the rack. */

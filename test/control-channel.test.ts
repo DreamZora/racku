@@ -1,0 +1,318 @@
+/**
+ * Tests for what the main thread takes from a device's Worker on its control channel, where
+ * device code can post as well as the Worker host. A message of a kind, or with a field, that the
+ * host doesn't post is dropped, with one warning for the instance, and can't end the rack, read
+ * past the instance's shared counters, or change its watchdogs. What the host posts passes.
+ *
+ * The certificate in `fixtures/certs/blank.crt`, whose subject is empty, was made once with
+ * `openssl req -x509 -newkey rsa:2048 -nodes -keyout blank.key -out blank.crt -days 36500
+ * -subj "/" -addext "subjectAltName=critical,DNS:blank.test"`. Its key is public, and nothing
+ * trusts it.
+ *
+ * @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
+ * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { type RackHandle, rack, type SlotStatus, slot, start } from "racku";
+import { errorOf, FIXTURES, Recorder, useRacks, waitFor } from "./fixtures/app.ts";
+
+const startRack = useRacks();
+
+afterEach(() => {
+  delete process.env.RACKU_TEST_FORGER;
+});
+
+/**
+ * Steers the next instances of the forger, which copy the environment as they start; the text
+ * `<hole>` in a list leaves a hole there.
+ */
+function steer(value: Record<string, unknown>): void {
+  process.env.RACKU_TEST_FORGER = JSON.stringify(value);
+}
+
+const RACK = { slots: { 1: slot("./devices/forger.ts") } };
+
+const call = (running: RackHandle, member: string, input?: unknown) =>
+  running.call("forger.forger", member, input);
+
+/** What the forger's instance saw: the listeners its powerOn inherited, and its answers. */
+const seen = async (running: RackHandle) =>
+  (await call(running, "seen")) as { inherited: unknown; answers: string[] };
+
+function forger(running: RackHandle): SlotStatus {
+  const status = running.status().find((s) => s.name === "forger");
+  if (status === undefined) throw new Error("the rack has no forger");
+  return status;
+}
+
+/** The warnings that a message of a Worker wasn't the host's, by default the forger's. */
+const dropped = (rec: Recorder, device = "forger") =>
+  rec.logs.filter(
+    (entry) => entry.device === device && entry.message.startsWith("dropped a message"),
+  );
+
+/** Waits for the instance's warning, and checks that it is the only one and the device serves. */
+async function droppedOnce(running: RackHandle, rec: Recorder): Promise<void> {
+  await waitFor(() => dropped(rec).length > 0);
+  expect(await call(running, "url")).toBeNull();
+  expect(dropped(rec)).toEqual([expect.objectContaining({ level: "warn" })]);
+  expect(forger(running)).toMatchObject({ state: "online", crashes: 0 });
+}
+
+/** FRU data of the forger as the host gives it, of which a test changes a field. */
+const FRU = {
+  model: "forger",
+  name: "forger",
+  height: 1,
+  needs: {},
+  provides: {},
+  snapshot: false,
+  restore: false,
+  priority: 0,
+  swap: "hot",
+  computedNeeds: false,
+};
+
+describe("watchdog notices", () => {
+  const armed = { name: "x", timeout: 1_000 };
+
+  test.each([
+    ["an index past the shared counters", { op: "watchdog", index: 100, armed }],
+    ["the index of a listener's counter", { op: "watchdog", index: 16, armed }],
+    ["the index of the event loop's counter", { op: "watchdog", index: -1, armed }],
+    ["a cancel of the event loop's watchdog", { op: "watchdog", index: -1 }],
+    ["an index that isn't whole", { op: "watchdog", index: 1.5, armed }],
+    [
+      "a timeout that isn't a number",
+      { op: "watchdog", index: 0, armed: { ...armed, timeout: Number.NaN } },
+    ],
+    ["a timeout of 0", { op: "watchdog", index: 0, armed: { ...armed, timeout: 0 } }],
+  ])("%s is dropped, and the device keeps its event-loop watchdog", async (_, notice) => {
+    const { running, rec } = await startRack(RACK, { watchdog: 1_000 });
+    expect(await call(running, "post", notice)).toBeNull();
+    await droppedOnce(running, rec);
+    // A watchdog checked every few milliseconds, and never fed, would have bitten by now.
+    await Bun.sleep(100);
+    expect(forger(running)).toMatchObject({ state: "online", crashes: 0 });
+    expect(forger(running).watchdogs.map(({ name, timeout }) => [name, timeout])).toEqual([
+      ["event loop", 1000],
+    ]);
+  });
+});
+
+describe("listener reports", () => {
+  const report = { index: 0, url: "http://127.0.0.1:8080/", listening: true, certificates: [] };
+
+  test.each([
+    ["an index past the shared counters", [{ ...report, index: 100 }]],
+    ["a URL that doesn't parse", [{ ...report, url: "not a url" }]],
+    ["a URL of another kind", [{ ...report, url: "file:///listener" }]],
+    ["a report that isn't an object", [null]],
+    ["two reports of one index", [report, report]],
+    [
+      "a certificate whose subject isn't text",
+      [{ ...report, certificates: [{ subject: 7, notAfter: 0 }] }],
+    ],
+    ["a list of certificates with holes", [{ ...report, certificates: new Array(2) }]],
+  ])(
+    "%s is dropped, status() works, and a crash afterward resets the device",
+    async (_, listeners) => {
+      const { running, rec } = await startRack(RACK);
+      await call(running, "post", { op: "listeners", listeners });
+      await droppedOnce(running, rec);
+      expect(forger(running).listeners).toEqual([]);
+      await call(running, "crash");
+      await waitFor(() => forger(running).crashes === 1 && forger(running).state === "online");
+      expect(await call(running, "url")).toBeNull();
+    },
+  );
+
+  test("a report with a URL that doesn't parse is dropped, and a hot swap hands the listener over", async () => {
+    steer({ serve: 1 });
+    const { running, rec } = await startRack(RACK);
+    const url = (await call(running, "url")) as string;
+    await call(running, "post", { op: "listeners", listeners: [{ ...report, url: "not a url" }] });
+    await waitFor(() => dropped(rec).length > 0);
+    expect(forger(running).listeners.map((listener) => listener.url)).toEqual([url]);
+    await running.swap("forger");
+    expect(await call(running, "url")).toBe(url);
+    expect(await (await fetch(url)).text()).toBe("forger");
+  });
+
+  test("the host's report of a certificate whose subject is empty passes, and its listener serves", async () => {
+    const tls = { cert: "certs/blank.crt", key: "certs/blank.key" };
+    const { running, rec } = await startRack({
+      slots: { 1: slot("./devices/listener.ts", { config: { tls } }) },
+    });
+    const url = (await running.call("listener.control", "url", undefined)) as string;
+    expect(url).toStartWith("https://");
+    const listeners = running.status().find((s) => s.name === "listener")?.listeners ?? [];
+    expect(listeners.map((listener) => listener.url)).toEqual([url]);
+    // Bun reads no subject from such a certificate.
+    const certificates = listeners[0]?.certificates ?? [];
+    expect(certificates).toHaveLength(1);
+    expect(certificates[0]?.subject).toBeUndefined();
+    expect(certificates[0]?.notAfter).toBeGreaterThan(Date.now());
+    const response = await fetch(new URL("/who", url), { tls: { rejectUnauthorized: false } });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toStartWith("v1:");
+    expect(dropped(rec, "listener")).toEqual([]);
+  });
+});
+
+describe("asks", () => {
+  const reserve = { kind: "reserve", hostname: "127.0.0.1", declared: 0, ordinal: 0, port: 40_000 };
+
+  test.each([
+    ["a host name without a conversion to text", { ...reserve, hostname: { toString: 1 } }],
+    ["an empty host name", { ...reserve, hostname: "" }],
+    ["a port past the last", { ...reserve, port: 70_000 }],
+    ["a port of 0, which no listener gets", { ...reserve, port: 0 }],
+    ["an ask of another kind", { ...reserve, kind: "release" }],
+  ])("%s is dropped, and the rack serves on", async (_, ask) => {
+    const { running, rec } = await startRack(RACK);
+    await call(running, "post", { op: "ask", id: 1, ask });
+    await droppedOnce(running, rec);
+  });
+
+  test("an ask after powerOn is dropped, and leaves the next instance no address", async () => {
+    const { running, rec } = await startRack(RACK);
+    await call(running, "post", { op: "ask", id: 1, ask: reserve });
+    await droppedOnce(running, rec);
+    await running.swap("forger");
+    expect((await seen(running)).inherited).toEqual([]);
+  });
+
+  test("an instance's asks past its 16 listeners are refused, and the next inherits 16 addresses", async () => {
+    steer({ asks: 20 });
+    const { running, rec } = await startRack(RACK);
+    const answers = [...Array(16).fill("ok"), ...Array(4).fill("RACK_HOOK_FAILED")];
+    expect((await seen(running)).answers).toEqual(answers);
+    await running.swap("forger");
+    const after = await seen(running);
+    expect(after.inherited).toHaveLength(16);
+    expect(after.answers).toEqual(answers);
+    expect(dropped(rec)).toEqual([]);
+  });
+
+  // @doc docs/reference/limits.md#listeners
+  test("listeners that ctx.serve opens at once past an instance's 16 fail its powerOn", async () => {
+    steer({ serve: 17 });
+    const rec = new Recorder();
+    const error = await errorOf(
+      start(rack("test", RACK), { baseDir: FIXTURES, logger: rec.logger }),
+    );
+    expect(error.code).toBe("RACK_HOOK_FAILED");
+    expect(error.message).toContain("ctx.serve: an instance has at most 16 listeners");
+    expect(dropped(rec)).toEqual([]);
+  });
+});
+
+describe("replies", () => {
+  test.each([
+    ["an id that isn't whole", { id: 1.5, ok: true, value: null }],
+    ["an op that is undefined", { op: undefined, id: 1, ok: true, value: null }],
+    ["an error code that isn't text", { id: 1, ok: false, error: { code: 7, message: "seven" } }],
+    [
+      "an error message without a conversion to text",
+      { id: 1, ok: false, error: { code: "TEST", message: { toString: 1 } } },
+    ],
+  ])("a reply with %s is dropped", async (_, reply) => {
+    const { running, rec } = await startRack(RACK);
+    await call(running, "post", reply);
+    await droppedOnce(running, rec);
+  });
+
+  test("a failed reply to a hook, ahead of the host's, whose message has no conversion to text is dropped", async () => {
+    steer({
+      replies: { activate: { ok: false, error: { code: "TEST", message: { toString: 1 } } } },
+    });
+    const { running, rec } = await startRack(RACK);
+    await droppedOnce(running, rec);
+  });
+
+  test("a reply to boot whose value isn't FRU data fails the boot at once", async () => {
+    steer({ boot: { ok: true, value: { model: "forger", name: { toString: 1 } } } });
+    const error = await errorOf(startRack(RACK));
+    expect(error.code).toBe("RACK_MANIFEST");
+    expect(error.message).toContain("boot answered with FRU data whose name is malformed");
+  });
+
+  test("a reply to boot that names another device fails the boot, so a reset that gets one ends faulted", async () => {
+    const { running, rec } = await startRack(RACK);
+    steer({ boot: { ok: true, value: { ...FRU, name: "impostor" } } });
+    await call(running, "crash");
+    await waitFor(() => forger(running).state === "faulted");
+    expect(forger(running).error?.message).toContain(
+      'boot answered with FRU data that names "impostor", not "forger"',
+    );
+    expect(rec.logs.filter((entry) => entry.device === "impostor")).toEqual([]);
+  });
+
+  test("a reply to describe whose value isn't FRU data fails the swap at once", async () => {
+    const { running } = await startRack(RACK);
+    // A swap first describes the new firmware, which is the first request of a Worker of its own.
+    steer({ boot: { ok: true, value: { ...FRU, height: 0 } } });
+    const error = await errorOf(running.swap("forger"));
+    expect(error.code).toBe("RACK_SWAP_REJECTED");
+    expect(error.message).toContain("describe answered with FRU data whose height is malformed");
+    expect(await call(running, "url")).toBeNull();
+  });
+
+  test("a device file whose default export skips device() fails to boot at once, naming the field", async () => {
+    const error = await errorOf(
+      startRack({ slots: { 1: slot("./devices/hand-made.ts", { name: "hand-made" }) } }),
+    );
+    expect(error.code).toBe("RACK_MANIFEST");
+    expect(error.message).toContain(
+      "hand-made: boot answered with FRU data whose height is malformed",
+    );
+  });
+
+  test("a reply to metrics that names another device is dropped, and the host's counts", async () => {
+    const loop = { delayMs: 0, maxDelayMs: 0 };
+    const value = { device: "impostor", since: 0, loop, provides: {}, needs: {} };
+    steer({ replies: { metrics: { ok: true, value } } });
+    const { running, rec } = await startRack(RACK);
+    const { devices } = await running.metrics();
+    expect(devices.map((entry) => entry.device)).toEqual(["forger"]);
+    expect(devices[0]?.provides.forger?.post).toMatchObject({ kind: "rpc", calls: 0 });
+    await droppedOnce(running, rec);
+  });
+
+  test.each([
+    ["URLs that aren't listeners'", ["not a url"]],
+    ["a hole", ["<hole>"]],
+  ])("a reply to listen with %s is dropped, and the rack logs the host's", async (_, value) => {
+    steer({ serve: 1, replies: { listen: { ok: true, value } } });
+    const { running, rec } = await startRack(RACK);
+    const url = await call(running, "url");
+    const listening = rec.logs.filter(
+      (entry) => entry.device === "forger" && entry.message === "listening",
+    );
+    expect(listening.map((entry) => entry.data)).toEqual([{ url }]);
+    expect(dropped(rec)).toEqual([expect.objectContaining({ level: "warn" })]);
+  });
+});
+
+describe("errors whose message or code isn't text", () => {
+  test("a hook that throws one fails with its message as text", async () => {
+    steer({ fail: "activate" });
+    const error = await errorOf(startRack(RACK));
+    expect(error.code).toBe("RACK_HOOK_FAILED");
+    expect(error.message).toContain("activate failed: [object Object]");
+  });
+
+  test("a call that throws one fails with RACK_DEVICE_FAULT and its message as text", async () => {
+    const { running, rec } = await startRack(RACK);
+    const untextual = await errorOf(call(running, "fail", "message"));
+    expect([untextual.code, untextual.message]).toEqual(["RACK_DEVICE_FAULT", "[object Object]"]);
+    const codeless = await errorOf(call(running, "fail", "code"));
+    expect([codeless.code, codeless.message]).toEqual([
+      "RACK_DEVICE_FAULT",
+      "a code that isn't text",
+    ]);
+    expect(dropped(rec)).toEqual([]);
+    expect(forger(running)).toMatchObject({ state: "online", crashes: 0 });
+  });
+});

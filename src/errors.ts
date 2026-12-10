@@ -76,19 +76,33 @@ export function isRackError(value: unknown): value is RackError {
  * Converts any thrown value into its wire form.
  *
  * `RackError`s keep their code and data; anything else becomes `RACK_DEVICE_FAULT` with
- * the original message. Data that cannot be structured-cloned is dropped.
+ * the original message. Data that cannot be structured-cloned is dropped. The code and the
+ * message are always text, as a `RackError` whose code isn't text counts as anything else.
  *
  * @param error The caught value.
  * @returns A structured-cloneable error object.
  */
 export function toWireError(error: unknown): WireError {
-  if (error instanceof RackError) {
-    const wire: WireError = { code: error.code, message: error.message };
+  if (error instanceof RackError && typeof error.code === "string") {
+    const wire: WireError = { code: error.code, message: messageText(error.message) };
     if (error.data !== undefined && isCloneable(error.data)) wire.data = error.data;
     return wire;
   }
-  const message = error instanceof Error ? error.message : describeThrown(error);
+  const message = error instanceof Error ? messageText(error.message) : describeThrown(error);
   return { code: "RACK_DEVICE_FAULT", message };
+}
+
+/**
+ * An error's message as text. Code can set the message to any value, and one that isn't text
+ * would fail at the other end: the main thread drops such a reply, and the `Error` constructor
+ * of {@link fromWireError} throws for an object without a primitive conversion.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
+ */
+function messageText(message: unknown): string {
+  if (typeof message === "string") return message;
+  // An error made without a message has the empty one, as one revived from undefined did.
+  return message === undefined ? "" : describeThrown(message);
 }
 
 function describeThrown(value: unknown): string {
