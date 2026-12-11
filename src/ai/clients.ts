@@ -5,10 +5,11 @@
  * from the next request on.
  *
  * @decision .agents/decisions/261203_231022-ai-vendors.md#clients-the-settings-that-a-caller-holds
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
  */
 import type { ChatModel } from "./agent/form.ts";
 import type { ChatRequest, ChatResponse, ChatStreamEvent } from "./chat/form.ts";
-import { invalid, mergeInto } from "./common.ts";
+import { checkTimeout, mergeInto } from "./common.ts";
 import { unpackStream } from "./container.ts";
 import type { DecisionRequest, DecisionResponse } from "./decision/form.ts";
 import type { GenerationRequest, GenerationTask } from "./generation/form.ts";
@@ -24,7 +25,10 @@ interface PortCallOptions {
 export interface AiCallOptions {
   /** Cancels the call, and the vendor's request with it. */
   signal?: AbortSignal;
-  /** The call's timeout, in milliseconds: the client's, by default. */
+  /**
+   * The call's timeout, in milliseconds from 1 to 2 147 483 647: the client's, by default, or for
+   * `undefined` or `null`. The client checks it before the port gets the call.
+   */
   timeout?: number;
   /** Headers that this request adds, over the setting's. */
   headers?: Record<string, string>;
@@ -35,8 +39,8 @@ export interface AiCallOptions {
 /** Options of a client. */
 export interface AiClientOptions {
   /**
-   * The timeout of each call, in milliseconds: 600 000 by default for chat and generation, and
-   * 30 000 for decisions.
+   * The timeout of each call, in milliseconds from 1 to 2 147 483 647: 600 000 by default for chat
+   * and generation, and 30 000 for decisions, also for `undefined` or `null`.
    */
   timeout?: number;
 }
@@ -107,16 +111,9 @@ export interface DecisionClient {
   use(vendor: AiVendor): void;
 }
 
-/** The longest timeout that a timer takes. */
-const MAX_TIMEOUT = 2_147_483_647;
-
 /** A client's timeout, checked. */
 function timeoutOf(options: AiClientOptions, fallback: number): number {
-  const timeout = options.timeout ?? fallback;
-  if (!Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_TIMEOUT) {
-    throw invalid(`timeout is a number of milliseconds from 1 to ${MAX_TIMEOUT}`, { timeout });
-  }
-  return timeout;
+  return checkTimeout("timeout", options.timeout, fallback);
 }
 
 type Kind = Parameters<typeof checkVendor>[1];
@@ -138,9 +135,9 @@ function settingFor(setting: AiVendor, options: AiCallOptions, kind: Kind): AiVe
   return checkVendor(result, kind);
 }
 
-/** The options of a call through the port. */
+/** The options of a call through the port, with the call's timeout checked as the client's is. */
 function callOptionsOf(options: AiCallOptions, timeout: number): PortCallOptions {
-  const result: PortCallOptions = { timeout: options.timeout ?? timeout };
+  const result: PortCallOptions = { timeout: checkTimeout("timeout", options.timeout, timeout) };
   if (options.signal !== undefined) result.signal = options.signal;
   return result;
 }
@@ -153,8 +150,10 @@ function callOptionsOf(options: AiCallOptions, timeout: number): PortCallOptions
  * @param vendor The setting, whose API is a chat API.
  * @param options `timeout`, of each call: 600 000 ms by default.
  * @returns The client.
- * @throws RackError `AI_INVALID` for a setting that doesn't fit, here and in `use()`. Its calls
- *   fail as the port's calls do, such as with `AI_VENDOR` for the vendor's error.
+ * @throws RackError `AI_INVALID` for a setting that doesn't fit, here and in `use()`, and for a
+ *   `timeout` of the client, or of a call, that isn't a number of milliseconds from 1 to
+ *   2 147 483 647, before the port gets the call. Its calls fail as the port's calls do, such as
+ *   with `AI_VENDOR` for the vendor's error.
  */
 export function chatClient(
   port: ChatPort,
@@ -194,7 +193,9 @@ export function chatClient(
  * @param vendor The setting, whose API is a generation API.
  * @param options `timeout`, of each call: 600 000 ms by default.
  * @returns The client.
- * @throws RackError `AI_INVALID` for a setting that doesn't fit, here and in `use()`.
+ * @throws RackError `AI_INVALID` for a setting that doesn't fit, here and in `use()`, and for a
+ *   `timeout` of the client, or of a call, that isn't a number of milliseconds from 1 to
+ *   2 147 483 647, before the port gets the call.
  */
 export function generationClient(
   port: GenerationPort,
@@ -233,7 +234,9 @@ export function generationClient(
  * @param vendor The setting, whose API is a decision API.
  * @param options `timeout`, of each call: 30 000 ms by default.
  * @returns The client.
- * @throws RackError `AI_INVALID` for a setting that doesn't fit, here and in `use()`.
+ * @throws RackError `AI_INVALID` for a setting that doesn't fit, here and in `use()`, and for a
+ *   `timeout` of the client, or of a call, that isn't a number of milliseconds from 1 to
+ *   2 147 483 647, before the port gets the call.
  */
 export function decisionClient(
   port: DecisionPort,

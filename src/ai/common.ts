@@ -143,6 +143,118 @@ export function limit(message: string, data: Record<string, unknown>): RackError
   return new RackError("AI_LIMIT", message, data);
 }
 
+// --- Options in their ranges ------------------------------------------------------------------
+
+/**
+ * The longest delay that a timer waits, 2^31 − 1 ms, about 24.8 days, and so the bound of every
+ * timeout of `racku/ai`. It is the rack's `LONGEST_TIMER` of `src/timers.ts`, which a test holds
+ * it to: `src/ai/` imports nothing else of the rack runtime than its decision allows.
+ *
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
+ * @decision .agents/decisions/261128_012949-ai-api-formats.md#what-rackuai-is
+ */
+export const LONGEST_TIMER = 2 ** 31 - 1;
+
+/**
+ * How a message names a value out of its range: a number by its text, since JSON writes `NaN`
+ * and `Infinity` as `null` once a report or a run's state holds the error, and any other value by
+ * its type.
+ */
+function described(value: unknown): string {
+  if (typeof value === "number") return String(value);
+  const type = Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
+  return `${/^[aeiou]/.test(type) ? "an" : "a"} ${type}`;
+}
+
+/** The error of an option out of its range; `owner`, such as `{ tool: "add" }`, is its owner. */
+function outOfRange(
+  name: string,
+  value: unknown,
+  range: string,
+  owner?: Record<string, string>,
+): RackError {
+  let what = name;
+  if (owner !== undefined) {
+    const of = Object.entries(owner).map(([kind, id]) => ` of the ${kind} ${id}`);
+    what = `the ${name}${of.join("")}`;
+  }
+  return invalid(`${what} is ${range}, not ${described(value)}`, { ...owner, [name]: value });
+}
+
+/**
+ * Checks a timeout of `racku/ai`: a number of milliseconds from 1 to {@link LONGEST_TIMER},
+ * 2 147 483 647, the longest delay that a timer waits.
+ *
+ * @param name The option's name, which the message names and `data` holds the value under.
+ * @param value The option as given.
+ * @param fallback The default, for a value left out, `undefined`, or `null`.
+ * @param owner What the option belongs to, such as `{ tool: "add" }`, for the message and `data`.
+ * @returns The timeout.
+ * @throws RackError `AI_INVALID` for any other value, `NaN`, `Infinity`, and a string included.
+ *   Its message names the option, its range, and the value, a number by its text and any other
+ *   value by its type, and its `data` holds the value.
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
+ */
+export function checkTimeout(
+  name: string,
+  value: unknown,
+  fallback: number,
+  owner?: Record<string, string>,
+): number {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === "number" && value >= 1 && value <= LONGEST_TIMER) return value;
+  throw outOfRange(name, value, `a number of milliseconds from 1 to ${LONGEST_TIMER}`, owner);
+}
+
+/**
+ * Checks a count of `racku/ai`: a whole number, a safe integer, of at least `least`.
+ *
+ * @param name The option's name, which the message names and `data` holds the value under.
+ * @param value The option as given.
+ * @param fallback The default, for a value left out, `undefined`, or `null`.
+ * @param least The least value: 0, or 1.
+ * @returns The count.
+ * @throws RackError `AI_INVALID` for any other value, as {@link checkTimeout} describes.
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
+ */
+export function checkCount(name: string, value: unknown, fallback: number, least: 0 | 1): number {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= least) return value;
+  throw outOfRange(name, value, `a whole number of at least ${least}`);
+}
+
+/**
+ * Checks delays of `racku/ai`, such as the limit `retries`: an array of numbers of milliseconds
+ * from 0 to {@link LONGEST_TIMER}.
+ *
+ * @param name The option's name, which the message names and `data` holds the value under.
+ * @param value The option as given.
+ * @param fallback The default, for a value left out, `undefined`, or `null`.
+ * @returns A frozen copy of the delays, which a later change to `value` doesn't reach.
+ * @throws RackError `AI_INVALID` for a value that isn't an array, or one that holds another
+ *   delay, as {@link checkTimeout} describes; the message names the first such delay.
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
+ */
+export function checkDelays(
+  name: string,
+  value: unknown,
+  fallback: readonly number[],
+): readonly number[] {
+  if (value === undefined || value === null) return fallback;
+  const range = `an array of numbers of milliseconds from 0 to ${LONGEST_TIMER}`;
+  if (!Array.isArray(value)) throw outOfRange(name, value, range);
+  const delays: number[] = [];
+  for (const delay of value as unknown[]) {
+    if (!(typeof delay === "number" && delay >= 0 && delay <= LONGEST_TIMER)) {
+      throw invalid(`${name} is ${range}, not one that holds ${described(delay)}`, {
+        [name]: value,
+      });
+    }
+    delays.push(delay);
+  }
+  return Object.freeze(delays);
+}
+
 /**
  * Wraps the error form of a vendor's answer in a `RackError` with the code `AI_VENDOR`, which a
  * provider of a connector throws so that its caller can write the error in any vendor's format.

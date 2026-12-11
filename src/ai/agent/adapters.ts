@@ -4,7 +4,9 @@
  *
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#tools
  * @decision .agents/decisions/261203_231022-ai-vendors.md#what-changes-in-earlier-decisions
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
  */
+import { checkTimeout } from "../common.ts";
 import type { AgentTool } from "./form.ts";
 
 /** Options of a call through a port, as a port's client takes them. */
@@ -38,7 +40,10 @@ export interface CommandToolOptions {
   filter?(info: CommandInfoLike): boolean;
   /** The approval of every tool; without one, the model runs commands at its word. */
   approval?: AgentTool["approval"];
-  /** The milliseconds of each call: 120 000 by default. */
+  /**
+   * The milliseconds of each call, and of the call to `list()`: from 1 to 2 147 483 647, 120 000
+   * by default, also for `undefined` or `null`.
+   */
   timeout?: number;
   /** Whether an interrupted call may run again. */
   rerun?: boolean;
@@ -56,13 +61,15 @@ const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
  * @param options The prefix, a filter, and what the tools take.
  * @returns The tools, for a `tools` function of an agent's definition, which follows the devices
  *   that an every need reaches as they come and go.
- * @throws What the port's `list()` throws, such as `RACK_LINK_DOWN`.
+ * @throws RackError `AI_INVALID` for a `timeout` that isn't a number of milliseconds from 1 to
+ *   2 147 483 647, `NaN`, `Infinity`, and a string included, before it calls `list()`; and what
+ *   the port's `list()` throws, such as `RACK_LINK_DOWN`.
  */
 export async function commandTools(
   port: CommandsPort,
   options: CommandToolOptions = {},
 ): Promise<AgentTool[]> {
-  const timeout = options.timeout ?? TOOL_TIMEOUT;
+  const timeout = checkTimeout("timeout", options.timeout, TOOL_TIMEOUT);
   const infos = await port.list(undefined, { timeout });
   const tools: AgentTool[] = [];
   const names = new Set<string>();

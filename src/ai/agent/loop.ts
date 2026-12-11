@@ -6,6 +6,7 @@
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#pausing-approvals-and-resuming
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#limits
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#failures
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
  */
 
 import * as v from "valibot";
@@ -23,7 +24,16 @@ import {
   type ChatUsage,
 } from "../chat/form.ts";
 import { collectChat } from "../chat/index.ts";
-import { aiError, check, invalid, isRecord, limit } from "../common.ts";
+import {
+  aiError,
+  check,
+  checkCount,
+  checkDelays,
+  checkTimeout,
+  invalid,
+  isRecord,
+  limit,
+} from "../common.ts";
 import {
   type Agent,
   type AgentCall,
@@ -33,6 +43,7 @@ import {
   type AgentHookContext,
   type AgentInput,
   AgentInputSchema,
+  type AgentLimits,
   type AgentPendingCall,
   type AgentResult,
   type AgentResultParts,
@@ -55,11 +66,43 @@ const DEFAULTS = {
   modelTimeout: 600_000,
   toolTimeout: 120_000,
   hookTimeout: 30_000,
-  retries: [1000, 4000, 15000] as readonly number[],
+  retries: Object.freeze([1000, 4000, 15000]) as readonly number[],
   maxToolOutput: 1024 * 1024,
   maxStateBytes: 64 * 1024 * 1024,
 };
 type Limits = typeof DEFAULTS;
+
+/**
+ * Checks the limits of a definition, and merges them into their defaults one by one: a limit left
+ * out, `undefined`, or `null` takes its default.
+ *
+ * @returns The limits as they were checked, a copy that a later change to the definition's
+ *   limits doesn't reach.
+ * @throws RackError `AI_INVALID` for a limit out of its range, `NaN`, `Infinity`, and a string
+ *   included, whose message names the limit, its range, and the value.
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
+ */
+function limitsOf(given: AgentLimits | undefined): Limits {
+  // Limits that aren't an object give none, as their spread over the defaults did.
+  const limits: AgentLimits = typeof given === "object" && given !== null ? given : {};
+  return Object.freeze({
+    maxSteps: checkCount("maxSteps", limits.maxSteps, DEFAULTS.maxSteps, 1),
+    maxToolCalls: checkCount("maxToolCalls", limits.maxToolCalls, DEFAULTS.maxToolCalls, 1),
+    maxParallelTools: checkCount(
+      "maxParallelTools",
+      limits.maxParallelTools,
+      DEFAULTS.maxParallelTools,
+      1,
+    ),
+    maxContinues: checkCount("maxContinues", limits.maxContinues, DEFAULTS.maxContinues, 0),
+    modelTimeout: checkTimeout("modelTimeout", limits.modelTimeout, DEFAULTS.modelTimeout),
+    toolTimeout: checkTimeout("toolTimeout", limits.toolTimeout, DEFAULTS.toolTimeout),
+    hookTimeout: checkTimeout("hookTimeout", limits.hookTimeout, DEFAULTS.hookTimeout),
+    retries: checkDelays("retries", limits.retries, DEFAULTS.retries),
+    maxToolOutput: checkCount("maxToolOutput", limits.maxToolOutput, DEFAULTS.maxToolOutput, 1),
+    maxStateBytes: checkCount("maxStateBytes", limits.maxStateBytes, DEFAULTS.maxStateBytes, 1),
+  });
+}
 
 const TOOL_NAME = /^[A-Za-z0-9_-]{1,64}$/;
 /** The most events that `events()` holds. */
@@ -295,6 +338,8 @@ export class Run implements AgentRun {
   private saved: AgentState;
   private response: ChatResponse | undefined;
   private tools = new Map<string, AgentTool>();
+  /** Each tool's timeout as the run checked it, which its calls wait. */
+  private toolTimeouts = new Map<string, number>();
   private toolsResolved = false;
   private queue: EventQueue | undefined;
   private pauseReason: string | undefined;
@@ -308,18 +353,21 @@ export class Run implements AgentRun {
 
   /**
    * @param definition The agent's definition.
+   * @param limits The agent's limits, as `agent()` checked them; the run never reads the
+   *   definition's.
    * @param state The state to start from, already checked.
    * @param prepare What to do before the first safe point: add the input, or apply a resume.
    * @param options The run's options.
    */
   constructor(
     private readonly definition: AgentDefinition,
+    limits: Limits,
     state: AgentState,
     private readonly prepare: (run: Run) => void,
     private readonly options: AgentRunOptions = {},
   ) {
     this.id = state.id;
-    this.limits = { ...DEFAULTS, ...definition.limits } as Limits;
+    this.limits = limits;
     this.current = state;
     this.saved = this.copy();
     if (options.signal !== undefined) {
@@ -420,7 +468,8 @@ export class Run implements AgentRun {
       return await Promise.race([
         Promise.resolve().then(work),
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(onTimeout()), ms);
+          // A timer drops a delay's fraction: the wait is its value rounded up, never less.
+          timer = setTimeout(() => reject(onTimeout()), Math.ceil(ms));
         }),
         new Promise<never>((_, reject) => {
           if (this.cancelled) reject(CANCEL);
@@ -494,6 +543,7 @@ export class Run implements AgentRun {
       }
     } else tools = source;
     const byName = new Map<string, AgentTool>();
+    const timeouts = new Map<string, number>();
     for (const tool of tools) {
       if (!isRecord(tool) || typeof tool.name !== "string" || !TOOL_NAME.test(tool.name)) {
         throw invalid(`a tool's name is 1 to 64 letters, digits, "_", and "-"`, {
@@ -503,9 +553,15 @@ export class Run implements AgentRun {
       if (typeof tool.run !== "function") throw invalid(`the tool ${tool.name} has no run`, {});
       if (byName.has(tool.name))
         throw invalid(`two tools are named ${tool.name}`, { name: tool.name });
+      const owner = { tool: tool.name };
+      timeouts.set(
+        tool.name,
+        checkTimeout("timeout", tool.timeout, this.limits.toolTimeout, owner),
+      );
       byName.set(tool.name, tool);
     }
     this.tools = byName;
+    this.toolTimeouts = timeouts;
     this.toolsResolved = true;
   }
 
@@ -706,7 +762,8 @@ export class Run implements AgentRun {
           else if (this.pauseReason !== undefined) reject(PAUSE);
         };
         check();
-        timer = setTimeout(resolve, ms);
+        // A timer drops a delay's fraction: the wait is its value rounded up, never less.
+        timer = setTimeout(resolve, Math.ceil(ms));
         wake = check;
         this.wakers.add(wake);
       });
@@ -1020,17 +1077,19 @@ export class Run implements AgentRun {
       }
       value = checked.value;
     }
-    const timeout = tool.timeout ?? this.limits.toolTimeout;
+    // The timeout as the run checked it, which a later change to the tool doesn't reach.
+    const timeout = this.toolTimeouts.get(tool.name) ?? this.limits.toolTimeout;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const output = await Promise.race([
         Promise.resolve().then(() => tool.run(value, this.toolContext(call, controller.signal))),
         new Promise<never>((_, reject) => {
+          // A timer drops a delay's fraction: the wait is its value rounded up, never less.
           timer = setTimeout(() => {
             const late = new Error(`the call didn't end within ${timeout} ms`);
             reject(late);
             controller.abort(late);
-          }, timeout);
+          }, Math.ceil(timeout));
         }),
         new Promise<never>((_, reject) => {
           if (controller.signal.aborted) reject(controller.signal.reason);
@@ -1145,10 +1204,17 @@ function fresh(id: string): AgentState {
 /**
  * Makes an agent from a definition: a model, a system prompt, tools, hooks, and limits.
  *
+ * It checks the limits when it is called, and keeps its own copy of them as it checked them,
+ * which every run that it starts or resumes uses: a later change to the definition's limits
+ * reaches no run. A limit left out, `undefined`, or `null` takes its default.
+ *
  * @param definition The definition.
  * @returns The agent, whose `run()` starts a run and whose `resume()` goes on from a state.
- * @throws RackError `AI_INVALID` for a definition without a model.
+ * @throws RackError `AI_INVALID` for a definition without a model, and for a limit out of its
+ *   range, `NaN`, `Infinity`, and a string included, whose message names the limit, its range,
+ *   and the value, and whose `data` holds the value.
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#what-it-is
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
  */
 export function agent(definition: AgentDefinition): Agent {
   if (
@@ -1158,6 +1224,7 @@ export function agent(definition: AgentDefinition): Agent {
   ) {
     throw invalid("an agent's definition has a model with complete()", {});
   }
+  const limits = limitsOf(definition.limits);
   return {
     definition,
     run(input, options = {}) {
@@ -1165,6 +1232,7 @@ export function agent(definition: AgentDefinition): Agent {
       const id = options.id ?? crypto.randomUUID();
       return new Run(
         definition,
+        limits,
         fresh(id),
         (run) => {
           for (const message of messages) run.working.messages.push(message);
@@ -1206,6 +1274,7 @@ export function agent(definition: AgentDefinition): Agent {
       const { answers: _, input: __, ...runOptions } = options as AgentResumeOptions;
       return new Run(
         definition,
+        limits,
         checked,
         (run) => {
           const working = run.working;

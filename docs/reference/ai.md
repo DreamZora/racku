@@ -105,11 +105,12 @@ A vendor's setting, `AiVendor`, names the vendor of a request: its API, where it
 | Option | Default | What it does |
 |---|---|---|
 | `signal` | none | Aborts the request, and a stream; the request fails with its reason. |
-| `timeout` | 600 000 ms | The most that a request waits, to the end of its answer; for a stream, for its head and then for each chunk. |
+| `timeout` | 600 000 ms | The most that a request waits, to the end of its answer; for a stream, for its head and then for each chunk. It takes a number of milliseconds from 1 to 2 147 483 647, and waits it whole, a fraction of a millisecond rounded up. |
 | `maxBytes` | 64 MiB | The most of an answer that a function reads; a stream's events have the bound of `readSse`. |
 | `headers`, `body` | none | What this request adds, over the setting's. |
 | `fallback` | none | The writer's fallback. |
 
+- An option left out, or given as `undefined` or `null`, takes its default. A `timeout` out of its range, `NaN`, `Infinity`, and a string included, fails with `AI_INVALID` before anything is sent.
 - `sendChat` and `streamChat` set the request's `stream`. A stream's events end with those of the reader's end; a vendor's error event is its last, and bytes that end before the closing event fail with `AI_INVALID`.
 - `sendGeneration` fails with `AI_UNMAPPED`, before it sends anything, on a request whose answer wouldn't read as a task: Seedream's with `stream: true`, its one item at the path `stream`.
 - A poll's task keeps what its next poll needs where the vendor's answer lacks it: the task's id, which xAI's video polls don't repeat, and BFL's `polling_url`. So a task that `sendGenerationPoll` answered with can be polled again.
@@ -149,6 +150,7 @@ A vendor's setting, `AiVendor`, names the vendor of a request: its API, where it
 | decision | `decide(request, options?)`, `use(vendor)` |
 
 - A call's options are `signal`, `timeout`, and `headers` and `body`, which the client puts into the setting that it sends. A client's calls wait 600 000 ms by default for chat and generation, and 30 000 ms for decisions, its `options.timeout`.
+- The client's `timeout`, and a call's, take a number of milliseconds from 1 to 2 147 483 647. One left out, or given as `undefined` or `null`, takes its default, a call's the client's. Another value, `NaN`, `Infinity`, and a string included, fails with `AI_INVALID`, a call's before the port gets the call. A call's timeout is that of its call through the port, which the rack waits whole.
 - `use(vendor)` replaces the setting: a request that has started keeps the one it took, and the next request takes the new one. A client and `use()` check a setting, and fail with `AI_INVALID`.
 - A chat client is a `ChatModel`, which an agent takes as its model.
 
@@ -729,13 +731,14 @@ Otherwise, as for OpenAI and Clef, a missing confidence is a `required` item, wh
 | `input` | a Standard Schema, which validates the input and gives the model its JSON Schema |
 | `parameters` | a JSON Schema for the model, where `input` gives none |
 | `run(input, context)` | runs the call, with `context.signal`, `context.call`, and `context.run` |
-| `timeout` | milliseconds, the limit `toolTimeout` by default |
+| `timeout` | milliseconds from 1 to 2 147 483 647, the limit `toolTimeout` by default |
 | `approval` | `true`, or a function of the input, for a call that waits for an approval |
 | `rerun` | whether an interrupted call may run again on resume |
 
 - A string becomes one text part, a list of text and image parts stays as it is, `undefined` is empty text, and other JSON becomes its JSON text.
 - A tool that throws, one that doesn't exist, input that fails the schema, a call past its timeout, a value that isn't JSON, and a result longer than `maxToolOutput` answer the model with error results, and the run goes on.
-- `commandTools(port, options?)` makes a tool of each command of a `commands/v1` port, named by the command with `.` as `_` and `options.prefix` before it, and leaves out, through `options.skipped`, a command whose name doesn't fit or repeats another's.
+- A run checks each tool's `timeout` where it checks the tool's name, when it gets its tools: one left out, `undefined`, or `null` takes `toolTimeout`, and another value fails the run with `AI_INVALID`, as a bad name does. The run's calls wait each tool's timeout as the run checked it, whole, a fraction of a millisecond rounded up.
+- `commandTools(port, options?)` makes a tool of each command of a `commands/v1` port, named by the command with `.` as `_` and `options.prefix` before it, and leaves out, through `options.skipped`, a command whose name doesn't fit or repeats another's. `options.timeout`, the timeout of each of its tools and of its call to `list()`, takes a number of milliseconds from 1 to 2 147 483 647, 120 000 by default, also for `undefined` or `null`; another value fails with `AI_INVALID` before it calls `list()`.
 
 ### Hooks
 
@@ -771,19 +774,22 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 
 ### Limits of a run
 
-| Limit | Default | Bounds |
-|---|---|---|
-| `maxSteps` | 64 | model calls in a turn |
-| `maxToolCalls` | 256 | calls that run in a turn |
-| `maxParallelTools` | 8 | calls that run at once |
-| `maxContinues` | 8 | turns that `beforeStop` adds in a turn |
-| `modelTimeout` | 600,000 ms | each model call |
-| `toolTimeout` | 120,000 ms | each call, unless its tool gives its own |
-| `hookTimeout` | 30,000 ms | each hook, a `tools` function, and an `approval` function |
-| `retries` | `[1000, 4000, 15000]` | the delays before each retry of a model call |
-| `maxToolOutput` | 1 MiB | the text and bytes of one result |
-| `maxStateBytes` | 64 MiB | the text and bytes of a state |
+| Limit | Default | Takes | Bounds |
+|---|---|---|---|
+| `maxSteps` | 64 | a whole number of at least 1 | model calls in a turn |
+| `maxToolCalls` | 256 | a whole number of at least 1 | calls that run in a turn |
+| `maxParallelTools` | 8 | a whole number of at least 1 | calls that run at once |
+| `maxContinues` | 8 | a whole number of at least 0 | turns that `beforeStop` adds in a turn |
+| `modelTimeout` | 600,000 ms | 1 to 2 147 483 647 ms | each model call |
+| `toolTimeout` | 120,000 ms | 1 to 2 147 483 647 ms | each call, unless its tool gives its own |
+| `hookTimeout` | 30,000 ms | 1 to 2 147 483 647 ms | each hook, a `tools` function, and an `approval` function |
+| `retries` | `[1000, 4000, 15000]` | an array of 0 to 2 147 483 647 ms each | the delays before each retry of a model call |
+| `maxToolOutput` | 1 MiB | a whole number of at least 1 | the text and bytes of one result |
+| `maxStateBytes` | 64 MiB | a whole number of at least 1 | the text and bytes of a state |
 
+- `agent()` checks the limits when it is called. A limit left out, or given as `undefined` or `null`, takes its default; another value, `NaN`, `Infinity`, and a string included, fails `agent()` with `AI_INVALID`, whose message names the limit, its range, and the value. A whole number is a safe integer.
+- The runs that an agent starts or resumes use its limits as `agent()` checked them, from a copy of its own, so a change to the definition's limits after `agent()` reaches no run. `agent.definition` stays the object that the caller gave, whose `limits` no run reads: they hold none of the defaults that the caller left out.
+- Each timeout, and each wait of `retries`, waits its whole value, a fraction of a millisecond rounded up.
 - Retried: `AI_VENDOR` of the types `rate_limit`, `overloaded`, `server`, and `timeout`; `RACK_TIMEOUT`, `RACK_LINK_DOWN`, and `RACK_OVERLOADED`; a model call past its timeout; and a stream that ends before its end.
 - Beyond `maxSteps`, `maxToolCalls`, `maxContinues`, or `maxStateBytes`, the run fails with `AI_LIMIT`, naming the limit. A run fails with `AI_AGENT` for a model, a hook, or a `tools` function that throws something other than a `RackError`.
 
@@ -796,13 +802,14 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 | Option | Default | What it does |
 |---|---|---|
 | `store` | none | `{ get, set, delete, list }` of states by id, which keeps each checkpoint |
-| `maxRuns` | 64 | runs that haven't ended; beyond, `start` and `resume` fail with `RACK_OVERLOADED` |
-| `maxEnded` | 64 | states of ended runs kept, the oldest giving way |
+| `maxRuns` | 64 | runs that haven't ended, a whole number of at least 1; beyond, `start` and `resume` fail with `RACK_OVERLOADED` |
+| `maxEnded` | 64 | states of ended runs kept, a whole number of at least 0, the oldest giving way |
 | `events` | `"steps"` | `"all"` emits `model` events too |
 | `emit` | none | sends each event, such as `ctx.emit.agent.event`; never awaited, and its failures counted in `host.dropped` |
-| `stopTimeout` | 10,000 ms | how long `stop()` waits for runs to pause before it interrupts them; keep it below the rack's `hookTimeout` |
-| `maxSnapshotBytes` | 256 MiB | the bound of `snapshot()`, beyond which the largest states of ended runs stay out |
+| `stopTimeout` | 10,000 ms | how long `stop()` waits for runs to pause before it interrupts them, from 1 to 2 147 483 647 ms, a fraction of a millisecond rounded up; keep it below the rack's `hookTimeout` |
+| `maxSnapshotBytes` | 256 MiB | the bound of `snapshot()`, a whole number of at least 1, beyond which the largest states of ended runs stay out |
 
+- `agentHost()` checks these numbers when it is called: one left out, or given as `undefined` or `null`, takes its default, and another value, `NaN`, `Infinity`, and a string included, fails with `AI_INVALID`.
 - The host starts stopped: `host.start()` goes in `activate`, `host.stop()` in `deactivate`, and `host.snapshot()` and `host.restore()` in the hooks of their names. `stop()` pauses every run, interrupts those that don't pause within `stopTimeout`, marks both `held`, and fails open `wait`s; `start()` goes on with the runs that carry `held`, and, without a snapshot, with the store's states that carry `held` or are `running`.
 - The host's own errors are `AI_AGENT` with `data.reason`: `"stopped"`, `"unknown_run"`, `"exists"`, and `"active"`.
 

@@ -55,7 +55,11 @@ export interface AgentTool {
    * result; what it throws becomes an error result that the model sees.
    */
   run(input: unknown, context: AgentToolContext): unknown;
-  /** Milliseconds before the call is aborted; the limit `toolTimeout` by default. */
+  /**
+   * Milliseconds before the call is aborted, from 1 to 2 147 483 647: the limit `toolTimeout` by
+   * default, also for `undefined` or `null`. A run checks it where it checks the tool's name, and
+   * fails with `AI_INVALID` for another value; the run's calls wait the timeout as it checked it.
+   */
   timeout?: number;
   /** Whether a call waits for a person's approval before it runs. */
   approval?: boolean | ((input: unknown, context: AgentToolContext) => boolean | Promise<boolean>);
@@ -133,27 +137,35 @@ export interface AgentHooks {
   onCheckpoint?(state: AgentState): void | Promise<void>;
 }
 
-/** The bounds of a run. */
+/**
+ * The bounds of a run, which `agent()` checks when it is called. A limit left out, `undefined`,
+ * or `null` takes its default; another value out of its range, `NaN`, `Infinity`, and a string
+ * included, fails `agent()` with `AI_INVALID`. A whole number is a safe integer, and each timeout,
+ * and each wait of `retries`, waits its value, a fraction of a millisecond rounded up.
+ */
 export interface AgentLimits {
-  /** Model calls in a turn; 64. */
+  /** Model calls in a turn, a whole number of at least 1; 64. */
   maxSteps?: number;
-  /** Calls that run in a turn; 256. */
+  /** Calls that run in a turn, a whole number of at least 1; 256. */
   maxToolCalls?: number;
-  /** Calls that run at once; 8. */
+  /** Calls that run at once, a whole number of at least 1; 8. */
   maxParallelTools?: number;
-  /** Turns that `beforeStop` adds in a turn; 8. */
+  /** Turns that `beforeStop` adds in a turn, a whole number of at least 0; 8. */
   maxContinues?: number;
-  /** Milliseconds of each model call; 600 000. */
+  /** Milliseconds of each model call, from 1 to 2 147 483 647; 600 000. */
   modelTimeout?: number;
-  /** Milliseconds of each call, unless its tool gives its own; 120 000. */
+  /** Milliseconds of each call, unless its tool gives its own, from 1 to 2 147 483 647; 120 000. */
   toolTimeout?: number;
-  /** Milliseconds of each hook; 30 000. */
+  /** Milliseconds of each hook, from 1 to 2 147 483 647; 30 000. */
   hookTimeout?: number;
-  /** The delays before each retry of a model call; `[1000, 4000, 15000]`. */
+  /**
+   * The delays before each retry of a model call, each from 0 to 2 147 483 647 milliseconds;
+   * `[1000, 4000, 15000]`.
+   */
   retries?: readonly number[];
-  /** The characters of text and bytes of images of one result; 1 MiB. */
+  /** The characters of text and bytes of images of one result, a whole number of at least 1; 1 MiB. */
   maxToolOutput?: number;
-  /** The text and bytes that a state holds; 64 MiB. */
+  /** The text and bytes that a state holds, a whole number of at least 1; 64 MiB. */
   maxStateBytes?: number;
 }
 
@@ -291,6 +303,11 @@ export interface AgentRun {
 
 /** An agent: a definition that runs and resumes. */
 export interface Agent {
+  /**
+   * The definition that `agent()` was given, the caller's own object. Its `limits` aren't the ones
+   * that runs use: those are the copy that `agent()` checked, with the defaults of the limits left
+   * out. A later change to these limits shows here, though no run uses it.
+   */
   readonly definition: AgentDefinition;
   /** Starts a run from an input. */
   run(input: AgentInput, options?: AgentRunOptions): AgentRun;

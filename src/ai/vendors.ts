@@ -17,6 +17,7 @@ import { chatHttp, readChatResponse, readChatStream, writeChatRequest } from "./
 import {
   aiError,
   check,
+  checkTimeout,
   define,
   type Extensions,
   type Fallback,
@@ -121,9 +122,6 @@ type AnthropicVersion = (typeof ANTHROPIC_VERSIONS)[number];
 /** The default bound of a request's wait, in milliseconds. */
 const TIMEOUT = 600_000;
 
-/** The longest timeout that a timer takes. */
-const MAX_TIMEOUT = 2_147_483_647;
-
 /** A header's name: an HTTP token. */
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
@@ -216,7 +214,8 @@ export interface AiSendOptions {
   signal?: AbortSignal;
   /**
    * The most milliseconds that a request waits, from sending it to the end of its answer; for a
-   * stream, for the answer's head and then for each chunk: 600 000 by default.
+   * stream, for the answer's head and then for each chunk: from 1 to 2 147 483 647, 600 000 by
+   * default, or for `undefined` or `null`. A fraction of a millisecond waits rounded up.
    */
   timeout?: number;
   /** The most bytes of an answer that a function reads, a stream's aside: 64 MiB by default. */
@@ -251,10 +250,8 @@ function optionsOf(options: AiSendOptions): { timeout: number; maxBytes: number 
   if (typeof options !== "object" || options === null) {
     throw invalid("the options of a request are an object", {});
   }
-  const timeout = options.timeout ?? TIMEOUT;
-  if (!Number.isFinite(timeout) || timeout <= 0 || timeout > MAX_TIMEOUT) {
-    throw invalid(`timeout is a number of milliseconds from 1 to ${MAX_TIMEOUT}`, { timeout });
-  }
+  // @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
+  const timeout = checkTimeout("timeout", options.timeout, TIMEOUT);
   const maxBytes = options.maxBytes ?? HTTP_MAX_BYTES;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw invalid("maxBytes must be a positive integer", { maxBytes });
@@ -399,10 +396,12 @@ class Wait {
   arm(): void {
     clearTimeout(this.#timer);
     if (this.#controller.signal.aborted) return;
+    // A timer drops a delay's fraction: the bound waits its value rounded up, never less.
+    // @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
     this.#timer = setTimeout(() => {
       this.#expired = true;
       this.#controller.abort(new DOMException("the vendor took too long", "TimeoutError"));
-    }, this.#ms);
+    }, Math.ceil(this.#ms));
   }
 
   /** Stops the bound while a stream's reader doesn't ask for more. */

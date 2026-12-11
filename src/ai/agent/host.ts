@@ -4,10 +4,11 @@
  * run goes on in the next instance and never runs in two at once.
  *
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#the-connector
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
  */
 import * as v from "valibot";
 import { RackError } from "../../errors.ts";
-import { check, isRecord } from "../common.ts";
+import { check, checkCount, checkTimeout, isRecord } from "../common.ts";
 import type { AgentInfo } from "./connector.ts";
 import {
   type Agent,
@@ -29,21 +30,27 @@ export interface AgentStore {
   list(): readonly string[] | Promise<readonly string[]>;
 }
 
-/** Options of {@link agentHost}. */
+/**
+ * Options of {@link agentHost}, which it checks when it is called. One left out, `undefined`, or
+ * `null` takes its default.
+ */
 export interface AgentHostOptions {
   /** Keeps each checkpoint; two instances that share one need stores of their own. */
   store?: AgentStore;
-  /** Runs that haven't ended: 64. */
+  /** Runs that haven't ended: a whole number of at least 1, 64 by default. */
   maxRuns?: number;
-  /** States of runs that ended: 64. */
+  /** States of runs that ended: a whole number of at least 0, 64 by default. */
   maxEnded?: number;
   /** `"steps"`, the default, emits no `model` events; `"all"` emits them too. */
   events?: "steps" | "all";
   /** Sends each event, such as with `ctx.emit.agent.event`; it is never awaited. */
   emit?(payload: { id: string; seq: number; event: AgentEvent }): void | Promise<void>;
-  /** Milliseconds that `stop()` waits for runs to pause: 10 000, below the rack's `hookTimeout`. */
+  /**
+   * Milliseconds that `stop()` waits for runs to pause: from 1 to 2 147 483 647, 10 000 by
+   * default, below the rack's `hookTimeout`. A fraction of a millisecond waits rounded up.
+   */
   stopTimeout?: number;
-  /** Bytes of the states that `snapshot()` gives: 256 MiB. */
+  /** Bytes of the states that `snapshot()` gives: a whole number of at least 1, 256 MiB by default. */
   maxSnapshotBytes?: number;
   /** Told what the host leaves out, such as a state that doesn't fit; `console.warn` by default. */
   log?(message: string, data?: Record<string, unknown>): void;
@@ -136,19 +143,24 @@ function resultOf(state: AgentState): AgentResult {
  * @param agent The agent, as `agent()` makes it.
  * @param options The store, the bounds, and where events go.
  * @returns The host.
- * @throws RackError `AI_INVALID` for a `stopTimeout` that isn't a positive integer.
+ * @throws RackError `AI_INVALID` when it is called, for a `stopTimeout` that isn't a number of
+ *   milliseconds from 1 to 2 147 483 647, a `maxRuns` or a `maxSnapshotBytes` that isn't a whole
+ *   number of at least 1, or a `maxEnded` that isn't one of at least 0, `NaN`, `Infinity`, and a
+ *   string included. Its message names the option, its range, and the value.
  */
 export function agentHost(agent: Agent, options: AgentHostOptions = {}): AgentHost {
-  const maxRuns = options.maxRuns ?? 64;
-  const maxEnded = options.maxEnded ?? 64;
-  const stopTimeout = options.stopTimeout ?? 10_000;
-  const maxSnapshotBytes = options.maxSnapshotBytes ?? 256 * 1024 * 1024;
+  const maxRuns = checkCount("maxRuns", options.maxRuns, 64, 1);
+  const maxEnded = checkCount("maxEnded", options.maxEnded, 64, 0);
+  const stopTimeout = checkTimeout("stopTimeout", options.stopTimeout, 10_000);
+  const maxSnapshotBytes = checkCount(
+    "maxSnapshotBytes",
+    options.maxSnapshotBytes,
+    256 * 1024 * 1024,
+    1,
+  );
   const log =
     options.log ??
     ((message: string, data?: Record<string, unknown>) => console.warn(message, data ?? {}));
-  if (!Number.isSafeInteger(stopTimeout) || stopTimeout < 1) {
-    throw new RackError("AI_INVALID", "stopTimeout must be a positive integer", { stopTimeout });
-  }
   const entries = new Map<string, Entry>();
   const ended: string[] = [];
   const waits = new Set<(error: RackError) => void>();
@@ -352,7 +364,8 @@ export function agentHost(agent: Agent, options: AgentHostOptions = {}): AgentHo
       const late = await Promise.race([
         all.then(() => false),
         new Promise<boolean>((resolve) => {
-          timer = setTimeout(() => resolve(true), stopTimeout);
+          // A timer drops a delay's fraction: the wait is its value rounded up, never less.
+          timer = setTimeout(() => resolve(true), Math.ceil(stopTimeout));
         }),
       ]);
       clearTimeout(timer);
