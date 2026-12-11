@@ -7,11 +7,12 @@
  *
  * @decision .agents/decisions/261112_035939-decision-records.md
  * @decision .agents/decisions/261115_232410-p0-scope-and-toolchain-bun-1-4-4.md#p0-scope
+ * @decision .agents/decisions/261210_204253-agents-accept-decisions.md#the-gate
  */
 import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
-import { headingAnchors, headingsOf } from "./markdown.ts";
+import { type Heading, headingAnchors, headingsOf, linesOutsideFences } from "./markdown.ts";
 
 /** A rule violation found by the gate. */
 export interface Problem {
@@ -44,7 +45,18 @@ const DECISIONS_DIR = ".agents/decisions";
 // Topics may contain digits: the accepted record `p0-scope-and-toolchain` already does.
 const FILE_NAME = /^(\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})-[a-z0-9]+(?:-[a-z0-9]+)*\.md$/;
 const REQUIRED_SECTIONS = ["Background", "Decision", "Alternatives", "Impact"];
-const OPTIONAL_SECTIONS = ["Evidence", "Implementation", "Open questions", "Confirmation"];
+const OPTIONAL_SECTIONS = [
+  "Evidence",
+  "Implementation",
+  "Open questions",
+  "Confirmation",
+  "Decision process",
+];
+// Decisions whose file names have this time or a later one, the time of the decision that
+// introduced the section, record how they were reached once decided. `YYMMDD_hhmmss` sorts as text.
+const PROCESS_RECORDED_FROM = "261210_204253";
+// The mark of a decision that only the user decides, which carries its record while it waits.
+const LEFT_FOR_THE_USER = "Left for the user:";
 const SECTIONS = new Set([...REQUIRED_SECTIONS, ...OPTIONAL_SECTIONS]);
 const SUPERSEDED = /^superseded — replaced by \[[^\]]+\]\((?:\.\/)?([^)\s/]+)\)$/;
 const REJECTED = /^rejected — \S/;
@@ -110,7 +122,9 @@ async function readRecords(
     }
     if (!entry.name.endsWith(".md")) continue;
     const text = await Bun.file(join(root, file)).text();
-    records.set(entry.name, checkRecord(file, text, names, problems));
+    const recordsProcess =
+      nameMatch !== null && isRealTimestamp(nameMatch) && entry.name >= PROCESS_RECORDED_FROM;
+    records.set(entry.name, checkRecord(file, text, names, recordsProcess, problems));
   }
   return records;
 }
@@ -119,6 +133,7 @@ function checkRecord(
   file: string,
   text: string,
   names: ReadonlySet<string>,
+  recordsProcess: boolean,
   problems: Problem[],
 ): DecisionRecord {
   const lines = text.split(/\r?\n/);
@@ -156,7 +171,47 @@ function checkRecord(
   if (openQuestions !== undefined && status !== undefined && status !== "proposed") {
     report(openQuestions, "`## Open questions` is allowed only in `proposed` decisions");
   }
+  const processLine = sectionLines.get("Decision process");
+  const impactLine = sectionLines.get("Impact");
+  const implementationLine = sectionLines.get("Implementation");
+  if (processLine !== undefined && impactLine !== undefined && processLine < impactLine) {
+    report(processLine, "`## Decision process` must come after `## Impact`");
+  }
+  if (
+    processLine !== undefined &&
+    implementationLine !== undefined &&
+    implementationLine < processLine
+  ) {
+    report(processLine, "`## Decision process` must come before `## Implementation`");
+  }
+  if (recordsProcess) {
+    const decided = status === "accepted" || status === "superseded" || status === "rejected";
+    if (processLine === undefined && (decided || leftForTheUser(lines, headings))) {
+      report(
+        1,
+        `missing section \`## Decision process\`, which decisions from ${PROCESS_RECORDED_FROM} on need once accepted, superseded, or rejected, or left for the user`,
+      );
+    }
+    const confirmation = sectionLines.get("Confirmation");
+    if (confirmation !== undefined) {
+      report(
+        confirmation,
+        `decisions from ${PROCESS_RECORDED_FROM} on record their acceptance in \`## Decision process\`, not \`## Confirmation\``,
+      );
+    }
+  }
   return { status, anchors: new Set(headingAnchors(headings)) };
+}
+
+/** Whether the decision's `## Open questions` marks it as left for the user. */
+function leftForTheUser(lines: readonly string[], headings: readonly Heading[]): boolean {
+  const index = headings.findIndex(({ level, text }) => level === 2 && text === "Open questions");
+  const start = headings[index]?.line;
+  if (start === undefined) return false;
+  const end = headings.slice(index + 1).find(({ level }) => level === 2)?.line ?? Infinity;
+  return linesOutsideFences(lines).some(
+    ({ text, line }) => line > start && line < end && text.includes(LEFT_FOR_THE_USER),
+  );
 }
 
 function readStatus(

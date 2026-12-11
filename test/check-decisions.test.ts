@@ -57,6 +57,7 @@ describe("decision records", () => {
     const root = await repo({
       [`${DIR}/261112_120000-accepted-rule.md`]: record("accepted", [
         ...full,
+        "Decision process",
         "Implementation",
         "Confirmation",
       ]),
@@ -172,6 +173,92 @@ describe("decision records", () => {
     expect(problems).toEqual([
       `${file}:21: \`## Open questions\` is allowed only in \`proposed\` decisions`,
     ]);
+  });
+
+  // @decision .agents/decisions/261210_204253-agents-accept-decisions.md#the-gate
+  test("require `## Decision process` in decisions from 261210_204253 on once decided", async () => {
+    const missing =
+      "missing section `## Decision process`, which decisions from 261210_204253 on need once accepted, superseded, or rejected, or left for the user";
+    const accepted = `${DIR}/261210_204253-new-rule.md`;
+    const superseded = `${DIR}/261211_000000-replaced-rule.md`;
+    const rejected = `${DIR}/261211_000001-rejected-rule.md`;
+    const problems = await problemsOf({
+      [`${DIR}/261210_204252-older-rule.md`]: record("accepted"),
+      [accepted]: record("accepted"),
+      [superseded]: record(
+        "superseded — replaced by [261211_000002-recorded-rule.md](261211_000002-recorded-rule.md)",
+      ),
+      [rejected]: record("rejected — it breaks hot swap"),
+      [`${DIR}/261211_000002-recorded-rule.md`]: record("accepted", [
+        ...REQUIRED,
+        "Decision process",
+        "Implementation",
+      ]),
+      [`${DIR}/261211_000003-proposed-rule.md`]: record("proposed"),
+    });
+    expect(problems).toEqual([
+      `${accepted}:1: ${missing}`,
+      `${superseded}:1: ${missing}`,
+      `${rejected}:1: ${missing}`,
+    ]);
+  });
+
+  // @decision .agents/decisions/261210_204253-agents-accept-decisions.md#the-gate
+  test("place `## Decision process` after `## Impact` and before `## Implementation`", async () => {
+    const early = `${DIR}/261112_120000-early.md`;
+    const late = `${DIR}/261112_120001-late.md`;
+    const problems = await problemsOf({
+      [early]: record("accepted", [
+        "Background",
+        "Decision",
+        "Alternatives",
+        "Decision process",
+        "Impact",
+      ]),
+      [late]: record("accepted", [...REQUIRED, "Implementation", "Decision process"]),
+    });
+    expect(problems).toEqual([
+      `${early}:17: \`## Decision process\` must come after \`## Impact\``,
+      `${late}:25: \`## Decision process\` must come before \`## Implementation\``,
+    ]);
+  });
+
+  // @decision .agents/decisions/261210_204253-agents-accept-decisions.md#the-gate
+  test("require `## Decision process` in a proposed decision left for the user", async () => {
+    const missing =
+      "missing section `## Decision process`, which decisions from 261210_204253 on need once accepted, superseded, or rejected, or left for the user";
+    const left = `${DIR}/261211_000000-left-rule.md`;
+    const leftOpen = (names: readonly string[]) =>
+      `${record("proposed", names)}\n- Left for the user: it changes the license.\n`;
+    const problems = await problemsOf({
+      [left]: leftOpen([...REQUIRED, "Open questions"]),
+      [`${DIR}/261211_000001-recorded-left-rule.md`]: leftOpen([
+        ...REQUIRED,
+        "Decision process",
+        "Open questions",
+      ]),
+      [`${DIR}/261211_000002-open-rule.md`]: record("proposed", [...REQUIRED, "Open questions"]),
+      [`${DIR}/261211_000003-draft-with-record.md`]: record("proposed", [
+        ...REQUIRED,
+        "Decision process",
+      ]),
+      [`${DIR}/261210_204252-older-left-rule.md`]: leftOpen([...REQUIRED, "Open questions"]),
+    });
+    expect(problems).toEqual([`${left}:1: ${missing}`]);
+  });
+
+  // @decision .agents/decisions/261210_204253-agents-accept-decisions.md#the-gate
+  test("refuse `## Confirmation` in decisions from 261210_204253 on, whatever their status", async () => {
+    const refused =
+      "decisions from 261210_204253 on record their acceptance in `## Decision process`, not `## Confirmation`";
+    const accepted = `${DIR}/261211_000000-confirmed-rule.md`;
+    const proposed = `${DIR}/261211_000001-proposed-rule.md`;
+    const problems = await problemsOf({
+      [`${DIR}/261210_204252-older-rule.md`]: record("accepted", [...REQUIRED, "Confirmation"]),
+      [accepted]: record("accepted", [...REQUIRED, "Decision process", "Confirmation"]),
+      [proposed]: record("proposed", [...REQUIRED, "Confirmation"]),
+    });
+    expect(problems).toEqual([`${accepted}:25: ${refused}`, `${proposed}:21: ${refused}`]);
   });
 
   test("ignore headings inside fenced code blocks", async () => {
