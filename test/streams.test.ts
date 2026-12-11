@@ -18,9 +18,10 @@ import {
   type ServedRpcMetrics,
   slot,
 } from "racku";
-import { codeOf, useRacks, waitFor } from "./fixtures/app.ts";
+import { codeOf, useRacks, useTimerWarnings, waitFor } from "./fixtures/app.ts";
 
 const startRack = useRacks();
+const timerWarnings = useTimerWarnings();
 
 const RACK = {
   slots: { 1: slot("./devices/streamer.ts"), 3: slot("./devices/stream-client.ts") },
@@ -346,6 +347,40 @@ describe("streams in calls", () => {
     });
     await Bun.sleep(400);
     expect(await client(running, "read", { id: opened })).toMatchObject({ code: "RACK_TIMEOUT" });
+  });
+
+  // A timer runs a longer delay after 1 ms, which would fail a stream as soon as it paused.
+  // @doc docs/reference/limits.md#timeouts
+  // @decision .agents/decisions/261210_222347-long-timeouts.md#tests
+  test("a streamTimeout longer than a timer can wait lets a stream that pauses for 200 ms go on, both ways and between devices", async () => {
+    const { running } = await startRack(RACK);
+    const long = { timeout: 2 ** 31, streamTimeout: 2 ** 31 };
+    const size = 2 * 64 * KiB;
+    // The device's source pauses before each chunk, and the test's reader before each read.
+    const { bytes } = await produce(running, { size, chunk: 64 * KiB, delay: 200 }, long);
+    const read = await readAll(bytes, { delay: 200 });
+    expect([sum(read.sizes), read.code]).toEqual([size, null]);
+    const upload = source(size, 64 * KiB, { delay: 200 });
+    const consumed = await consume(running, { bytes: upload.stream, delay: 200 }, long);
+    expect([consumed.total, consumed.error]).toEqual([size, null]);
+    const id = await client(running, "upload", {
+      size,
+      chunk: 64 * KiB,
+      sourceDelay: 200,
+      ...long,
+    });
+    expect(await client(running, "finished", id)).toMatchObject({
+      ok: true,
+      code: null,
+      total: size,
+    });
+    const opened = await client(running, "open", { args: { size, chunk: 64 * KiB }, ...long });
+    expect(await client(running, "read", { id: opened, delay: 200 })).toMatchObject({
+      ok: true,
+      code: null,
+      total: size,
+    });
+    expect(await timerWarnings()).toEqual([]);
   });
 
   test("a call with an input stream times out from the end of that stream", async () => {

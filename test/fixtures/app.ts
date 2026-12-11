@@ -3,7 +3,7 @@
  *
  * @decision .agents/decisions/261115_222025-p0-api-details.md#test-fixtures
  */
-import { afterAll, afterEach, beforeAll } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach } from "bun:test";
 import { readdirSync, rmSync } from "node:fs";
 import { cp, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -343,6 +343,35 @@ export class Cli {
     this.kill("SIGKILL");
     await this.process.exited;
   }
+}
+
+/**
+ * Returns a function that tells the warnings that Bun printed for its own timers on the test's
+ * thread during the test, such as a `TimeoutOverflowWarning` for a timer armed with a delay longer
+ * than a timer can wait, which Bun runs after 1 ms. It waits first for warnings still on their
+ * way, which Bun delivers after a microtask. Call it at the top level of a test file.
+ *
+ * The timers of the rack's main thread and of the bench run on the test's thread; a device's run
+ * in its Worker, whose warnings the test's thread doesn't see.
+ *
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#tests
+ */
+export function useTimerWarnings(): () => Promise<string[]> {
+  const seen: string[] = [];
+  const listener = (warning: Error) => {
+    if (/^Timeout\w*Warning$/.test(warning.name)) seen.push(`${warning.name}: ${warning.message}`);
+  };
+  beforeEach(() => {
+    seen.length = 0;
+    process.on("warning", listener);
+  });
+  afterEach(() => {
+    process.off("warning", listener);
+  });
+  return async () => {
+    await Bun.sleep(1);
+    return [...seen];
+  };
 }
 
 /** Polls `check` until it returns a value other than `undefined` or `false`. */

@@ -6,10 +6,11 @@
  * @decision .agents/decisions/261116_024226-backplane-links.md#events
  */
 import { describe, expect, test } from "bun:test";
-import { slot } from "racku";
-import { codeOf, errorOf, useRacks, waitFor } from "./fixtures/app.ts";
+import { type StartOptions, slot } from "racku";
+import { codeOf, errorOf, useRacks, useTimerWarnings, waitFor } from "./fixtures/app.ts";
 
 const startRack = useRacks();
+const timerWarnings = useTimerWarnings();
 
 interface Relayed {
   ok: boolean;
@@ -19,10 +20,11 @@ interface Relayed {
   data?: unknown;
 }
 
-async function pair() {
-  const { running } = await startRack({
-    slots: { 1: slot("./devices/probe.ts"), 3: slot("./devices/relay.ts") },
-  });
+async function pair(options: StartOptions = {}) {
+  const { running } = await startRack(
+    { slots: { 1: slot("./devices/probe.ts"), 3: slot("./devices/relay.ts") } },
+    options,
+  );
   const relay = (member: string, input: unknown, extra: object = {}) =>
     running.call("relay.relay", "call", { member, input, ...extra }) as Promise<Relayed>;
   return { running, relay };
@@ -140,6 +142,26 @@ describe("RPC", () => {
       { callTimeout: 60 },
     );
     expect(await codeOf(running.call("probe.probe", "wait", { ms: 5_000 }))).toBe("RACK_TIMEOUT");
+  });
+
+  // A timer runs a longer delay after 1 ms. The probe's wait fails as soon as its call.signal
+  // aborts, so these calls hold the provider's deadline too, whose timer only aborts that signal.
+  // @doc docs/reference/limits.md#timeouts
+  // @doc docs/reference/api.md#start
+  // @decision .agents/decisions/261210_222347-long-timeouts.md#tests
+  test("a timeout longer than a timer can wait lets a call of 200 ms answer, from outside the rack and between devices", async () => {
+    const long = 2 ** 31;
+    const { running, relay } = await pair();
+    expect(await running.call("probe.probe", "wait", { ms: 200 }, { timeout: long })).toBe("done");
+    expect(await relay("wait", { ms: 200 }, { timeout: long })).toEqual({
+      ok: true,
+      value: "done",
+    });
+    const defaults = await pair({ callTimeout: long });
+    expect(await defaults.running.call("probe.probe", "wait", { ms: 200 })).toBe("done");
+    expect(await defaults.relay("wait", { ms: 200 })).toEqual({ ok: true, value: "done" });
+    expect(await running.call("probe.probe", "aborts", undefined)).toEqual([]);
+    expect(await timerWarnings()).toEqual([]);
   });
 
   // @doc docs/reference/errors.md#codes

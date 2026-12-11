@@ -109,6 +109,7 @@ Status: accepted
 - **Probation.** `#startProbation` runs after each successful update, unless the cause is a fallback.
   - A device whose new firmware is its known-good firmware gets no probation. That covers a rollback to known-good firmware, and a restart's consumers, which reload from the firmware they run.
   - Plugging a device makes its firmware known-good at once, as a cold start does, since there is nothing to fall back to.
+  - [The rack waits timeouts and delays longer than a timer can wait](261210_222347-long-timeouts.md#where-the-rack-uses-it): `#startProbation` arms the probation's timer with `armTimer()` of `src/timers.ts`, and `unref()`. So a probation longer than 2^31 − 1 ms, about 24.8 days, lasts its whole length, where Bun's timer ended it after 1 ms and a crash then reset the new firmware instead of falling back. A watchdog's bite still clears the timer while the rack waits for the thread. `test/safety.test.ts` tests a probation of 2^31 ms.
 - **Fallback.** `onExit` checks for probation before resetting.
   - `#fallBack` resets a single device from its known-good firmware.
   - `#fallBackGroup` runs in the management queue and takes the group back through the cold engine of [Hot swaps, cold swaps, and restarts](261116_233956-cold-swaps-and-restarts.md#cold-swaps).

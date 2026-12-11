@@ -36,6 +36,7 @@ import type { Fru } from "./protocol.ts";
 import type { RackHandle, ReloadResult, StartOptions } from "./rack.ts";
 import { type StandardSchemaV1, validate } from "./schema.ts";
 import { takeStream } from "./streams.ts";
+import { armTimer, type LongTimer } from "./timers.ts";
 
 /** The most records of each kind that a bench, and each of its stubs, keeps. */
 const RECORD_LIMIT = 10_000;
@@ -303,7 +304,7 @@ class BenchStub<M extends Members = Members> implements Stub<M> {
   readonly #running = new Map<string, AbortController>();
   readonly #emits = new Map<
     string,
-    { resolve(): void; reject(error: unknown): void; timer: ReturnType<typeof setTimeout> }
+    { resolve(): void; reject(error: unknown): void; timer: LongTimer | undefined }
   >();
   #emitted = 0;
   #link: StubLink | undefined;
@@ -340,7 +341,7 @@ class BenchStub<M extends Members = Members> implements Stub<M> {
     for (const controller of this.#running.values()) controller.abort(gone);
     this.#running.clear();
     for (const waiting of this.#emits.values()) {
-      clearTimeout(waiting.timer);
+      waiting.timer?.clear();
       waiting.reject(gone);
     }
     this.#emits.clear();
@@ -433,7 +434,7 @@ class BenchStub<M extends Members = Members> implements Stub<M> {
     const waiting = this.#emits.get(message.id);
     if (waiting === undefined) return;
     this.#emits.delete(message.id);
-    clearTimeout(waiting.timer);
+    waiting.timer?.clear();
     if (message.error === undefined) waiting.resolve();
     else waiting.reject(fromWireError(message.error));
   }
@@ -451,12 +452,14 @@ class BenchStub<M extends Members = Members> implements Stub<M> {
     if (!checked.ok) throw new RackError("RACK_INVALID_OUTPUT", `${where}: ${checked.message}`);
     const id = `${++this.#emitted}`;
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      // An emit waits the bench's whole callTimeout, however long.
+      // @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
+      const timer = armTimer(link.timeout, () => {
         this.#emits.delete(id);
         reject(
           new RackError("RACK_TIMEOUT", `${where}: the stub didn't emit within ${link.timeout} ms`),
         );
-      }, link.timeout);
+      });
       this.#emits.set(id, { resolve, reject, timer });
       try {
         const message: Message = {
@@ -469,7 +472,7 @@ class BenchStub<M extends Members = Members> implements Stub<M> {
         link.channel.postMessage(message);
       } catch {
         // A payload that can't be cloned can't reach the device either.
-        clearTimeout(timer);
+        timer?.clear();
         this.#emits.delete(id);
         reject(new RackError("RACK_INVALID_OUTPUT", `${where}: payload cannot be cloned`));
       }

@@ -243,7 +243,8 @@ Measured on 2026-11-18 on the local machine, Ubuntu 26.04.1 LTS, Linux 7.0.0-43-
 - **Details the decision left open.**
   - A receiving end gives its reader the pieces that arrived before the source's error, then the error. Failures that the rack starts, such as a cancel, a timeout, or a lost channel, error the stream at once.
   - A reader that cancels with a `RackError` passes its code to the source; any other reason is `RACK_CANCELLED`.
-  - Bun runs a timer whose delay is longer than 2³¹ − 1 ms, `Infinity` included, after 1 ms. So `armTimer` arms no timer for an infinite deadline, and caps longer ones. A call with `timeout: Infinity` therefore no longer fails after 1 ms.
+  - Bun runs a timer whose delay is longer than 2³¹ − 1 ms, `Infinity` included, after 1 ms. So `armTimer` arms no timer for an infinite deadline, and capped longer ones. A call with `timeout: Infinity` therefore no longer fails after 1 ms.
+  - [The rack waits timeouts and delays longer than a timer can wait](261210_222347-long-timeouts.md#calls-and-streams) moved `armTimer` to `src/timers.ts`, where it waits a longer delay whole instead of capping it. So both ends of a stream wait their whole idle timeout, and a call its whole timeout. `test/streams.test.ts` tests a stream that pauses for 200 ms, with a `streamTimeout` of 2³¹ ms.
 - **Tests:** `test/streams.test.ts`, with the fixtures `test/fixtures/devices/streamer.ts`, `streamer-cold.ts`, and `stream-client.ts`.
 - **Benchmark,** on 2026-11-18 on the local machine of [Evidence](#evidence), with Bun 1.4.4. It ran outside the repository.
   - One stream of 256 MiB went from one device to another. The provider's source enqueued one buffer again and again, since the sending end copies each chunk, and the consumer counted the bytes.

@@ -33,7 +33,6 @@ import type {
 } from "./protocol.ts";
 import type { SlotState } from "./reports.ts";
 import {
-  armTimer,
   cancelStreams,
   putStream,
   StreamChannel,
@@ -41,6 +40,7 @@ import {
   StreamSender,
   takeStream,
 } from "./streams.ts";
+import { armTimer, type LongTimer } from "./timers.ts";
 import { detach, moveInto, transferList } from "./transfer.ts";
 
 export type { SlotState } from "./reports.ts";
@@ -61,7 +61,7 @@ interface Call extends RoutedCall {
   readonly deadline: number;
   readonly caller: string;
   readonly deliver: (outcome: Outcome) => void;
-  timer: ReturnType<typeof setTimeout> | undefined;
+  timer: LongTimer | undefined;
   target: Instance | undefined;
   queuedIn: Slot | undefined;
   /** The slot whose count of unfinished calls includes this call, until it finishes. */
@@ -784,9 +784,10 @@ export class Backplane {
 
   /**
    * Starts the timeout of a call. The backplane owns the timeout of a call from outside the
-   * rack: it fails the call and cancels it at the provider.
+   * rack: it fails the call and cancels it at the provider, once its whole timeout has passed.
    *
    * @decision .agents/decisions/261116_024226-backplane-links.md#rpc
+   * @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
    */
   #startTimer(call: Call): void {
     if (call.settled || call.timer !== undefined) return;
@@ -886,7 +887,7 @@ export class Backplane {
   #finish(call: Call, outcome: Outcome | undefined, cancelProvider: boolean): void {
     if (call.settled) return;
     call.settled = true;
-    clearTimeout(call.timer);
+    call.timer?.clear();
     if (call.transfer !== undefined) detach(call.transfer);
     if (call.queuedIn !== undefined) {
       const queue = call.queuedIn.queue;

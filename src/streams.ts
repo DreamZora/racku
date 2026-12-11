@@ -13,18 +13,17 @@
  * @decision .agents/decisions/261118_071155-backplane-streams.md#flow-control
  * @decision .agents/decisions/261118_071155-backplane-streams.md#timeouts
  * @decision .agents/decisions/261118_071155-backplane-streams.md#cancellation-and-errors
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
  */
 import { fromWireError, RackError, toWireError, type WireError } from "./errors.ts";
 import type { StreamMetrics } from "./metrics.ts";
+import { armTimer, type LongTimer } from "./timers.ts";
 
 /** The credit a receiving end grants when a stream opens: the most bytes of a stream in flight. */
 export const STREAM_WINDOW = 256 * 1024;
 
 /** The largest piece of a chunk on a channel; a larger chunk travels in pieces. */
 export const STREAM_PIECE = 1024 * 1024;
-
-/** The longest delay a timer can wait; Bun runs a timer with a longer one after 1 ms. */
-export const LONGEST_TIMER = 2 ** 31 - 1;
 
 /**
  * Where a call's input or result carries its stream: the key of the top-level property, or
@@ -87,17 +86,6 @@ export interface StreamOptions {
   counters: StreamMetrics;
   /** Runs once, when the stream has ended, failed, or been cancelled; `error` unless it ended. */
   onEnd: (error: RackError | undefined) => void;
-}
-
-/**
- * Arms a timer, or none for an infinite delay. A finite delay longer than a timer can wait
- * waits the longest it can, about 24.8 days.
- *
- * @returns The timer, or `undefined` when `ms` is infinite or not a number.
- */
-export function armTimer(ms: number, task: () => void): ReturnType<typeof setTimeout> | undefined {
-  if (!Number.isFinite(ms)) return undefined;
-  return setTimeout(task, Math.min(Math.max(0, ms), LONGEST_TIMER));
 }
 
 /** Errors of cancelling a source are the source's own; the stream has ended either way. */
@@ -227,7 +215,7 @@ export class StreamSender {
   #pieces: Uint8Array<ArrayBuffer>[] = [];
   #reading = false;
   #done = false;
-  #timer: ReturnType<typeof setTimeout> | undefined;
+  #timer: LongTimer | undefined;
 
   /**
    * Takes the source: locks it and starts the idle timeout. Nothing is read or sent until the
@@ -335,7 +323,7 @@ export class StreamSender {
   }
 
   #arm(): void {
-    clearTimeout(this.#timer);
+    this.#timer?.clear();
     const { idle, where } = this.#options;
     this.#timer = armTimer(idle, () => {
       const error = new RackError(
@@ -357,7 +345,7 @@ export class StreamSender {
 
   #finish(error: RackError | undefined): void {
     this.#done = true;
-    clearTimeout(this.#timer);
+    this.#timer?.clear();
     this.#pieces = [];
     this.#channel?.forgetSender(this.#id);
     countEnd(this.#options.counters, error);
@@ -383,7 +371,7 @@ export class StreamReceiver {
   #failure: RackError | undefined;
   #done = false;
   #wake: (() => void) | undefined;
-  #timer: ReturnType<typeof setTimeout> | undefined;
+  #timer: LongTimer | undefined;
 
   /** Opens the receiving end and grants the window. Use {@link StreamChannel.receive}. */
   constructor(channel: StreamChannel, id: number, options: StreamOptions) {
@@ -520,7 +508,7 @@ export class StreamReceiver {
   }
 
   #arm(): void {
-    clearTimeout(this.#timer);
+    this.#timer?.clear();
     const { idle, where } = this.#options;
     this.#timer = armTimer(idle, () => {
       const error = new RackError(
@@ -533,7 +521,7 @@ export class StreamReceiver {
 
   #finish(error: RackError | undefined): void {
     this.#done = true;
-    clearTimeout(this.#timer);
+    this.#timer?.clear();
     this.#channel.forgetReceiver(this.#id);
     countEnd(this.#options.counters, error);
     this.#options.onEnd(error);

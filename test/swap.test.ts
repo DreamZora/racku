@@ -17,10 +17,12 @@ import {
   type TempApp,
   tempApp,
   useRacks,
+  useTimerWarnings,
   waitFor,
 } from "./fixtures/app.ts";
 
 const startRack = useRacks();
+const timerWarnings = useTimerWarnings();
 
 const apps: TempApp[] = [];
 afterEach(async () => {
@@ -297,6 +299,28 @@ describe("swap", () => {
     expect(await slow).toBe(1);
     expect(running.status()[0]?.state).toBe("degraded");
     expect(await running.call("counter.counter", "inc", undefined)).toBe(2);
+  });
+
+  // A timer runs a longer delay after 1 ms, which failed such a handover, and cut the calls of
+  // such a retirement.
+  // @doc docs/reference/limits.md#timeouts
+  // @decision .agents/decisions/261210_222347-long-timeouts.md#tests
+  test("a drainTimeout longer than a timer can wait lets a call of 300 ms in flight answer, at a state handover and at a retirement", async () => {
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/counter.ts"), 3: slot("./devices/probe.ts") } },
+      { drainTimeout: 2 ** 31 },
+    );
+    const slow = running.call("counter.counter", "slowInc", 300);
+    await Bun.sleep(20);
+    await running.swap("counter");
+    expect(await slow).toBe(1);
+    expect(await running.call("counter.counter", "inc", undefined)).toBe(2);
+    const inFlight = running.call("probe.probe", "wait", { ms: 300 });
+    await Bun.sleep(20);
+    await running.swap("probe");
+    expect(await inFlight).toBe("done");
+    expect(running.status().map((status) => status.state)).toEqual(["online", "online"]);
+    expect(await timerWarnings()).toEqual([]);
   });
 
   test("management operations run one at a time in call order", async () => {

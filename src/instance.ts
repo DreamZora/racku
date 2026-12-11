@@ -8,6 +8,7 @@
  * @decision .agents/decisions/261117_062959-watchdog.md#feeding-and-checking
  * @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#observation
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
  */
 import type { HookName } from "./device.ts";
 import { fromWireError, RackError, toWireError } from "./errors.ts";
@@ -43,7 +44,7 @@ import {
   type WatchdogNotice,
 } from "./protocol.ts";
 import type { WatchdogStatus } from "./reports.ts";
-import { LONGEST_TIMER } from "./streams.ts";
+import { armTimer, LONGEST_TIMER, type LongTimer } from "./timers.ts";
 
 const WORKER_URL = new URL("./worker.ts", import.meta.url).href;
 
@@ -143,7 +144,7 @@ interface Request {
   hook: HookName | undefined;
   resolve(value: unknown): void;
   reject(error: unknown): void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: LongTimer | undefined;
 }
 
 /** A watchdog the main thread checks: the event loop's, or one the device armed. */
@@ -167,15 +168,19 @@ const CHECKS_PER_TIMEOUT = 4;
 /**
  * How the timer of a watchdog with this timeout waits from one check to the next: a quarter of
  * the timeout, in `ticks` ticks `every` ms apart, the last of which checks. A timer runs a delay
- * longer than it can wait after 1 ms, so a quarter that is longer passes in equal ticks; rounding
- * can't put a tick past that delay.
+ * longer than it can wait after 1 ms, so a quarter that is longer passes in equal ticks. A timer
+ * drops a delay's fraction, so each tick is its share rounded up to a whole millisecond: four
+ * checks span at least the timeout, and less than 1 ms more for each tick.
  *
  * @decision .agents/decisions/261117_062959-watchdog.md#feeding-and-checking
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#the-helper
  */
 export function checkTicks(timeout: number): { ticks: number; every: number } {
   const quarter = timeout / CHECKS_PER_TIMEOUT;
   const ticks = Math.ceil(quarter / LONGEST_TIMER);
-  return { ticks, every: Math.min(quarter / ticks, LONGEST_TIMER) };
+  // The bound is a whole number, so a share within it stays within it rounded up; the bound only
+  // guards against a quotient that rounding put a hair above it.
+  return { ticks, every: Math.min(Math.ceil(quarter / ticks), LONGEST_TIMER) };
 }
 
 /** The errors of requests that the Worker didn't answer in time. */
@@ -464,7 +469,7 @@ export class Instance {
     }
     const id = this.#nextId++;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = armTimer(timeout, () => {
         this.#requests.delete(id);
         const error = new RackError(
           "RACK_HOOK_FAILED",
@@ -472,14 +477,14 @@ export class Instance {
         );
         UNANSWERED.add(error);
         reject(error);
-      }, timeout);
+      });
       const hook = message.op === "hook" ? message.hook : undefined;
       this.#requests.set(id, { op: message.op, hook, resolve, reject, timer });
       try {
         this.#worker.postMessage({ ...message, id }, transfer);
       } catch {
         // DataCloneError: only the boot config comes from outside the framework.
-        clearTimeout(timer);
+        timer?.clear();
         this.#requests.delete(id);
         reject(new RackError("RACK_INVALID_CONFIG", `${this.slot}: config cannot be cloned`));
       }
@@ -528,9 +533,9 @@ export class Instance {
    */
   async drain(timeout: number, markers: Marker[] = [], streams = false): Promise<boolean> {
     if (this.dead) return true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: LongTimer | undefined;
     const expired = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), timeout);
+      timer = armTimer(timeout, () => resolve(false));
     });
     const drained = (async () => {
       try {
@@ -545,7 +550,7 @@ export class Instance {
     try {
       return await Promise.race([drained, expired]);
     } finally {
-      clearTimeout(timer);
+      timer?.clear();
     }
   }
 
@@ -582,14 +587,14 @@ export class Instance {
    */
   async end(timeout: number): Promise<boolean> {
     this.terminate();
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timer: LongTimer | undefined;
     const expired = new Promise<boolean>((resolve) => {
-      timer = setTimeout(() => resolve(false), timeout);
+      timer = armTimer(timeout, () => resolve(false));
     });
     try {
       return await Promise.race([this.#closed.promise.then(() => true), expired]);
     } finally {
-      clearTimeout(timer);
+      timer?.clear();
     }
   }
 
@@ -626,7 +631,7 @@ export class Instance {
       return;
     }
     this.#requests.delete(notice.id);
-    clearTimeout(request.timer);
+    request.timer?.clear();
     if (notice.ok) request.resolve(notice.value);
     else request.reject(fromWireError(notice.error));
   }
@@ -757,7 +762,7 @@ export class Instance {
     this.#unwatch();
     this.dead = true;
     for (const request of this.#requests.values()) {
-      clearTimeout(request.timer);
+      request.timer?.clear();
       request.reject(new RackError("RACK_DEVICE_FAULT", `${this.slot}: instance ${detail}`));
     }
     this.#requests.clear();

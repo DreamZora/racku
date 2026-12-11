@@ -18,9 +18,17 @@ import {
   type UpdateCause,
   type UpdateRecord,
 } from "racku";
-import { errorOf, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
+import {
+  errorOf,
+  type TempApp,
+  tempApp,
+  useRacks,
+  useTimerWarnings,
+  waitFor,
+} from "./fixtures/app.ts";
 
 const startRack = useRacks();
+const timerWarnings = useTimerWarnings();
 
 const apps: TempApp[] = [];
 afterEach(async () => {
@@ -230,6 +238,31 @@ describe("passive fallback", () => {
       () => counterStatus(running)?.state === "online" && counterStatus(running)?.crashes === 1,
     );
     expect(counterStatus(running)?.firmware).toBe(v2);
+  });
+
+  // A timer runs a longer delay after 1 ms, which made such firmware known-good at once, so a
+  // crash reset it instead of falling back.
+  // @doc docs/reference/limits.md#timeouts
+  // @decision .agents/decisions/261210_222347-long-timeouts.md#tests
+  test("a probation longer than a timer can wait lasts: 100 ms after a reload the old firmware is still known-good, and a crash falls back", async () => {
+    const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
+    const { running } = await startRack(COUNTER_RACK, {
+      baseDir: created.dir,
+      probation: 2 ** 31,
+    });
+    const v1 = counterStatus(running)?.firmware;
+    await created.write("devices/counter.ts", counter("v2", { crashOnInc: true }));
+    await running.reload();
+    await Bun.sleep(100);
+    const status = counterStatus(running);
+    expect(status?.knownGood).toBe(v1);
+    expect(typeof status?.probationUntil).toBe("number");
+    await inc(running);
+    await waitFor(
+      () => counterStatus(running)?.firmware === v1 && counterStatus(running)?.state === "degraded",
+    );
+    expect(running.history("counter")[0]?.cause).toBe("fallback");
+    expect(await timerWarnings()).toEqual([]);
   });
 
   test("probation: 0 turns fallback off", async () => {

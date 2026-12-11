@@ -374,17 +374,23 @@ export interface ActivateScope {
   readonly signal: AbortSignal;
   /**
    * Runs `task` every `ms` milliseconds, waiting for an asynchronous task to settle before the
-   * next run. Errors thrown by the task are logged and do not crash the device.
+   * next run. Errors thrown by the task are logged and do not crash the device. `ms` has no
+   * maximum: a delay longer than 2^31 − 1 ms, about 24.8 days, such as a task every 30 days,
+   * waits in full, where the device's own `setInterval()` runs such a delay after 1 ms.
    *
    * @returns A function that cancels the timer.
    * @throws RangeError when `ms` is not a non-negative finite number.
+   * @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
    */
   every(ms: number, task: () => void | Promise<void>): () => void;
   /**
-   * Runs `task` once after `ms` milliseconds. Errors thrown by the task are logged.
+   * Runs `task` once after `ms` milliseconds. Errors thrown by the task are logged. `ms` has no
+   * maximum: a delay longer than 2^31 − 1 ms, about 24.8 days, waits in full, where the device's
+   * own `setTimeout()` runs such a delay after 1 ms.
    *
    * @returns A function that cancels the timer.
    * @throws RangeError when `ms` is not a non-negative finite number.
+   * @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
    */
   after(ms: number, task: () => void | Promise<void>): () => void;
   /**

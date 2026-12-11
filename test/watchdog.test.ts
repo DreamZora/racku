@@ -11,7 +11,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { type RackHandle, slot } from "racku";
 import { checkTicks } from "../src/instance.ts";
 import { crashWindow } from "../src/rack.ts";
-import { LONGEST_TIMER } from "../src/streams.ts";
+import { LONGEST_TIMER } from "../src/timers.ts";
 import {
   Cli,
   errorOf,
@@ -419,6 +419,8 @@ describe("configuration and observation", () => {
   });
 
   // @doc docs/reference/limits.md#timeouts
+  // @doc docs/guides/faults.md#hangs-and-watchdogs
+  // @decision .agents/decisions/261210_222347-long-timeouts.md#tests
   test("every check of a watchdog waits a quarter of its timeout, in ticks that a timer can wait", () => {
     // Up to four of a timer's longest delays, a quarter passes in one tick, as it always did.
     expect(checkTicks(10_000)).toEqual({ ticks: 1, every: 2_500 });
@@ -432,6 +434,18 @@ describe("configuration and observation", () => {
       // Four checks span the timeout, so the watchdog bites between 1 and 1.25 times it.
       expect(Math.abs(4 * ticks * every - timeout) / timeout).toBeLessThan(1e-9);
     }
+    // A timer drops a delay's fraction, so each tick is a whole number of milliseconds, rounded
+    // up: four checks span at least the timeout, and less than 4 ms more for each tick of a
+    // quarter, where a fraction dropped would let a watchdog bite before its timeout.
+    for (const timeout of [1_001, 1_003.6, 1e12]) {
+      const { ticks, every } = checkTicks(timeout);
+      expect(Number.isInteger(every)).toBe(true);
+      expect(every).toBeLessThanOrEqual(LONGEST_TIMER);
+      expect(4 * ticks * every).toBeGreaterThanOrEqual(timeout);
+      expect(4 * ticks * every - timeout).toBeLessThan(4 * ticks);
+    }
+    expect(checkTicks(1_001)).toEqual({ ticks: 1, every: 251 });
+    expect(checkTicks(1_003.6)).toEqual({ ticks: 1, every: 251 });
   });
 
   // @doc docs/reference/api.md#start

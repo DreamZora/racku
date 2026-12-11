@@ -15,6 +15,8 @@ Every queue, backlog, retry, record, and wait in racku has a fixed bound, and ev
 | `scope.watchdog(ms)` | at least 1 000 ms | A work loop that doesn't call `feed()` for so long gets its device reset. A watchdog bites between 1 and 1.25 times its timeout after its last feed. |
 | `idleTimeout` of a listener | 10 s, from 1 to 255 | The connection closes. Bun applies it in steps of 4 s. |
 
+Every timeout of the table but `idleTimeout`, which Bun applies in seconds from 1 to 255, has no maximum, and the rack waits its whole value, also one longer than 2 147 483 647 ms, about 24.8 days, which Bun's own timers run after 1 ms. So do the delays of `scope.every()` and `scope.after()`, such as a task every 30 days.
+
 [Faults and overload](../guides/faults.md) and [Updates](../guides/updates.md) describe what the rack does at each of them.
 
 ## Queues and backlogs

@@ -11,8 +11,10 @@ import { join } from "node:path";
 import { RackError, type RackHandle } from "racku";
 import { bench, stub } from "racku/bench";
 import { Kv } from "racku/std";
-import { codeOf, FIXTURES, waitFor } from "./fixtures/app.ts";
+import { codeOf, FIXTURES, useTimerWarnings, waitFor } from "./fixtures/app.ts";
 import { Blobs } from "./fixtures/connectors.ts";
+
+const timerWarnings = useTimerWarnings();
 
 const ORDERS = "./devices/orders.ts";
 const BENCHES = join(FIXTURES, ".rack", "bench");
@@ -238,6 +240,25 @@ describe("the bench", () => {
     });
     expect(await codeOf(bare.call("orders", "find", "1"))).toBe("RACK_DEVICE_FAULT");
     expect(partial.calls).toHaveLength(1);
+  });
+
+  // A timer runs a longer delay after 1 ms, which failed every emit that the stub device didn't
+  // answer within that millisecond, such as one of a key this long.
+  // @doc docs/guides/testing.md#stubs
+  // @doc docs/reference/limits.md#timeouts
+  // @decision .agents/decisions/261210_222347-long-timeouts.md#tests
+  test("an emit waits the bench's whole callTimeout, also one longer than a timer can wait", async () => {
+    const { kv } = memoryKv();
+    await using orders = await bench(ORDERS, {
+      baseDir: FIXTURES,
+      config: { currency: "EUR" },
+      needs: { kv, blobs: memoryBlobs().blobs },
+      callTimeout: 2 ** 31,
+    });
+    await kv.emit.changed({ key: "k".repeat(4_000_000) });
+    const seen = (await orders.call("orders", "seen", undefined)) as string[];
+    expect(seen.map((key) => key.length)).toEqual([4_000_000]);
+    expect(await timerWarnings()).toEqual([]);
   });
 
   // Bun 1.4.4 and 1.4.5 hold back a channel's messages while expect().rejects or .resolves waits

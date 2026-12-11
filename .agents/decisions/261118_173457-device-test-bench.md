@@ -164,7 +164,7 @@ Measured on 2026-11-18 on the local machine, Ubuntu 26.04.1 LTS, Linux 7.0.0-43-
   - The stub devices are named `stub-<need>`, or `stub-<n>` for a need whose name isn't a valid device name, and the probe is named `probe`; a number is added on a clash with the device's name. Each stub's port has its need's name.
   - The probe needs only the device's ports that have events, and of them only the events, so that a swap that changes a port's RPC members doesn't depend on the probe.
   - When a device's call to a stub times out, the rack aborts the provider's signal with `RACK_CANCELLED`, and the implementation's signal aborts with the same error.
-  - `stub.emit` waits for the stub device to emit, up to the bench's `callTimeout`.
+  - `stub.emit` waits for the stub device to emit, up to the bench's `callTimeout`. Its timer is armed with `armTimer()` of `src/timers.ts`, as [The rack waits timeouts and delays longer than a timer can wait](261210_222347-long-timeouts.md#where-the-rack-uses-it) has it, so a `callTimeout` longer than 2^31 − 1 ms waits in full, where Bun's timer failed every emit that the stub device didn't answer within 1 ms. `test/bench.test.ts` tests an emit of a key of 4 000 000 characters with a `callTimeout` of 2^31 ms.
   - At a cold start, the device is installed when its `powerOn` runs, and an event it emits there reaches no subscriber, since the probe powers on later. The rack drops one emitted from `powerOn` during a swap, which is the case the tests show.
 - Tests: `test/bench.test.ts`, with the fixture device `test/fixtures/devices/orders.ts` and the connectors `Orders` and `Blobs` in `test/fixtures/connectors.ts`. `test/readme.test.ts` runs the README's example with `bun test` in an app of its own.
 

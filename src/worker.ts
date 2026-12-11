@@ -31,6 +31,8 @@
  * @decision .agents/decisions/261118_071155-backplane-streams.md#observation
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#listeners
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#when-listeners-listen
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
  */
 import { type ConnectorInfo, describeConnector, type EventSpec } from "./connector.ts";
 import {
@@ -103,9 +105,7 @@ import {
 } from "./protocol.ts";
 import { validate } from "./schema.ts";
 import {
-  armTimer,
   cancelStreams,
-  LONGEST_TIMER,
   putStream,
   StreamChannel,
   type StreamReceiver,
@@ -113,6 +113,7 @@ import {
   type StreamSlot,
   takeStream,
 } from "./streams.ts";
+import { armTimer, CallTimeouts, type LongTimer, type TimedCall } from "./timers.ts";
 import { detach, moveInto, transferList, untransferable } from "./transfer.ts";
 
 // Untyped on purpose: implementations come from device code and are checked at powerOn.
@@ -126,8 +127,8 @@ interface Booted {
   name: string;
 }
 
-/** A call the device made through one of its needs. */
-interface Outgoing {
+/** A call the device made through one of its needs; `timeouts` runs its timeout. */
+interface Outgoing extends TimedCall<Outgoing> {
   readonly need: NeedState;
   readonly member: string;
   readonly stats: CalledRpcMetrics;
@@ -146,13 +147,6 @@ interface Outgoing {
    * leave with the input; any still attached when the call settles are detached.
    */
   transfer: ArrayBuffer[] | undefined;
-  /** The queue of calls with the same timeout that times it out, while its timeout runs. */
-  timed: TimerQueue | undefined;
-  /** When it times out, on `performance.now()`'s clock. */
-  expires: number;
-  /** Its neighbors in `timed`. */
-  older: Outgoing | undefined;
-  newer: Outgoing | undefined;
   /** The caller's signal, which the call listens to as an `EventListenerObject` until it ends. */
   signal: AbortSignal | undefined;
   /** Shared by every call, so that listening to a signal creates no function per call. */
@@ -173,18 +167,6 @@ interface Outgoing {
   streams: number;
   /** Counted as finished: it settled, and its streams ended. */
   finished: boolean;
-}
-
-/**
- * The calls whose timeouts run, one queue per timeout value. Calls with the same timeout expire
- * in the order their timeouts started, so a queue needs one timer, for its oldest call, where
- * each call would otherwise arm and clear one of its own.
- */
-interface TimerQueue {
-  readonly ms: number;
-  oldest: Outgoing | undefined;
-  newest: Outgoing | undefined;
-  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /** The consumer end of a link. */
@@ -1005,67 +987,30 @@ function onCallAborted(this: Outgoing): void {
 }
 
 /**
- * Starts the timeout of a call. The caller's host owns the timeout of a call on a link.
+ * Starts the timeout of a call. The caller's host owns the timeout of a call on a link, which
+ * it waits whole, however long.
  *
  * @decision .agents/decisions/261116_024226-backplane-links.md#rpc
+ * @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
  */
 function startTimer(call: Outgoing): void {
-  if (call.settled || call.timed !== undefined || !Number.isFinite(call.ms)) return;
-  const ms = Math.min(Math.max(0, call.ms), LONGEST_TIMER);
-  let queue = timerQueues.get(ms);
-  if (queue === undefined) {
-    queue = { ms, oldest: undefined, newest: undefined, timer: undefined };
-    timerQueues.set(ms, queue);
-  }
-  call.timed = queue;
-  call.expires = performance.now() + ms;
-  call.older = queue.newest;
-  if (queue.newest === undefined) queue.oldest = call;
-  else queue.newest.newer = call;
-  queue.newest = call;
-  if (queue.timer === undefined) armQueue(queue);
+  if (call.settled) return;
+  timeouts.start(call, call.ms);
 }
 
-/** Calls with timeouts that run, by their timeout in ms. */
-const timerQueues = new Map<number, TimerQueue>();
-
-function armQueue(queue: TimerQueue): void {
-  const oldest = queue.oldest;
-  if (oldest === undefined) return;
-  queue.timer = setTimeout(() => expire(queue), Math.max(0, oldest.expires - performance.now()));
+/** A call whose timeout passed fails, and is cancelled at its provider. */
+function timedOut(call: Outgoing): void {
+  const target = call.link?.provider ?? call.need.name;
+  cancelAtProvider(call);
+  settle(call, failure("RACK_TIMEOUT", `${target}.${call.member} timed out after ${call.ms} ms`));
 }
 
-/** Times out the calls of a queue whose time has come, and waits for the next one. */
-function expire(queue: TimerQueue): void {
-  queue.timer = undefined;
-  // A timer can fire a little early on its clock; a millisecond is within its precision.
-  const now = performance.now() + 1;
-  for (let call = queue.oldest; call !== undefined && call.expires <= now; call = queue.oldest) {
-    stopTimer(call);
-    const target = call.link?.provider ?? call.need.name;
-    cancelAtProvider(call);
-    settle(call, failure("RACK_TIMEOUT", `${target}.${call.member} timed out after ${call.ms} ms`));
-  }
-  if (queue.oldest === undefined) timerQueues.delete(queue.ms);
-  else armQueue(queue);
-}
+/** The timeouts of the calls the device makes, one queue and one timer per timeout value. */
+const timeouts = new CallTimeouts<Outgoing>(timedOut);
 
 /** Takes a call out of its timer queue; the queue's timer, set for an older call, may stay. */
 function stopTimer(call: Outgoing): void {
-  const queue = call.timed;
-  if (queue === undefined) return;
-  call.timed = undefined;
-  if (call.older === undefined) queue.oldest = call.newer;
-  else call.older.newer = call.newer;
-  if (call.newer === undefined) queue.newest = call.older;
-  else call.newer.older = call.older;
-  call.older = undefined;
-  call.newer = undefined;
-  if (queue.oldest === undefined && queue.timer !== undefined) {
-    clearTimeout(queue.timer);
-    queue.timer = undefined;
-    timerQueues.delete(queue.ms);
-  }
+  timeouts.stop(call);
 }
 
 /**
@@ -1612,7 +1557,9 @@ async function serve(
     },
     { once: true },
   );
-  // A call with an input stream has no deadline here; its caller cancels it.
+  // A call with an input stream has no deadline here; its caller cancels it. The signal aborts at
+  // the caller's whole deadline, however far.
+  // @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
   const timer = armTimer(deadline - Date.now(), () =>
     controller.abort(new RackError("RACK_TIMEOUT", `${address}: deadline passed`)),
   );
@@ -1688,7 +1635,7 @@ async function serve(
     cancelStreams(returned, new RackError("RACK_CANCELLED", `${address}: the call failed`));
     result = { t: "result", id, ok: false, error: toWireError(error) };
   } finally {
-    clearTimeout(timer);
+    timer?.clear();
   }
   sent = true;
   // Only a result that succeeded carries the buffers, and sending it detaches them.
@@ -1958,21 +1905,23 @@ function startScope(): ActivateScope {
       throw new RangeError(`timer interval must be a non-negative number, got ${String(ms)}`);
     }
   };
+  // A delay longer than a timer can wait, such as a task every 30 days, waits in full.
+  // @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
   return Object.freeze({
     signal: controller.signal,
     every(ms: number, task: () => void | Promise<void>) {
       check(ms);
       if (controller.signal.aborted) return () => {};
-      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timer: LongTimer | undefined;
       let stopped = false;
       const run = async () => {
         await guarded("scheduled task", task);
-        if (!stopped) timer = setTimeout(run, ms);
+        if (!stopped) timer = armTimer(ms, run);
       };
-      timer = setTimeout(run, ms);
+      timer = armTimer(ms, run);
       const cancel = () => {
         stopped = true;
-        clearTimeout(timer);
+        timer?.clear();
         cancels.delete(cancel);
       };
       cancels.add(cancel);
@@ -1981,12 +1930,12 @@ function startScope(): ActivateScope {
     after(ms: number, task: () => void | Promise<void>) {
       check(ms);
       if (controller.signal.aborted) return () => {};
-      const timer = setTimeout(() => {
+      const timer = armTimer(ms, () => {
         cancels.delete(cancel);
         void guarded("scheduled task", task);
-      }, ms);
+      });
       const cancel = () => {
-        clearTimeout(timer);
+        timer?.clear();
         cancels.delete(cancel);
       };
       cancels.add(cancel);

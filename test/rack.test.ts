@@ -350,6 +350,22 @@ describe("device context", () => {
     expect(rec.logs.some((e) => e.message === "cancelled timer ran")).toBe(false);
   });
 
+  // A timer runs a longer delay after 1 ms, which ran such an every() about every millisecond,
+  // and such an after() at once.
+  // @doc docs/guides/devices.md#background-work
+  // @doc docs/reference/limits.md#timeouts
+  // @decision .agents/decisions/261210_222347-long-timeouts.md#tests
+  test("scope.every and scope.after wait a delay longer than a timer can wait", async () => {
+    const { running, rec } = await startRack({
+      slots: {
+        1: slot("./devices/lifecycle.ts", { config: { tickMs: 2 ** 31, afterMs: 2 ** 31 } }),
+      },
+    });
+    await Bun.sleep(200);
+    expect(await running.call("lifecycle.life", "ticks", undefined)).toBe(0);
+    expect(rec.logs.filter((e) => e.message === "after" || e.message === "tick")).toEqual([]);
+  });
+
   // @decision .agents/decisions/261115_222025-p0-api-details.md#device-hooks
   // @doc docs/guides/devices.md#background-work
   test("scope.signal aborts before the deactivate hook runs", async () => {

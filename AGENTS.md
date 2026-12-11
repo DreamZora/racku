@@ -294,6 +294,8 @@ src/                 framework source
                      a tsconfig.json of its own, which Bun bundles with its HTML imports
   transfer.ts        checks and moves the buffers that calls and results transfer
   streams.ts         both ends of the byte streams in calls, on a link or the data channel
+  timers.ts          armTimer(), which every timer of the rack whose delay a caller sets waits
+                     through, at any length, and the queue of the timeouts of a device's calls
   listeners.ts       the listeners that devices open with ctx.serve, in the Worker host
   firmware.ts        per-device Bun.build with content hashes
   ai/                entry point of racku/ai, which the runtime never imports: common.ts, what the

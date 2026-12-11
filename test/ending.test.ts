@@ -12,11 +12,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { type RackHandle, type SlotStatus, type StartOptions, slot } from "racku";
-import { errorOf, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
+import { type RackHandle, rack, type SlotStatus, type StartOptions, slot, start } from "racku";
+import {
+  errorOf,
+  Recorder,
+  type TempApp,
+  tempApp,
+  useRacks,
+  useTimerWarnings,
+  waitFor,
+} from "./fixtures/app.ts";
 import { type BlockingPipe, blockingPipe } from "./fixtures/pipe.ts";
 
 const startRack = useRacks();
+const timerWarnings = useTimerWarnings();
 
 const apps: TempApp[] = [];
 const pipes = new Map<string, BlockingPipe>();
@@ -467,5 +476,77 @@ describe("a thread stuck in native code", () => {
     await created.write("devices/jam.ts", jam(created, { version: "v3" }));
     await running.swap("jam");
     expect(await running.call("jam.jam", "version", undefined)).toBe("v3");
+  }, 15_000);
+});
+
+// A timer runs a delay longer than 2^31 − 1 ms after 1 ms. So a request to an instance, such as
+// its boot or a hook, timed out at once, and so did the wait for the thread of an instance that
+// ended, which then reported a thread stuck in native code that wasn't.
+// @doc docs/reference/limits.md#timeouts
+// @doc docs/guides/faults.md#stuck-threads
+// @decision .agents/decisions/261210_222347-long-timeouts.md#tests
+describe("a hookTimeout longer than a timer can wait", () => {
+  const LONG = 2 ** 31;
+  const stuckLogs = (logs: Recorder["logs"]) =>
+    logs.filter((entry) => entry.message.includes("stuck in native code"));
+
+  test("the rack starts, a hook of 300 ms finishes, and stop() leaves no stuck thread", async () => {
+    const created = await app({ powerOn: "await Bun.sleep(300);" });
+    const { running, rec } = await startRack(RACK, options(created, { hookTimeout: LONG }));
+    expect(jamStatus(running).state).toBe("online");
+    await running.stop();
+    expect(stuckLogs(rec.logs)).toEqual([]);
+    expect(await timerWarnings()).toEqual([]);
+  });
+
+  test("a start whose boot fails, and a reload whose boot fails, log no stuck thread and emit no fault for one", async () => {
+    const created = await app({ top: `throw new Error("broken at load");` });
+    const failed = new Recorder();
+    const error = await errorOf(
+      start(rack("test", RACK), {
+        ...options(created, { hookTimeout: LONG }),
+        logger: failed.logger,
+      }),
+    );
+    expect(error.code).toBe("RACK_MANIFEST");
+    expect(error.message).toContain("broken at load");
+    expect(stuckLogs(failed.logs)).toEqual([]);
+    await created.write("devices/jam.ts", jam(created));
+    const { running, rec } = await startRack(RACK, options(created, { hookTimeout: LONG }));
+    await created.write(
+      "devices/jam.ts",
+      jam(created, { top: `throw new Error("broken at load");` }),
+    );
+    const [result] = await running.reload();
+    expect(result?.error?.message).toContain("broken at load");
+    expect(stuckLogs(rec.logs)).toEqual([]);
+    expect(rec.events.filter((event) => event.type === "fault")).toEqual([]);
+    expect(jamStatus(running).stuck).toEqual([]);
+    expect(await running.call("jam.jam", "version", undefined)).toBe("v1");
+    expect(await timerWarnings()).toEqual([]);
+  });
+
+  // A bite comes with no hook between the block and the end, so the wait for the thread is the
+  // only wait: released 300 ms after the bite, the thread stops long before the timeout.
+  test("a watchdog's bite of a device blocked in native code, released 300 ms later, leaves no stuck thread, and the device resets", async () => {
+    const created = await app();
+    const pipe = await pipeIn(created);
+    const { running, rec } = await startRack(
+      RACK,
+      options(created, { watchdog: 1_000, hookTimeout: LONG }),
+    );
+    try {
+      const read = codeOf(running.call("jam.jam", "read", pipe));
+      expect(await read).toBe("RACK_DEVICE_FAULT");
+      await Bun.sleep(300);
+      expect(jamStatus(running).state).toBe("resetting");
+    } finally {
+      await release(pipe);
+    }
+    await waitFor(() => jamStatus(running).state === "online", 5_000);
+    expect(jamStatus(running)).toMatchObject({ crashes: 1, stuck: [] });
+    expect(stuckLogs(rec.logs)).toEqual([]);
+    expect(await running.call("jam.jam", "inc", undefined)).toBe(1);
+    expect(await timerWarnings()).toEqual([]);
   }, 15_000);
 });

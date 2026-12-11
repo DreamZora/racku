@@ -97,6 +97,7 @@ import type {
   UpdateRecord,
 } from "./reports.ts";
 import { cancelStreams } from "./streams.ts";
+import { armTimer, type LongTimer } from "./timers.ts";
 import { detach, transferList } from "./transfer.ts";
 
 export type {
@@ -436,7 +437,7 @@ class Rack implements InstanceHost {
   /** Devices on probation, by name, with the devices that fall back together with them. */
   readonly #probation = new Map<
     string,
-    { until: number; timer: ReturnType<typeof setTimeout>; group: readonly string[] }
+    { until: number; timer: LongTimer | undefined; group: readonly string[] }
   >();
   /** Bundles this rack built, by path; only these are ever deleted. */
   readonly #built = new Map<string, Firmware>();
@@ -814,7 +815,7 @@ class Rack implements InstanceHost {
     slot.error = error;
     // While the rack waits, probation must not run out and make the firmware known-good.
     const group = this.#probation.get(slot.name)?.group ?? [];
-    for (const name of group) clearTimeout(this.#probation.get(name)?.timer);
+    for (const name of group) this.#probation.get(name)?.timer?.clear();
     void stopped.then((closed) => {
       slot.busy = false;
       if (this.#phase !== "running" || slot.removed || slot.installed !== null) return;
@@ -3602,11 +3603,13 @@ class Rack implements InstanceHost {
       }
       if (this.#knownGood.get(name)?.hash === slot.firmware.hash) continue;
       const firmware = slot.firmware;
-      const timer = setTimeout(() => {
+      // A probation longer than a timer can wait, such as 30 days, lasts its whole length.
+      // @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
+      const timer = armTimer(this.#probationMs, () => {
         this.#probation.delete(name);
         if (this.#slots.get(name)?.firmware === firmware) this.#knownGood.set(name, firmware);
-      }, this.#probationMs);
-      timer.unref?.();
+      });
+      timer?.unref();
       this.#probation.set(name, { until: Date.now() + this.#probationMs, timer, group: names });
     }
   }
@@ -3614,7 +3617,7 @@ class Rack implements InstanceHost {
   #endProbation(name: string): void {
     const probation = this.#probation.get(name);
     if (probation === undefined) return;
-    clearTimeout(probation.timer);
+    probation.timer?.clear();
     this.#probation.delete(name);
   }
 

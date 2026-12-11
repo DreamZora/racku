@@ -106,6 +106,8 @@ The state that `restore` receives is `unknown`, since an older instance gave it,
 
 `activate` also receives `scope`. `scope.every(ms, task)` and `scope.after(ms, task)` schedule timers that stop on `deactivate`, and each returns a function that cancels its timer; `scope.signal` aborts on `deactivate`. Errors thrown by timer tasks and event handlers are logged; they do not crash the device. `scope.watchdog(ms, name?)` arms a watchdog for a work loop, as [Hangs and watchdogs](faults.md#hangs-and-watchdogs) describes.
 
+The delays of `scope.every()` and `scope.after()` have no maximum: one longer than 2 147 483 647 ms, about 24.8 days, such as a task every 30 days, waits in full. A device's own `setTimeout()` and `setInterval()` run such a delay after 1 ms, as Bun's timers do, so a device schedules long delays with `scope`.
+
 ## Data and errors
 
 Data that crosses the backplane must survive `structuredClone`: no functions, no class instances. It is copied, unless you move or share binary data as [Binary data](data.md) describes. Throw `new RackError(code, message, data?)` to give callers a code they can branch on. Device codes must not start with `RACK_`, except `RACK_OVERLOADED` for a limit of the device's own, as [Overload](faults.md#overload) describes. Any other exception reaches the caller as `RACK_DEVICE_FAULT`.
