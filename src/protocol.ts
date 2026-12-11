@@ -78,7 +78,10 @@ export interface InheritedListener {
   hostname: string;
   /** The port the listener declared; 0 picks a free one. */
   declared: number;
-  /** Its order among the listeners that declare the same hostname and port. */
+  /**
+   * The order of its `serve()` call among its instance's calls that declare the same hostname
+   * and port, counted as the calls are made, so also for calls made at once.
+   */
   ordinal: number;
   /** The port it got. */
   port: number;
@@ -87,15 +90,22 @@ export interface InheritedListener {
 }
 
 /**
- * Worker to main thread: reserve a listener's address in the rack's table of listeners.
+ * Worker to main thread: reserve a listener's address in the rack's table of listeners. The
+ * Worker host asks once for each `serve()` call.
  *
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#conflicts
  */
 export interface ReserveAsk {
   kind: "reserve";
   hostname: string;
+  /** The port the listener declared; 0 picks a free one. */
   declared: number;
+  /**
+   * The order of its `serve()` call among the instance's calls that declare the same hostname
+   * and port, counted as the calls are made, so also for calls made at once.
+   */
   ordinal: number;
+  /** The port it gets. */
   port: number;
 }
 
@@ -595,9 +605,8 @@ function isArmedWatchdog(value: unknown): boolean {
 
 /**
  * Whether `value` is a {@link ReserveAsk} for an address that `ctx.serve` takes, with the port that
- * the listener got. Its order is only a key of the address, and has no bound: the host counts it
- * after the checks of TLS, so `ctx.serve` calls that run at once can count past the limit of an
- * instance's listeners, which the main thread holds by counting the asks instead.
+ * the listener got. The host counts the order of a `serve()` call as the call is made, among at
+ * most {@link LISTENER_LIMIT} calls of an instance, so the order is below that limit.
  */
 function isReserveAsk(value: unknown): boolean {
   return (
@@ -606,7 +615,7 @@ function isReserveAsk(value: unknown): boolean {
     typeof value.hostname === "string" &&
     value.hostname !== "" &&
     isIndex(value.declared, PORT_MAX + 1) &&
-    isIndex(value.ordinal, Number.MAX_SAFE_INTEGER) &&
+    isIndex(value.ordinal, LISTENER_LIMIT) &&
     isIndex(value.port, PORT_MAX + 1) &&
     value.port !== 0
   );

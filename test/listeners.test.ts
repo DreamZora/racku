@@ -34,6 +34,8 @@ import {
   start,
   wholeResponse,
 } from "racku";
+import { ListenerHost } from "../src/listeners.ts";
+import type { InheritedListener, ReserveAsk } from "../src/protocol.ts";
 import { errorOf, FIXTURES, useRacks, waitFor } from "./fixtures/app.ts";
 import { dripResponse, rawHead } from "./fixtures/net.ts";
 import { blockingPipe } from "./fixtures/pipe.ts";
@@ -448,6 +450,75 @@ describe("listeners", () => {
   }, 20_000);
 
   // @doc docs/guides/listeners.md#swaps-and-faults
+  // @doc docs/guides/listeners.md#observation
+  test("listeners on port 0 that serve() opens at once keep their ports, each its own, through swaps and restarts", async () => {
+    const { running } = await startRack(
+      listenerRack({ port: 0, tls: ONE, more: [{ port: 0 }, { port: 0 }], atOnce: true }),
+    );
+    const urls = () => statusOf(running).listeners.map((listener) => listener.url);
+    const before = urls();
+    // In the order of the serve() calls: the TLS listener, whose checks await, comes first.
+    expect(before[0]).toBe((await urlOf(running)).href);
+    expect(before.map((url) => new URL(url).protocol)).toEqual(["https:", "http:", "http:"]);
+    expect(new Set(before.map((url) => new URL(url).port)).size).toBe(3);
+    /** Every listener answers on its own port. */
+    const answered = async () => {
+      for (const url of before) {
+        const response = await fetch(new URL("/who", url), {
+          keepalive: false,
+          tls: { rejectUnauthorized: false },
+        });
+        expect(await response.text()).toMatch(/^v1:/);
+      }
+    };
+    await answered();
+    await running.swap("listener");
+    expect(urls()).toEqual(before);
+    await answered();
+    await running.restart("listener", { cascade: false });
+    expect(urls()).toEqual(before);
+    await answered();
+  });
+
+  for (const atOnce of [false, true]) {
+    // @doc docs/guides/listeners.md#swaps-and-faults
+    // @doc docs/guides/listeners.md#observation
+    test(`listeners on port 0 keep their ports by hostname when the next instance opens them in another order, ${atOnce ? "at once" : "one after the other"}`, async () => {
+      const { running } = await startRack(
+        listenerRack({ port: 0, more: [{ port: 0, hostname: "0.0.0.0" }], atOnce }),
+      );
+      const urls = () => statusOf(running).listeners.map((listener) => listener.url);
+      const before = urls();
+      expect(before.map((url) => new URL(url).hostname)).toEqual(["127.0.0.1", "0.0.0.0"]);
+      const [loopback, everywhere] = before.map((url) => Number(new URL(url).port)) as [
+        number,
+        number,
+      ];
+      expect(loopback).not.toBe(everywhere);
+      /**
+       * Which listener answers on each port, reached through 127.0.0.1, since Windows connects to
+       * no 0.0.0.0: the one on 0.0.0.0 serves any host, and the one on 127.0.0.1 refuses it.
+       */
+      const answered = async () => {
+        const lines = ["GET /who HTTP/1.1", "Host: anything.test", "Connection: close"];
+        expect(await rawStatus(loopback, lines)).toStartWith("HTTP/1.1 403");
+        expect(await rawStatus(everywhere, lines)).toStartWith("HTTP/1.1 200");
+      };
+      await answered();
+      // The next instance opens the listener on 0.0.0.0 first, and status() lists it first.
+      steer({ reverse: true });
+      await running.swap("listener");
+      expect(urls()).toEqual(before.toReversed());
+      await answered();
+      // The one after it opens them in the first order again, after the stop of the one before.
+      steer({});
+      await running.restart("listener", { cascade: false });
+      expect(urls()).toEqual(before);
+      await answered();
+    });
+  }
+
+  // @doc docs/guides/listeners.md#swaps-and-faults
   test("a thread stuck in native code keeps its port, and status() lists its listeners", async () => {
     const dir = await mkdtemp(join(tmpdir(), "racku-test-"));
     const pipe = await blockingPipe(dir);
@@ -510,6 +581,27 @@ describe("listener conflicts", () => {
     expect(error.data).toMatchObject({ holder: "listener" });
   });
 
+  // The table refuses the second listener before anything binds its address, so ::1 needs no
+  // IPv6 on the machine.
+  for (const [hostname, atOnce] of [
+    ["127.0.0.1", false],
+    ["0.0.0.0", false],
+    ["::1", false],
+    ["127.0.0.1", true],
+    ["::1", true],
+  ] as const) {
+    test(`two listeners of one device on one port conflict: 127.0.0.1 and ${hostname}, ${atOnce ? "opened at once" : "one after the other"}`, async () => {
+      const port = await freePort();
+      const error = await errorOf(
+        startRack(listenerRack({ port, more: [{ port, hostname }], atOnce })),
+      );
+      expect([error.code, error.data]).toEqual([
+        "RACK_HOOK_FAILED",
+        { listener: `${hostname}:${port}`, holder: "listener" },
+      ]);
+    });
+  }
+
   for (const reusePort of [false, true]) {
     test(`a port that another process holds ${reusePort ? "with" : "without"} reusePort fails with the holder "another process"`, async () => {
       const port = await freePort();
@@ -554,6 +646,130 @@ describe("listener conflicts", () => {
     } finally {
       await other.stop(true);
     }
+  });
+});
+
+// The Worker host on its own, with probes that give the ports a test picks, as the system can:
+// it gives a probe the port that another probe just closed, rarely, which no test can make happen.
+// @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
+// @decision .agents/decisions/261118_070617-panels-as-devices.md#conflicts
+describe("serve() calls in the Worker host", () => {
+  /** A host of listeners whose probes `probe` answers, in `powerOn`, and the asks it made. */
+  function hostOf(
+    probe: (hostname: string, port: number) => Promise<number>,
+    inherited: InheritedListener[] = [],
+  ) {
+    const asks: ReserveAsk[] = [];
+    const host = new ListenerHost({
+      name: () => "probed",
+      queueLimit: () => 1,
+      ask: (ask) => {
+        asks.push(ask);
+        return Promise.resolve(undefined);
+      },
+      report: () => {},
+      log: () => {},
+      count: () => {},
+      wake: () => {},
+      probe,
+    });
+    host.begin(inherited);
+    return { host, asks };
+  }
+
+  /** A probe that gives the ports of `ports` in turn for port 0, and counts its probes. */
+  function scripted(ports: number[]) {
+    const probes = { count: 0 };
+    const probe = (_hostname: string, port: number) => {
+      probes.count++;
+      if (port !== 0) return Promise.resolve(port);
+      const next = ports.shift();
+      return next === undefined ? Promise.reject(new Error("no port left")) : Promise.resolve(next);
+    };
+    return { probe, probes };
+  }
+
+  const urls = (host: ListenerHost) => host.reports().map((report) => [report.index, report.url]);
+  const placed = (asks: ReserveAsk[]) =>
+    asks.map((ask): [number, number] => [ask.ordinal, ask.port]);
+
+  test("calls made at once take their places in the order of the calls, whichever finishes first", async () => {
+    // The first call's probe answers last.
+    const delays = [30, 0];
+    let next = 5001;
+    const { host, asks } = hostOf(async () => {
+      const port = next++;
+      await Bun.sleep(delays.shift() ?? 0);
+      return port;
+    });
+    await Promise.all([host.serve({ port: 0 }), host.serve({ port: 0 })]);
+    await host.end();
+    expect(placed(asks)).toEqual([
+      [1, 5002],
+      [0, 5001],
+    ]);
+    expect(urls(host)).toEqual([
+      [0, "http://127.0.0.1:5001/"],
+      [1, "http://127.0.0.1:5002/"],
+    ]);
+  });
+
+  test("of 17 calls made at once, the host itself refuses the last", async () => {
+    let next = 5001;
+    const { host, asks } = hostOf(async () => next++);
+    const calls = Array.from({ length: 17 }, () => host.serve({ port: 0 }));
+    const outcomes = await Promise.allSettled(calls);
+    expect(outcomes.filter((outcome) => outcome.status === "fulfilled")).toHaveLength(16);
+    const last = outcomes[16] as PromiseRejectedResult;
+    const error = last.reason as RackError;
+    expect([error.code, error.message]).toEqual([
+      "RACK_HOOK_FAILED",
+      "probed: ctx.serve: an instance has at most 16 listeners",
+    ]);
+    expect(asks).toHaveLength(16);
+    expect(await errorOf(host.end())).toBe(error);
+  });
+
+  for (const atOnce of [false, true]) {
+    test(`a probe that gives the port of another listener of the instance probes again, ${atOnce ? "at once" : "one after the other"}`, async () => {
+      const { host, asks } = hostOf(scripted([5001, 5001, 5002]).probe);
+      if (atOnce) await Promise.all([host.serve({ port: 0 }), host.serve({ port: 0 })]);
+      else for (let i = 0; i < 2; i++) await host.serve({ port: 0 });
+      await host.end();
+      expect(placed(asks).sort(([a], [b]) => a - b)).toEqual([
+        [0, 5001],
+        [1, 5002],
+      ]);
+      expect(urls(host)).toEqual([
+        [0, "http://127.0.0.1:5001/"],
+        [1, "http://127.0.0.1:5002/"],
+      ]);
+    });
+  }
+
+  test("a probe that gives a port that the device keeps for another listener probes again", async () => {
+    const kept = { hostname: "127.0.0.1", declared: 0, ordinal: 0, port: 5001, held: false };
+    const { host, asks } = hostOf(scripted([5001, 5002]).probe, [kept]);
+    await host.serve({ hostname: "localhost", port: 0 });
+    await host.end();
+    expect(asks).toEqual([
+      { kind: "reserve", hostname: "localhost", declared: 0, ordinal: 0, port: 5002 },
+    ]);
+  });
+
+  test("a listener whose probes give such ports 8 times in a row fails, and powerOn with it", async () => {
+    const { probe, probes } = scripted(Array(9).fill(5001));
+    const { host, asks } = hostOf(probe);
+    await host.serve({ port: 0 });
+    const error = await errorOf(host.serve({ port: 0 }));
+    expect([error.code, error.message, error.data]).toEqual([
+      "RACK_HOOK_FAILED",
+      "probed: ctx.serve: 127.0.0.1:0 got no free port: the system gave 8 ports in a row that other listeners of the device have",
+      { listener: "127.0.0.1:0" },
+    ]);
+    expect(probes.count).toBe(9);
+    expect(placed(asks)).toEqual([[0, 5001]]);
+    expect(await errorOf(host.end())).toBe(error);
   });
 });
 

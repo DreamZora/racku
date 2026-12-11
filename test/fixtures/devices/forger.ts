@@ -9,8 +9,8 @@
  * - `replies`, by the kind of a request, or by the hook of a `hook` request, the reply that the
  *   device posts for each later such request, with its id;
  * - `serve`, how many listeners the device opens in powerOn, all at once;
- * - `asks`, how many asks for listeners' addresses the device posts in powerOn, each for a host
- *   name of its own, before it waits for their answers;
+ * - `asks`, the asks for listeners' addresses that the device posts in powerOn, before it waits
+ *   for their answers: a number of them, each for a host name of its own, or a list of the asks;
  * - `fail: "activate"`, to throw from `activate` an error whose message isn't text.
  */
 import { connector, device, type Listener, RackError, rpc } from "racku";
@@ -38,9 +38,23 @@ const steer = JSON.parse(process.env.RACKU_TEST_FORGER ?? "{}", (_key, value: un
   boot?: Record<string, unknown>;
   replies?: Record<string, Record<string, unknown>>;
   serve?: number;
-  asks?: number;
+  asks?: number | Record<string, unknown>[];
   fail?: string;
 };
+
+/** The asks that the device posts in powerOn. */
+const asks: Record<string, unknown>[] = Array.isArray(steer.asks)
+  ? steer.asks
+  : Array.from({ length: steer.asks ?? 0 }, (_, index) => {
+      const port = 40_000 + index;
+      return {
+        kind: "reserve",
+        hostname: `forged-${index}.test`,
+        declared: port,
+        ordinal: 0,
+        port,
+      };
+    });
 
 /** The Worker's own channel, as device code reaches it. */
 const channel = globalThis as unknown as {
@@ -72,7 +86,7 @@ channel.addEventListener("message", (event) => {
   if (message.op === "answer") {
     if (typeof message.id !== "number" || message.id < FIRST_ASK) return;
     answers.set(message.id, message.ok === true ? "ok" : String(message.error?.code));
-    if (answers.size === steer.asks) allAnswered.resolve();
+    if (answers.size === asks.length) allAnswered.resolve();
     return;
   }
   if (message.op === "hook" && message.hook === "powerOn") inherited = message.listeners;
@@ -89,11 +103,8 @@ function untextual(): Error {
 }
 
 /** Posts the asks, and waits for their answers, at most 5 s. */
-async function ask(count: number): Promise<void> {
-  for (let index = 0; index < count; index++) {
-    const port = 40_000 + index;
-    const hostname = `forged-${index}.test`;
-    const ask = { kind: "reserve", hostname, declared: port, ordinal: 0, port };
+async function ask(): Promise<void> {
+  for (const [index, ask] of asks.entries()) {
     channel.postMessage({ op: "ask", id: FIRST_ASK + index, ask });
   }
   await Promise.race([allAnswered.promise, Bun.sleep(5_000)]);
@@ -111,7 +122,7 @@ export default device({
       ),
     );
     first = opened[0];
-    if ((steer.asks ?? 0) > 0) await ask(steer.asks ?? 0);
+    if (asks.length > 0) await ask();
     return {
       forger: {
         post(message) {

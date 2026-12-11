@@ -45,12 +45,12 @@ The options are the ones of `Bun.serve` that a device needs: `fetch`, `routes`, 
 - **Cold swaps and restarts:** nothing listens from the stop of the old instance to the end of the new one's `activate`, and connections are refused meanwhile. The new instance listens on the same port.
 - **Unplugs and `stop()`** close the WebSockets with 1001, "going away".
 - **Crashes and watchdog bites** end the instance's connections, and its requests in flight fail. The reset listens on the same port.
-- **Port 0** keeps its port through swaps, restarts, resets, and fallbacks, until the device is unplugged or the rack stops.
+- **Port 0** keeps its port through swaps, restarts, resets, and fallbacks, until the device is unplugged or the rack stops. Each listener on port 0 gets a port of its own, and the next instance's listeners take the ports over by hostname, in the order of their `serve()` calls, also of calls made at once.
 - **Stuck threads:** a thread stuck in native code keeps the listeners it hadn't stopped. The system still accepts connections to them, and nothing answers. `status()` lists them with the stuck thread.
 
 ## Conflicts
 
-Two devices on one port fail with `RACK_HOOK_FAILED`, whatever their hostnames, and so does a port that another process holds, a second rack included. `data` names the `listener`, `<hostname>:<port>`, and its `holder`: the device, or `another process`, with the system's code in `cause`. On macOS, the check doesn't see another process that holds the port on another hostname, such as `0.0.0.0` against `127.0.0.1`. IPv6 was not measured.
+Two listeners on one port fail with `RACK_HOOK_FAILED`, whatever their hostnames, whether two devices open them or one: a device can't listen on both `127.0.0.1` and `::1` on one port. So does a port that another process holds, a second rack included. `data` names the `listener`, `<hostname>:<port>`, and its `holder`: the device, or `another process`, with the system's code in `cause`. Only the old and the new instance of a device share a port, during a hot swap. On macOS, the check doesn't see another process that holds the port on another hostname, such as `0.0.0.0` against `127.0.0.1`. IPv6 was not measured.
 
 ## Certificates
 
@@ -76,4 +76,4 @@ When a handler answers after an `await`, Bun 1.4.4 writes the head of a body of 
 
 ## Observation
 
-`status()` lists each listener of the installed instance under `listeners`: its `url`, its `certificates`, with `subject`, `serverName`, and `notAfter`, its `requests` in flight, and its open `webSockets`. The log reports `listening`, `listener handed over`, and `listener closed`, with `data.url`, and `certificates replaced` and `certificates rejected`.
+`status()` lists each listener of the installed instance under `listeners`, in the order of their `serve()` calls: its `url`, its `certificates`, with `subject`, `serverName`, and `notAfter`, its `requests` in flight, and its open `webSockets`. The log reports `listening`, `listener handed over`, and `listener closed`, with `data.url`, and `certificates replaced` and `certificates rejected`.

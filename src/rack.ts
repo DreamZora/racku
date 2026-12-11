@@ -604,17 +604,28 @@ class Rack implements InstanceHost {
 
   /**
    * Reserves a listener's address for an instance in `powerOn`. Two listeners on one port
-   * conflict, whatever their hostnames, unless they belong to two instances of one device, as
-   * in a hot swap.
+   * conflict, whatever their hostnames, also two of one instance, unless they belong to two
+   * instances of one device, as in a hot swap. An address that the instance reserved already,
+   * by its hostname, declared port, and order, is refused too: the Worker host asks once for each
+   * `serve()` call, each with an order of its own, so only device code can ask for one again.
    *
    * @decision .agents/decisions/261118_070617-panels-as-devices.md#conflicts
+   * @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
    */
   onAsk(instance: Instance, ask: ReserveAsk): Promise<unknown> {
     const device = instance.slot;
-    const listener = `${ask.hostname}:${ask.port}`;
+    const { hostname, declared, ordinal, port } = ask;
+    const listener = `${hostname}:${port}`;
+    const same = (a: Omit<InheritedListener, "held">) =>
+      a.hostname === hostname && a.declared === declared && a.ordinal === ordinal;
+    if (this.#addresses.get(instance)?.some(same) === true) {
+      const message = `${device}: ctx.serve: the instance asked twice for listener ${ordinal} of ${hostname}:${declared}`;
+      return Promise.reject(new RackError("RACK_HOOK_FAILED", message, { listener }));
+    }
     for (const [other, addresses] of this.#addresses) {
-      if (other === instance) continue;
-      const clash = addresses.find((a) => a.port === ask.port && a.device !== device);
+      const clash = addresses.find(
+        (a) => a.port === port && (other === instance || a.device !== device),
+      );
       if (clash !== undefined) {
         const message = `${device}: ctx.serve: ${listener} is taken by ${clash.device}`;
         return Promise.reject(
@@ -629,12 +640,8 @@ class Rack implements InstanceHost {
       // The thread holds its ports until it stops, even after its Worker is gone.
       void instance.closed.then(() => this.#addresses.delete(instance));
     }
-    const same = (a: Omit<InheritedListener, "held">) =>
-      a.hostname === ask.hostname && a.declared === ask.declared && a.ordinal === ask.ordinal;
-    const { hostname, declared, ordinal, port } = ask;
-    const address = addresses.find(same);
-    if (address === undefined) addresses.push({ device, hostname, declared, ordinal, port });
-    else address.port = port;
+    addresses.push({ device, hostname, declared, ordinal, port });
+    // Kept for the device's later instances, which reserve the same address again.
     const ports = this.#ports.get(device) ?? [];
     const kept = ports.find(same);
     if (kept === undefined) ports.push({ hostname, declared, ordinal, port });

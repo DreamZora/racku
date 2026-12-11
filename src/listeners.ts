@@ -37,6 +37,11 @@ const DEFAULT_WS_IDLE = 120;
 const DEFAULT_WS_BUFFERED = MiB;
 /** How often the counters in shared memory catch up with Bun's, for what no event reports. */
 const TICK_MS = 100;
+/**
+ * How many times a listener on port 0 asks the system for a free port, at most, while the
+ * system gives it ports that other listeners of its device have.
+ */
+const PROBE_TRIES = 8;
 
 /** A certificate and its key in PEM, for a listener. */
 export interface ListenerTls {
@@ -109,7 +114,10 @@ export interface ListenerHandlers<T = unknown> {
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#defaults-and-bounds
  */
 export interface ServeOptions<T = unknown> extends ListenerHandlers<T> {
-  /** 0 to 65 535; 0 picks a free port, which the device keeps while the rack runs. */
+  /**
+   * 0 to 65 535; 0 picks a free port, which the device keeps while the rack runs. Two listeners
+   * of the rack can't share a port, whatever their hostnames, also two of one device.
+   */
   port: number;
   /** The address to listen on; default `127.0.0.1`. */
   hostname?: string;
@@ -343,6 +351,26 @@ interface State {
   listener: Listener;
 }
 
+/**
+ * The place that a `serve()` call claims among the listeners of its instance as the call is made,
+ * before anything awaits, so that calls made at once take the places of the order they were made
+ * in, as calls made one after the other do.
+ *
+ * @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
+ */
+interface Claim {
+  /** Its index among the instance's listeners, and of its counters. */
+  readonly index: number;
+  readonly hostname: string;
+  readonly declared: number;
+  /** Its order among the instance's `serve()` calls that declare the same hostname and port. */
+  readonly ordinal: number;
+  /** The listener of the device's earlier instances that it takes over, if any. */
+  readonly inherited: InheritedListener | undefined;
+  /** Its port once known: the one it declared, the one it takes over, or one a probe gave it. */
+  port: number | undefined;
+}
+
 /** Handlers after checking, with routes wrapped once per listener. */
 interface Normalized {
   fetch: ListenerHandler | undefined;
@@ -366,6 +394,11 @@ export interface ListenerHostOptions {
   count: (index: number, requests: number, webSockets: number) => void;
   /** Called when requests or messages finish, so that drains can resolve. */
   wake: () => void;
+  /**
+   * Binds an address without `reusePort`, closes it at once, and returns its port, as
+   * {@link checkBind} does, which is the default; tests give one that returns the ports they pick.
+   */
+  probe?: (hostname: string, port: number, listener: string) => Promise<number>;
 }
 
 function invalid(message: string, data?: unknown): RackError {
@@ -670,7 +703,14 @@ async function checkBind(hostname: string, port: number, listener: string): Prom
 /** The listeners of one instance. */
 export class ListenerHost {
   readonly #options: ListenerHostOptions;
+  readonly #probe: (hostname: string, port: number, listener: string) => Promise<number>;
+  /** The listeners whose `serve()` calls succeeded, in the order of the calls. */
   readonly #states: State[] = [];
+  /**
+   * The places of the instance's `serve()` calls, in the order of the calls, those still running
+   * included. An instance runs `powerOn` once, so these are the calls of its `powerOn`.
+   */
+  readonly #claims: Claim[] = [];
   #inherited: InheritedListener[] = [];
   /** The `serve()` calls of the `powerOn` that runs; unset outside `powerOn`. */
   #declaring: Promise<unknown>[] | undefined;
@@ -685,6 +725,7 @@ export class ListenerHost {
 
   constructor(options: ListenerHostOptions) {
     this.#options = options;
+    this.#probe = options.probe ?? checkBind;
   }
 
   /** Request handlers and WebSocket message handlers that haven't returned; drains wait for them. */
@@ -760,9 +801,6 @@ export class ListenerHost {
       if (!Number.isInteger(declared) || declared < 0 || declared > 65_535) {
         throw invalid("port must be a whole number from 0 to 65 535");
       }
-      if (this.#states.length >= LISTENER_LIMIT) {
-        throw invalid(`an instance has at most ${LISTENER_LIMIT} listeners`);
-      }
       const handlers = checkHandlers(options, "ctx.serve");
       const ws = options.websocket ?? {};
       const limits: Limits = {
@@ -795,28 +833,26 @@ export class ListenerHost {
       } else if (options.allowedHosts !== undefined && !Array.isArray(options.allowedHosts)) {
         throw invalid("allowedHosts must be a list of host names");
       }
+      // The place is claimed before anything awaits, as the call is made.
+      const claim = this.#claim(hostname, declared);
+      const { index, ordinal, inherited } = claim;
       // Bun checks certificates only when a server binds, after activate; this checks them now.
       const pairs = options.tls === undefined ? undefined : await readPairs(options.tls);
       if (pairs !== undefined) await checkPairs(pairs);
-      const ordinal = this.#states.filter(
-        (s) => s.hostname === hostname && s.declared === declared,
-      ).length;
-      const inherited = this.#inherited.find(
-        (i) => i.hostname === hostname && i.declared === declared && i.ordinal === ordinal,
-      );
-      let port = inherited?.port ?? declared;
+      let port = claim.port ?? 0;
       const reserve = () =>
         this.#options.ask({ kind: "reserve", hostname, declared, ordinal, port });
       // A port the rack knows is reserved first, so that a device that holds it is named.
       if (port !== 0) await reserve();
       // An instance of the device that holds the port listens with reusePort; any other holder
-      // makes a bind without it fail.
-      if (inherited?.held !== true) port = await checkBind(hostname, port, listener);
+      // makes a bind without it fail. Port 0 is checked first, since the check picks the port.
+      if (port === 0) port = await this.#freePort(claim, listener);
+      else if (inherited?.held !== true) port = await this.#probe(hostname, port, listener);
       if (declared === 0 && inherited === undefined) await reserve();
       const protocol = pairs === undefined ? "http" : "https";
       const host = hostname.includes(":") ? `[${hostname}]` : hostname;
       state = {
-        index: this.#states.length,
+        index,
         hostname,
         declared,
         ordinal,
@@ -839,9 +875,80 @@ export class ListenerHost {
       throw fail(error);
     }
     state.listener = this.#facade(state);
-    this.#states.push(state);
+    // In the order of the calls, which status() shows, whichever call finished first.
+    const later = this.#states.findIndex((each) => each.index > state.index);
+    this.#states.splice(later < 0 ? this.#states.length : later, 0, state);
     this.#report();
     return state.listener;
+  }
+
+  /**
+   * Claims the next place among the instance's listeners for a `serve()` call, as it is made:
+   * its index, and its order among the calls that declare the same hostname and port, by which
+   * it takes over a listener of the device's earlier instances. Calls made at once, that don't
+   * wait for each other, so get the places that calls made one after the other would.
+   *
+   * @throws RackError `RACK_INVALID_CONFIG` past {@link LISTENER_LIMIT} listeners.
+   * @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
+   */
+  #claim(hostname: string, declared: number): Claim {
+    if (this.#claims.length >= LISTENER_LIMIT) {
+      throw invalid(`an instance has at most ${LISTENER_LIMIT} listeners`);
+    }
+    const ordinal = this.#claims.filter(
+      (c) => c.hostname === hostname && c.declared === declared,
+    ).length;
+    const inherited = this.#inherited.find(
+      (i) => i.hostname === hostname && i.declared === declared && i.ordinal === ordinal,
+    );
+    const port = inherited?.port ?? (declared === 0 ? undefined : declared);
+    const claim: Claim = {
+      index: this.#claims.length,
+      hostname,
+      declared,
+      ordinal,
+      inherited,
+      port,
+    };
+    this.#claims.push(claim);
+    return claim;
+  }
+
+  /**
+   * Picks a free port for a listener on port 0 that takes over none. The system can give a probe
+   * the port that another probe just closed, so a port that another listener of the device has
+   * makes it probe again, with at most {@link PROBE_TRIES} probes in all, rather than fail as a
+   * conflict.
+   *
+   * @throws RackError `RACK_HOOK_FAILED` when a probe fails, or every probe gives such a port.
+   * @decision .agents/decisions/261118_070617-panels-as-devices.md#conflicts
+   */
+  async #freePort(claim: Claim, listener: string): Promise<number> {
+    for (let tries = 0; tries < PROBE_TRIES; tries++) {
+      const port = await this.#probe(claim.hostname, 0, listener);
+      // Checked and kept in one turn of the event loop, so that of two probes that got one port,
+      // the second sees the first's.
+      if (!this.#portTaken(port, claim)) {
+        claim.port = port;
+        return port;
+      }
+    }
+    throw new RackError(
+      "RACK_HOOK_FAILED",
+      `${this.#options.name()}: ctx.serve: ${listener} got no free port: the system gave ${PROBE_TRIES} ports in a row that other listeners of the device have`,
+      { listener },
+    );
+  }
+
+  /**
+   * Whether another listener of the device has the port: one of the instance's other `serve()`
+   * calls, or one of the device's earlier instances, whose ports the rack keeps for the device.
+   */
+  #portTaken(port: number, claim: Claim): boolean {
+    return (
+      this.#claims.some((other) => other !== claim && other.port === port) ||
+      this.#inherited.some((inherited) => inherited.port === port)
+    );
   }
 
   /**

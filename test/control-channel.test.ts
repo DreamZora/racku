@@ -183,6 +183,15 @@ describe("asks", () => {
     expect((await seen(running)).inherited).toEqual([]);
   });
 
+  test("an ask in powerOn whose order is past an instance's 16 listeners is dropped, and leaves the next instance no address", async () => {
+    // The device posts it as the powerOn request arrives, while the rack waits for the reply.
+    steer({ replies: { powerOn: { op: "ask", ask: { ...reserve, ordinal: 16 } } } });
+    const { running, rec } = await startRack(RACK);
+    await droppedOnce(running, rec);
+    await running.swap("forger");
+    expect((await seen(running)).inherited).toEqual([]);
+  });
+
   test("an instance's asks past its 16 listeners are refused, and the next inherits 16 addresses", async () => {
     steer({ asks: 20 });
     const { running, rec } = await startRack(RACK);
@@ -191,6 +200,28 @@ describe("asks", () => {
     await running.swap("forger");
     const after = await seen(running);
     expect(after.inherited).toHaveLength(16);
+    expect(after.answers).toEqual(answers);
+    expect(dropped(rec)).toEqual([]);
+  });
+
+  // @decision .agents/decisions/261118_070617-panels-as-devices.md#conflicts
+  test("asks that repeat an address of the instance, or take a port it reserved, are refused, and the next instance inherits the first", async () => {
+    const address = { hostname: "forged.test", declared: 0, ordinal: 0 };
+    steer({
+      asks: [
+        { kind: "reserve", ...address, port: 40_000 },
+        // The Worker host never asks for one address twice; this would move the first's port.
+        { kind: "reserve", ...address, port: 40_001 },
+        // Another address, on the port that the instance reserved for the first.
+        { kind: "reserve", ...address, hostname: "other.test", port: 40_000 },
+      ],
+    });
+    const { running, rec } = await startRack(RACK);
+    const answers = ["ok", "RACK_HOOK_FAILED", "RACK_HOOK_FAILED"];
+    expect((await seen(running)).answers).toEqual(answers);
+    await running.swap("forger");
+    const after = await seen(running);
+    expect(after.inherited).toEqual([{ ...address, port: 40_000, held: false }]);
     expect(after.answers).toEqual(answers);
     expect(dropped(rec)).toEqual([]);
   });

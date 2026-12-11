@@ -4,7 +4,8 @@
  *
  * A test steers the next instance through `RACKU_TEST_LISTENER` in the environment, which a
  * Worker copies when it starts: JSON with `fail`, the hook the instance fails, `activateMs`, how
- * long its `activate` takes, and `jam`, a pipe that `/jam` blocks the thread on.
+ * long its `activate` takes, `jam`, a pipe that `/jam` blocks the thread on, and `reverse`, which
+ * makes the instance open its listeners last to first.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -44,6 +45,8 @@ export const ListenerConfig = v.optional(
     lateServe: v.optional(v.boolean(), false),
     /** More listeners, after the first. */
     more: v.optional(v.array(Address), []),
+    /** Opens every listener at once, with serve() calls that don't wait for each other. */
+    atOnce: v.optional(v.boolean(), false),
   }),
   {},
 );
@@ -55,6 +58,7 @@ const steer = JSON.parse(process.env.RACKU_TEST_LISTENER ?? "{}") as {
   fail?: string;
   activateMs?: number;
   jam?: string;
+  reverse?: boolean;
 };
 /** Which instance this is: every instance of the device has its own. */
 const instance = Math.random().toString(36).slice(2, 8);
@@ -213,14 +217,23 @@ export function listenerDevice(model: string, handover: boolean, swap: "hot" | "
       const main = options(ctx.config);
       const tls = tlsOf(ctx.config, ctx.baseDir);
       if (tls !== undefined) main.tls = tls;
-      if (ctx.config.catchServe) {
-        try {
-          first = await ctx.serve(main);
-        } catch {
-          // On purpose: the device powers on without its listener, which the rack refuses.
+      const all = [main, ...ctx.config.more.map(options)];
+      if (steer.reverse === true) all.reverse();
+      if (ctx.config.atOnce) {
+        const opened = await Promise.all(all.map((each) => ctx.serve(each)));
+        first = opened[all.indexOf(main)];
+      } else {
+        for (const each of all) {
+          if (each !== main) await ctx.serve(each);
+          else if (ctx.config.catchServe) {
+            try {
+              first = await ctx.serve(main);
+            } catch {
+              // On purpose: the device powers on without its listener, which the rack refuses.
+            }
+          } else first = await ctx.serve(main);
         }
-      } else first = await ctx.serve(main);
-      for (const address of ctx.config.more) await ctx.serve(options(address));
+      }
       fail("powerOn");
       return {
         control: {

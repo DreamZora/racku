@@ -643,7 +643,8 @@ export class Instance {
       this.#dropForeign();
       return;
     }
-    // The host checks its own limit before it awaits, which serve() calls made at once all pass.
+    // The host holds the limit for its serve() calls, which it counts as they are made, at once
+    // too; this holds it for asks that device code posts itself.
     if (this.#asks >= LISTENER_LIMIT) {
       const { hostname, declared } = notice.ask;
       const message = `${this.slot}: ctx.serve: an instance has at most ${LISTENER_LIMIT} listeners`;
