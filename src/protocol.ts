@@ -2,11 +2,13 @@
  * Messages exchanged between the rack main thread and the Workers that host devices, and between
  * Workers over links.
  *
- * The control channel (the Worker's own `postMessage`) carries boot, lifecycle hooks, link
- * management, metrics, and logs. The data channel (a `MessagePort` transferred at boot) carries
- * calls from outside the rack. A link (one `MessageChannel` per wire) carries calls, results,
- * cancellations, subscriptions, events, and hold markers between two devices. Every message is
- * structured-cloneable; errors travel as {@link WireError}.
+ * The control channel (a `MessagePort` that the Worker's first message hands over) carries boot,
+ * lifecycle hooks, link management, metrics, and logs. The Worker's own `postMessage` carries
+ * nothing else of racku's: device code and its libraries can post and listen there. The data
+ * channel (a `MessagePort` transferred at boot) carries calls from outside the rack. A link (one
+ * `MessageChannel` per wire) carries calls, results, cancellations, subscriptions, events, and
+ * hold markers between two devices. Every message is structured-cloneable; errors travel as
+ * {@link WireError}.
  *
  * The receiver of each message from a device's thread checks it before it reads it, with the
  * checks here, in a realm that the sending device's code can't change.
@@ -17,6 +19,7 @@
  * @decision .agents/decisions/261118_071155-backplane-streams.md#transport
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#listeners
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+ * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
  */
 import type { ConnectorInfo } from "./connector.ts";
 import type { HookName, LogLevel } from "./device.ts";
@@ -382,6 +385,31 @@ export interface FaultRequest {
 /** A hold marker a drain waits for: the link it travels on, and the hold it belongs to. */
 export type Marker = [link: number, token: number];
 
+/**
+ * Main thread to Worker, the Worker's first message, and the only one of racku's on the Worker's
+ * own channel: the Worker's end of the instance's control port. Every control request, reply,
+ * answer, and notice travels on the port from then on.
+ *
+ * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+ */
+export interface ControlHandOver {
+  op: "control";
+  port: MessagePort;
+}
+
+/**
+ * The control port that the Worker's first message hands over, when the message is an object
+ * whose `op` is `"control"` and whose `port` is a `MessagePort`.
+ *
+ * @returns The port, or `undefined` for any other message, with which the Worker host reads no
+ *   request.
+ * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+ */
+export function controlPortOf(value: unknown): MessagePort | undefined {
+  if (!isRecord(value) || value.op !== "control") return undefined;
+  return value.port instanceof MessagePort ? value.port : undefined;
+}
+
 /** A control-channel request. */
 export type ControlRequest =
   | BootRequest
@@ -455,7 +483,7 @@ export interface ListenersNotice {
   listeners: ListenerReport[];
 }
 
-/** Anything a Worker posts on the control channel. */
+/** Anything a Worker host posts on the control port. */
 export type ControlNotice = ControlReply | LogNotice | WatchdogNotice | AskNotice | ListenersNotice;
 
 const LOG_LEVELS: ReadonlySet<unknown> = new Set(["debug", "info", "warn", "error"]);
@@ -464,16 +492,17 @@ const LOG_LEVELS: ReadonlySet<unknown> = new Set(["debug", "info", "warn", "erro
 const PORT_MAX = 65_535;
 
 /**
- * Whether a message on the control channel is one that the Worker host posts: of a kind it
- * posts, with every field that the main thread reads of the type, and within the range, that the
- * host gives it. Device code can post on that channel too, with `postMessage`, so the main thread
- * checks each message before it reads one. A message that would make it throw, read past the
- * instance's shared counters, or touch the event-loop watchdog fails.
+ * Whether a message on the control port is one that the Worker host posts: of a kind it posts,
+ * with every field that the main thread reads of the type, and within the range, that the host
+ * gives it. Code that took the port, by replacing built-ins of its Worker, can post on it too, so
+ * the main thread checks each message before it reads one. A message that would make it throw,
+ * read past the instance's shared counters, or touch the event-loop watchdog fails.
  *
  * The value of a reply that succeeded depends on its request; {@link isReplyValue} checks it.
  *
  * @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
  * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
+ * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
  */
 export function isControlNotice(value: unknown): value is ControlNotice {
   if (!isRecord(value)) return false;
@@ -528,7 +557,8 @@ export function isReplyValue(op: ControlRequest["op"], value: unknown): boolean 
  * names the device `name`, or its model when `name` is `undefined`, as the Worker host names it.
  *
  * The host answers with data that fails when a device file's default export carries the device
- * brand without coming from `device()`, and device code can answer ahead of the host.
+ * brand without coming from `device()`, and code that took the control port can answer ahead of
+ * the host.
  *
  * @returns The answer's fault, to follow "answered with".
  * @decision .agents/decisions/261210_082430-chassis-form.md#evidence

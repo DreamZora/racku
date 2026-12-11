@@ -49,6 +49,7 @@ The documentation ships with the package, and this skill names each document by 
 - **Every call times out**, after 30 s by default, and every queue between devices is bounded; work beyond a bound fails with `RACK_OVERLOADED`: `node_modules/racku/docs/reference/limits.md`.
 - **A device's own error codes** must not start with `RACK_`, except `RACK_OVERLOADED` for a limit of its own: `node_modules/racku/docs/guides/devices.md#data-and-errors`.
 - **Each Worker gets a copy of `process.env`** as it is when the Worker starts: `node_modules/racku/docs/guides/devices.md#the-environment`.
+- **A device neither posts nor listens on its Worker's own channel**, with `self.postMessage`, `self.onmessage`, or `parentPort`, which racku doesn't use, and leaves alone the built-ins that racku's Worker host uses in the same Worker, such as `EventTarget.prototype.addEventListener` and the methods of `MessagePort.prototype`: `node_modules/racku/docs/guides/devices.md#a-worker-shared-with-racku`.
 
 ## Where to look
 

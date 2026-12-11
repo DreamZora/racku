@@ -79,6 +79,7 @@ import {
   type ControlNotice,
   type ControlReply,
   type ControlRequest,
+  controlPortOf,
   type DescribeRequest,
   type DrainRequest,
   type Fru,
@@ -327,8 +328,24 @@ const listeners = new ListenerHost({
 const served = new Map<string, Map<string, ServedRpcMetrics>>();
 const emitted = new Map<string, Map<string, EmittedEventMetrics>>();
 
+/**
+ * The instance's control port, which the Worker's first message hands over; every control
+ * request, reply, answer, and notice travels on it.
+ *
+ * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+ */
+let controlPort: MessagePort | undefined;
+
+/**
+ * Posts on the control port. The host posts only once it holds the port: its messages answer the
+ * requests that arrive there, or come from device code, which runs only once a request there
+ * loaded it.
+ *
+ * @throws DataCloneError when the message can't be cloned.
+ */
 function post(message: ControlNotice): void {
-  postMessage(message);
+  if (controlPort === undefined) throw new Error("the Worker host holds no control port yet");
+  controlPort.postMessage(message);
 }
 
 function log(level: LogLevel, message: string, data?: unknown): void {
@@ -404,13 +421,35 @@ function deviceOf(address: string): string {
 
 // ---- Control channel ----
 
-addEventListener("message", (event: MessageEvent<ControlRequest | AnswerMessage>) => {
-  const message = event.data;
-  if (message.op === "answer") answered(message);
-  else void control(message);
-});
+/**
+ * Takes the control port from the Worker's first message, and listens on it alone. The listener
+ * is added at the top level of this module, which has no top-level `await`, so it runs before any
+ * device code can, and it removes itself: device code's listeners on the Worker's own channel,
+ * `self.onmessage`, a listener of `message`, and `parentPort` of `node:worker_threads`, get
+ * nothing of racku's, and an event that device code dispatches there reaches no listener of the
+ * host. Any other first message ends the Worker with an error before the host reads a request,
+ * so no firmware runs.
+ *
+ * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+ */
+function takeControlPort(event: MessageEvent<unknown>): void {
+  removeEventListener("message", takeControlPort);
+  const port = controlPortOf(event.data);
+  if (port === undefined) {
+    throw new Error("the Worker's first message must hand over its control port");
+  }
+  controlPort = port;
+  port.addEventListener("message", (message) => {
+    const request = (message as MessageEvent<ControlRequest | AnswerMessage>).data;
+    if (request.op === "answer") answered(request);
+    else void control(request);
+  });
+  port.start();
+}
 
-/** Asks the main thread, which answers on the control channel. */
+addEventListener("message", takeControlPort);
+
+/** Asks the main thread, which answers on the control port. */
 function ask(question: ReserveAsk): Promise<unknown> {
   const id = nextAsk++;
   return new Promise((resolve, reject) => {

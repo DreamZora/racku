@@ -92,11 +92,12 @@ See [Faults and overload](../guides/faults.md), [Updates](../guides/updates.md#h
 
 ## Dropped messages
 
-Where a message from a device's thread arrives, at the main thread or at another device's Worker host, the receiver checks it, and drops one that its sender's host doesn't send, with a warning that [The log](reports.md#the-log) lists.
+The main thread drops everything that a device's code posts on its Worker's own channel. Where a message from a device's thread arrives on another channel, at the main thread or at another device's Worker host, the receiver checks it, and drops one that its sender's host doesn't send. [The log](reports.md#the-log) lists the warnings of these drops.
 
 | Bound | Value | Beyond it |
 |---|---|---|
 | Warnings of what device code posts on its Worker's own channel | One per instance | Later ones are dropped without a warning. |
+| Warnings of messages on a device's control port that its Worker host doesn't send | One per instance, apart from those of the Worker's own channel | Later ones are dropped without a warning. |
 | Warnings of malformed messages on a device's data channel, at the main thread and at the device's Worker host | One per instance at each end | Later ones are dropped without a warning. |
 | Warnings of malformed messages on a link | One per link | Later ones are dropped without a warning. Each new link warns again, such as the one that a reset of either device makes. |
 

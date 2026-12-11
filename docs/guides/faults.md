@@ -32,6 +32,7 @@ A device can hang without crashing: its event loop stays blocked, or one of its 
 - **When watchdogs watch.** From the end of `activate` to the start of `deactivate`; `hookTimeout` bounds the hooks instead.
 - **Turning them off.** `watchdog: 0`, or `--no-watchdog` for `rack start` and `rack dev`, turns off every watchdog, for example while a debugger holds devices at breakpoints. Raise `watchdog` instead for devices with long synchronous work, such as large SQLite queries.
 - **Observing them.** `status()` lists each device's `watchdogs`, the event loop's first, with their `name`, `timeout`, and `lastFed`. `metrics()` reports each device's event-loop delay as `loop: { delayMs, maxDelayMs }`, the delay of the last tick of the event-loop watchdog's timer and the largest since the instance booted.
+- **What they can't see.** The event-loop watchdog reads a counter that the device's Worker shares with the rack. Code of the device that replaces the built-ins that racku uses in its Worker can reach that counter, and feed it from a thread of its own, which hides a hang of the device's event loop, as [A Worker shared with racku](devices.md#a-worker-shared-with-racku) says.
 
 ## Stuck threads
 

@@ -608,10 +608,12 @@ class Rack implements InstanceHost {
    * conflict, whatever their hostnames, also two of one instance, unless they belong to two
    * instances of one device, as in a hot swap. An address that the instance reserved already,
    * by its hostname, declared port, and order, is refused too: the Worker host asks once for each
-   * `serve()` call, each with an order of its own, so only device code can ask for one again.
+   * `serve()` call, each with an order of its own, so only code that took the instance's control
+   * port, by replacing built-ins of its Worker, can ask for one again.
    *
    * @decision .agents/decisions/261118_070617-panels-as-devices.md#conflicts
    * @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
+   * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
    */
   onAsk(instance: Instance, ask: ReserveAsk): Promise<unknown> {
     const device = instance.slot;

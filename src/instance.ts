@@ -1,6 +1,7 @@
 /**
- * The main thread's handle on one device instance: a Worker running `worker.ts`, its control
- * channel, and the main-thread end of its data channel.
+ * The main thread's handle on one device instance: a Worker running `worker.ts`, the main-thread
+ * ends of its control port and its data channel, and the Worker's own channel, which carries
+ * nothing of racku's but the Worker's first message, the control port.
  *
  * @decision .agents/decisions/261116_024226-backplane-links.md#channels
  * @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
@@ -11,6 +12,7 @@
  * @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
+ * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
  */
 import type { HookName } from "./device.ts";
 import { fromWireError, RackError, toWireError } from "./errors.ts";
@@ -20,6 +22,7 @@ import { packaged } from "./packaged.ts";
 import {
   type AnswerMessage,
   type AskNotice,
+  type ControlHandOver,
   type ControlNotice,
   type ControlPayload,
   type ControlRequest,
@@ -227,6 +230,8 @@ export class Instance {
   listenerReports: ListenerReport[] = [];
 
   readonly #worker: Worker;
+  /** The main thread's end of the control port, which the Worker's first message handed over. */
+  readonly #control: MessagePort;
   readonly #data: MessagePort;
   /** The Worker's end of the data channel, transferred with the boot request. */
   readonly #bootPort: MessagePort;
@@ -248,8 +253,10 @@ export class Instance {
   #nextId = 1;
   #deliberate = false;
   #lastError = "";
-  /** The Worker posted a message that isn't the host's, and the log said so. */
+  /** Device code posted on the Worker's own channel, and the log said so. */
   #foreign = false;
+  /** A message on the control port isn't one that the host sends, and the log said so. */
+  #forged = false;
   /** A message on the data channel failed its check, and the log said so. */
   #malformedData = false;
   /** The asks the main thread took from the Worker: the host asks once for each listener. */
@@ -273,19 +280,35 @@ export class Instance {
     this.#worker = new Worker(packaged()?.workerUrl ?? WORKER_URL, {
       env: { ...process.env } as Record<string, string>,
     });
+    // The Worker host takes the control port from its first message, before any device code
+    // runs, so that racku's control traffic never passes the Worker's own channel.
+    // @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+    const control = new MessageChannel();
+    this.#control = control.port1;
+    this.#worker.postMessage({ op: "control", port: control.port2 } satisfies ControlHandOver, [
+      control.port2,
+    ]);
     const channel = new MessageChannel();
     this.#data = channel.port1;
     this.#bootPort = channel.port2;
     // Everything the Worker posts, and its error and exit, goes through the relay, in order.
-    this.#worker.addEventListener("message", (event: MessageEvent<unknown>) => {
-      const data = event.data;
+    // Only device code and its libraries post on the Worker's own channel, so each message there
+    // is dropped unread, and once the warning is out, without a task of the relay's.
+    // @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
+    this.#worker.addEventListener("message", () => {
+      if (!this.#foreign) relay.run(() => this.#dropForeign());
+    });
+    this.#control.addEventListener("message", (event) => {
+      const data = (event as MessageEvent<unknown>).data;
       relay.run(() => {
-        // Device code can post on this channel too; only the Worker host's messages count.
-        // @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
+        // What arrives after the end answers nothing that still waits.
+        if (this.dead) return;
+        // Code that took the port can post on it too; only the Worker host's messages count.
         if (isControlNotice(data)) this.#onControl(data);
-        else this.#dropForeign();
+        else this.#dropForged();
       });
     });
+    this.#control.start();
     this.#worker.addEventListener("error", (event: ErrorEvent) => {
       const message = event.message;
       relay.run(() => {
@@ -461,7 +484,7 @@ export class Instance {
   }
 
   /**
-   * Sends a control-channel request and waits for its reply.
+   * Sends a request on the control port and waits for its reply.
    *
    * @param transfer Ports that move to the Worker with the request.
    * @throws RackError from the Worker; `RACK_HOOK_FAILED` after `timeout` ms;
@@ -491,7 +514,7 @@ export class Instance {
       const hook = message.op === "hook" ? message.hook : undefined;
       this.#requests.set(id, { op: message.op, hook, resolve, reject, timer });
       try {
-        this.#worker.postMessage({ ...message, id }, transfer);
+        this.#control.postMessage({ ...message, id }, transfer);
       } catch {
         // DataCloneError: only the boot config comes from outside the framework.
         timer?.clear();
@@ -629,7 +652,10 @@ export class Instance {
     });
   }
 
-  /** Warns, once for the instance, that its Worker posted a message that isn't the host's. */
+  /**
+   * Warns, once for the instance, that device code posted on its Worker's own channel, which
+   * racku uses for nothing but the Worker's first message.
+   */
   #dropForeign(): void {
     if (this.#foreign) return;
     this.#foreign = true;
@@ -637,6 +663,23 @@ export class Instance {
       op: "log",
       level: "warn",
       message: "dropped a message that the device posted on its Worker's channel",
+    });
+  }
+
+  /**
+   * Warns, once for the instance and apart from {@link #dropForeign}, that a message on its control
+   * port isn't one that its Worker host sends: only a defect of racku's host, or code that took the
+   * port, sends one.
+   *
+   * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+   */
+  #dropForged(): void {
+    if (this.#forged) return;
+    this.#forged = true;
+    this.#host.onLog(this, {
+      op: "log",
+      level: "warn",
+      message: "dropped a message on the device's control port that its Worker host doesn't send",
     });
   }
 
@@ -650,10 +693,10 @@ export class Instance {
     }
     const request = this.#requests.get(notice.id);
     if (request === undefined) return;
-    // A value that the host doesn't answer the request with came from device code, and the
-    // host's own reply still follows.
+    // A value that the host doesn't answer the request with came from code that took the port,
+    // and the host's own reply still follows.
     if (notice.ok && !isReplyValue(request.op, notice.value)) {
-      this.#dropForeign();
+      this.#dropForged();
       return;
     }
     this.#requests.delete(notice.id);
@@ -671,11 +714,11 @@ export class Instance {
    */
   #onAsk(notice: AskNotice): void {
     if (!this.#poweringOn()) {
-      this.#dropForeign();
+      this.#dropForged();
       return;
     }
     // The host holds the limit for its serve() calls, which it counts as they are made, at once
-    // too; this holds it for asks that device code posts itself.
+    // too; this holds it for asks that code which took the control port posts itself.
     if (this.#asks >= LISTENER_LIMIT) {
       const { hostname, declared } = notice.ask;
       const message = `${this.slot}: ctx.serve: an instance has at most ${LISTENER_LIMIT} listeners`;
@@ -695,7 +738,7 @@ export class Instance {
 
   #answer(message: AnswerMessage): void {
     if (this.dead) return;
-    this.#worker.postMessage(message);
+    this.#control.postMessage(message);
   }
 
   /** Whether the instance's `powerOn` waits for its reply, which comes after the host's asks. */
@@ -792,6 +835,7 @@ export class Instance {
       request.reject(new RackError("RACK_DEVICE_FAULT", `${this.slot}: instance ${detail}`));
     }
     this.#requests.clear();
+    this.#control.close();
     this.#data.close();
     this.#host.onExit(this, this.#deliberate, detail);
   }

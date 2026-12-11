@@ -1,19 +1,26 @@
 /**
- * Tests for the checks of every message from a device's thread where it arrives: the main
- * thread's of each data channel, and a Worker host's of each link and of its own data channel. A
- * message that fails is dropped, with one warning that names its sender, and the receiver serves
- * on; a malformed message no longer crashes another device or ends the rack.
+ * Tests for the channels between a device's thread and the rest of the rack.
  *
- * The tests reach the other end of a real link or data channel through `devices/taker.ts`, whose
- * code replaces `EventTarget.prototype.addEventListener` before its host listens on them.
+ * - Every message from a device's thread is checked where it arrives: at the main thread, each
+ *   message of a data channel, and at a Worker host, each message of a link and of its own data
+ *   channel. A message that fails is dropped, with one warning that names its sender, and the
+ *   receiver serves on; a malformed message no longer crashes another device or ends the rack.
+ *   The tests reach the other end of a real link or data channel through `devices/taker.ts`,
+ *   whose code replaces `EventTarget.prototype.addEventListener` before its host listens on them.
+ * - racku's control traffic travels on a port that the Worker's first message hands over, so the
+ *   Worker's own channel, and `parentPort`, carry nothing of racku's, and the main thread drops
+ *   what device code posts there. `test/control-channel.test.ts` holds the checks of the port.
  *
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
+ * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
  * @decision .agents/decisions/261210_222556-worker-channels.md#tests
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { type RackHandle, type SlotStatus, slot } from "racku";
+import { memkv } from "racku/std";
 import { buildFirmware } from "../src/firmware.ts";
 import { Instance, type InstanceHost } from "../src/instance.ts";
 import {
@@ -24,6 +31,7 @@ import {
   isToConsumer,
   isToProvider,
   type LogNotice,
+  SHARED_LENGTH,
 } from "../src/protocol.ts";
 import { STREAM_PIECE, STREAM_WINDOW } from "../src/streams.ts";
 import {
@@ -287,6 +295,58 @@ describe("the checks of what data channels and links carry", () => {
 
 // ---- Malformed messages on real links and data channels ----
 
+/** An instance of a fixture device that a test runs without a rack, and what it reported. */
+interface Lone {
+  instance: Instance;
+  logs: LogNotice[];
+  data: DataFromWorker[];
+  exits: string[];
+}
+
+/** Boots an instance of `devices/<model>.ts`, named by its model, and runs its `powerOn`. */
+async function powerOn(model: string): Promise<Lone> {
+  const firmware = await buildFirmware(join(FIXTURES, "devices", `${model}.ts`), FIXTURES);
+  const lone: Omit<Lone, "instance"> = { logs: [], data: [], exits: [] };
+  const host: InstanceHost = {
+    onData: (_instance, message) => lone.data.push(message),
+    onLog: (_instance, notice) => lone.logs.push(notice),
+    onExit: (_instance, _deliberate, detail) => lone.exits.push(detail),
+    onBite: () => {},
+    onAsk: () => Promise.resolve(undefined),
+  };
+  const instance = new Instance(firmware, model, host);
+  try {
+    await instance.boot({
+      name: model,
+      u: 1,
+      config: undefined,
+      baseDir: FIXTURES,
+      callTimeout: 5_000,
+      watchdog: 0,
+      queueLimit: 100,
+      timeout: 10_000,
+    });
+    await instance.hook("powerOn", 10_000, { listeners: [] });
+  } catch (error) {
+    await instance.end(5_000);
+    throw error;
+  }
+  return { instance, ...lone };
+}
+
+/** A call from outside the rack, as the backplane posts it on a data channel. */
+const outsideCall = (id: number, port: string, member: string, input: unknown) =>
+  ({
+    t: "call",
+    id,
+    port,
+    member,
+    input,
+    deadline: Date.now() + 5_000,
+    idle: 5_000,
+    caller: "rack",
+  }) as const;
+
 /** A provider at the bottom and a consumer above it, both of `devices/taker.ts`. */
 const PAIR = {
   slots: {
@@ -351,6 +411,7 @@ const FROM_WORKER = [
 ];
 
 describe("malformed messages on links", () => {
+  // @doc docs/guides/devices.md#a-worker-shared-with-racku
   // @doc docs/reference/reports.md#the-log
   // @doc docs/reference/limits.md#dropped-messages
   test("a provider whose link carries null and malformed messages stays online with no crash, warns once naming the consumer, and serves later calls", async () => {
@@ -518,30 +579,8 @@ export default rack("malformed", {
   // @doc docs/reference/reports.md#the-log
   // @doc docs/reference/limits.md#dropped-messages
   test("a malformed message that the rack posts on a host's data channel leaves the device online, and the host logs one error", async () => {
-    const firmware = await buildFirmware(join(FIXTURES, "devices/taker.ts"), FIXTURES);
-    const logs: LogNotice[] = [];
-    const data: DataFromWorker[] = [];
-    const exits: string[] = [];
-    const host: InstanceHost = {
-      onData: (_instance, message) => data.push(message),
-      onLog: (_instance, notice) => logs.push(notice),
-      onExit: (_instance, _deliberate, detail) => exits.push(detail),
-      onBite: () => {},
-      onAsk: () => Promise.resolve(undefined),
-    };
-    const instance = new Instance(firmware, "taker", host);
+    const { instance, logs, data, exits } = await powerOn("taker");
     try {
-      await instance.boot({
-        name: "taker",
-        u: 1,
-        config: undefined,
-        baseDir: FIXTURES,
-        callTimeout: 5_000,
-        watchdog: 0,
-        queueLimit: 100,
-        timeout: 10_000,
-      });
-      await instance.hook("powerOn", 10_000, { listeners: [] });
       const malformedToWorker = [
         null,
         "call",
@@ -551,16 +590,7 @@ export default rack("malformed", {
         { t: "stream", s: 1, k: "chunk", data: new ArrayBuffer(STREAM_PIECE + 1) },
       ];
       for (const message of malformedToWorker) instance.post(message as DataToWorker);
-      const call = {
-        t: "call",
-        id: 7,
-        port: "taker",
-        member: "echo",
-        input: "served",
-        deadline: Date.now() + 5_000,
-        idle: 5_000,
-        caller: "rack",
-      } as const;
+      const call = outsideCall(7, "taker", "echo", "served");
       instance.post(call);
       await waitFor(() => data.length > 0);
       instance.post(null as unknown as DataToWorker);
@@ -582,5 +612,182 @@ export default rack("malformed", {
     } finally {
       await instance.end(5_000);
     }
+  });
+});
+
+// ---- The Worker's own channel and the control port ----
+
+/** The warnings that the main thread dropped what device code posted on its Worker's channel. */
+const foreign = (rec: Recorder) =>
+  rec.logs
+    .filter(
+      (entry) =>
+        entry.message === "dropped a message that the device posted on its Worker's channel",
+    )
+    .map(({ level, device }) => ({ level, device }));
+
+/** What the spy's listeners on its Worker's own channel got. */
+const spied = (rec: Recorder) =>
+  rec.logs.filter((entry) => entry.message === "spy got a message").map((entry) => entry.data);
+
+describe("the Worker's own channel", () => {
+  // @doc docs/guides/devices.md#a-worker-shared-with-racku
+  test("a device that listens on it with self.onmessage, a listener, and parentPort gets nothing of racku's, through boot, links, a hot swap, metrics, its listeners, and injectFault()", async () => {
+    const { running, rec } = await startRack(
+      { slots: { 1: memkv(), 2: slot("./devices/spy.ts") } },
+      { faultInjection: true },
+    );
+    // A link to memkv, with a call, an event, and an every need's members.
+    expect(await running.call("spy.spy", "store", { key: "k", value: "v" })).toBe("v");
+    await waitFor(
+      async () => ((await running.call("spy.spy", "changes", undefined)) as string[]).length > 0,
+    );
+    expect(await running.call("spy.spy", "stores", undefined)).toEqual(["memkv"]);
+    const url = (await running.call("spy.spy", "url", undefined)) as string;
+    expect(await (await fetch(url)).text()).toBe("spy");
+    expect(await running.call("spy.spy", "count", undefined)).toBe(1);
+    expect(await running.call("spy.spy", "workerData", undefined)).toBeNull();
+    // A hot swap hands over the state and the listener.
+    await running.swap("spy");
+    expect(await running.call("spy.spy", "count", undefined)).toBe(2);
+    expect(await running.call("spy.spy", "url", undefined)).toBe(url);
+    expect((await running.metrics()).devices.map((entry) => entry.device)).toEqual([
+      "memkv",
+      "spy",
+    ]);
+    await running.injectFault("spy", "crash");
+    await waitFor(
+      () => statusOf(running, "spy").state === "online" && statusOf(running, "spy").crashes === 1,
+    );
+    expect(await running.call("spy.spy", "count", undefined)).toBe(1);
+    // A stop unbinds the listener, and powers the device off.
+    await running.stop();
+    expect(spied(rec)).toEqual([]);
+    expect(foreign(rec)).toEqual([]);
+  }, 15_000);
+
+  // @doc docs/guides/devices.md#a-worker-shared-with-racku
+  // @doc docs/reference/reports.md#the-log
+  // @doc docs/reference/limits.md#dropped-messages
+  test("what a device posts there in the host's shapes is dropped with one warning in all: no request settles early, its watchdogs stay checked, and no address is reserved", async () => {
+    const { running, rec } = await startRack({
+      slots: { 1: memkv(), 2: slot("./devices/spy.ts", { config: { forge: true } }) },
+    });
+    // A forged failure of the powerOn request that waited for the host's reply failed nothing.
+    expect(statusOf(running, "spy").state).toBe("online");
+    const url = (await running.call("spy.spy", "url", undefined)) as string;
+    expect(new URL(url).port).not.toBe("1");
+    expect(statusOf(running, "spy").listeners.map((listener) => listener.url)).toEqual([url]);
+    // The forged cancel left the device's watchdog checked.
+    await waitFor(() => statusOf(running, "spy").watchdogs.length === 2);
+    expect(statusOf(running, "spy").watchdogs.map(({ name, timeout }) => [name, timeout])).toEqual([
+      ["event loop", 10_000],
+      ["spy loop", 5_000],
+    ]);
+    expect(foreign(rec)).toEqual([{ level: "warn", device: "spy" }]);
+    // The next instance takes over the listener's own port, which the forged ask didn't replace.
+    await running.swap("spy");
+    expect(await running.call("spy.spy", "url", undefined)).toBe(url);
+    expect(foreign(rec)).toEqual([
+      { level: "warn", device: "spy" },
+      { level: "warn", device: "spy" },
+    ]);
+    expect(spied(rec)).toEqual([]);
+  }, 15_000);
+
+  test("an event that device code dispatches on its Worker's global in the shape of a request reaches no listener of racku's, and nothing is logged", async () => {
+    const { running, rec } = await startRack({
+      slots: { 1: memkv(), 2: slot("./devices/spy.ts") },
+    });
+    const url = (await running.call("spy.spy", "url", undefined)) as string;
+    const before = rec.logs.length;
+    // A fault, a deactivate, metrics, an install, and an answer, which the host would act on.
+    await running.call("spy.spy", "dispatch", undefined);
+    // Time for the crash that the host would have scheduled.
+    await Bun.sleep(100);
+    expect(await (await fetch(url)).text()).toBe("spy");
+    expect(await running.call("spy.spy", "count", undefined)).toBe(1);
+    expect(statusOf(running, "spy")).toMatchObject({ state: "online", crashes: 0 });
+    expect(rec.logs.slice(before)).toEqual([]);
+  });
+
+  // @doc docs/guides/devices.md#a-worker-shared-with-racku
+  // @doc docs/reference/reports.md#the-log
+  test("a library that posts through parentPort as its device loads, and throws on messages that it doesn't know, starts and serves, and the warning names the device file while it loads", async () => {
+    const { running, rec } = await startRack({ slots: { 1: slot("./devices/choker.ts") } });
+    expect(await running.call("choker.choker", "echo", "served")).toBe("served");
+    expect(statusOf(running, "choker")).toMatchObject({ state: "online", crashes: 0 });
+    // The rack names a device without a slot name by its file's path until its boot answers.
+    expect(foreign(rec)).toEqual([
+      { level: "warn", device: join(FIXTURES, "devices", "choker.ts") },
+    ]);
+  });
+});
+
+describe("the control port", () => {
+  test.each([
+    ["without a port", { op: "control" }],
+    ["whose port isn't a MessagePort", { op: "control", port: { postMessage: "no" } }],
+  ])(
+    "a Worker host whose first message hands over no control port, %s, ends with an error and a close, and runs no firmware",
+    async (_, first) => {
+      const worker = new Worker(new URL("../src/worker.ts", import.meta.url).href);
+      const events: string[] = [];
+      const messages: unknown[] = [];
+      worker.addEventListener("message", (event) => messages.push((event as MessageEvent).data));
+      worker.addEventListener("error", () => events.push("error"));
+      const closed = new Promise<void>((resolve) => {
+        worker.addEventListener("close", () => {
+          events.push("close");
+          resolve();
+        });
+      });
+      worker.postMessage(first);
+      // A boot of a device whose library posts on the Worker's own channel as it loads.
+      const data = new MessageChannel();
+      const source = join(FIXTURES, "devices", "choker.ts");
+      worker.postMessage(
+        {
+          id: 1,
+          op: "boot",
+          firmware: pathToFileURL(source).href,
+          hash: "unbuilt",
+          source,
+          name: undefined,
+          u: 1,
+          config: undefined,
+          baseDir: FIXTURES,
+          callTimeout: 5_000,
+          gauge: new SharedArrayBuffer(SHARED_LENGTH * Int32Array.BYTES_PER_ELEMENT),
+          watchdog: 0,
+          queueLimit: 100,
+          port: data.port2,
+        },
+        [data.port2],
+      );
+      await closed;
+      // Time for what a firmware that ran would have posted.
+      await Bun.sleep(100);
+      expect(events).toEqual(["error", "close"]);
+      expect(messages).toEqual([]);
+      data.port1.close();
+    },
+  );
+
+  test("what the Worker posted on its control port before its end, and the main thread would handle after it, is dropped", async () => {
+    const { instance, logs, data, exits } = await powerOn("forger");
+    const log = { op: "log", level: "info", message: "posted before the end" };
+    instance.post(outsideCall(1, "forger", "post", log));
+    const until = Date.now() + 300;
+    while (Date.now() < until) {
+      // Busy on purpose: the Worker posts the log and the call's result meanwhile, and the main
+      // thread handles neither of them before the instance ends.
+    }
+    instance.terminate();
+    await Bun.sleep(100);
+    expect(logs.map((notice) => notice.message)).not.toContain("posted before the end");
+    expect(data).toEqual([]);
+    expect(exits).toEqual(["terminated by the rack"]);
+    await instance.end(5_000);
   });
 });

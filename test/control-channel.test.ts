@@ -1,8 +1,9 @@
 /**
- * Tests for what the main thread takes from a device's Worker on its control channel, where
- * device code can post as well as the Worker host. A message of a kind, or with a field, that the
- * host doesn't post is dropped, with one warning for the instance, and can't end the rack, read
- * past the instance's shared counters, or change its watchdogs. What the host posts passes.
+ * Tests for what the main thread takes from a device's Worker on its control port, where code
+ * that took the port, as `devices/forger.ts` does by replacing a built-in of its Worker, can post
+ * as well as the Worker host. A message of a kind, or with a field, that the host doesn't post is
+ * dropped, with one warning for the instance, and can't end the rack, read past the instance's
+ * shared counters, or change its watchdogs. What the host posts passes.
  *
  * The certificate in `fixtures/certs/blank.crt`, whose subject is empty, was made once with
  * `openssl req -x509 -newkey rsa:2048 -nodes -keyout blank.key -out blank.crt -days 36500
@@ -11,8 +12,10 @@
  *
  * @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
  * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
+ * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
 import { type RackHandle, rack, type SlotStatus, slot, start } from "racku";
 import { errorOf, FIXTURES, Recorder, useRacks, waitFor } from "./fixtures/app.ts";
 
@@ -323,6 +326,37 @@ describe("replies", () => {
     );
     expect(listening.map((entry) => entry.data)).toEqual([{ url }]);
     expect(dropped(rec)).toEqual([expect.objectContaining({ level: "warn" })]);
+  });
+});
+
+describe("the two channels' warnings", () => {
+  // @doc docs/reference/reports.md#the-log
+  // @doc docs/reference/limits.md#dropped-messages
+  test("a library's post on the Worker's own channel and a message on the control port that the host doesn't send each warn once, apart", async () => {
+    // The device posts through parentPort as its firmware loads, as a library may.
+    steer({ library: true });
+    const { running, rec } = await startRack(RACK);
+    for (const level of ["loud", "louder"]) {
+      await call(running, "post", { op: "log", level, message: 42 });
+    }
+    await waitFor(() => rec.logs.filter((entry) => entry.message.startsWith("dropped")).length > 1);
+    // Time for further warnings, which mustn't come.
+    await Bun.sleep(50);
+    const warnings = rec.logs.filter((entry) => entry.message.startsWith("dropped"));
+    // Until its boot answers, the rack names the device by its file's path.
+    expect(warnings.map(({ level, device, message }) => [level, device, message])).toEqual([
+      [
+        "warn",
+        join(FIXTURES, "devices", "forger.ts"),
+        "dropped a message that the device posted on its Worker's channel",
+      ],
+      [
+        "warn",
+        "forger",
+        "dropped a message on the device's control port that its Worker host doesn't send",
+      ],
+    ]);
+    expect(forger(running)).toMatchObject({ state: "online", crashes: 0 });
   });
 });
 
