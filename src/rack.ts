@@ -749,6 +749,10 @@ class Rack implements InstanceHost {
       firmware: instance.firmware.hash,
     });
     if (this.#phase === "starting") {
+      // An instance that no slot holds, such as one that a scan loaded to read its FRU data,
+      // fails the request that loaded it, which decides what its exit means.
+      // @decision .agents/decisions/261121_065823-hot-plug-directories.md#failures
+      if (this.#slots.get(instance.slot)?.installed !== instance) return;
       if (this.#slots.get(instance.slot)?.hotplug) {
         this.#startCrashes.set(instance.slot, new RackError("RACK_DEVICE_FAULT", message));
         return;

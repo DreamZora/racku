@@ -168,6 +168,27 @@ export default device({
     leftOut("timed.ts", "Macros are disabled");
   });
 
+  test("a file whose loading ends its Worker is left out, and a fixed file that does so fails the start", async () => {
+    const app = await hotplugApp();
+    const exiting = (model: string) => `${tool(model, "text")}process.exit(3);\n`;
+    await app.write("plugins/exiting.ts", exiting("exiting"));
+    const { running, rec } = await startRack(SPEC, { baseDir: app.dir });
+    expect(names(running)).toEqual(["lower", "upper", "host"]);
+    expect(await host(running).run("upper", "Hi")).toBe("HI");
+    expect(rec.logs.filter((entry) => entry.level === "warn").map((e) => e.message)).toContainEqual(
+      expect.stringMatching(
+        new RegExp(
+          `^${RegExp.escape(join("plugins", "exiting.ts"))} left out: .*exited with code 3`,
+        ),
+      ),
+    );
+
+    await app.write("devices/exiting.ts", exiting("fixed"));
+    const error = await errorOf(startRack(SPEC, { baseDir: app.dir }));
+    expect(error.code).toBe("RACK_MANIFEST");
+    expect(error.message).toContain("exited with code 3");
+  });
+
   test("a file that is left out runs at the reload after it is fixed", async () => {
     const app = await hotplugApp();
     await app.write("plugins/twice.ts", "export default device({");
