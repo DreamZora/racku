@@ -1,6 +1,6 @@
 # Decision: The processes that a chassis device starts end with its instance, and its child runs without Bun's no-orphans mode
 
-Status: proposed
+Status: accepted
 
 ## Background
 
@@ -150,6 +150,7 @@ These add to the chassis decision's [Tests](261210_082430-chassis-form.md#tests)
 - **Start the child in a group of its own without a session.** It would keep the controlling terminal. But `Bun.spawn` offers `detached`, which makes a session, and no way to make a group alone.
 - **Set the parent-death signal through `bun:ffi`.** It would work on Linux only, and the kernel's kill would end the child alone, leaving the rest of its group running.
 - **Reap the processes that the rack receives as process 1.** Bun reaps only the processes that it started, and a reaper of racku's own through `bun:ffi` would race Bun's.
+- **Refuse `chassis` devices in a rack that runs as process 1.** The zombies hold process ids only, one for each process that a kill ended, until the rack ends, and a rack in a container runs under an init when it follows the documentation's advice. A warning tells the operator, without taking the form away.
 - **Detach the child on Windows too.** It would put the child out of the reach of the rack's job object, which ends it with the rack.
 - **Track the device's processes in the host, and end them.** The device starts them with Bun's APIs in its own Worker, which the host doesn't see.
 - **Keep the token's variable as the sign of a host, and also require a channel.** A device that starts its executable with an IPC channel of its own would get a host.
@@ -171,7 +172,32 @@ These add to the chassis decision's [Tests](261210_082430-chassis-form.md#tests)
 - **The probes** stay on the branch `chassis-probe` and aren't merged. Their results are here. The branch and its worktree are deleted once this decision is settled.
 - **The work** on the chassis form, which the chassis decision's rule stopped, goes on once this decision is accepted.
 
-## Open questions
+## Decision process
 
-1. On Linux and macOS, should a host that can't run when the rack dies be covered as well? Recommended: no. The host's main thread runs racku's code only, and the only cover, the parent-death signal through `bun:ffi`, works on Linux only and would end the child without its group.
-2. Should a rack that runs as process 1 refuse `chassis` devices, instead of a warning? Recommended: no. The zombies hold process ids only, and racks in containers run under an init when the documentation's advice is followed.
+- **2026-12-10, the start.** The user accepted [the chassis form](261210_082430-chassis-form.md), whose [Impact](261210_082430-chassis-form.md#impact) had probes run in CI on Linux, macOS, and Windows before the work, and stopped the work when one contradicted it.
+- **The probes**, the same day, from the branch `chassis-probe`, on GitHub's runners, with the results that [Evidence](#evidence) records:
+  - `1b132cd`, run 48637083562: the facts that the chassis decision relies on. It found that the processes that a device starts end with the child, that the token's variable reaches them, and the late crashes on the Ubuntu runners. The work stopped there.
+  - `de3c4bc`, run 48647129181: what carries no-orphans mode to those processes, in which configurations, and whether a host blocked in native code exits when its channel closes. GitHub found no macOS runner for it.
+  - `f235171`, run 48661781507: the design that this decision takes, process groups and the host's own end, Windows' console events, and the macOS probes again.
+  - A Linux workstation probed what no runner did: the rack's end of the channel in processes started later, the signals of a group whose leader was reaped, and a subreaper's zombies.
+- **The reviews.** Two reviewers that didn't draft the decision read the `proposed` draft, in parallel.
+  - A fact check, on Opus, given the draft, the chassis decision, the result lines of the three runs, and the probes' code, which it read to see what each result measures. Of its 14 findings, one was high. Each one changed the Evidence:
+    - "device code can't write to the channel on Windows", where the write blocked: reworded, and the corrupt frame recorded as not probed there;
+    - times on macOS and Windows that were the first check after a 20 ms wait: the Evidence states the intervals, and what a time names;
+    - a handover on macOS that didn't happen, a claim that the other probes held the chassis decision's Evidence where several differed, and a detached start called as fast as one not detached: each stated as measured;
+    - mechanisms stated as measured that were inferred: the console through inherited output, job objects, the core-dump handler, and programs other than Bun; figures from one run of the three; the deletion of a variable in a Worker, the read of the token on Windows, and the check of descriptors: each narrowed to what was measured, or marked as inferred.
+  - A design review, by the review model that the user designates, Fable, given the draft, the chassis decision, the decisions on ending instances, swaps, fallbacks, the watchdog, running under another program, decision records, and design principles, and the code of `src/instance.ts`, `src/rack.ts`, `src/executable.ts`, and `src/compile.ts`. Of its 14 findings, three were high, and the decision now settles each one:
+    - high: an instance counted as ended when its child exited, while the processes of its group still ran, so that the next instance could meet them: the wait until the group is empty, within `hookTimeout`, and then stuck;
+    - high: zombies when the rack is process 1 or a subreaper: the limit, the warning, the advice to run under an init, and a wait that doesn't count them;
+    - high: a bridge whose Worker ends without ending its child, which would leave the child beside a new instance: [When a bridge ends without ending its child](#when-a-bridge-ends-without-ending-its-child);
+    - medium: when the group is killed if the child exits on its own, which is once, at that moment; a host that doesn't lead its group, which exits at its start; the session without a controlling terminal, whose consequences [The rack's life](#the-racks-life) states; a rule named by how a process was started, which is now membership in the group or the job object; late crashes settled for the tests only, which [Crashes whose exit comes late](#crashes-whose-exit-comes-late) settles; tests that no longer reached the failure paths, which [Tests](#tests) adds; and the host's argument, which [How an executable runs as a host](#how-an-executable-runs-as-a-host) settles;
+    - low: no-orphans mode through `BUN_OPTIONS`, so the child gets an environment of its own; no observation, so [Observation](#observation); other processes that could hold the rack's end of the channel, which the workstation probed and the tests hold; and an incomplete list of what this decision replaces, which [Impact](#impact) completes.
+  - The Agent then checked the rewritten Evidence against the runs' results once more, corrected five ranges, and reworded the group's kill.
+- **Accepted by the user, 2026-12-10**, with the recommended answers to its two open questions: "接受决策, 你的建议答案也同意" ("I accept the decision, and I agree with your recommended answers"). The answers:
+  1. A host that can't run when the rack dies isn't covered further: its main thread runs racku's code only, and the only cover, the parent-death signal through `bun:ffi`, works on Linux only and would end the child without its group, as [Alternatives](#alternatives) has it.
+  2. A rack that runs as process 1 logs a warning, and doesn't refuse `chassis` devices, as [Alternatives](#alternatives) has it.
+- **Not checked**, with what it would change:
+  - why the Ubuntu runners see a crash's exit late: a longer hold only makes a bite likelier, which [Crashes whose exit comes late](#crashes-whose-exit-comes-late) covers;
+  - whether device code can write to the channel on Windows: if it can, the chassis decision's test of a corrupt frame applies there too;
+  - that job objects end a Windows child's processes: another mechanism with the same outcome changes nothing here;
+  - whether a port's handover across processes works on macOS, where the probe saw none: that concerns the chassis decision's listeners, not this decision.
