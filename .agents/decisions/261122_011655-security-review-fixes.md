@@ -232,6 +232,7 @@ Each of these decisions stays, and this decision comes first where they differ:
     - The sweep at start runs only in a rack that holds the endpoint, which only one rack of a base directory does: a rack without one can't know that no other rack uses the firmware, which the deletion of firmware leaves alone, as [Update history](261117_005743-fallback-rollback-and-history.md#update-history) decides.
   - `src/compile.ts`: an executable's build turns off `autoloadDotenv` and macros, and reads the app's own `tsconfig.json` only.
   - `src/protocol.ts`: `isControlNotice()`, which `src/instance.ts` checks each message of the Worker's own channel with, before it reads one. Since [the chassis form](261210_082430-chassis-form.md#implementation), it checks every field that the main thread reads, and the values of replies too.
+  - Since [the checks of every message from a device's thread](261210_222556-worker-channels.md#implementation), L8 covers the data channel too: `src/instance.ts` hands the backplane only the messages of an instance's data channel that pass `isDataFromWorker()`, and drops the others with a warning, once per instance.
   - `src/log.ts`: `formatLogEntry()` escapes control characters.
   - Tests: in `test/firmware.test.ts`, `test/rack.test.ts`, `test/assembly.test.ts`, `test/safety.test.ts`, `test/hotplug.test.ts`, `test/cli.test.ts`, and `test/executable.test.ts`.
   - Documentation: devices, updates, running, the rack command, reports, limits, and net-tool's README.

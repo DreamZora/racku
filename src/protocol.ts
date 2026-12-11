@@ -8,18 +8,22 @@
  * cancellations, subscriptions, events, and hold markers between two devices. Every message is
  * structured-cloneable; errors travel as {@link WireError}.
  *
+ * The receiver of each message from a device's thread checks it before it reads it, with the
+ * checks here, in a realm that the sending device's code can't change.
+ *
  * @decision .agents/decisions/261116_024226-backplane-links.md#channels
  * @decision .agents/decisions/261116_024226-backplane-links.md#links
  * @decision .agents/decisions/261116_024226-backplane-links.md#rpc
  * @decision .agents/decisions/261118_071155-backplane-streams.md#transport
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#listeners
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
  */
 import type { ConnectorInfo } from "./connector.ts";
 import type { HookName, LogLevel } from "./device.ts";
 import type { WireError } from "./errors.ts";
 import type { InstanceMetrics } from "./metrics.ts";
 import type { CertificateInfo } from "./reports.ts";
-import type { StreamMessage, StreamSlot } from "./streams.ts";
+import { STREAM_PIECE, type StreamMessage, type StreamSlot } from "./streams.ts";
 
 /**
  * The default of the start option `queueLimit`: the most calls a need has unfinished, sent or
@@ -822,3 +826,177 @@ export type DataToWorker = CallToProvider | Cancel | StreamMessage;
 
 /** Data-channel messages a Worker sends. */
 export type DataFromWorker = CallResult | StreamMessage;
+
+// ---- Checks of what data channels and links carry ----
+// Each part of racku that reads a message from a device's thread checks it first: the main
+// thread what a data channel brings, and a Worker host what each of its links brings, and its
+// own data channel. A message passes when it is an object of a kind that racku sends on that
+// channel in that direction, and each field that racku reads of it has the type and the range
+// that racku gives it. What racku doesn't read, such as a call's input, a result's value, an
+// event's payload, and an error's data, passes unread, as do fields beyond those read.
+// @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+
+/**
+ * Whether a message on an instance's data channel, as the main thread receives it from the
+ * instance's Worker, is one that the Worker host sends: a `result` or a `stream` message.
+ *
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+ */
+export function isDataFromWorker(value: unknown): value is DataFromWorker {
+  if (!isRecord(value)) return false;
+  switch (value.t) {
+    case "result":
+      return isResult(value);
+    case "stream":
+      return isStreamMessage(value);
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether a message on an instance's data channel, as its Worker host receives it from the main
+ * thread, is one that the backplane sends: a `call`, which names its port, a `cancel`, or a
+ * `stream` message.
+ *
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+ */
+export function isDataToWorker(value: unknown): value is DataToWorker {
+  if (!isRecord(value)) return false;
+  switch (value.t) {
+    case "call":
+      return isCall(value) && typeof value.port === "string";
+    case "cancel":
+      return isWhole(value.id);
+    case "stream":
+      return isStreamMessage(value);
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether a message on a link, as the provider's Worker host receives it from the consumer, is
+ * one that a consumer's host sends: a `call`, a `cancel`, a `sub` or an `unsub`, a `hold`
+ * marker, a count of `taken` events, or a `stream` message. The link names the port of a call,
+ * so a `port` that the call carries isn't read.
+ *
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+ */
+export function isToProvider(value: unknown): value is ToProvider {
+  if (!isRecord(value)) return false;
+  switch (value.t) {
+    case "call":
+      return isCall(value);
+    case "cancel":
+      return isWhole(value.id);
+    case "sub":
+    case "unsub":
+      return typeof value.event === "string";
+    case "hold":
+      return isWhole(value.token);
+    case "taken":
+      return isWhole(value.count);
+    case "stream":
+      return isStreamMessage(value);
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether a message on a link, as the consumer's Worker host receives it from the provider, is
+ * one that a provider's host sends: a `result`, an `event`, a `hold` marker, or a `stream`
+ * message.
+ *
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+ */
+export function isToConsumer(value: unknown): value is ToConsumer {
+  if (!isRecord(value)) return false;
+  switch (value.t) {
+    case "result":
+      return isResult(value);
+    case "event":
+      return typeof value.event === "string";
+    case "hold":
+      return isWhole(value.token);
+    case "stream":
+      return isStreamMessage(value);
+    default:
+      return false;
+  }
+}
+
+/**
+ * Whether `value` is a safe integer of at least 0, as the ids of calls and streams, the tokens
+ * of holds, and the counts of taken events are: each counts up from 1 or from 0.
+ */
+function isWhole(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/**
+ * Whether `value` has the fields of a call that a provider's host reads. A deadline is a time on
+ * the clock of the thread that made the call, which the receiver can't judge, so every number
+ * but `NaN` passes, `Infinity` included, which a call with an input stream carries; the idle
+ * timeout of its streams is at least 0, and `Infinity` when its caller set it so.
+ */
+function isCall(value: Record<string, unknown>): boolean {
+  return (
+    isWhole(value.id) &&
+    typeof value.member === "string" &&
+    typeof value.deadline === "number" &&
+    !Number.isNaN(value.deadline) &&
+    typeof value.idle === "number" &&
+    value.idle >= 0 &&
+    (value.stream === undefined || isSlot(value.stream))
+  );
+}
+
+/** Whether `value` has the fields of a call's result that its caller's end reads. */
+function isResult(value: Record<string, unknown>): boolean {
+  if (!isWhole(value.id)) return false;
+  if (value.ok === true) return value.stream === undefined || isSlot(value.stream);
+  return value.ok === false && isWireError(value.error);
+}
+
+/** Whether `value` is a {@link StreamSlot}: a key, which is text or `null`, and a stream id. */
+function isSlot(value: unknown): value is StreamSlot {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    (typeof value[0] === "string" || value[0] === null) &&
+    isWhole(value[1])
+  );
+}
+
+/**
+ * Whether `value` has the fields of a {@link StreamMessage} that the other end of its stream
+ * reads. A sending end sends pieces of 1 byte to {@link STREAM_PIECE}, and a receiving end grants
+ * the window when the stream opens and then the size of each piece that its reader takes, so a
+ * chunk and a credit both lie in that range.
+ */
+function isStreamMessage(value: Record<string, unknown>): boolean {
+  if (!isWhole(value.s)) return false;
+  switch (value.k) {
+    case "chunk":
+      return (
+        value.data instanceof ArrayBuffer &&
+        value.data.byteLength >= 1 &&
+        value.data.byteLength <= STREAM_PIECE
+      );
+    case "end":
+      return true;
+    case "error":
+    case "cancel":
+      return isWireError(value.error);
+    case "credit":
+      return (
+        Number.isInteger(value.bytes) &&
+        (value.bytes as number) >= 1 &&
+        (value.bytes as number) <= STREAM_PIECE
+      );
+    default:
+      return false;
+  }
+}

@@ -9,6 +9,8 @@
  * @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#observation
  * @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
  */
 import type { HookName } from "./device.ts";
 import { fromWireError, RackError, toWireError } from "./errors.ts";
@@ -28,6 +30,7 @@ import {
   type InheritedListener,
   type InjectedFault,
   isControlNotice,
+  isDataFromWorker,
   isReplyValue,
   LISTENER_LIMIT,
   type ListenerReport,
@@ -247,6 +250,8 @@ export class Instance {
   #lastError = "";
   /** The Worker posted a message that isn't the host's, and the log said so. */
   #foreign = false;
+  /** A message on the data channel failed its check, and the log said so. */
+  #malformedData = false;
   /** The asks the main thread took from the Worker: the host asks once for each listener. */
   #asks = 0;
 
@@ -295,9 +300,14 @@ export class Instance {
       });
     });
     this.#data.addEventListener("message", (event) => {
-      const data = (event as MessageEvent<DataFromWorker>).data;
+      const data = (event as MessageEvent<unknown>).data;
       relay.run(() => {
-        if (!this.dead) this.#host.onData(this, data);
+        if (this.dead) return;
+        // Code of the device that took its host's end can post here too, so the backplane reads
+        // only what passes the check, and a throw while it does is a fault of racku's own.
+        // @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
+        if (isDataFromWorker(data)) this.#host.onData(this, data);
+        else this.#dropMalformedData();
       });
     });
     this.#data.start();
@@ -601,6 +611,22 @@ export class Instance {
   #externalDrained(): Promise<void> {
     if (this.inFlight.size === 0) return Promise.resolve();
     return new Promise((resolve) => this.#drainWaiters.add(resolve));
+  }
+
+  /**
+   * Warns, once for the instance, that a message on its data channel failed its check; later ones
+   * are dropped without a warning.
+   *
+   * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
+   */
+  #dropMalformedData(): void {
+    if (this.#malformedData) return;
+    this.#malformedData = true;
+    this.#host.onLog(this, {
+      op: "log",
+      level: "warn",
+      message: "dropped a malformed message that the device sent on its data channel",
+    });
   }
 
   /** Warns, once for the instance, that its Worker posted a message that isn't the host's. */

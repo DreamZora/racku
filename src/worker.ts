@@ -33,6 +33,8 @@
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#when-listeners-listen
  * @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
  * @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
  */
 import { type ConnectorInfo, describeConnector, type EventSpec } from "./connector.ts";
 import {
@@ -77,13 +79,15 @@ import {
   type ControlNotice,
   type ControlReply,
   type ControlRequest,
-  type DataToWorker,
   type DescribeRequest,
   type DrainRequest,
   type Fru,
   type HoldEventsRequest,
   type HookRequest,
   type InjectedFault,
+  isDataToWorker,
+  isToConsumer,
+  isToProvider,
   type LinkCall,
   type LiveRequest,
   type Marker,
@@ -175,6 +179,10 @@ interface NeedLink {
   readonly port: MessagePort;
   /** `<device>.<port>` at the other end, for messages. */
   readonly provider: string;
+  /** The device at the other end, which a warning of a malformed message names. */
+  readonly from: string;
+  /** A message on the link failed its check, and the log said so. */
+  warned: boolean;
   /** Calls that went out on the link and have no result yet, by their id on the link. */
   readonly pending: Map<number, Outgoing>;
   nextId: number;
@@ -242,6 +250,8 @@ interface ConsumerLink {
   taken: number;
   /** The streams of the calls on the link, in both directions. */
   readonly streams: StreamChannel;
+  /** A message on the link failed its check, and the log said so. */
+  warned: boolean;
 }
 
 interface QueuedEvent {
@@ -293,6 +303,8 @@ const markers = new Map<number, number>();
 const drains = new Set<{ markers: Marker[]; streams: boolean; resolve: () => void }>();
 /** The streams of calls from outside the rack, on the data channel; set at boot. */
 let dataStreams: StreamChannel | undefined;
+/** A message on the data channel failed its check, and the log said so. */
+let malformedData = false;
 /** Requests to the main thread that wait for their answers, by id. */
 const asking = new Map<
   number,
@@ -370,6 +382,24 @@ function streamCounters(stats: { streams?: StreamMetrics }): StreamMetrics {
 /** The streams of a port, on a link or the data channel. */
 function channelOn(port: MessagePort): StreamChannel {
   return new StreamChannel((message, transfer) => port.postMessage(message, transfer ?? []));
+}
+
+/**
+ * Drops a message on a link that failed its check, and warns once for the link, naming the
+ * device at its other end. The receiving device serves on, and the message counts against none.
+ *
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
+ */
+function dropMalformed(link: NeedLink | ConsumerLink, from: string): void {
+  if (link.warned) return;
+  link.warned = true;
+  log("warn", `dropped a malformed message from ${from}`, { from });
+}
+
+/** The device that a `<device>.<port>` address names; device names hold no dot. */
+function deviceOf(address: string): string {
+  const dot = address.indexOf(".");
+  return dot < 0 ? address : address.slice(0, dot);
 }
 
 // ---- Control channel ----
@@ -513,7 +543,7 @@ async function boot(request: BootRequest): Promise<Fru> {
   const streams = channelOn(data);
   dataStreams = streams;
   data.addEventListener("message", (event) =>
-    onData(data, streams, (event as MessageEvent<DataToWorker>).data),
+    onData(data, streams, (event as MessageEvent<unknown>).data),
   );
   data.start();
   return {
@@ -1158,6 +1188,8 @@ function linkNeed({ need: name, link: id, end, provider, hold }: NeedLinkRequest
     id,
     port: end,
     provider,
+    from: deviceOf(provider),
+    warned: false,
     pending: new Map(),
     nextId: 1,
     taken: 0,
@@ -1166,7 +1198,7 @@ function linkNeed({ need: name, link: id, end, provider, hold }: NeedLinkRequest
   state.links.set(id, link);
   state.current = link;
   end.addEventListener("message", (event) =>
-    onNeedLink(state, link, (event as MessageEvent<ToConsumer>).data),
+    onNeedLink(state, link, (event as MessageEvent<unknown>).data),
   );
   end.start();
   // The provider instance learns the subscriptions before any queued call reaches it.
@@ -1209,7 +1241,13 @@ function downNeed({ need: name, link: id, error }: NeedDownRequest): void {
   checkDrains();
 }
 
-function onNeedLink(state: NeedState, link: NeedLink, message: ToConsumer): void {
+function onNeedLink(state: NeedState, link: NeedLink, message: unknown): void {
+  // The provider's thread sends what arrives here, which a malformed message mustn't crash.
+  // @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+  if (!isToConsumer(message)) {
+    dropMalformed(link, link.from);
+    return;
+  }
   switch (message.t) {
     case "result": {
       const call = link.pending.get(message.id);
@@ -1375,16 +1413,23 @@ function attach({ link: id, end, port, consumer, live, held }: AttachRequest): v
     sent: 0,
     taken: 0,
     streams: channelOn(end),
+    warned: false,
   };
   consumers.set(id, link);
   if (held && !heldEvents.has(consumer)) heldEvents.set(consumer, []);
   end.addEventListener("message", (event) =>
-    onConsumerLink(link, (event as MessageEvent<ToProvider>).data),
+    onConsumerLink(link, (event as MessageEvent<unknown>).data),
   );
   end.start();
 }
 
-function onConsumerLink(link: ConsumerLink, message: ToProvider): void {
+function onConsumerLink(link: ConsumerLink, message: unknown): void {
+  // The consumer's thread sends what arrives here, which a malformed message mustn't crash.
+  // @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+  if (!isToProvider(message)) {
+    dropMalformed(link, link.consumer);
+    return;
+  }
   switch (message.t) {
     case "call":
       void serve(
@@ -1466,7 +1511,16 @@ function drop(id: number, error: WireError | undefined): void {
 
 // ---- Calls the device serves ----
 
-function onData(data: MessagePort, streams: StreamChannel, message: DataToWorker): void {
+function onData(data: MessagePort, streams: StreamChannel, message: unknown): void {
+  // Only the main thread posts here, so a message that fails is a fault of racku's, which mustn't
+  // crash the device and count against it.
+  // @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
+  if (!isDataToWorker(message)) {
+    if (malformedData) return;
+    malformedData = true;
+    log("error", "dropped a malformed message that the rack sent on the device's data channel");
+    return;
+  }
   if (message.t === "call") {
     void serve(message, streams, external, (reply, transfer) =>
       transfer === undefined ? data.postMessage(reply) : data.postMessage(reply, transfer),

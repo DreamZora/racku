@@ -90,6 +90,18 @@ See [The HTTP panel](../guides/http.md).
 
 See [Faults and overload](../guides/faults.md), [Updates](../guides/updates.md#history), and [events()](reports.md#events).
 
+## Dropped messages
+
+Where a message from a device's thread arrives, at the main thread or at another device's Worker host, the receiver checks it, and drops one that its sender's host doesn't send, with a warning that [The log](reports.md#the-log) lists.
+
+| Bound | Value | Beyond it |
+|---|---|---|
+| Warnings of what device code posts on its Worker's own channel | One per instance | Later ones are dropped without a warning. |
+| Warnings of malformed messages on a device's data channel, at the main thread and at the device's Worker host | One per instance at each end | Later ones are dropped without a warning. |
+| Warnings of malformed messages on a link | One per link | Later ones are dropped without a warning. Each new link warns again, such as the one that a reset of either device makes. |
+
+A call whose result was dropped fails at its timeout, with `RACK_TIMEOUT`.
+
 ## The dashboard
 
 | Bound | Value | Beyond it |
