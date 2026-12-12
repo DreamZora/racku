@@ -79,6 +79,8 @@ const BAD = {
     null,
     "failed",
     ["RACK_TIMEOUT", "timed out"],
+    // An array is no error, also when it carries an error's fields.
+    Object.assign(["RACK_TIMEOUT"], ERROR),
     { code: 7, message: "seven" },
     { code: "TEST", message: { toString: 1 } },
     { code: "TEST" },
@@ -133,6 +135,8 @@ const RESULTS = [
 const BAD_RESULTS = [
   ...each(RESULTS[0] as object, "id", BAD.id),
   ...each(RESULTS[0] as object, "ok", BAD.ok),
+  // With an error, so that only the check of `ok` fails it.
+  ...each(RESULTS[3] as object, "ok", BAD.ok),
   ...each(RESULTS[0] as object, "stream", BAD.slot),
   ...each(RESULTS[3] as object, "error", BAD.error),
 ];
@@ -182,8 +186,19 @@ const EVENT = { t: "event", event: "placed", payload: { id: "order-1" } };
 const HOLD = { t: "hold", token: 3 };
 const TAKEN = { t: "taken", count: 256 };
 
-/** Messages that are no messages of any kind. */
-const NOT_MESSAGES = [null, undefined, "call", 7, true, [], [{ ...CALL }], { ...CALL, t: "x" }];
+/** Messages that are no messages of any kind: arrays among them, also ones with a kind's fields. */
+const NOT_MESSAGES = [
+  null,
+  undefined,
+  "call",
+  7,
+  true,
+  [],
+  [{ ...CALL }],
+  Object.assign([], CANCEL),
+  Object.assign([], STREAMS[2]),
+  { ...CALL, t: "x" },
+];
 
 /** One message of each kind that racku sends on some channel, by kind. */
 const KINDS: Record<string, object> = {
@@ -393,6 +408,8 @@ const TO_CONSUMER = [
   { ...CALL, member: "echo" },
   { t: "result", id: 1, ok: false, error: null },
   { t: "result", id: 1, ok: true, value: null, stream: [null] },
+  // A host that took the truthy ok for true would read the slot, and crash.
+  { t: "result", id: 1, ok: 1, error: ERROR, stream: null },
   { t: "event", event: 7, payload: null },
   { t: "hold", token: -1 },
   { t: "stream", s: 1, k: "chunk", data: new ArrayBuffer(0) },
@@ -406,6 +423,8 @@ const FROM_WORKER = [
   [],
   { t: "call", id: 1, port: "taker", member: "echo", input: null, deadline: 0, idle: 0 },
   { t: "result", id: 1, ok: false, error: null },
+  // The backplane would take the truthy ok for true, read the slot, and throw.
+  { t: "result", id: 1, ok: 1, error: ERROR, stream: null },
   { t: "result", id: "1", ok: true, value: null },
   { t: "stream", s: 1, k: "credit", bytes: 0 },
 ];
