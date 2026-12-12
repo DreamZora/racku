@@ -773,6 +773,21 @@ describe("the Worker's own channel", () => {
       { level: "warn", device: join(FIXTURES, "devices", "choker.ts") },
     ]);
   });
+
+  // @doc docs/reference/reports.md#the-log
+  test("a library's post as the rack loads a named device's file only to read what it declares, before a swap, names the file's path", async () => {
+    const { running, rec } = await startRack({
+      slots: { 1: slot("./devices/choker.ts", { name: "named" }) },
+    });
+    await running.swap("named");
+    expect(await running.call("named.choker", "echo", "served")).toBe("served");
+    // The first instance, the one that the swap only inspects, and the one that it installs.
+    expect(foreign(rec)).toEqual([
+      { level: "warn", device: "named" },
+      { level: "warn", device: join(FIXTURES, "devices", "choker.ts") },
+      { level: "warn", device: "named" },
+    ]);
+  });
 });
 
 describe("the control port", () => {

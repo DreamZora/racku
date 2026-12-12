@@ -358,6 +358,28 @@ describe("the two channels' warnings", () => {
     ]);
     expect(forger(running)).toMatchObject({ state: "online", crashes: 0 });
   });
+
+  // @doc docs/reference/reports.md#the-log
+  test("a message on the control port ahead of the reply to the request that loads the device names its file while the rack loads it without a name: at start, and before a swap", async () => {
+    // A reply whose ok isn't a boolean is no message of the host's.
+    steer({ boot: { ok: "maybe" } });
+    const { running, rec } = await startRack(RACK);
+    await running.swap("forger");
+    const path = join(FIXTURES, "devices", "forger.ts");
+    const warnings = rec.logs.filter(
+      (entry) =>
+        entry.message ===
+        "dropped a message on the device's control port that its Worker host doesn't send",
+    );
+    // The first instance until its boot answers, the one that the swap only inspects, and the
+    // one that it installs, which the slot's name names from the start.
+    expect(warnings.map(({ level, device }) => [level, device])).toEqual([
+      ["warn", path],
+      ["warn", path],
+      ["warn", "forger"],
+    ]);
+    expect(forger(running)).toMatchObject({ state: "online", crashes: 0 });
+  });
 });
 
 describe("errors whose message or code isn't text", () => {
