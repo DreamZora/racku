@@ -982,10 +982,18 @@ type Levels<N extends number, L extends unknown[] = []> = L["length"] extends N
 
 /**
  * Whether the arrays and objects of a type nest no deeper than the length of `Left`, the value
- * itself at the first level. Free-form data, typed `unknown`, such as an error's or a log entry's,
- * stands apart: `rack ctl` prints it compactly below the eighth level.
+ * itself at the first level: exactly `true` or `false`, and `false` when one member of a union
+ * nests deeper. Free-form data, typed `unknown`, such as an error's or a log entry's, stands
+ * apart: `rack ctl` prints it compactly below the eighth level.
  */
-type Fits<T, Left extends unknown[]> = unknown extends T
+type Fits<T, Left extends unknown[]> = false extends EachFits<T, Left> ? false : true;
+
+/**
+ * {@link Fits} for each member of a union apart, as a conditional type on a bare type parameter
+ * distributes: `boolean` for a union of which some members fit and others don't, to which `true`
+ * could be assigned, so {@link Fits} makes it `false`.
+ */
+type EachFits<T, Left extends unknown[]> = unknown extends T
   ? true
   : T extends string | number | boolean | null | undefined
     ? true
@@ -999,7 +1007,8 @@ type Fits<T, Left extends unknown[]> = unknown extends T
 
 /**
  * racku's own reports, which `rack ctl` prints, nest eight levels at most, so that it prints them
- * as `JSON.stringify(value, null, 2)` does. The type check fails when one comes to nest deeper.
+ * as `JSON.stringify(value, null, 2)` does. The type check fails when one comes to nest deeper,
+ * such as one kind of the records of `events()`, a union.
  *
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-rack-ctl-prints
  */
@@ -1016,6 +1025,31 @@ const REPORTS_FIT: [
  * thread's listeners, and `metrics()` down to the error codes of a member's streams.
  */
 const DEEPEST: [Fits<SlotStatus[], Levels<7>>, Fits<RackMetrics, Levels<7>>] = [false, false];
+
+/**
+ * The records of `events()` as they would be if a field nine levels deep came to the records of
+ * one kind, `power`, alone: {@link Fits} holds them too deep for eight levels, though the other
+ * kinds fit.
+ */
+type DeeperPower =
+  | Exclude<EventRecord, { type: "power" }>
+  | (Extract<EventRecord, { type: "power" }> & { deeper: [[[[[[[number]]]]]]] });
+
+/**
+ * Whether two types are the same, compared whole and not member by member, so that `boolean` is
+ * neither `true` nor `false`.
+ */
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+/**
+ * So the type check of {@link REPORTS_FIT} fails for a report of which one kind nests deeper. It
+ * compares the results with {@link Same}, since `false` and `true` could each be assigned to the
+ * `boolean` that a {@link Fits} that distributed over the union would give.
+ */
+const ONE_KIND_DEEPER: [
+  Same<Fits<DeeperPower[], Levels<8>>, false>,
+  Same<Fits<DeeperPower[], Levels<9>>, true>,
+] = [true, true];
 
 // @doc docs/reference/cli.md#operations-of-rack-ctl
 // @decision .agents/decisions/261211_073412-device-log-data.md#what-rack-ctl-prints
@@ -1056,6 +1090,7 @@ describe("what rack ctl prints", () => {
   test("its printer prints 300 records of such data, and racku's own reports as JSON.stringify(value, null, 2) does", () => {
     expect(REPORTS_FIT).toEqual([true, true, true, true, true]);
     expect(DEEPEST).toEqual([false, false]);
+    expect(ONE_KIND_DEEPER).toEqual([true, true]);
     const record: UpdateRecord = {
       seq: 1,
       time: 1_765_000_000_000,
