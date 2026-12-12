@@ -1,0 +1,458 @@
+/**
+ * The wire between a chassis bridge and its host: the constants that both share, the envelopes of
+ * the one IPC channel between them, the child's first message and its token, the walk that finds
+ * what can't cross a process, the ports and counters that a control request hands over, and the
+ * errors with which a relay refuses what can't cross.
+ *
+ * ```text
+ * rack process                                     child process, one per instance
+ *   main thread ── Worker: chassis bridge  ═ IPC ═   main thread: chassis host ── Worker: worker.ts
+ * ```
+ *
+ * The bridge runs in a Worker of the rack's process, and the host on the main thread of the
+ * child. Both import this module, and neither imports device code.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+ * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+ * @decision .agents/decisions/261210_082430-chassis-form.md#the-channel
+ * @decision .agents/decisions/261210_082430-chassis-form.md#bounds
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
+ * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+ * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+ */
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import racku from "../../package.json" with { type: "json" };
+import type { WireError } from "../errors.ts";
+import {
+  type AnswerMessage,
+  type AttachRequest,
+  type BootRequest,
+  type ControlRequest,
+  type NeedLinkRequest,
+  SHARED_LENGTH,
+} from "../protocol.ts";
+
+/**
+ * The argument that makes an executable that `rack compile` made run as a chassis host, when it
+ * is the executable's first argument, exactly. Under `bun`, the child runs the host's module and
+ * needs no argument.
+ *
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
+ */
+export const HOST_ARGUMENT = "--racku-chassis-host";
+
+/**
+ * The variable of the child's environment that carries its channel's token, which the child's
+ * first message carries back. It doesn't make an executable run as a host: {@link HOST_ARGUMENT}
+ * does.
+ */
+export const TOKEN_VAR = "RACKU_CHASSIS_TOKEN";
+
+/** How often the host sends the counters of its device's Worker to the bridge, in ms. */
+export const COUNTERS_MS = 100;
+
+/** The version of the protocol between the bridge and the host, which a build under `bun` names. */
+export const PROTOCOL = 1;
+
+/** A token for a child's channel: 32 random bytes, as 64 hexadecimal digits. */
+export function newToken(): string {
+  return randomBytes(32).toString("hex");
+}
+
+/**
+ * Whether `given` is the token `expected`. Tokens of the same length are compared in constant
+ * time, as the management endpoint compares its token.
+ */
+export function sameToken(expected: string, given: string): boolean {
+  const wanted = Buffer.from(expected);
+  const got = Buffer.from(given);
+  return got.length === wanted.length && timingSafeEqual(got, wanted);
+}
+
+/**
+ * The build of racku under `bun`: its version, the version of the protocol between the bridge
+ * and the host, and the revision of the Bun that runs it. A child that `bun upgrade` or a new
+ * install started from other files names another build than the rack's, and fails its start.
+ * An executable's build is an id that `rack compile` writes into it instead.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+ */
+export function bunBuild(): string {
+  return `racku@${racku.version}/protocol@${PROTOCOL}/bun@${Bun.revision}`;
+}
+
+/**
+ * The child's first message: the token of its channel, and its build. Every version of racku
+ * sends it in this shape, and a bridge ignores its other fields, so that the bridge of any version
+ * reads the build of a child of any version.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+ */
+export interface Hello {
+  token: string;
+  build: string;
+}
+
+/**
+ * Whether the child's first message has the shape of a {@link Hello}: an object whose `token` and
+ * `build` are text. Its other fields are ignored. A first message of another shape is a wrong
+ * first message.
+ */
+export function isHello(value: unknown): value is Hello {
+  return isRecord(value) && typeof value.token === "string" && typeof value.build === "string";
+}
+
+/**
+ * A control request as it crosses to the child: without the ports and the counters that a boot,
+ * a link, and an attach request hand over, which the bridge keeps and the host makes anew.
+ */
+export type CrossingRequest =
+  | Omit<BootRequest, "port" | "gauge">
+  | Omit<NeedLinkRequest, "end">
+  | Omit<AttachRequest, "end">
+  | Exclude<ControlRequest, BootRequest | NeedLinkRequest | AttachRequest>;
+
+/**
+ * What the bridge sends the host, one envelope for each message of the channels that it stands in
+ * for: the control port, the data channel, and each link, by the backplane's id of the link. `x`
+ * lists the `ArrayBuffer`s of `m` that {@link crossing} found, which the host moves to its
+ * device's Worker instead of copying them again.
+ *
+ * The messages of the data channel and the links pass the bridge and the host unread, and the
+ * device's Worker host checks them, so their `m` is `unknown` here.
+ */
+export type ToHost =
+  | { k: "control"; m: CrossingRequest | AnswerMessage }
+  | { k: "data"; m: unknown; x?: ArrayBuffer[] }
+  | { k: "link"; id: number; m: unknown; x?: ArrayBuffer[] };
+
+/**
+ * What the host sends the bridge after its first message: the messages of its device's control
+ * port, data channel, and links, the counters of its device's Worker every {@link COUNTERS_MS},
+ * and the end of that Worker, with its close code and its last uncaught error.
+ *
+ * The bridge checks a control message with `isControlNotice()`, and passes the messages of the
+ * data channel and the links to their receivers, which check them; so their `m` is `unknown`
+ * here.
+ */
+export type ToBridge =
+  | { k: "control"; m: unknown }
+  | { k: "data"; m: unknown; x?: ArrayBuffer[] }
+  | { k: "link"; id: number; m: unknown; x?: ArrayBuffer[] }
+  | { k: "counters"; v: Int32Array }
+  | { k: "worker"; code: number; error: string };
+
+/**
+ * Whether a message that the host sent after its first message is one of its envelopes: of a
+ * kind it sends, with the id of a link, buffers to move that are distinct `ArrayBuffer`s, counters
+ * of {@link SHARED_LENGTH} `Int32` elements, and a report of its Worker's end with a whole close
+ * code and an error's text. The bridge takes a message that fails for a failure of the host,
+ * since only a fault of the host, the child's memory, or code that writes to the channel's
+ * descriptor sends one.
+ *
+ * It doesn't check the message that an envelope carries: the bridge checks a control message
+ * with `isControlNotice()`, and the receivers of the data channel and the links check theirs.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+ */
+export function isToBridge(value: unknown): value is ToBridge {
+  if (!isRecord(value)) return false;
+  switch (value.k) {
+    case "control":
+      return true;
+    case "data":
+      return isBuffers(value.x);
+    case "link":
+      return isWhole(value.id) && isBuffers(value.x);
+    case "counters":
+      return value.v instanceof Int32Array && value.v.length === SHARED_LENGTH;
+    case "worker":
+      return Number.isSafeInteger(value.code) && typeof value.error === "string";
+    default:
+      return false;
+  }
+}
+
+/** Whether `value` is absent, or a list of distinct `ArrayBuffer`s that a message can move. */
+function isBuffers(value: unknown): value is ArrayBuffer[] | undefined {
+  if (value === undefined) return true;
+  if (!Array.isArray(value)) return false;
+  const seen = new Set<ArrayBuffer>();
+  for (let index = 0; index < value.length; index++) {
+    const buffer: unknown = value[index];
+    if (!(buffer instanceof ArrayBuffer) || seen.has(buffer)) return false;
+    seen.add(buffer);
+  }
+  return true;
+}
+
+/**
+ * The `ArrayBuffer`s of a message that is to cross a process, each once, or `undefined` when the
+ * message holds a value that can't cross: a `SharedArrayBuffer`, a typed array or a `DataView` on
+ * one, or a `Blob`, which a `File` and `Bun.file()` are too. Bun's IPC would copy the first two
+ * and empty the last without an error, so a relay refuses them instead. Bun's `send()` refuses
+ * other values itself, such as a `WebAssembly.Module`.
+ *
+ * It visits every value of the message, at any depth, each object once, with a stack of its own,
+ * so it ends for cycles, and for values nested deeper than a recursion could reach: the stack
+ * holds at most one entry for each object of the message. It reads what a structured clone
+ * carries: the items and the other properties of arrays, sparse ones included, the properties of
+ * objects and errors, and the keys and values of maps and sets. Its time grows with the number of
+ * values, not with the length of a buffer or a string, nor with the holes of a sparse array.
+ *
+ * @param value A message as a relay received it: a structured clone, which runs no code of a
+ *   device as it is read.
+ * @returns The buffers that the message holds, itself or behind views, for the receiving relay to
+ *   move to their receiver instead of copying them again.
+ * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ */
+export function crossing(value: unknown): ArrayBuffer[] | undefined {
+  const buffers: ArrayBuffer[] = [];
+  if (typeof value !== "object" || value === null) return buffers;
+  const seen = new Set<object>([value]);
+  const stack: object[] = [value];
+  const visit = (child: unknown): void => {
+    if (typeof child !== "object" || child === null || seen.has(child)) return;
+    seen.add(child);
+    stack.push(child);
+  };
+  for (let item = stack.pop(); item !== undefined; item = stack.pop()) {
+    // Arrays and plain objects first, the values most messages hold. A relay's realm runs racku's
+    // code only, which adds no enumerable property to their prototypes, so `for...in` reads their
+    // own properties.
+    if (Array.isArray(item)) {
+      walkArray(item, visit);
+      continue;
+    }
+    if (Object.getPrototypeOf(item) === Object.prototype) {
+      const record = item as Record<string, unknown>;
+      for (const key in record) visit(record[key]);
+      continue;
+    }
+    if (item instanceof ArrayBuffer) {
+      buffers.push(item);
+      continue;
+    }
+    if (item instanceof SharedArrayBuffer || item instanceof Blob) return undefined;
+    if (ArrayBuffer.isView(item)) {
+      const buffer = item.buffer;
+      if (buffer instanceof SharedArrayBuffer) return undefined;
+      if (!seen.has(buffer)) {
+        seen.add(buffer);
+        buffers.push(buffer);
+      }
+      continue;
+    }
+    if (item instanceof Map) {
+      for (const [key, child] of item) {
+        visit(key);
+        visit(child);
+      }
+      continue;
+    }
+    if (item instanceof Set) {
+      for (const child of item) visit(child);
+      continue;
+    }
+    // An error's own properties include those that aren't enumerable, such as `cause`; any other
+    // object, such as a `Date` or a boxed primitive, carries only its own enumerable ones.
+    const record = item as Record<string, unknown>;
+    const keys = item instanceof Error ? Object.getOwnPropertyNames(item) : Object.keys(item);
+    for (const key of keys) visit(record[key]);
+  }
+  return buffers;
+}
+
+/** How many more holes than items an array may have before {@link walkArray} lists its keys. */
+const HOLES = 1024;
+
+/**
+ * Visits an array's items, and then its other properties, which a structured clone carries too.
+ * It reads the items by their index, which is quick, while the array holds more items than holes.
+ * `for...in` then lists the array's keys, its items' first, in order, then the others. A sparse
+ * array, one with {@link HOLES} more holes than items, it walks by `for...in` alone, which lists
+ * only the items that it holds, whatever its length.
+ */
+function walkArray(array: unknown[], visit: (child: unknown) => void): void {
+  let items = 0;
+  let holes = 0;
+  for (let index = 0; index < array.length; index++) {
+    const child = array[index];
+    if (child === undefined && !(index in array)) {
+      holes++;
+      if (holes > items + HOLES) {
+        // An item that the loop visited is visited again here, and passes at once.
+        for (const key in array) visit((array as unknown as Record<string, unknown>)[key]);
+        return;
+      }
+      continue;
+    }
+    items++;
+    if (typeof child === "object" && child !== null) visit(child);
+  }
+  let passed = 0;
+  for (const key in array) {
+    if (passed < items) {
+      passed++;
+      continue;
+    }
+    visit((array as unknown as Record<string, unknown>)[key]);
+  }
+}
+
+/**
+ * What the bridge keeps of a control request that hands over a port or the counters: the rack's
+ * end of the data channel and the instance's counters, for a boot, and the rack's end of a link,
+ * for a link or an attach request.
+ */
+export type HeldEnds =
+  | { op: "boot"; data: MessagePort; gauge: SharedArrayBuffer }
+  | { op: "link" | "attach"; link: number; end: MessagePort };
+
+/**
+ * Takes the ports and the counters out of a control request, which can't cross a process: the
+ * data channel's port and the counters of a boot, and the link's end of a link or an attach
+ * request. The bridge keeps them, and relays what each carries. Any other request crosses as it
+ * is.
+ *
+ * @returns The request as it crosses, and what the bridge keeps of it, if anything.
+ * @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+ */
+export function stripPorts(request: ControlRequest): {
+  message: CrossingRequest;
+  held: HeldEnds | undefined;
+} {
+  switch (request.op) {
+    case "boot": {
+      const { port, gauge, ...message } = request;
+      return { message, held: { op: "boot", data: port, gauge } };
+    }
+    case "link":
+    case "attach": {
+      const { end, ...message } = request;
+      return { message, held: { op: request.op, link: request.link, end } };
+    }
+    default:
+      return { message: request, held: undefined };
+  }
+}
+
+/**
+ * What the host keeps of a control request to which it gave new ports and counters: its end of the
+ * data channel and a view on the counters that its device's Worker feeds, for a boot, and its end
+ * of the link's new channel, for a link or an attach request.
+ */
+export type HostEnds =
+  | { op: "boot"; data: MessagePort; gauge: Int32Array }
+  | { op: "link" | "attach"; link: number; end: MessagePort };
+
+/**
+ * Gives a control request that crossed the ports and the counters that the bridge took out of it:
+ * a new data channel and new counters of {@link SHARED_LENGTH} `Int32` elements for a boot, and a
+ * new channel for a link or an attach request. The request gets the Worker's ends, which move
+ * with it, and the host keeps the others, on which it relays what the bridge relays.
+ *
+ * @returns The request for the device's Worker, the ports that move with it, and what the host
+ *   keeps, if anything.
+ * @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+ */
+export function restorePorts(message: CrossingRequest): {
+  request: ControlRequest;
+  transfer: MessagePort[];
+  kept: HostEnds | undefined;
+} {
+  switch (message.op) {
+    case "boot": {
+      const channel = new MessageChannel();
+      const gauge = new SharedArrayBuffer(SHARED_LENGTH * Int32Array.BYTES_PER_ELEMENT);
+      return {
+        request: { ...message, port: channel.port2, gauge },
+        transfer: [channel.port2],
+        kept: { op: "boot", data: channel.port1, gauge: new Int32Array(gauge) },
+      };
+    }
+    case "link":
+    case "attach": {
+      const channel = new MessageChannel();
+      return {
+        request: { ...message, end: channel.port2 } as NeedLinkRequest | AttachRequest,
+        transfer: [channel.port2],
+        kept: { op: message.op, link: message.link, end: channel.port1 },
+      };
+    }
+    default:
+      return { request: message, transfer: [], kept: undefined };
+  }
+}
+
+/** The words with which a relay says why it refused a value. */
+const CANT_CROSS = "can't cross a process";
+
+/**
+ * The error of a call whose input holds a value that can't cross a process, which the relay that
+ * would send the call over its channel posts back to the caller, as a failed result.
+ *
+ * @param where The call's place, as the relay knows it, such as the need or the port.
+ */
+export function inputError(where: string): WireError {
+  return {
+    code: "RACK_INVALID_INPUT",
+    message: `${where}: the input holds a value that ${CANT_CROSS}`,
+  };
+}
+
+/**
+ * The error of a call whose result holds a value that can't cross a process, which the relay that
+ * would send the result over its channel sends to the caller in its place.
+ *
+ * @param where The call's place, as the relay knows it, such as the port.
+ */
+export function outputError(where: string): WireError {
+  return {
+    code: "RACK_INVALID_OUTPUT",
+    message: `${where}: the output holds a value that ${CANT_CROSS}`,
+  };
+}
+
+/**
+ * The error of a request of the rack that holds a value that can't cross a process, such as a
+ * boot whose configuration or a restore whose state holds one, which the bridge answers it with,
+ * as the main thread fails a request that can't be cloned.
+ *
+ * @param where The device, as the bridge knows it.
+ * @param what The request: its op, or for a hook, the hook's name.
+ */
+export function requestError(where: string, what: string): WireError {
+  return {
+    code: "RACK_INVALID_CONFIG",
+    message: `${where}: the ${what} request holds a value that ${CANT_CROSS}`,
+  };
+}
+
+/**
+ * The error of a reply of the device's Worker host whose value can't cross a process, such as a
+ * snapshot that holds a `SharedArrayBuffer`, which the host sends the rack in its place, as the
+ * Worker host fails a hook whose result can't be cloned.
+ *
+ * @param what The request that the reply answers: its op, or for a hook, the hook's name.
+ */
+export function replyError(what: string): WireError {
+  return { code: "RACK_HOOK_FAILED", message: `${what} returned a value that ${CANT_CROSS}` };
+}
+
+/**
+ * The note that a log entry whose data can't cross a process gets after its message, once the
+ * relay has dropped the data, as the Worker host notes data that can't be cloned.
+ */
+export const DATA_DROPPED = ` (details dropped: ${CANT_CROSS})`;
+
+/** Whether `value` is an object, not an array, whose fields can be read. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Whether `value` is a safe integer of at least 0, as the ids of links are. */
+function isWhole(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
