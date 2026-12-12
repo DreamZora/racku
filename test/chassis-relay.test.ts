@@ -1,0 +1,558 @@
+/**
+ * Tests of what the chassis relays do with the messages that they send over the channel between
+ * them, `src/chassis/relay.ts`: the outcome of a message that can't cross a process by its kind
+ * and channel, the drop of a malformed one, the errors of `send()` that Bun throws, the counts of
+ * a link's events with which a relay reports a dropped event as taken, and the relays' warnings,
+ * whose data the main thread's check of a log notice takes.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+ * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ * @decision .agents/decisions/261211_025602-chassis-details.md#tests
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ */
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import {
+  droppedEvent,
+  forgedControl,
+  type Lane,
+  LinkRelay,
+  malformedDeviceData,
+  malformedFrom,
+  malformedRackData,
+  malformedTo,
+  type Outcome,
+  outbound,
+  refusal,
+  sendFailure,
+} from "../src/chassis/relay.ts";
+import {
+  DATA_DROPPED,
+  inputError,
+  outputError,
+  replyError,
+  requestError,
+} from "../src/chassis/wire.ts";
+import { LOG_DATA_MAX } from "../src/errors.ts";
+import { isControlNotice, type Taken } from "../src/protocol.ts";
+
+/** The smallest WebAssembly module: its magic number and version. */
+const EMPTY_WASM = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+
+const sab = () => new SharedArrayBuffer(8);
+
+const toProvider: Lane = { to: "provider", where: "kv" };
+const toConsumerOnLink: Lane = { to: "consumer", where: "memkv.kv", link: true };
+const toConsumerOnData: Lane = { to: "consumer", where: "memkv", link: false };
+const toDevice: Lane = { to: "device", where: "store" };
+const toRack: Lane = {
+  to: "rack",
+  requested: (id) => (id === 4 ? "snapshot" : undefined),
+};
+
+describe("outbound()", () => {
+  test("sends a message that can cross as it is, with the buffers to move", () => {
+    const buffer = new ArrayBuffer(4);
+    const message = { t: "call", id: 1, member: "put", input: { buffer }, deadline: 1, idle: 1 };
+    expect(outbound(message, toProvider)).toEqual({
+      act: "send",
+      message,
+      x: [buffer],
+      back: [],
+    });
+    const malformed = { t: "nonsense", value: null };
+    const outcome = outbound(malformed, toConsumerOnLink);
+    expect(outcome.act === "send" && outcome.message).toBe(malformed);
+  });
+
+  test("refuses a call whose input can't cross with RACK_INVALID_INPUT, back to its caller", () => {
+    for (const input of [sab(), new Blob(["x"]), new File(["x"], "x.txt"), { deep: [sab()] }]) {
+      const call = { t: "call", id: 7, member: "put", input, deadline: 1, idle: 1, port: "kv" };
+      expect(outbound(call, toProvider)).toEqual({
+        act: "back",
+        back: [{ t: "result", id: 7, ok: false, error: inputError("kv") }],
+      });
+    }
+  });
+
+  test("cancels the input stream of a call that it refuses, at the caller", () => {
+    const call = { t: "call", id: 8, member: "put", input: { meta: sab() }, stream: ["body", 3] };
+    expect(outbound(call, toProvider)).toEqual({
+      act: "back",
+      back: [
+        { t: "result", id: 8, ok: false, error: inputError("kv") },
+        { t: "stream", k: "cancel", s: 3, error: inputError("kv") },
+      ],
+    });
+  });
+
+  test("sends RACK_INVALID_OUTPUT in place of a result that can't cross, and cancels its stream", () => {
+    expect(outbound({ t: "result", id: 2, ok: true, value: sab() }, toConsumerOnLink)).toEqual({
+      act: "send",
+      message: { t: "result", id: 2, ok: false, error: outputError("memkv.kv") },
+      x: [],
+      back: [],
+    });
+    const streamed = { t: "result", id: 3, ok: true, value: { file: sab() }, stream: [null, 5] };
+    expect(outbound(streamed, toConsumerOnData)).toEqual({
+      act: "send",
+      message: { t: "result", id: 3, ok: false, error: outputError("memkv") },
+      x: [],
+      back: [{ t: "stream", k: "cancel", s: 5, error: outputError("memkv") }],
+    });
+  });
+
+  test("drops the data of an error that can't cross, and keeps its code and message", () => {
+    const error = { code: "E_MINE", message: "failed", data: { shared: sab() } };
+    const bare = { code: "E_MINE", message: "failed" };
+    const sendOnly = (message: unknown): Outcome => ({ act: "send", message, x: [], back: [] });
+    expect(outbound({ t: "result", id: 4, ok: false, error }, toConsumerOnLink)).toEqual(
+      sendOnly({ t: "result", id: 4, ok: false, error: bare }),
+    );
+    for (const k of ["error", "cancel"]) {
+      for (const lane of [toProvider, toConsumerOnLink, toConsumerOnData]) {
+        expect(outbound({ t: "stream", k, s: 6, error }, lane)).toEqual(
+          sendOnly({ t: "stream", k, s: 6, error: bare }),
+        );
+      }
+    }
+    expect(outbound({ id: 9, ok: false, error }, toRack)).toEqual(
+      sendOnly({ id: 9, ok: false, error: bare }),
+    );
+    expect(outbound({ op: "answer", id: 1, ok: false, error }, toDevice)).toEqual(
+      sendOnly({ op: "answer", id: 1, ok: false, error: bare }),
+    );
+  });
+
+  test("drops an event that can't cross on a link, which the relay reports as taken", () => {
+    const event = { t: "event", event: "changed", payload: { buffer: sab() } };
+    expect(outbound(event, toConsumerOnLink)).toEqual({ act: "event", event: "changed" });
+    // A data channel carries no events.
+    expect(outbound(event, toConsumerOnData)).toEqual({ act: "malformed" });
+  });
+
+  test("answers a request of the rack that can't cross with RACK_INVALID_CONFIG", () => {
+    const boot = { id: 1, op: "boot", config: { shared: sab() }, name: "store" };
+    expect(outbound(boot, toDevice)).toEqual({
+      act: "back",
+      back: [{ id: 1, ok: false, error: requestError("store", "boot") }],
+    });
+    const restore = { id: 2, op: "hook", hook: "restore", state: new Blob(["state"]) };
+    expect(outbound(restore, toDevice)).toEqual({
+      act: "back",
+      back: [{ id: 2, ok: false, error: requestError("store", "restore") }],
+    });
+  });
+
+  test("sends RACK_HOOK_FAILED in place of a snapshot that can't cross", () => {
+    expect(outbound({ id: 4, ok: true, value: { counts: new Int32Array(sab()) } }, toRack)).toEqual(
+      {
+        act: "send",
+        message: { id: 4, ok: false, error: replyError("snapshot") },
+        x: [],
+        back: [],
+      },
+    );
+    expect(outbound({ id: 5, ok: true, value: sab() }, toRack)).toEqual({
+      act: "send",
+      message: { id: 5, ok: false, error: replyError("a request") },
+      x: [],
+      back: [],
+    });
+  });
+
+  test("drops the data of a log entry that can't cross, and notes it after its message", () => {
+    const entry = { op: "log", level: "warn", message: "held", data: { file: new Blob(["x"]) } };
+    expect(outbound(entry, toRack)).toEqual({
+      act: "send",
+      message: { op: "log", level: "warn", message: `held${DATA_DROPPED}` },
+      x: [],
+      back: [],
+    });
+  });
+});
+
+describe("refusal()", () => {
+  // A message that send() refuses, such as one that holds a WebAssembly.Module, which the walk
+  // passes, gets the same outcome by its kind.
+  test("gives a message that send() refused the outcome of its kind", () => {
+    const module = new WebAssembly.Module(EMPTY_WASM);
+    const call = { t: "call", id: 1, member: "load", input: { module } };
+    expect(outbound(call, toProvider).act).toBe("send");
+    expect(refusal(call, toProvider)).toEqual({
+      act: "back",
+      back: [{ t: "result", id: 1, ok: false, error: inputError("kv") }],
+    });
+    expect(refusal({ t: "event", event: "e", payload: module }, toConsumerOnLink)).toEqual({
+      act: "event",
+      event: "e",
+    });
+    expect(refusal({ id: 3, op: "describe", config: module }, toDevice)).toEqual({
+      act: "back",
+      back: [{ id: 3, ok: false, error: requestError("store", "describe") }],
+    });
+  });
+
+  test("drops as malformed a message whose fields that its outcome reads fail", () => {
+    const malformed: [unknown, Lane][] = [
+      [null, toProvider],
+      ["call", toProvider],
+      [[{ t: "call", id: 1 }], toProvider],
+      [{ t: "call", id: -1 }, toProvider],
+      [{ t: "call", id: 1.5 }, toProvider],
+      [{ t: "call", id: "1" }, toProvider],
+      [{ t: "call", id: 1, stream: [null] }, toProvider],
+      [{ t: "call", id: 1, stream: ["a", -1] }, toProvider],
+      [{ t: "call", id: 1, stream: [1, 2] }, toProvider],
+      [{ t: "result", id: 1, ok: true }, toProvider],
+      [{ t: "result", id: Number.NaN, ok: true }, toConsumerOnLink],
+      [{ t: "result", id: 1, ok: "yes" }, toConsumerOnLink],
+      [{ t: "result", id: 1, ok: true, stream: "s" }, toConsumerOnLink],
+      [{ t: "result", id: 1, ok: false, error: null }, toConsumerOnLink],
+      [{ t: "result", id: 1, ok: false, error: { code: 1, message: "m" } }, toConsumerOnLink],
+      [{ t: "result", id: 1, ok: false, error: { code: "E", message: {} } }, toConsumerOnLink],
+      [{ t: "event", event: 1 }, toConsumerOnLink],
+      [{ t: "call", id: 1 }, toConsumerOnLink],
+      [{ t: "stream", k: "chunk", s: 1, data: sab() }, toConsumerOnLink],
+      [{ t: "stream", k: "end", s: 1 }, toProvider],
+      [{ t: "stream", k: "credit", s: 1, bytes: 1 }, toProvider],
+      [{ t: "stream", k: "error", s: -1, error: { code: "E", message: "m" } }, toProvider],
+      [{ t: "stream", k: "cancel", s: 1, error: "m" }, toProvider],
+      [{ t: "hold", token: 1 }, toProvider],
+      [{ t: "taken", count: 1 }, toProvider],
+      [{ t: "sub", event: "e" }, toProvider],
+      [{ t: "unsub", event: "e" }, toProvider],
+      [{ t: "cancel", id: 1 }, toProvider],
+      [{ t: "hold", token: 1 }, toConsumerOnLink],
+      [{ id: 1.5, op: "boot" }, toDevice],
+      [{ id: 1, op: 7 }, toDevice],
+      [{ id: 1 }, toDevice],
+      [{ op: "answer", id: 1, ok: true, value: 1 }, toDevice],
+      [{ op: "answer", id: 1, ok: false, error: null }, toDevice],
+      [{ id: "4", ok: true }, toRack],
+      [{ id: 4, ok: "true" }, toRack],
+      [{ id: 4, ok: false, error: { code: "E" } }, toRack],
+      [{ op: undefined, id: 4, ok: true }, toRack],
+      [{ op: "log", level: "loud", message: "m" }, toRack],
+      [{ op: "log", level: "info", message: 1 }, toRack],
+      [{ op: "watchdog", index: 0 }, toRack],
+      [{ op: "ask", id: 1, ask: {} }, toRack],
+      [{ op: "listeners", listeners: [] }, toRack],
+      [{ op: "chassis", kind: "spawned", pid: 1 }, toRack],
+    ];
+    for (const [message, lane] of malformed) {
+      expect({ message, outcome: refusal(message, lane) }).toEqual({
+        message,
+        outcome: { act: "malformed" },
+      });
+    }
+  });
+});
+
+describe("sendFailure()", () => {
+  test("takes a DataCloneError or a RangeError for a refusal, and the closed channel apart", () => {
+    let cloneError: unknown;
+    try {
+      structuredClone(() => 1);
+    } catch (error) {
+      cloneError = error;
+    }
+    expect(sendFailure(cloneError)).toBe("refused");
+    expect(sendFailure(new DOMException("too big", "DataCloneError"))).toBe("refused");
+    expect(sendFailure(new RangeError("Maximum call stack size exceeded."))).toBe("refused");
+    expect(
+      sendFailure(new Error("Subprocess.send() can only be used if an IPC channel is open.")),
+    ).toBe("closed");
+    expect(
+      sendFailure(new Error("Subprocess.send() cannot be used after the process has exited.")),
+    ).toBe("closed");
+    expect(sendFailure(new Error("Subprocess.send() failed"))).toBe("failed");
+    expect(sendFailure(new TypeError("x is not a function"))).toBe("failed");
+    expect(sendFailure("a thrown string")).toBe("failed");
+    expect(sendFailure(undefined)).toBe("failed");
+  });
+
+  test("takes the errors that Bun's send() throws as they come", async () => {
+    const ready = Promise.withResolvers<void>();
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "fixtures", "ipc-child.ts")], {
+      ipc(message) {
+        if (message === "ready") ready.resolve();
+      },
+      serialization: "advanced",
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+    try {
+      await ready.promise;
+      const outcome = (value: unknown): string => {
+        try {
+          child.send(value);
+          return "sent";
+        } catch (error) {
+          return sendFailure(error);
+        }
+      };
+      let deep: unknown = 0;
+      for (let level = 0; level < 100_000; level++) deep = { deep };
+      expect(outcome({ module: new WebAssembly.Module(EMPTY_WASM) })).toBe("refused");
+      expect(outcome(deep)).toBe("refused");
+      // The channel carries the next message.
+      expect(outcome({ next: 1 })).toBe("sent");
+      child.disconnect();
+      expect(outcome({ after: "disconnect" })).toBe("closed");
+      await child.exited;
+      expect(outcome({ after: "exit" })).toBe("closed");
+    } finally {
+      child.kill();
+    }
+  });
+});
+
+/**
+ * A provider's Worker host, as the decision reads its arithmetic of a link's events: it sends an
+ * event while fewer than `queueLimit` of the events that it sent aren't reported taken, counts the
+ * others as dropped, and keeps the larger of its count and a `taken`'s.
+ */
+class Provider {
+  sent = 0;
+  taken = 0;
+  dropped = 0;
+  constructor(readonly queueLimit: number) {}
+  /** Emits an event: whether it goes out on the link. */
+  emit(): boolean {
+    if (this.sent - this.taken >= this.queueLimit) {
+      this.dropped++;
+      return false;
+    }
+    this.sent++;
+    return true;
+  }
+  onTaken(message: unknown): void {
+    const { count } = message as Taken;
+    if (Number.isSafeInteger(count) && count >= 0) this.taken = Math.max(this.taken, count);
+  }
+}
+
+/** A consumer's Worker host, which reports its count of events at each multiple of its batch. */
+class Consumer {
+  received = 0;
+  readonly batch: number;
+  constructor(queueLimit: number) {
+    this.batch = Math.max(1, Math.min(256, Math.floor(queueLimit / 4)));
+  }
+  /** Takes an event, and returns the `taken` that it reports then, if any. */
+  take(): Taken | undefined {
+    this.received++;
+    return this.received % this.batch === 0 ? { t: "taken", count: this.received } : undefined;
+  }
+}
+
+describe("LinkRelay", () => {
+  test("counts and corrects at the relay that sends the link's events: the bridge for a need, the host for a port", () => {
+    expect(new LinkRelay("bridge", "need").sendsEvents).toBe(true);
+    expect(new LinkRelay("host", "port").sendsEvents).toBe(true);
+    expect(new LinkRelay("bridge", "port").sendsEvents).toBe(false);
+    expect(new LinkRelay("host", "need").sendsEvents).toBe(false);
+    const passing = new LinkRelay("host", "need");
+    const taken = { t: "taken", count: 3 };
+    passing.sent({ t: "event", event: "e" });
+    expect(passing.back(taken)).toBe(taken);
+  });
+
+  test("posts its last count plus its drops at each drop, and in place of each valid count", () => {
+    const relay = new LinkRelay("bridge", "need");
+    expect(relay.dropped()).toEqual({ t: "taken", count: 1 });
+    relay.sent({ t: "event", event: "e" });
+    relay.sent({ t: "event", event: "e" });
+    relay.sent({ t: "result", id: 1, ok: true });
+    expect(relay.back({ t: "taken", count: 2 })).toEqual({ t: "taken", count: 3 });
+    expect(relay.dropped()).toEqual({ t: "taken", count: 4 });
+    // A count above the events that the relay sent counts as all of them.
+    expect(relay.back({ t: "taken", count: 9, extra: true })).toEqual({
+      t: "taken",
+      count: 4,
+      extra: true,
+    });
+    // The newest valid count, even a lower one.
+    expect(relay.back({ t: "taken", count: 1 })).toEqual({ t: "taken", count: 3 });
+  });
+
+  test("passes a taken of a valid count as it came while it has dropped nothing", () => {
+    const relay = new LinkRelay("host", "port");
+    for (let index = 0; index < 3; index++) relay.sent({ t: "event", event: "e" });
+    const taken = { t: "taken", count: 2 };
+    expect(relay.back(taken)).toBe(taken);
+  });
+
+  test("passes a taken whose count isn't valid as it came, for the provider's host to drop", () => {
+    const relay = new LinkRelay("bridge", "need");
+    relay.dropped();
+    for (const message of [
+      { t: "taken", count: -1 },
+      { t: "taken", count: 1.5 },
+      { t: "taken", count: "3" },
+      { t: "taken", count: Number.NaN },
+      { t: "taken", count: 2 ** 53 },
+      { t: "taken" },
+      { t: "hold", token: 1 },
+      null,
+      "taken",
+    ]) {
+      expect(relay.back(message)).toBe(message);
+    }
+  });
+
+  test("lets the event after a dropped one out with a queueLimit of 1", () => {
+    const provider = new Provider(1);
+    const consumer = new Consumer(1);
+    const relay = new LinkRelay("bridge", "need");
+    const delivered: number[] = [];
+    // The first event can't cross, the second can.
+    for (const [index, crosses] of [false, true].entries()) {
+      expect(provider.emit()).toBe(true);
+      if (!crosses) {
+        provider.onTaken(relay.dropped());
+        continue;
+      }
+      relay.sent({ t: "event", event: "e" });
+      delivered.push(index);
+      const taken = consumer.take();
+      if (taken !== undefined) provider.onTaken(relay.back(taken));
+    }
+    expect(delivered).toEqual([1]);
+    expect(provider.dropped).toBe(0);
+    expect(provider.taken).toBe(2);
+    expect(provider.emit()).toBe(true);
+  });
+
+  test("with a queueLimit of 4, lets at most 4 more out to a busy consumer after 10 drops", () => {
+    const provider = new Provider(4);
+    const relay = new LinkRelay("host", "port");
+    for (let index = 0; index < 10; index++) {
+      expect(provider.emit()).toBe(true);
+      provider.onTaken(relay.dropped());
+    }
+    // The consumer's Worker is busy: it takes nothing of what the relay sends.
+    let sentOn = 0;
+    for (let index = 0; index < 10; index++) {
+      if (!provider.emit()) continue;
+      relay.sent({ t: "event", event: "e" });
+      sentOn++;
+    }
+    expect(sentOn).toBe(4);
+    expect(provider.dropped).toBe(6);
+    // Once it takes them, the provider sends again.
+    const consumer = new Consumer(4);
+    for (let index = 0; index < 4; index++) {
+      const taken = consumer.take();
+      if (taken !== undefined) provider.onTaken(relay.back(taken));
+    }
+    expect(provider.taken).toBe(14);
+    expect(provider.emit()).toBe(true);
+  });
+
+  test("adds up its corrections with the other relay's, with chassis devices at both ends", () => {
+    const provider = new Provider(2);
+    const host = new LinkRelay("host", "port");
+    const bridge = new LinkRelay("bridge", "need");
+    const consumer = new Consumer(2);
+    // The provider's host drops one event; the consumer's bridge another; the third arrives.
+    expect(provider.emit()).toBe(true);
+    provider.onTaken(host.dropped());
+    expect(provider.emit()).toBe(true);
+    host.sent({ t: "event", event: "e" });
+    // The consumer's bridge reports its drop toward the provider, through the provider's host.
+    provider.onTaken(host.back(bridge.dropped()));
+    expect(provider.emit()).toBe(true);
+    host.sent({ t: "event", event: "e" });
+    bridge.sent({ t: "event", event: "e" });
+    const taken = consumer.take();
+    expect(taken).toEqual({ t: "taken", count: 1 });
+    provider.onTaken(host.back(bridge.back(taken)));
+    expect(provider.taken).toBe(3);
+    expect(provider.sent).toBe(3);
+  });
+
+  test("warns once for each kind of warning of the link", () => {
+    const relay = new LinkRelay("bridge", "need");
+    expect(relay.once("event")).toBe(true);
+    expect(relay.once("event")).toBe(false);
+    expect(relay.once("from")).toBe(true);
+    expect(relay.once("to")).toBe(true);
+    expect(relay.once("from")).toBe(false);
+  });
+});
+
+describe("the relays' warnings", () => {
+  test("have the receivers' texts, with the relay in their data", () => {
+    expect(malformedFrom("memkv", "bridge")).toEqual({
+      op: "log",
+      level: "warn",
+      message: "dropped a malformed message from memkv",
+      data: '{"from":"memkv","relay":"bridge"}',
+    });
+    expect(malformedTo("memkv", "host")).toEqual({
+      op: "log",
+      level: "warn",
+      message: "dropped a malformed message that the device sent to memkv",
+      data: '{"to":"memkv","relay":"host"}',
+    });
+    expect(malformedDeviceData("host")).toEqual({
+      op: "log",
+      level: "warn",
+      message: "dropped a malformed message that the device sent on its data channel",
+      data: '{"relay":"host"}',
+    });
+    expect(malformedRackData("bridge")).toEqual({
+      op: "log",
+      level: "error",
+      message: "dropped a malformed message that the rack sent on the device's data channel",
+      data: '{"relay":"bridge"}',
+    });
+    expect(forgedControl()).toEqual({
+      op: "log",
+      level: "warn",
+      message: "dropped a message on the device's control port that its Worker host doesn't send",
+      data: '{"relay":"bridge"}',
+    });
+  });
+
+  test("name a dropped event and the device at the link's other end", () => {
+    expect(droppedEvent("changed", "memkv", "bridge")).toEqual({
+      op: "log",
+      level: "warn",
+      message: "dropped event changed from memkv: it can't cross a process",
+      data: '{"event":"changed","from":"memkv"}',
+    });
+    expect(droppedEvent("changed", "orders", "host")).toEqual({
+      op: "log",
+      level: "warn",
+      message: "dropped event changed to orders: it can't cross a process",
+      data: '{"event":"changed","to":"orders"}',
+    });
+  });
+
+  test("write their data as JSON text, which the main thread's check of a log notice takes", () => {
+    const warnings = [
+      malformedFrom("memkv", "bridge"),
+      malformedTo("memkv", "host"),
+      malformedDeviceData("host"),
+      malformedRackData("bridge"),
+      forgedControl(),
+      droppedEvent("changed", "memkv", "bridge"),
+      droppedEvent("changed", "orders", "host"),
+    ];
+    for (const warning of warnings) {
+      expect(typeof warning.data).toBe("string");
+      expect(isControlNotice(warning)).toBe(true);
+    }
+    // An event's name is text that device code chooses, of any length, so a warning's data can
+    // pass the bound of log data: the relay cuts it then, as the Worker host cuts a device's, and
+    // the check still takes the warning.
+    const long = droppedEvent("e".repeat(LOG_DATA_MAX), "memkv", "host");
+    expect(long.data).toBeUndefined();
+    expect(long.cut).toBe(true);
+    expect(isControlNotice(long)).toBe(true);
+  });
+});

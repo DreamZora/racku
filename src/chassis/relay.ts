@@ -1,0 +1,467 @@
+/**
+ * What the chassis relays, the bridge and the host, do with each message that they send over the
+ * channel between them: they walk it, and refuse one that holds a value that can't cross a
+ * process by its kind; they take an error of `send()` for a refusal, a closed channel, or a
+ * failure of their own; at the relay that sends a link's events over the channel, they count the
+ * events that it sends and drops, and report each dropped one as taken; and they word their own
+ * warnings, whose data they write as the Worker host writes its own.
+ *
+ * A relay reads the fields of a message that it passes on only to act on it: to refuse it, or to
+ * drop the data of its error or log entry, it reads the message's kind, id, and stream, an event's
+ * name, a reply's id, or an error's code and message; to count a link's events, the kind of each
+ * message and the count of each `taken`. Every other message passes unread, and its receiver
+ * checks it, as for `sled`. A message whose fields that a relay reads to refuse it fail is
+ * dropped, with the relay's warning, and the relay goes on.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+ * @decision .agents/decisions/261210_082430-chassis-form.md#bounds
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
+ * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
+ * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ * @decision .agents/decisions/261211_025602-chassis-details.md#bounds
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ */
+import { type WireError, writeLogData } from "../errors.ts";
+import type { LogNotice, Taken } from "../protocol.ts";
+import type { StreamSlot } from "../streams.ts";
+import {
+  crossing,
+  DATA_DROPPED,
+  inputError,
+  outputError,
+  replyError,
+  requestError,
+} from "./wire.ts";
+
+/** A relay: the bridge, in a Worker of the rack's process, or the host, on the child's main thread. */
+export type RelaySide = "bridge" | "host";
+
+/**
+ * The channel and the direction of a message that a relay sends over its channel, with what the
+ * errors of its refusals name:
+ * - `provider`: toward a provider, on the data channel from the rack or on a link from the
+ *   consumer, which carry calls;
+ * - `consumer`: toward a consumer, on the data channel to the rack or, with `link`, on a link from
+ *   the provider, which carry results, and on a link events;
+ * - `device`: the rack's requests and answers on the control port, toward the device's Worker
+ *   host;
+ * - `rack`: the replies and notices of the device's Worker host on the control port, toward the
+ *   rack. `requested` names the request that a reply answers: its op, or for a hook, the hook's
+ *   name, as the host forwarded it.
+ */
+export type Lane =
+  | { to: "provider"; where: string }
+  | { to: "consumer"; where: string; link: boolean }
+  | { to: "device"; where: string }
+  | { to: "rack"; requested: (id: number) => string | undefined };
+
+/**
+ * What a relay does with a message that it would send over its channel:
+ * - `send`: it sends `message` over the channel, moving the buffers `x`, and posts `back` where
+ *   the message came from. For a message that can cross, `message` is the message itself. For one
+ *   that can't, it is the failure that replaces a result or a reply, or the message without the
+ *   data of its error or log entry, and holds text and numbers only; `back` is the cancel of a
+ *   refused result's output stream;
+ * - `back`: it sends nothing, and posts `back` where the message came from: the failed result of a
+ *   refused call, with the cancel of its input stream, or the failed reply to a refused request;
+ * - `event`: it drops the event, reports it as taken toward its provider with
+ *   {@link LinkRelay.dropped}, and warns once for the link;
+ * - `malformed`: it drops the message, with its warning for the channel, once for the link or the
+ *   instance.
+ */
+export type Outcome =
+  | { act: "send"; message: unknown; x: ArrayBuffer[]; back: unknown[] }
+  | { act: "back"; back: unknown[] }
+  | { act: "event"; event: string }
+  | { act: "malformed" };
+
+const MALFORMED: Outcome = { act: "malformed" };
+
+/**
+ * What a relay does with a message that it would send over its channel: it walks the message,
+ * sends one that can cross with the buffers to move, and refuses one that can't by its kind, as
+ * {@link refusal} does.
+ *
+ * @param message The message as the relay received it, a structured clone.
+ * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ */
+export function outbound(message: unknown, lane: Lane): Outcome {
+  const buffers = crossing(message);
+  if (buffers !== undefined) return { act: "send", message, x: buffers, back: [] };
+  return refusal(message, lane);
+}
+
+/**
+ * The outcome of a message that can't cross a process, by its kind: one in which the walk found a
+ * value that can't cross, or one that `send()` refused with a `DataCloneError` or a `RangeError`,
+ * such as one that holds a `WebAssembly.Module`, or nests deeper than Bun's serializer carries.
+ *
+ * - A call fails with `RACK_INVALID_INPUT`, back to its caller, and so does its input stream.
+ * - A result that succeeded fails with `RACK_INVALID_OUTPUT`, sent on in its place, and its output
+ *   stream is cancelled at the provider. A failed result, a stream's error or cancel, a failed
+ *   reply, and a failed answer cross with their error's code and message, without its data.
+ * - An event on a link is dropped, and reported as taken.
+ * - A request of the rack fails with `RACK_INVALID_CONFIG`, back to the rack.
+ * - A reply of the Worker host that succeeded, such as a snapshot, fails with `RACK_HOOK_FAILED`,
+ *   sent on in its place. A log entry crosses without its data, with a note.
+ * - Anything else is malformed: no message of racku's of its kind holds such a value. So is a
+ *   message whose fields that the outcome reads fail: a kind, an id, or a stream slot of the wrong
+ *   type, an event's name or an error's code or message that isn't text.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+ */
+export function refusal(message: unknown, lane: Lane): Outcome {
+  if (!isRecord(message)) return MALFORMED;
+  switch (lane.to) {
+    case "provider":
+      return towardProvider(message, lane.where);
+    case "consumer":
+      return towardConsumer(message, lane.where, lane.link);
+    case "device":
+      return towardDevice(message, lane.where);
+    case "rack":
+      return towardRack(message, lane.requested);
+  }
+}
+
+function towardProvider(message: Record<string, unknown>, where: string): Outcome {
+  switch (message.t) {
+    case "call": {
+      if (!isWhole(message.id) || !isStreamField(message.stream)) return MALFORMED;
+      const error = inputError(where);
+      const result = { t: "result", id: message.id, ok: false, error };
+      return { act: "back", back: [result, ...cancelOf(message.stream, error)] };
+    }
+    case "stream":
+      return streamWithoutData(message);
+    default:
+      return MALFORMED;
+  }
+}
+
+function towardConsumer(message: Record<string, unknown>, where: string, link: boolean): Outcome {
+  switch (message.t) {
+    case "result": {
+      if (!isWhole(message.id)) return MALFORMED;
+      if (message.ok === false) {
+        if (!isWireError(message.error)) return MALFORMED;
+        return sendOnly({ t: "result", id: message.id, ok: false, error: bare(message.error) });
+      }
+      if (message.ok !== true || !isStreamField(message.stream)) return MALFORMED;
+      const error = outputError(where);
+      const failure = { t: "result", id: message.id, ok: false, error };
+      return { act: "send", message: failure, x: [], back: cancelOf(message.stream, error) };
+    }
+    case "event":
+      if (!link || typeof message.event !== "string") return MALFORMED;
+      return { act: "event", event: message.event };
+    case "stream":
+      return streamWithoutData(message);
+    default:
+      return MALFORMED;
+  }
+}
+
+function towardDevice(message: Record<string, unknown>, where: string): Outcome {
+  if (!Number.isSafeInteger(message.id)) return MALFORMED;
+  if (message.op === "answer") {
+    // The rack answers an ask with nothing, or with an error whose data is its own.
+    if (message.ok !== false || !isWireError(message.error)) return MALFORMED;
+    return sendOnly({ op: "answer", id: message.id, ok: false, error: bare(message.error) });
+  }
+  if (typeof message.op !== "string") return MALFORMED;
+  const what =
+    message.op === "hook" && typeof message.hook === "string" ? message.hook : message.op;
+  return { act: "back", back: [{ id: message.id, ok: false, error: requestError(where, what) }] };
+}
+
+function towardRack(
+  message: Record<string, unknown>,
+  requested: (id: number) => string | undefined,
+): Outcome {
+  // A reply carries no `op`, as `isControlNotice()` reads it.
+  if (!("op" in message)) {
+    if (!Number.isSafeInteger(message.id)) return MALFORMED;
+    const id = message.id as number;
+    if (message.ok === false) {
+      if (!isWireError(message.error)) return MALFORMED;
+      return sendOnly({ id, ok: false, error: bare(message.error) });
+    }
+    if (message.ok !== true) return MALFORMED;
+    return sendOnly({ id, ok: false, error: replyError(requested(id) ?? "a request") });
+  }
+  if (message.op !== "log") return MALFORMED;
+  if (!LOG_LEVELS.has(message.level) || typeof message.message !== "string") return MALFORMED;
+  return sendOnly({
+    op: "log",
+    level: message.level,
+    message: `${message.message}${DATA_DROPPED}`,
+  });
+}
+
+/** A stream's error or cancel without the data of its error; any other stream message is malformed. */
+function streamWithoutData(message: Record<string, unknown>): Outcome {
+  if (!isWhole(message.s) || (message.k !== "error" && message.k !== "cancel")) return MALFORMED;
+  if (!isWireError(message.error)) return MALFORMED;
+  return sendOnly({ t: "stream", k: message.k, s: message.s, error: bare(message.error) });
+}
+
+function sendOnly(message: unknown): Outcome {
+  return { act: "send", message, x: [], back: [] };
+}
+
+/** An error's code and message, without its data or any other field. */
+function bare(error: WireError): WireError {
+  return { code: error.code, message: error.message };
+}
+
+/** The cancel of the stream in `slot` at the end that sends it, if the message carries one. */
+function cancelOf(slot: StreamSlot | undefined, error: WireError): unknown[] {
+  return slot === undefined ? [] : [{ t: "stream", k: "cancel", s: slot[1], error }];
+}
+
+/** The messages of `Subprocess.send()` on a channel that has closed, or of a child that exited. */
+const CLOSED: ReadonlySet<string> = new Set([
+  "Subprocess.send() can only be used if an IPC channel is open.",
+  "Subprocess.send() cannot be used after the process has exited.",
+]);
+
+/**
+ * How a relay takes an error that `send()` threw:
+ * - `refused`: a `DataCloneError` or a `RangeError`, for a message that can't cross, which then
+ *   gets the outcome of {@link refusal}, while the channel carries the next message;
+ * - `closed`: the bridge's channel has closed, or its child has exited, which can come before the
+ *   bridge learns of either. The bridge drops the message and goes on: the child's end follows,
+ *   and names the crash;
+ * - `failed`: any other error, a failure of the relay itself.
+ *
+ * The host's `process.send()` drops a message on a closed channel without an error.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ */
+export function sendFailure(error: unknown): "refused" | "closed" | "failed" {
+  if (error instanceof RangeError) return "refused";
+  if (isRecord(error) && error.name === "DataCloneError") return "refused";
+  if (error instanceof Error && CLOSED.has(error.message)) return "closed";
+  return "failed";
+}
+
+/** An end of a link at a relay: a link of its device's needs, or a link to one of its ports. */
+export type LinkRole = "need" | "port";
+
+/** A warning that a relay logs once for each link: of a dropped event, or of a malformed message. */
+export type LinkWarning = "event" | "from" | "to";
+
+/**
+ * A link as one relay passes it on: the warnings that it logs once for the link, and, at the relay
+ * that sends the link's events over its channel, the counts of those events, with which it reports
+ * a dropped event as taken toward the provider. That relay is the bridge for a link of its
+ * device's needs, and the host for a link to a port of its device. With `chassis` devices at both
+ * ends of a link, the provider's host and the consumer's bridge each count and correct, and their
+ * corrections add up.
+ *
+ * The relay counts the events that it sends over its channel, and those that it drops. It reads
+ * the count of each `taken` that it passes back toward the provider: a count that is a safe
+ * integer of at least 0 is valid, and its last count is the newest valid one, but no more than the
+ * events that it sent. In place of each valid count, it passes its last count plus its drops, and
+ * at each drop, it posts a `taken` of that sum. A `taken` whose count isn't valid passes as it
+ * came, for the provider's host to drop with its warning. So the provider counts each dropped
+ * event as taken, and still counts against its `queueLimit` each other event that the consumer
+ * hasn't taken.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ */
+export class LinkRelay {
+  readonly side: RelaySide;
+  readonly role: LinkRole;
+  /** This relay sends the link's events over its channel, so it counts and corrects them. */
+  readonly sendsEvents: boolean;
+  /** The events that this relay sent over its channel. */
+  #sent = 0;
+  /** The events that this relay dropped, which it reports as taken. */
+  #dropped = 0;
+  /** The newest valid count of a `taken`, but no more than {@link #sent}. */
+  #last = 0;
+  readonly #warned = new Set<LinkWarning>();
+
+  /**
+   * @param side The relay that passes the link on.
+   * @param role Whether the link serves a need of the relay's device, or one of its ports.
+   */
+  constructor(side: RelaySide, role: LinkRole) {
+    this.side = side;
+    this.role = role;
+    this.sendsEvents = side === "bridge" ? role === "need" : role === "port";
+  }
+
+  /**
+   * Counts a message that the relay sent over its channel on the link, when it is an event and the
+   * relay sends the link's events.
+   */
+  sent(message: unknown): void {
+    if (this.sendsEvents && isRecord(message) && message.t === "event") this.#sent++;
+  }
+
+  /**
+   * Counts an event that the relay dropped, since it can't cross a process.
+   *
+   * @returns The `taken` that the relay posts toward the provider: its last count plus its drops.
+   */
+  dropped(): Taken {
+    this.#dropped++;
+    return { t: "taken", count: this.#last + this.#dropped };
+  }
+
+  /**
+   * What the relay passes on toward the provider for a message that comes back on the link from
+   * the consumer: for a `taken` with a valid count, at the relay that sends the link's events, the
+   * `taken` with its last count plus its drops; anything else, as it came.
+   */
+  back(message: unknown): unknown {
+    if (!this.sendsEvents || !isRecord(message) || message.t !== "taken") return message;
+    if (!isWhole(message.count)) return message;
+    this.#last = Math.min(message.count, this.#sent);
+    const count = this.#last + this.#dropped;
+    return count === message.count ? message : { ...message, count };
+  }
+
+  /** Whether the link's warning of this kind is due: `true` the first time only. */
+  once(warning: LinkWarning): boolean {
+    if (this.#warned.has(warning)) return false;
+    this.#warned.add(warning);
+    return true;
+  }
+}
+
+/**
+ * A relay's own log entry, whose data it writes as the Worker host writes its own: JSON text
+ * within the bound of a device's log data, by the same encoder, so that the main thread's check of
+ * a log notice holds for the entry too.
+ *
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ */
+function relayEntry(level: "warn" | "error", message: string, data: object): LogNotice {
+  return { op: "log", level, message, ...writeLogData(data) };
+}
+
+/**
+ * The warning of a relay that dropped a malformed message from the device at a link's other end,
+ * with the text of the receiver's warning for the same channel and direction, which the relay
+ * logs once for the link. The main thread logs it for the relay's device.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ */
+export function malformedFrom(device: string, side: RelaySide): LogNotice {
+  return relayEntry("warn", `dropped a malformed message from ${device}`, {
+    from: device,
+    relay: side,
+  });
+}
+
+/**
+ * The warning of a relay that dropped a malformed message that its own device sent on a link,
+ * which no receiver sees then. The relay logs it once for the link.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ */
+export function malformedTo(device: string, side: RelaySide): LogNotice {
+  return relayEntry("warn", `dropped a malformed message that the device sent to ${device}`, {
+    to: device,
+    relay: side,
+  });
+}
+
+/**
+ * The warning of a relay that dropped a malformed message that its device sent on its data
+ * channel, which the relay logs once for the instance.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ */
+export function malformedDeviceData(side: RelaySide): LogNotice {
+  return relayEntry(
+    "warn",
+    "dropped a malformed message that the device sent on its data channel",
+    { relay: side },
+  );
+}
+
+/**
+ * The error of a relay that dropped a malformed message that the rack sent on the device's data
+ * channel, which only a defect of racku's sends. The relay logs it once for the instance.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ */
+export function malformedRackData(side: RelaySide): LogNotice {
+  return relayEntry(
+    "error",
+    "dropped a malformed message that the rack sent on the device's data channel",
+    { relay: side },
+  );
+}
+
+/**
+ * The warning of the bridge that dropped a control message from its child that fails
+ * `isControlNotice()`, such as one of the bridge's own kind, so that nothing in the child can pose
+ * as the bridge. The bridge logs it once for the instance.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ */
+export function forgedControl(): LogNotice {
+  return relayEntry(
+    "warn",
+    "dropped a message on the device's control port that its Worker host doesn't send",
+    { relay: "bridge" },
+  );
+}
+
+/**
+ * The warning of a relay that dropped an event that can't cross a process, which it logs once for
+ * the link: the bridge, an event from the provider at the link's other end, and the host, an event
+ * of its device to the consumer there.
+ *
+ * @param event The event's name.
+ * @param device The device at the link's other end.
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ */
+export function droppedEvent(event: string, device: string, side: RelaySide): LogNotice {
+  return side === "bridge"
+    ? relayEntry("warn", `dropped event ${event} from ${device}: it can't cross a process`, {
+        event,
+        from: device,
+      })
+    : relayEntry("warn", `dropped event ${event} to ${device}: it can't cross a process`, {
+        event,
+        to: device,
+      });
+}
+
+const LOG_LEVELS: ReadonlySet<unknown> = new Set(["debug", "info", "warn", "error"]);
+
+/** Whether `value` is an object, not an array, whose fields can be read. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Whether `value` is a safe integer of at least 0, as ids, streams, and counts are. */
+function isWhole(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+/** Whether `value` is an error that a relay can keep the code and the message of. */
+function isWireError(value: unknown): value is WireError {
+  return isRecord(value) && typeof value.code === "string" && typeof value.message === "string";
+}
+
+/** Whether `value` is absent, or a stream slot: a key, which is text or `null`, and a stream id. */
+function isStreamField(value: unknown): value is StreamSlot | undefined {
+  return (
+    value === undefined ||
+    (Array.isArray(value) &&
+      value.length === 2 &&
+      (typeof value[0] === "string" || value[0] === null) &&
+      isWhole(value[1]))
+  );
+}
