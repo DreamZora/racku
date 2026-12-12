@@ -21,6 +21,7 @@ import {
   LinkRelay,
   malformedDeviceData,
   malformedFrom,
+  malformedRackControl,
   malformedRackData,
   malformedTo,
   type Outcome,
@@ -511,12 +512,6 @@ describe("the relays' warnings", () => {
       message: "dropped a malformed message from memkv",
       data: '{"from":"memkv","relay":"bridge"}',
     });
-    expect(malformedTo("memkv", "host")).toEqual({
-      op: "log",
-      level: "warn",
-      message: "dropped a malformed message that the device sent to memkv",
-      data: '{"to":"memkv","relay":"host"}',
-    });
     expect(malformedDeviceData("host")).toEqual({
       op: "log",
       level: "warn",
@@ -529,10 +524,30 @@ describe("the relays' warnings", () => {
       message: "dropped a malformed message that the rack sent on the device's data channel",
       data: '{"relay":"bridge"}',
     });
-    expect(forgedControl()).toEqual({
+    for (const side of ["bridge", "host"] as const) {
+      expect(forgedControl(side)).toEqual({
+        op: "log",
+        level: "warn",
+        message: "dropped a message on the device's control port that its Worker host doesn't send",
+        data: `{"relay":"${side}"}`,
+      });
+    }
+  });
+
+  test("word the drops that no receiver warns of, with the relay in their data", () => {
+    // A message that the relay's own device sent on a link, which its receiver never sees.
+    expect(malformedTo("memkv", "host")).toEqual({
       op: "log",
       level: "warn",
-      message: "dropped a message on the device's control port that its Worker host doesn't send",
+      message: "dropped a malformed message that the device sent to memkv",
+      data: '{"to":"memkv","relay":"host"}',
+    });
+    // A message of the rack's toward the device's control port, which the Worker host trusts, in
+    // the words of the warning for the data channel in the same direction.
+    expect(malformedRackControl()).toEqual({
+      op: "log",
+      level: "error",
+      message: "dropped a malformed message that the rack sent on the device's control port",
       data: '{"relay":"bridge"}',
     });
   });
@@ -558,7 +573,9 @@ describe("the relays' warnings", () => {
       malformedTo("memkv", "host"),
       malformedDeviceData("host"),
       malformedRackData("bridge"),
-      forgedControl(),
+      forgedControl("bridge"),
+      forgedControl("host"),
+      malformedRackControl(),
       droppedEvent("changed", "memkv", "bridge"),
       droppedEvent("changed", "orders", "host"),
     ];

@@ -414,16 +414,37 @@ export function malformedRackData(side: RelaySide): LogNotice {
 }
 
 /**
- * The warning of the bridge that dropped a control message from its child that fails
- * `isControlNotice()`, such as one of the bridge's own kind, so that nothing in the child can pose
- * as the bridge. The bridge logs it once for the instance.
+ * The warning of a relay that dropped a message on the device's control port that its Worker host
+ * doesn't send, with the text of the main thread's warning for that port, which the relay logs
+ * once for the instance:
+ * - the bridge, for a control message from its child that fails `isControlNotice()`, such as one
+ *   of the bridge's own kind, so that nothing in the child can pose as the bridge;
+ * - the host, for a message from its device's Worker host that can't cross a process and that it
+ *   can't refuse, as a reply and a log entry are refused: a watchdog, an ask, or a listeners notice
+ *   that holds such a value, which only code that took the port, or a defect of racku's, posts.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
  */
-export function forgedControl(): LogNotice {
+export function forgedControl(side: RelaySide): LogNotice {
   return relayEntry(
     "warn",
     "dropped a message on the device's control port that its Worker host doesn't send",
+    { relay: side },
+  );
+}
+
+/**
+ * The error of the bridge that dropped a message that the rack sent on the device's control port,
+ * whose fields that the bridge reads fail, or which can't cross a process and which the bridge
+ * can't refuse, as it refuses a request: such as an answer that succeeded. Only a defect of
+ * racku's sends one. The bridge logs it once for the instance.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ */
+export function malformedRackControl(): LogNotice {
+  return relayEntry(
+    "error",
+    "dropped a malformed message that the rack sent on the device's control port",
     { relay: "bridge" },
   );
 }
