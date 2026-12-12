@@ -1,15 +1,16 @@
 /**
  * Tests of the process groups of chassis children, `src/chassis/group.ts`: a process leads a group
  * of its own when it starts detached; the kill of a group ends its processes, and the wait returns
- * once they have ended, passing over a zombie and a process that left the group; and the ids that
- * a kill refuses. On Windows, which has no process groups, the helpers have nothing to do.
+ * once they have ended, passing over a zombie and a process that left the group; the kill and the
+ * wait of a group of zombies; the system's answers to a kill; and the ids that a kill refuses. On
+ * Windows, which has no process groups, the helpers have nothing to do.
  *
  * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
  * @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
  * @decision .agents/decisions/261210_142909-chassis-processes.md#tests
  * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -163,13 +164,11 @@ describe.skipIf(WINDOWS)("on Linux and macOS", () => {
       await expect(groupRuns(pgid)).rejects.toThrow(RangeError);
     }
   });
-});
 
-// Bash with job control runs its background job in a group of its own, which its parent, a
-// `sleep` that took the shell's place, doesn't reap once the job has ended.
-test.skipIf(!LINUX)(
-  "the wait passes over a process that has ended and that nothing has reaped",
-  async () => {
+  // Bash with job control runs its background job in a group of its own, which its parent, a
+  // `sleep` that took the shell's place, doesn't reap once the job has ended: the state of the
+  // group of a child whose bridge ended too soon.
+  test("the kill and the wait pass over a group whose processes have ended and that nothing has reaped", async () => {
     const shell = Bun.spawn(["bash", "-c", "set -m; sleep 0.1 & echo $!; exec sleep 30"], {
       stdio: ["ignore", "pipe", "inherit"],
     });
@@ -177,17 +176,60 @@ test.skipIf(!LINUX)(
     const zombie = Number(await firstLine(shell.stdout));
     expect(await until(() => look(zombie).state === "Z")).toBe(true);
     expect(look(zombie).pgid).toBe(zombie);
-    // The zombie keeps its group, which a signal 0 finds.
-    expect(() => process.kill(-zombie, 0)).not.toThrow();
+    // The zombie keeps its group, which a signal finds: Linux takes the signal of a zombie for
+    // done, and macOS refuses a signal to a group of zombies with EPERM, by XNU's killpg1().
+    expect(codeOf(() => process.kill(-zombie, 0))).toBe(LINUX ? undefined : "EPERM");
+    expect(killGroup(zombie)).toBe(LINUX ? "killed" : "denied");
     expect(await groupRuns(zombie)).toBe(false);
     expect(await waitGroup(zombie, AbortSignal.timeout(10_000))).toBe(true);
-  },
-);
+  });
+});
+
+/** The code of what `run` throws, or `undefined` when it throws nothing. */
+function codeOf(run: () => void): unknown {
+  try {
+    run();
+    return undefined;
+  } catch (error) {
+    return (error as { code?: unknown }).code;
+  }
+}
+
+/** An error as `process.kill()` throws it, with the system's code. */
+function systemError(code: string): Error {
+  return Object.assign(new Error(`kill ${code}`), { code });
+}
 
 describe("the kill's checks, and the lists that tell what runs", () => {
   test("refuses an id that can't name a child's group, and its own", () => {
     for (const pgid of [0, 1, -1, -7, 1.5, Number.NaN, Number.POSITIVE_INFINITY, process.pid]) {
       expect(killGroup(pgid)).toBe("refused");
+    }
+  });
+
+  test.skipIf(WINDOWS)("takes the system's answers to the kill of a group", () => {
+    // An id above 1 that isn't the test runner's own, which killGroup() would refuse.
+    const pgid = process.pid === 4321 ? 4322 : 4321;
+    const kill = spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      expect(killGroup(pgid)).toBe("killed");
+      expect(kill).toHaveBeenCalledWith(-pgid, "SIGKILL");
+      kill.mockImplementation(() => {
+        throw systemError("ESRCH");
+      });
+      expect(killGroup(pgid)).toBe("gone");
+      // macOS's answer for a group whose processes have all ended and that nothing has reaped.
+      kill.mockImplementation(() => {
+        throw systemError("EPERM");
+      });
+      expect(killGroup(pgid)).toBe("denied");
+      kill.mockImplementation(() => {
+        throw systemError("EINVAL");
+      });
+      expect(() => killGroup(pgid)).toThrow("kill EINVAL");
+      expect(kill).toHaveBeenCalledTimes(4);
+    } finally {
+      kill.mockRestore();
     }
   });
 

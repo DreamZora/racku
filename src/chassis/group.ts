@@ -87,22 +87,31 @@ function readOwnGroup(): number | undefined {
   }
 }
 
-/** What {@link killGroup} did: sent the kill, found no process of the group, or refused the id. */
-export type GroupKill = "killed" | "gone" | "refused";
+/**
+ * What {@link killGroup} did: sent the kill; found no process of the group; found the group, but
+ * no process of it that the system let it signal; or refused the id.
+ */
+export type GroupKill = "killed" | "gone" | "denied" | "refused";
 
 /**
  * Kills every process of a process group with SIGKILL, once, at once. The caller knows that the
  * id names the group of a child that it started, as the bridge knows of its child: the child leads
  * the group until it is reaped, and the group's id names it while any process of it is left. The
- * main thread, which acts on the id that a bridge reported, also spares {@link ownGroup}.
+ * main thread, which acts on the id that a bridge reported, also spares {@link ownGroup}. The
+ * caller then waits for the group with {@link waitGroup}, whatever the kill did, but for a refused
+ * id.
  *
  * @param pgid The group's id: the child's process id.
- * @returns `killed` once the kill is sent; `gone` when no process of the group is left; `refused`
- *   for an id that isn't a safe integer above 1, or is the calling process's own, and on Windows,
- *   which has no process groups.
- * @throws Error when the system refuses the kill for another reason, such as `EPERM`, when no
- *   process of the group may be signalled.
+ * @returns `killed` once the kill is sent; `gone` when no process of the group is left; `denied`
+ *   when the system refuses the kill with `EPERM`, having found the group and signalled none of its
+ *   processes: macOS answers so for a group whose processes have all ended and that nothing has
+ *   reaped, such as the group of a child whose bridge ended too soon, which Linux signals instead,
+ *   and both systems for a group whose processes the caller may not signal; `refused` for an id
+ *   that isn't a safe integer above 1, or is the calling process's own, and on Windows, which has
+ *   no process groups.
+ * @throws Error when the system refuses the kill for another reason.
  * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
+ * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
  */
 export function killGroup(pgid: number): GroupKill {
   if (WINDOWS || !isGroupId(pgid) || pgid === process.pid) return "refused";
@@ -110,7 +119,11 @@ export function killGroup(pgid: number): GroupKill {
     process.kill(-pgid, "SIGKILL");
     return "killed";
   } catch (error) {
-    if ((error as { code?: unknown }).code === "ESRCH") return "gone";
+    const code = (error as { code?: unknown }).code;
+    if (code === "ESRCH") return "gone";
+    // XNU's killpg1() passes over the zombies of a group, and refuses a kill that signalled no
+    // process with EPERM, though POSIX takes the signal of a zombie for done.
+    if (code === "EPERM") return "denied";
     throw error;
   }
 }
@@ -134,7 +147,8 @@ export async function groupRuns(pgid: number): Promise<boolean> {
     process.kill(-pgid, 0);
   } catch (error) {
     if ((error as { code?: unknown }).code === "ESRCH") return false;
-    // EPERM: a process of the group is there, which the list below tells about.
+    // EPERM: a process of the group is there, which the list below tells about. macOS answers so
+    // for a group that holds zombies only.
   }
   return LINUX ? procRuns(pgid) : await psListRuns(pgid);
 }
