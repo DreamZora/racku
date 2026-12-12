@@ -265,7 +265,9 @@ describe("clients", () => {
       timeout: null as never,
     });
     await chatClient(port, vendor, { timeout: 5_000 }).complete(chat(), { timeout: undefined });
-    expect(seen).toEqual([600_000, 5_000]);
+    await chatClient(port, vendor, { timeout: undefined }).complete(chat(), {});
+    await chatClient(port, vendor, { timeout: 5_000 }).complete(chat());
+    expect(seen).toEqual([600_000, 5_000, 600_000, 5_000]);
   });
 
   test("a client's call that fails its checks returns a promise that rejects with AI_INVALID, before the port gets the call", async () => {
@@ -385,9 +387,11 @@ describe("tools", () => {
       commandTools(port, { timeout: timeout as number }),
     );
     expect(listed).toEqual([1, LONGEST]);
-    // Its tools wait the timeout that it checked, and one left out takes 120 000 ms.
+    // Its tools wait the timeout that it checked, and one left out, undefined, or null takes 120 000 ms.
     expect((await commandTools(port, { timeout: 5_000 }))[0]?.timeout).toBe(5_000);
-    expect((await commandTools(port, { timeout: null as never }))[0]?.timeout).toBe(120_000);
+    for (const options of [undefined, {}, { timeout: undefined }, { timeout: null as never }]) {
+      expect((await commandTools(port, options))[0]?.timeout).toBe(120_000);
+    }
   });
 });
 
