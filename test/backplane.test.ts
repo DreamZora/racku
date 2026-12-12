@@ -157,6 +157,12 @@ describe("RPC", () => {
       ok: true,
       value: "done",
     });
+    // The provider waits what is left of its caller's deadline, which a millisecond in transit
+    // brings within what a timer waits for a timeout of 2^31 ms: a timeout far beyond the bound
+    // holds the provider's deadline whatever the transit.
+    const far = 2 ** 32;
+    expect(await running.call("probe.probe", "wait", { ms: 200 }, { timeout: far })).toBe("done");
+    expect(await relay("wait", { ms: 200 }, { timeout: far })).toEqual({ ok: true, value: "done" });
     const defaults = await pair({ callTimeout: long });
     expect(await defaults.running.call("probe.probe", "wait", { ms: 200 })).toBe("done");
     expect(await defaults.relay("wait", { ms: 200 })).toEqual({ ok: true, value: "done" });
