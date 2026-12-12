@@ -302,6 +302,12 @@ src/                 framework source
                      through, at any length, and the queue of the timeouts of a device's calls
   listeners.ts       the listeners that devices open with ctx.serve, in the Worker host
   firmware.ts        per-device Bun.build with content hashes
+  chassis/           the blocks of the chassis form's bridge and host, which the rack doesn't use
+                     yet: wire.ts, their envelopes, the walk that finds what can't cross a process,
+                     and the ports that a request hands over; relay.ts, what the relays do with
+                     what can't cross, and their counts of a link's events; group.ts, the process
+                     groups of children; child.ts, a child's environment; entries.ts, its command
+                     and build, and the seams for tests; and empty-bunfig.toml
   ai/                entry point of racku/ai, which the runtime never imports: common.ts, what the
                      forms share; msgpack.ts and container.ts, the container; sse.ts; http.ts, the
                      descriptions of HTTP messages; errors.ts; connectors.ts; vendors.ts, settings
