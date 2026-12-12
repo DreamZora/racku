@@ -108,6 +108,26 @@ describe("start and stop", () => {
     expect(error.message).toContain("activate timed out after 200 ms");
   });
 
+  // The Worker host names an error reply that it couldn't post as the error that it is, not as
+  // a value that the hook returned.
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#impact
+  test("a hook's error whose data passes the check of a clone but can't be posted fails with its code and message", async () => {
+    const manifest = rack("test", {
+      slots: {
+        1: slot("./devices/error-data.ts", {
+          name: "data",
+          config: { failAt: "activate", kind: "getter-twice" },
+        }),
+      },
+    });
+    const error = await errorOf(start(manifest, { baseDir: FIXTURES, logger: () => {} }));
+    expect(error.code).toBe("RACK_HOOK_FAILED");
+    expect(error.message).toBe(
+      "activate failed with an error whose data cannot be cloned: RACK_HOOK_FAILED: activate failed with data",
+    );
+    expect(error.data).toBeUndefined();
+  });
+
   // @doc docs/guides/devices.md#the-context
   // @doc docs/reference/errors.md#codes
   test("invalid configuration fails with RACK_INVALID_CONFIG", async () => {

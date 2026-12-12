@@ -476,16 +476,16 @@ async function control(request: ControlRequest): Promise<void> {
   try {
     post(reply);
   } catch {
-    // Only a hook result can fail to clone: snapshot state is device data.
+    // A hook's result, such as snapshot state, and an error's data are device data, which can
+    // pass the check of a clone and still fail to post, such as data whose getter throws when it
+    // is read a second time. A failure reply then names an error, with its code and message,
+    // which are text and always post.
+    // @decision .agents/decisions/261210_222701-error-data-in-reports.md#impact
     const what = request.op === "hook" ? request.hook : request.op;
-    post({
-      id: request.id,
-      ok: false,
-      error: {
-        code: "RACK_HOOK_FAILED",
-        message: `${what} returned a value that cannot be cloned`,
-      },
-    });
+    const message = reply.ok
+      ? `${what} returned a value that cannot be cloned`
+      : `${what} failed with an error whose data cannot be cloned: ${reply.error.code}: ${reply.error.message}`;
+    post({ id: request.id, ok: false, error: { code: "RACK_HOOK_FAILED", message } });
   }
 }
 
