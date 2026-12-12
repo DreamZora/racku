@@ -357,7 +357,7 @@ describe("active rollback", () => {
 
   // A restart of an unchanged file, or a reload that changes only the configuration, records the
   // same firmware before and after. rollback() took the newest record that ended at the current
-  // firmware, so it went back to that same firmware, and refused with "already runs firmware".
+  // firmware, so it aimed at that same firmware, and refused with "already runs firmware".
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
   test("after a restart, rollback goes back to the firmware before the current one, past the restart's record", async () => {
     const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
@@ -408,7 +408,8 @@ describe("active rollback", () => {
     expect(results.map((result) => [result.device, result.from, result.to, result.mode])).toEqual([
       ["counter", v2, v1, "hot"],
     ]);
-    // A rollback restores code only: the earlier firmware runs with the configuration of now.
+    // A rollback restores code only: the earlier firmware runs with the configuration that the
+    // manifest gives now.
     expect((await inc(running)).version).toBe("v1 second");
     expect(running.history("counter")[0]).toMatchObject({
       cause: "rollback",
