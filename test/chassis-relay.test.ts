@@ -3,9 +3,10 @@
  * them, `src/chassis/relay.ts`: the outcome of a message that can't cross a process by its kind
  * and channel, the drop of a malformed one, a log notice that crosses with its data as the Worker
  * host writes it, and is dropped as malformed when it can't cross, the cut of a log message too
- * long to cross, the errors of `send()` that Bun throws, the counts of a link's events with which
- * a relay reports a dropped event as taken, and the relays' warnings, whose data the main thread's
- * check of a log notice takes.
+ * long to cross, and how long a message just below the cut takes to cross Bun's IPC, the errors of
+ * `send()` that Bun throws, the counts of a link's events with which a relay reports a dropped
+ * event as taken, and the relays' warnings, whose data the main thread's check of a log notice
+ * takes.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
@@ -435,6 +436,65 @@ describe("sendFailure()", () => {
       child.kill();
     }
   });
+});
+
+describe("a log notice just below the cut, through Bun's IPC", () => {
+  /** What the Worker of `long-log-worker.ts`, which stands for the bridge, answers. */
+  interface Arrival {
+    failed?: string;
+    crossing: number;
+    held: number;
+    [field: string]: unknown;
+  }
+
+  // @decision .agents/decisions/261212_043208-chassis-log-data.md#tests
+  test.each([
+    ["one-byte", "x"],
+    ["two-byte", "Ā"],
+  ])(
+    "a message of 2^24 - 1 %s characters crosses whole from a child into a Worker, within 1,000 ms",
+    async (width, fill) => {
+      // A receiver that fails to take the notice ends the Worker, as it would end the bridge's,
+      // and not the test's process.
+      const worker = new Worker(join(import.meta.dir, "fixtures", "long-log-worker.ts"));
+      const closed = new Promise<void>((resolve) => {
+        worker.addEventListener("close", () => resolve());
+      });
+      try {
+        const arrival = await new Promise<Arrival>((resolve, reject) => {
+          worker.addEventListener("message", (event) => resolve((event as MessageEvent).data));
+          worker.addEventListener("error", (event) => {
+            reject(new Error(`the Worker failed: ${(event as ErrorEvent).message}`));
+          });
+          void closed.then(() => reject(new Error("the Worker ended before it answered")));
+          worker.postMessage(width);
+        });
+        if (arrival.failed !== undefined) throw new Error(arrival.failed);
+        const { crossing, held, ...arrived } = arrival;
+        console.log(
+          `chassis: a log notice of 2^24 - 1 ${width} characters crossed Bun's IPC in ` +
+            `${crossing.toFixed(1)} ms, from the Worker's word to send until it had the notice; ` +
+            `send() held the child for ${held.toFixed(1)} ms`,
+        );
+        expect(arrived).toEqual({
+          kind: "control",
+          length: 2 ** 24 - 1,
+          head: `<${fill}${fill}`,
+          tail: `${fill}${fill}>`,
+          level: "info",
+          data: JSON.stringify("Ā".repeat(4_094)),
+          taken: true,
+          next: "sent",
+        });
+        // The shortest watchdog timeout, past which the cut fails its purpose.
+        expect(crossing).toBeLessThan(1_000);
+      } finally {
+        worker.terminate();
+        await closed;
+      }
+    },
+    30_000,
+  );
 });
 
 /**
