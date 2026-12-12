@@ -7,11 +7,16 @@
  * warnings, whose data they write as the Worker host writes its own.
  *
  * A relay reads the fields of a message that it passes on only to act on it: to refuse it, or to
- * drop the data of its error or log entry, it reads the message's kind, id, and stream, an event's
- * name, a reply's id, or an error's code and message; to count a link's events, the kind of each
- * message and the count of each `taken`. Every other message passes unread, and its receiver
- * checks it, as for `sled`. A message whose fields that a relay reads to refuse it fail is
- * dropped, with the relay's warning, and the relay goes on.
+ * drop the data of its error, it reads the message's kind, id, and stream, an event's name, a
+ * reply's id, or an error's code and message; to count a link's events, the kind of each message
+ * and the count of each `taken`. Every other message passes unread, and its receiver checks it,
+ * as for `sled`. A message whose fields that a relay reads to refuse it fail is dropped, with the
+ * relay's warning, and the relay goes on.
+ *
+ * A relay has no rule for a log notice's data: the Worker host writes it as JSON text, which
+ * crosses a process, and the relay reads none of it. A log notice has no refusal, so one that
+ * can't cross, which only code that took the device's control port, or a defect of racku's,
+ * posts, is dropped as malformed, with the host's warning for the control port.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261210_082430-chassis-form.md#bounds
@@ -22,18 +27,13 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
  * @decision .agents/decisions/261211_025602-chassis-details.md#bounds
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#the-rule-for-log-data
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-log-notice-that-cant-cross
  */
 import { type WireError, writeLogData } from "../errors.ts";
 import type { LogNotice, Taken } from "../protocol.ts";
 import type { StreamSlot } from "../streams.ts";
-import {
-  crossing,
-  DATA_DROPPED,
-  inputError,
-  outputError,
-  replyError,
-  requestError,
-} from "./wire.ts";
+import { crossing, inputError, outputError, replyError, requestError } from "./wire.ts";
 
 /** A relay: the bridge, in a Worker of the rack's process, or the host, on the child's main thread. */
 export type RelaySide = "bridge" | "host";
@@ -62,14 +62,15 @@ export type Lane =
  * - `send`: it sends `message` over the channel, moving the buffers `x`, and posts `back` where
  *   the message came from. For a message that can cross, `message` is the message itself. For one
  *   that can't, it is the failure that replaces a result or a reply, or the message without the
- *   data of its error or log entry, and holds text and numbers only; `back` is the cancel of a
- *   refused result's output stream;
+ *   data of its error, and holds text and numbers only; `back` is the cancel of a refused result's
+ *   output stream;
  * - `back`: it sends nothing, and posts `back` where the message came from: the failed result of a
  *   refused call, with the cancel of its input stream, or the failed reply to a refused request;
  * - `event`: it drops the event, reports it as taken toward its provider with
  *   {@link LinkRelay.dropped}, and warns once for the link;
  * - `malformed`: it drops the message, with its warning for the channel, once for the link or the
- *   instance.
+ *   instance: a message whose fields that the outcome reads fail, or one that can't cross of a
+ *   kind that has no refusal, such as a log notice.
  */
 export type Outcome =
   | { act: "send"; message: unknown; x: ArrayBuffer[]; back: unknown[] }
@@ -105,13 +106,17 @@ export function outbound(message: unknown, lane: Lane): Outcome {
  * - An event on a link is dropped, and reported as taken.
  * - A request of the rack fails with `RACK_INVALID_CONFIG`, back to the rack.
  * - A reply of the Worker host that succeeded, such as a snapshot, fails with `RACK_HOOK_FAILED`,
- *   sent on in its place. A log entry crosses without its data, with a note.
- * - Anything else is malformed: no message of racku's of its kind holds such a value. So is a
- *   message whose fields that the outcome reads fail: a kind, an id, or a stream slot of the wrong
- *   type, an event's name or an error's code or message that isn't text.
+ *   sent on in its place.
+ * - Anything else is malformed: no message of racku's of its kind holds such a value. That holds
+ *   for a log notice too, whose fields the Worker host gives as text, its data included, or as
+ *   `true`, its `cut`: the host drops one that can't cross, with its warning for the control port,
+ *   {@link forgedControl}. So is a message whose fields that the outcome reads fail: a kind, an
+ *   id, or a stream slot of the wrong type, an event's name or an error's code or message that
+ *   isn't text.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-log-notice-that-cant-cross
  */
 export function refusal(message: unknown, lane: Lane): Outcome {
   if (!isRecord(message)) return MALFORMED;
@@ -182,24 +187,18 @@ function towardRack(
   message: Record<string, unknown>,
   requested: (id: number) => string | undefined,
 ): Outcome {
-  // A reply carries no `op`, as `isControlNotice()` reads it.
-  if (!("op" in message)) {
-    if (!Number.isSafeInteger(message.id)) return MALFORMED;
-    const id = message.id as number;
-    if (message.ok === false) {
-      if (!isWireError(message.error)) return MALFORMED;
-      return sendOnly({ id, ok: false, error: bare(message.error) });
-    }
-    if (message.ok !== true) return MALFORMED;
-    return sendOnly({ id, ok: false, error: replyError(requested(id) ?? "a request") });
+  // A reply carries no `op`, as `isControlNotice()` reads it. A notice has no refusal, a log
+  // notice included, whose data the Worker host writes as text that crosses.
+  // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-log-notice-that-cant-cross
+  if ("op" in message) return MALFORMED;
+  if (!Number.isSafeInteger(message.id)) return MALFORMED;
+  const id = message.id as number;
+  if (message.ok === false) {
+    if (!isWireError(message.error)) return MALFORMED;
+    return sendOnly({ id, ok: false, error: bare(message.error) });
   }
-  if (message.op !== "log") return MALFORMED;
-  if (!LOG_LEVELS.has(message.level) || typeof message.message !== "string") return MALFORMED;
-  return sendOnly({
-    op: "log",
-    level: message.level,
-    message: `${message.message}${DATA_DROPPED}`,
-  });
+  if (message.ok !== true) return MALFORMED;
+  return sendOnly({ id, ok: false, error: replyError(requested(id) ?? "a request") });
 }
 
 /** A stream's error or cancel without the data of its error; any other stream message is malformed. */
@@ -420,10 +419,12 @@ export function malformedRackData(side: RelaySide): LogNotice {
  * - the bridge, for a control message from its child that fails `isControlNotice()`, such as one
  *   of the bridge's own kind, so that nothing in the child can pose as the bridge;
  * - the host, for a message from its device's Worker host that can't cross a process and that it
- *   can't refuse, as a reply and a log entry are refused: a watchdog, an ask, or a listeners notice
- *   that holds such a value, which only code that took the port, or a defect of racku's, posts.
+ *   can't refuse, as a reply is refused: a log, a watchdog, an ask, or a listeners notice that
+ *   holds such a value, or that `send()` refuses, which only code that took the port, or a defect
+ *   of racku's, posts.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-log-notice-that-cant-cross
  */
 export function forgedControl(side: RelaySide): LogNotice {
   return relayEntry(
@@ -469,8 +470,6 @@ export function droppedEvent(event: string, device: string, side: RelaySide): Lo
         to: device,
       });
 }
-
-const LOG_LEVELS: ReadonlySet<unknown> = new Set(["debug", "info", "warn", "error"]);
 
 /** Whether `value` is an object, not an array, whose fields can be read. */
 function isRecord(value: unknown): value is Record<string, unknown> {

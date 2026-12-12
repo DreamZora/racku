@@ -474,12 +474,6 @@ export function replyError(what: string): WireError {
   return { code: "RACK_HOOK_FAILED", message: `${what} returned a value that ${CANT_CROSS}` };
 }
 
-/**
- * The note that a log entry whose data can't cross a process gets after its message, once the
- * relay has dropped the data, as the Worker host notes data that can't be cloned.
- */
-export const DATA_DROPPED = ` (details dropped: ${CANT_CROSS})`;
-
 /** Whether `value` is an object, not an array, whose fields can be read. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

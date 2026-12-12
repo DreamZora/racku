@@ -18,7 +18,6 @@ import {
   COUNTERS_MS,
   type CrossingRequest,
   crossing,
-  DATA_DROPPED,
   HOST_ARGUMENT,
   inputError,
   isHello,
@@ -478,6 +477,5 @@ describe("the errors of refusals", () => {
       code: "RACK_HOOK_FAILED",
       message: "snapshot returned a value that can't cross a process",
     });
-    expect(DATA_DROPPED).toBe(" (details dropped: can't cross a process)");
   });
 });

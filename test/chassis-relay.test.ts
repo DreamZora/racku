@@ -1,9 +1,10 @@
 /**
  * Tests of what the chassis relays do with the messages that they send over the channel between
  * them, `src/chassis/relay.ts`: the outcome of a message that can't cross a process by its kind
- * and channel, the drop of a malformed one, the errors of `send()` that Bun throws, the counts of
- * a link's events with which a relay reports a dropped event as taken, and the relays' warnings,
- * whose data the main thread's check of a log notice takes.
+ * and channel, the drop of a malformed one, a log notice that crosses with its data as the Worker
+ * host writes it, and is dropped as malformed when it can't cross, the errors of `send()` that Bun
+ * throws, the counts of a link's events with which a relay reports a dropped event as taken, and
+ * the relays' warnings, whose data the main thread's check of a log notice takes.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
@@ -11,6 +12,7 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
  * @decision .agents/decisions/261211_025602-chassis-details.md#tests
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
@@ -29,14 +31,8 @@ import {
   refusal,
   sendFailure,
 } from "../src/chassis/relay.ts";
-import {
-  DATA_DROPPED,
-  inputError,
-  outputError,
-  replyError,
-  requestError,
-} from "../src/chassis/wire.ts";
-import { LOG_DATA_MAX } from "../src/errors.ts";
+import { inputError, outputError, replyError, requestError } from "../src/chassis/wire.ts";
+import { LOG_DATA_MAX, writeLogData } from "../src/errors.ts";
 import { isControlNotice, type Taken } from "../src/protocol.ts";
 
 /** The smallest WebAssembly module: its magic number and version. */
@@ -164,14 +160,56 @@ describe("outbound()", () => {
     });
   });
 
-  test("drops the data of a log entry that can't cross, and notes it after its message", () => {
-    const entry = { op: "log", level: "warn", message: "held", data: { file: new Blob(["x"]) } };
-    expect(outbound(entry, toRack)).toEqual({
-      act: "send",
-      message: { op: "log", level: "warn", message: `held${DATA_DROPPED}` },
-      x: [],
-      back: [],
-    });
+  // @decision .agents/decisions/261212_043208-chassis-log-data.md#the-rule-for-log-data
+  test("sends a log notice as it is, with the data that writeLogData() writes of values that can't cross", () => {
+    const kinds: [string, () => object][] = [
+      ["a SharedArrayBuffer", sab],
+      ["a Blob", () => new Blob(["x"])],
+      ["a File", () => new File(["x"], "x.txt")],
+      ["a WebAssembly.Module", () => new WebAssembly.Module(EMPTY_WASM)],
+      [
+        "a shared WebAssembly.Memory",
+        () => new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }),
+      ],
+    ];
+    for (const [kind, make] of kinds) {
+      // JSON writes each as {} alone, and by its fields with a field of its own.
+      const written: [unknown, string][] = [
+        [make(), "{}"],
+        [{ v: make() }, '{"v":{}}'],
+        [Object.assign(make(), { x: 1 }), '{"x":1}'],
+      ];
+      for (const [data, text] of written) {
+        const notice = { op: "log", level: "info", message: kind, ...writeLogData(data) };
+        expect(notice.data).toBe(text);
+        expect(isControlNotice(notice)).toBe(true);
+        const outcome = outbound(notice, toRack);
+        expect(outcome).toEqual({ act: "send", message: notice, x: [], back: [] });
+        expect(outcome.act === "send" && outcome.message).toBe(notice);
+      }
+    }
+    const cut = { op: "log", level: "warn", message: "too much to write", cut: true };
+    const outcome = outbound(cut, toRack);
+    expect(outcome).toEqual({ act: "send", message: cut, x: [], back: [] });
+    expect(outcome.act === "send" && outcome.message).toBe(cut);
+  });
+
+  // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-log-notice-that-cant-cross
+  test("drops as malformed a log notice whose data, cut, or other field holds a value that can't cross", () => {
+    // Only code that took the device's control port posts such a notice.
+    for (const make of [sab, () => new Blob(["x"])]) {
+      for (const notice of [
+        { op: "log", level: "warn", message: "forged", data: make() },
+        { op: "log", level: "warn", message: "forged", data: { held: make() } },
+        { op: "log", level: "warn", message: "forged", cut: make() },
+        { op: "log", level: "warn", message: "forged", data: "{}", other: make() },
+      ]) {
+        expect({ notice, outcome: outbound(notice, toRack) }).toEqual({
+          notice,
+          outcome: { act: "malformed" },
+        });
+      }
+    }
   });
 });
 
@@ -194,6 +232,27 @@ describe("refusal()", () => {
       act: "back",
       back: [{ id: 3, ok: false, error: requestError("store", "describe") }],
     });
+  });
+
+  // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-log-notice-that-cant-cross
+  test("gives a log notice the outcome of a malformed message, as it gives a watchdog's", () => {
+    // A notice whose data holds a WebAssembly.Module passes the walk, and send() refuses it.
+    const module = new WebAssembly.Module(EMPTY_WASM);
+    const withModule = { op: "log", level: "warn", message: "held", data: { module } };
+    expect(outbound(withModule, toRack).act).toBe("send");
+    // The Worker host's own shapes, which send() would refuse only for what isn't their data.
+    for (const notice of [
+      withModule,
+      { op: "log", level: "warn", message: "held", data: '{"order":42}' },
+      { op: "log", level: "info", message: "held", cut: true },
+      { op: "log", level: "error", message: "held" },
+      { op: "watchdog", index: 0, armed: { name: "loop", timeout: 1_000 } },
+    ]) {
+      expect({ notice, outcome: refusal(notice, toRack) }).toEqual({
+        notice,
+        outcome: { act: "malformed" },
+      });
+    }
   });
 
   test("drops as malformed a message whose fields that its outcome reads fail", () => {
