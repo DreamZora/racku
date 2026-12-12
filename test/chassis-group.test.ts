@@ -2,8 +2,9 @@
  * Tests of the process groups of chassis children, `src/chassis/group.ts`: a process leads a group
  * of its own when it starts detached; the kill of a group ends its processes, and the wait returns
  * once they have ended, passing over a zombie and a process that left the group; the kill and the
- * wait of a group of zombies; the system's answers to a kill; and the ids that a kill refuses. On
- * Windows, which has no process groups, the helpers have nothing to do.
+ * wait of a group of zombies; the system's answers to a kill; and the ids that a kill refuses
+ * before it sends any signal. On Windows, which has no process groups, the helpers have nothing to
+ * do.
  *
  * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
  * @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
@@ -195,9 +196,19 @@ function systemError(code: string): Error {
 }
 
 describe("the kill's checks, and the lists that tell what runs", () => {
-  test("refuses an id that can't name a child's group, and its own", () => {
-    for (const pgid of [0, 1, -1, -7, 1.5, Number.NaN, Number.POSITIVE_INFINITY, process.pid]) {
-      expect(killGroup(pgid)).toBe("refused");
+  // A kill that the check failed to refuse would reach every process of the user's, or the test
+  // runner's own group, so no kill is sent here: process.kill() only records its calls.
+  test("refuses an id that can't name a child's group, and its own, before it sends a signal", () => {
+    const kill = spyOn(process, "kill").mockImplementation(() => {
+      throw new Error("process.kill() was called");
+    });
+    try {
+      for (const pgid of [0, 1, -1, -7, 1.5, Number.NaN, Number.POSITIVE_INFINITY, process.pid]) {
+        expect(killGroup(pgid)).toBe("refused");
+      }
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      kill.mockRestore();
     }
   });
 
