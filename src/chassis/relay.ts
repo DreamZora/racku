@@ -275,7 +275,9 @@ export type LinkWarning = "event" | "from" | "to";
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
  */
 export class LinkRelay {
+  /** The relay that passes the link on. */
   readonly side: RelaySide;
+  /** Whether the link serves a need of the relay's device, or one of its ports. */
   readonly role: LinkRole;
   /** This relay sends the link's events over its channel, so it counts and corrects them. */
   readonly sendsEvents: boolean;
