@@ -14,7 +14,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { type RackHandle, slot } from "racku";
-import { shortHash } from "../src/dashboard/page/format.ts";
+import { CUT_ERROR, shortHash } from "../src/dashboard/page/format.ts";
 import {
   Cli,
   CONTROL_DIR,
@@ -498,6 +498,90 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
         "the rack answered 500 Internal Server Error: RACK_INVALID_OUTPUT: the endpoint failed to answer",
       );
       expect(await page.evaluate(DISABLED)).toEqual([true, true, true, true]);
+    },
+    TEST_MS,
+  );
+
+  // @doc docs/guides/managing.md#the-dashboard
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
+  test(
+    "marks an error that the rack cut, in a device's details, its updates, and the history",
+    async () => {
+      const cut = {
+        code: "RACK_SWAP_REJECTED",
+        message: "the start of a long message…",
+        cut: true,
+      };
+      const whole = { code: "RACK_HOOK_FAILED", message: "activate failed" };
+      const device = {
+        name: "cache",
+        model: "memkv",
+        u: 1,
+        height: 1,
+        state: "degraded",
+        firmware: "aaaa1111",
+        source: "/srv/shop/devices/cache.ts",
+        inFlight: 0,
+        crashes: 0,
+        knownGood: "aaaa1111",
+        watchdogs: [],
+        stuck: [],
+        listeners: [],
+        error: cut,
+      };
+      const update = { device: "cache", mode: "hot", cause: "swap", ok: false, time: Date.now() };
+      // Newest first: the update whose error the rack cut, and one whose error it kept whole.
+      const history = [
+        { ...update, seq: 2, from: "aaaa1111", to: "cccc3333", error: cut },
+        { ...update, seq: 1, from: "aaaa1111", to: "bbbb2222", error: whole },
+      ];
+      const endpoint = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const op = new URL(request.url).pathname.slice("/v1/".length);
+          if (op === "metrics") {
+            return Response.json({
+              ok: true,
+              value: { devices: [], outside: { ports: {}, unrouted: 0 } },
+            });
+          }
+          if (op === "status") return Response.json({ ok: true, value: [device] });
+          if (op === "history") return Response.json({ ok: true, value: history });
+          return Response.json({ ok: true, value: [] });
+        },
+      });
+      servers.push(endpoint);
+      const cli = new Cli(["dashboard", "--url", endpoint.url.origin], FIXTURES, {
+        RACK_CONTROL_TOKEN: "r".repeat(43),
+      });
+      processes.push(cli);
+      const [, url = ""] = await cli.waitFor(URL_LINE);
+      const page = await newPage();
+      await page.navigate(url);
+      /** The title of the cut mark in what `scope` selects, or `null` without a mark. */
+      const markOf = (scope: string) =>
+        page.evaluate<string | null>(
+          `document.querySelector(${JSON.stringify(`${scope} .mark.cut`)})?.title ?? null`,
+        );
+      const rows = ".history-panel tbody tr[data-seq";
+      await page.waitFor(
+        `document.querySelectorAll(${JSON.stringify(`${rows}]`)}).length === 2`,
+        SHOWN_MS,
+      );
+      expect(await markOf(`${rows}="2"]`)).toBe(CUT_ERROR);
+      expect(await markOf(`${rows}="1"]`)).toBeNull();
+      await page.click('button[data-device="cache"]');
+      const details = '.device-view [data-field="error"] dd';
+      await page.waitFor(
+        `document.querySelector(${JSON.stringify(`${details} .error-text`)}) !== null`,
+        SHOWN_MS,
+      );
+      expect(await markOf(details)).toBe(CUT_ERROR);
+      const updates = ".device-view .history-table tbody tr[data-seq";
+      expect(await markOf(`${updates}="2"]`)).toBe(CUT_ERROR);
+      expect(await markOf(`${updates}="1"]`)).toBeNull();
+      expect(page.messages).toEqual([]);
     },
     TEST_MS,
   );
