@@ -14,6 +14,7 @@
  * @decision .agents/decisions/261120_221450-watching-outside-files.md#on-command-or-as-files-change
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#rack-dashboard
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#rack-ctl-and-the-dashboards-server
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-rack-ctl-prints
  */
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
@@ -207,12 +208,58 @@ export async function sendOperation(
     // write with its code and message alone: the line names no cause, which fits both.
     fail("the rack cut this error: it dropped its data, or the end of its message");
   }
-  console.log(JSON.stringify(body.value, null, 2));
+  console.log(ctlText(body.value));
   if (body.cut === true) {
     console.error(
       `${program}: the rack ran ${op}, but couldn't write its result; the rack's log says why`,
     );
   }
+}
+
+/**
+ * The levels of nesting whose arrays and objects `rack ctl` prints one member to a line: racku's
+ * own reports nest eight levels at most, so they print as `JSON.stringify(value, null, 2)` prints
+ * them, and only data deeper than that, such as an error's or a log entry's, prints compactly.
+ *
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-rack-ctl-prints
+ */
+const PRINTED_LEVELS = 8;
+
+/**
+ * The text that `rack ctl` prints of a report or a result, a value that `JSON.parse` made: its
+ * members, and those of each array and object down to the eighth level, one to a line, indented
+ * by two spaces for each level, as `JSON.stringify(value, null, 2)` writes them, and an array or
+ * an object at the ninth level or deeper compactly, on the line of its member. So the text stays
+ * under 18 times as long as the endpoint's answer, where indenting every level made it grow with
+ * the square of the data's nesting.
+ *
+ * Exported for its test; racku's entry points don't export it.
+ *
+ * @param value The value, as `JSON.parse` made it of the endpoint's answer.
+ * @returns Its text, without a trailing newline.
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-rack-ctl-prints
+ */
+export function ctlText(value: unknown): string {
+  return printedText(value, 1, "");
+}
+
+/** The text of a value at a level, whose lines start with `indent`. */
+function printedText(value: unknown, level: number, indent: string): string {
+  if (typeof value !== "object" || value === null || level > PRINTED_LEVELS) {
+    return JSON.stringify(value);
+  }
+  const inner = `${indent}  `;
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "[]";
+    const items = value.map((item) => `${inner}${printedText(item, level + 1, inner)}`);
+    return `[\n${items.join(",\n")}\n${indent}]`;
+  }
+  const members = Object.entries(value);
+  if (members.length === 0) return "{}";
+  const lines = members.map(
+    ([key, item]) => `${inner}${JSON.stringify(key)}: ${printedText(item, level + 1, inner)}`,
+  );
+  return `{\n${lines.join(",\n")}\n${indent}}`;
 }
 
 /**

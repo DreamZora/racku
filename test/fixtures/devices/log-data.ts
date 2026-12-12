@@ -1,12 +1,18 @@
 /**
  * A device that logs, at level `info`, data of the kind that a call names, for the tests of a
- * device's log data: `log(kind)` logs the data of `KINDS[kind]` with the kind as its message, and
- * answers `null`, or what `ctx.log` threw; `ping()` answers `"pong"`, to show that the device
- * serves.
+ * device's log data, and whose activate logs arrays nested 2,000 deep and throws
+ * `RACK_HOOK_FAILED` with them while a file that its configuration names exists.
+ *
+ * - `log(kind)` logs `dataOf(kind)` with the kind as its message, and answers `null`, or what
+ *   `ctx.log` threw; `ping()` answers `"pong"`, to show that the device serves.
+ * - `armed`, the path of a file, makes activate log the arrays as `m` and throw with them only
+ *   while that file exists; activate removes it as it throws, so that it fails once. The test of
+ *   `rack ctl` names the slot `n`, so that the feed's record of 4,096 characters holds the arrays
+ *   whole with the device's name and the message.
  *
  * @decision .agents/decisions/261211_073412-device-log-data.md#tests
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { connector, device, RackError, rpc } from "racku";
 import * as v from "valibot";
 
@@ -16,6 +22,8 @@ const LogData = connector("test.log-data/v1", {
   /** Answers at once. */
   ping: rpc(v.undefined(), v.literal("pong")),
 });
+
+const Config = v.optional(v.object({ armed: v.optional(v.string()) }), {});
 
 const MiB = 1024 * 1024;
 
@@ -184,6 +192,15 @@ const KINDS: Record<string, () => unknown> = {
 export default device({
   model: "log-data",
   provides: { logs: LogData },
+  config: Config,
+  activate(ctx) {
+    const armed = ctx.config.armed;
+    if (armed === undefined || !existsSync(armed)) return;
+    rmSync(armed, { force: true });
+    const nested = chain(2_000);
+    ctx.log.info("m", nested);
+    throw new RackError("RACK_HOOK_FAILED", "nested", nested);
+  },
   powerOn: (ctx) => ({
     logs: {
       log(kind) {

@@ -16,7 +16,17 @@ import { existsSync, realpathSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, stat, symlink, unlink } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
-import { RackError, type RackHandle, type SlotStatus, slot } from "racku";
+import {
+  type EventRecord,
+  RackError,
+  type RackHandle,
+  type RackMetrics,
+  type ReloadResult,
+  type SlotStatus,
+  slot,
+  type UpdateRecord,
+} from "racku";
+import { ctlText } from "../src/commands.ts";
 import { type ControlFile, controlPaths, controlTransport, openControl } from "../src/control.ts";
 import { rackLog } from "../src/rack.ts";
 import {
@@ -954,6 +964,210 @@ Response.json = ((body: unknown, init?: ResponseInit) => {
       );
     } finally {
       await stand.stop(true);
+    }
+  });
+});
+
+/** A chain of arrays of one element each, `depth` deep. */
+function chain(depth: number): unknown[] {
+  let link: unknown[] = [];
+  for (let level = 1; level < depth; level++) link = [link];
+  return link;
+}
+
+/** A tuple of `N` elements, whose length counts the levels that {@link Fits} has left. */
+type Levels<N extends number, L extends unknown[] = []> = L["length"] extends N
+  ? L
+  : Levels<N, [...L, unknown]>;
+
+/**
+ * Whether the arrays and objects of a type nest no deeper than the length of `Left`, the value
+ * itself at the first level. Free-form data, typed `unknown`, such as an error's or a log entry's,
+ * stands apart: `rack ctl` prints it compactly below the eighth level.
+ */
+type Fits<T, Left extends unknown[]> = unknown extends T
+  ? true
+  : T extends string | number | boolean | null | undefined
+    ? true
+    : Left extends [unknown, ...infer Rest]
+      ? T extends readonly (infer Item)[]
+        ? Fits<Item, Rest>
+        : false extends { [K in keyof T]-?: Fits<T[K], Rest> }[keyof T]
+          ? false
+          : true
+      : false;
+
+/**
+ * racku's own reports, which `rack ctl` prints, nest eight levels at most, so that it prints them
+ * as `JSON.stringify(value, null, 2)` does. The type check fails when one comes to nest deeper.
+ *
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-rack-ctl-prints
+ */
+const REPORTS_FIT: [
+  Fits<SlotStatus[], Levels<8>>,
+  Fits<RackMetrics, Levels<8>>,
+  Fits<UpdateRecord[], Levels<8>>,
+  Fits<EventRecord[], Levels<8>>,
+  Fits<ReloadResult[], Levels<8>>,
+] = [true, true, true, true, true];
+
+/**
+ * The deepest of them take all eight levels: `status()` down to the certificates of a stuck
+ * thread's listeners, and `metrics()` down to the error codes of a member's streams.
+ */
+const DEEPEST: [Fits<SlotStatus[], Levels<7>>, Fits<RackMetrics, Levels<7>>] = [false, false];
+
+// @doc docs/reference/cli.md#operations-of-rack-ctl
+// @decision .agents/decisions/261211_073412-device-log-data.md#what-rack-ctl-prints
+// @decision .agents/decisions/261211_073412-device-log-data.md#tests
+describe("what rack ctl prints", () => {
+  test("rack ctl history and rack ctl events print data nested 2,000 deep as JSON that parses to the endpoint's answer, at most ten times as long", async () => {
+    const created = await app();
+    const armed = join(created.dir, "armed");
+    // The slot's short name, and the entry's short message, leave the feed's record of 4,096
+    // characters room for the arrays whole.
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/log-data.ts", { name: "n", config: { armed } }) } },
+      { baseDir: created.dir, control: true },
+    );
+    await created.write("armed", "armed");
+    // The device's activate logs the arrays, and throws RACK_HOOK_FAILED with them.
+    expect((await errorOf(running.swap("n"))).code).toBe("RACK_HOOK_FAILED");
+    const nested = JSON.stringify(chain(2_000));
+    const error = running.history()[0]?.error;
+    expect(error).toMatchObject({ code: "RACK_HOOK_FAILED", message: "nested" });
+    expect(JSON.stringify(error?.data)).toBe(nested);
+    const record = running.events().find((each) => each.type === "log" && each.device === "n");
+    expect(JSON.stringify(record?.type === "log" ? record.data : undefined)).toBe(nested);
+    // The rack has nothing more to report once the swap failed.
+    await Bun.sleep(100);
+    const post = await endpointOf(created.dir);
+    for (const op of ["history", "events"]) {
+      const answer = (await (await post(op, [])).json()) as { ok: boolean; value: unknown };
+      expect(answer.ok).toBe(true);
+      const ctl = run(["ctl", op], created.dir);
+      expect(await ctl.exited()).toBe(0);
+      const compact = JSON.stringify(answer.value);
+      expect(JSON.stringify(JSON.parse(ctl.stdout))).toBe(compact);
+      expect(ctl.stdout.length).toBeLessThanOrEqual(10 * compact.length);
+    }
+  });
+
+  test("its printer prints 300 records of such data, and racku's own reports as JSON.stringify(value, null, 2) does", () => {
+    expect(REPORTS_FIT).toEqual([true, true, true, true, true]);
+    expect(DEEPEST).toEqual([false, false]);
+    const record: UpdateRecord = {
+      seq: 1,
+      time: 1_765_000_000_000,
+      device: "n",
+      mode: "hot",
+      cause: "swap",
+      from: "aaaa1111",
+      to: "bbbb2222",
+      ok: false,
+      error: { code: "RACK_HOOK_FAILED", message: "nested", data: chain(2_000) },
+    };
+    const history = Array.from({ length: 300 }, (_, index) => ({ ...record, seq: 300 - index }));
+    const compact = JSON.stringify(history);
+    const printed = ctlText(JSON.parse(compact));
+    expect(JSON.stringify(JSON.parse(printed))).toBe(compact);
+    expect(printed.length).toBeLessThan(18 * compact.length);
+    // Each record, its error, and the levels of its data down to the eighth, one to a line: the
+    // data is at the fourth level, and its arrays from the ninth on are written compactly.
+    expect(printed.startsWith('[\n  {\n    "seq": 300,\n')).toBe(true);
+    const levels = [4, 5, 6, 7, 8].map((level) => `${"  ".repeat(level - 1)}[`);
+    expect(printed.includes(`"data": [\n${levels.slice(1).join("\n")}\n${"  ".repeat(8)}[[[`)).toBe(
+      true,
+    );
+
+    const certificate = { subject: "CN=one.test", serverName: "one.test", notAfter: 1 };
+    const listener = {
+      url: "https://127.0.0.1:3443/",
+      certificates: [certificate],
+      requests: 1,
+      webSockets: 0,
+    };
+    const status: SlotStatus[] = [
+      {
+        name: "panel",
+        model: "http-panel",
+        u: 1,
+        height: 1,
+        state: "degraded",
+        firmware: "aaaa1111",
+        source: "/srv/app/devices/panel.ts",
+        packaged: true,
+        inFlight: 1,
+        crashes: 1,
+        owner: "web",
+        hotplug: true,
+        knownGood: "aaaa1111",
+        probationUntil: 2,
+        watchdogs: [{ name: "event loop", timeout: 10_000, lastFed: 3 }],
+        stuck: [{ firmware: "bbbb2222", since: 4, listeners: [listener] }],
+        error: { code: "RACK_DEVICE_FAULT", message: "crashed", data: { at: [1] }, cut: true },
+        listeners: [listener],
+      },
+    ];
+    const streams = { opened: 1, open: 0, bytesSent: 2, bytesReceived: 3, errors: { E: 1 } };
+    const metrics: RackMetrics = {
+      devices: [
+        {
+          device: "panel",
+          firmware: "aaaa1111",
+          since: 5,
+          loop: { delayMs: 0.5, maxDelayMs: 1.5 },
+          provides: {
+            http: {
+              handle: {
+                kind: "rpc",
+                calls: 2,
+                ok: 1,
+                errors: { RACK_TIMEOUT: 1 },
+                active: 0,
+                timeMs: 3,
+                streams,
+              },
+              served: { kind: "event", emitted: 1, dropped: 0 },
+            },
+          },
+          needs: {
+            web: {
+              handle: {
+                kind: "rpc",
+                calls: 1,
+                ok: 1,
+                errors: {},
+                pending: 0,
+                queued: 0,
+                timeMs: 1,
+                streams,
+              },
+              changed: { kind: "event", received: 2 },
+            },
+          },
+        },
+      ],
+      outside: {
+        ports: {
+          "panel.http": {
+            handle: {
+              kind: "rpc",
+              calls: 1,
+              ok: 1,
+              errors: {},
+              pending: 0,
+              queued: 0,
+              timeMs: 1,
+              streams,
+            },
+          },
+        },
+        unrouted: 0,
+      },
+    };
+    for (const report of [status, metrics]) {
+      expect(ctlText(report)).toBe(JSON.stringify(report, null, 2));
     }
   });
 });

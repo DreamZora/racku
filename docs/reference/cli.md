@@ -51,6 +51,7 @@ The two exclude each other, and a rack placed by hand takes neither.
 
 `rack ctl` runs one operation of the rack handle on the rack whose base directory is the current directory, prints its result as JSON, and exits with code 0, or prints the error and exits with code 1. It waits 60 s for the answer to a read, and 10 minutes for an operation that changes the rack, as [Limits](limits.md#rack-ctl) gives.
 
+- It prints the members of the result, and those of each array and object down to the eighth level, one to a line, indented by two spaces for each level, as `JSON.stringify(value, null, 2)` does. An array or an object at the ninth level or deeper prints compactly, on the line of its member. The rack's reports nest eight levels at most, so only the data of an error or of a log entry can print so, and what `rack ctl` prints stays under 18 times as long as the rack's answer, however deep that data nests.
 - The errors in a report or a result that it prints are in their reported form, with their `cut`, as [Errors in reports](reports.md#errors-in-reports) describes.
 - A failed operation whose error carries `cut: true` prints its code and message, as any failed operation does, and a second line on standard error, which says that the rack cut the error; it exits with code 1.
 - A result that the rack couldn't write, which only a defect of racku causes, prints `null`, and on standard error that the rack ran the operation but couldn't write its result, and that the rack's log says why; it exits with code 0, since the operation ran.
