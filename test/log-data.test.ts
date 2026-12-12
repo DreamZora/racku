@@ -233,11 +233,25 @@ describe("a device's log data through a real rack", () => {
     const { entry, event, record } = await logged("function");
     for (const got of [entry, event, record]) expect(written(got)).toEqual({});
     expect(formatLogEntry(entry)).toBe("[log-data] info function");
+    expect(JSON.parse(formatLogJson(entry))).toEqual({
+      time: entry.time,
+      level: "info",
+      device: "log-data",
+      message: "function",
+    });
   });
 
   test("a proxy whose get trap throws, for which JSON, its text, and its tag all throw: cut", async () => {
     const { entry, event, record } = await logged("throwing-get-trap");
     for (const got of [entry, event, record]) expect(written(got)).toEqual({ cut: true });
+    expect(formatLogEntry(entry)).toBe("[log-data] info throwing-get-trap (data cut)");
+    expect(JSON.parse(formatLogJson(entry))).toEqual({
+      time: entry.time,
+      level: "info",
+      device: "log-data",
+      message: "throwing-get-trap",
+      cut: true,
+    });
   });
 
   // The error that node:fs throws for a missing file has fields of its own, which a clone drops.
