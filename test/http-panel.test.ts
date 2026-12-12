@@ -116,9 +116,9 @@ const idOf = (welcome: string | undefined) => welcome?.split(" ").at(-1) as stri
 
 /**
  * Waits until the rack has handled what the devices' Workers posted so far. A panel posts a log
- * entry before it writes the response it is about, but the entry travels on its Worker's channel
- * and the response on its socket, so a test that got a response may not have the entry yet. The
- * answer to a request on the same channel comes after it.
+ * entry before it writes the response it is about, but the entry travels on its control port and
+ * the response on its socket, so a test that got a response may not have the entry yet. The
+ * answer to a request on the same port comes after it.
  */
 const handled = async (running: RackHandle) => {
   await running.metrics();

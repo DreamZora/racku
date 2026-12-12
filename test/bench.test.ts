@@ -287,7 +287,7 @@ describe("the bench", () => {
       orders.call("orders", "create", { item: "refused", quantity: 1 }),
     ).rejects.toMatchObject({ code: "RACK_LINK_DOWN" });
     await expect(orders.call("orders", "count", undefined)).resolves.toBe(2);
-    // Its Worker host answers requests, such as for its counters, on the Worker's channel.
+    // Its Worker host answers requests, such as for its counters, on its control port.
     await orders.rack.metrics();
     await expect(orders.rack.metrics()).resolves.toHaveProperty("devices");
     expect(performance.now() - started).toBeLessThan(2_500);
