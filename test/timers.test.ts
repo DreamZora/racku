@@ -23,6 +23,7 @@ import {
   armTimer,
   CallTimeouts,
   LONGEST_TIMER,
+  type LongTimer,
   type TimedCall,
   type TimeoutQueue,
 } from "../src/timers.ts";
@@ -92,9 +93,12 @@ describe("armTimer() under fake timers", () => {
     const delay = 3 * LONGEST_TIMER + 10;
     let ran = 0;
     armTimer(delay, () => ran++)?.clear();
+    // A clear disarms the step that waits, which would otherwise hold the process up.
+    expect(jest.getTimerCount()).toBe(0);
     const between = armTimer(delay, () => ran++);
     advance(LONGEST_TIMER + 5);
     between?.clear();
+    expect(jest.getTimerCount()).toBe(0);
     const after = armTimer(10, () => ran++);
     advance(delay);
     expect(ran).toBe(1);
@@ -142,6 +146,16 @@ describe("armTimer() under fake timers", () => {
     jest.advanceTimersByTime(0);
     expect(ran).toBe(1);
     await expectNoWarning();
+  });
+
+  // `bun run typecheck` checks this test: it fails at the directive below once clearTimeout()
+  // takes the handle, which would let a clear left on that function pass unnoticed.
+  test("clearTimeout() doesn't take the handle, so the type check refuses a clear left on it", () => {
+    const leftOnClearTimeout = (timer: LongTimer): void => {
+      // @ts-expect-error A LongTimer isn't a Timer: its clear is timer.clear().
+      clearTimeout(timer);
+    };
+    expect(leftOnClearTimeout).toBeInstanceOf(Function);
   });
 });
 
@@ -239,6 +253,33 @@ describe("the queue of call timeouts under fake timers", () => {
     expect(timedOut).toEqual(["first", "second"]);
     advance(1);
     expect(timedOut).toEqual(["first", "second", "next"]);
+    expect(jest.getTimerCount()).toBe(0);
+    await expectNoWarning();
+  });
+
+  // A queue keeps one timer for each timeout with calls waiting, as the decision's Bounds has it,
+  // also when what a timeout does empties the queue, which forgets it, and makes it anew.
+  test("a timeout that empties its queue and starts a call of the same timeout leaves one timer for that timeout", async () => {
+    const again = call("again");
+    const remade = new CallTimeouts<Call>((late) => {
+      timedOut.push(late.name);
+      if (late.name !== "first") return;
+      const brief = call("brief");
+      remade.start(brief, 100);
+      remade.stop(brief);
+      remade.start(again, 100);
+    });
+    remade.start(call("first"), 100);
+    advance(100);
+    expect(timedOut).toEqual(["first"]);
+    expect(jest.getTimerCount()).toBe(1);
+    // A call of that timeout joins the queue that the timeout made, and its timer.
+    remade.start(call("more"), 100);
+    expect(jest.getTimerCount()).toBe(1);
+    advance(99);
+    expect(timedOut).toEqual(["first"]);
+    advance(1);
+    expect(timedOut).toEqual(["first", "again", "more"]);
     expect(jest.getTimerCount()).toBe(0);
     await expectNoWarning();
   });
