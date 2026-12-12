@@ -6,11 +6,14 @@
  * notice and the child's next message, ends the child, and then answers with what arrived: the
  * envelope's kind; the message's length, its characters at both ends, and the notice's level and
  * data; whether `isControlNotice()` takes the notice; the kind of the next message; how long the
- * notice took to cross; and how long the child's `send()` held the child.
+ * notice took to cross, and the span that contains it; and how long the child's `send()` held the
+ * child.
  *
- * It times the crossing by its own clock, from just before it tells the child to send until it
- * has the notice, so that no clock of the child's counts: that is the crossing from the start of
- * the child's `send()`, and the crossing of the few bytes that tell the child to send.
+ * It times the crossing from the start of the child's `send()`, which the child gives by its
+ * clock, `performance.timeOrigin + performance.now()`, until it has the notice, by its own. Beside
+ * it, it times the span from just before it tells the child to send until it has the notice, by
+ * its clock alone: the crossing, and that of the few bytes that tell the child to send, with no
+ * clock of the child's.
  *
  * A receiver that fails to take the notice throws as it takes it, uncaught, which ends this
  * Worker, and not the test's process, as it would end the bridge's. It isn't a device.
@@ -57,7 +60,7 @@ self.onmessage = async (event: MessageEvent<string>) => {
   });
   let answer: unknown;
   try {
-    const sent = (await next.promise) as { k?: unknown; held?: unknown };
+    const sent = (await next.promise) as { k?: unknown; start?: unknown; held?: unknown };
     const { k, m } = envelope as { k?: unknown; m?: Record<string, unknown> };
     const message = typeof m?.message === "string" ? m.message : undefined;
     answer = {
@@ -69,7 +72,8 @@ self.onmessage = async (event: MessageEvent<string>) => {
       data: m?.data,
       taken: isControlNotice(m),
       next: sent.k,
-      crossing: (arrived as number) - (asked as number),
+      crossing: performance.timeOrigin + (arrived as number) - (sent.start as number),
+      span: (arrived as number) - (asked as number),
       held: sent.held,
     };
   } catch (error) {

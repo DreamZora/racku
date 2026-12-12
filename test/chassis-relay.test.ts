@@ -444,7 +444,10 @@ describe("a log notice just below the cut, through Bun's IPC", () => {
   /** What the Worker of `long-log-worker.ts`, which stands for the bridge, answers. */
   interface Arrival {
     failed?: string;
+    /** From the start of `send()` in the child until the Worker had the notice, by both clocks. */
     crossing: number;
+    /** From the Worker's word to send until it had the notice, by the Worker's clock alone. */
+    span: number;
     held: number;
     [field: string]: unknown;
   }
@@ -472,11 +475,12 @@ describe("a log notice just below the cut, through Bun's IPC", () => {
           worker.postMessage(width);
         });
         if (arrival.failed !== undefined) throw new Error(arrival.failed);
-        const { crossing, held, ...arrived } = arrival;
+        const { crossing, span, held, ...arrived } = arrival;
         console.log(
           `chassis: a log notice of 2^24 - 1 ${width} characters crossed Bun's IPC in ` +
-            `${crossing.toFixed(1)} ms, from the Worker's word to send until it had the notice; ` +
-            `send() held the child for ${held.toFixed(1)} ms`,
+            `${crossing.toFixed(1)} ms, from the start of send() in the child until the Worker ` +
+            `had it, by the two processes' clocks; ${span.toFixed(1)} ms from the Worker's word ` +
+            `to send, by its clock alone; send() held the child for ${held.toFixed(1)} ms`,
         );
         expect(arrived).toEqual({
           kind: "control",
@@ -488,8 +492,10 @@ describe("a log notice just below the cut, through Bun's IPC", () => {
           taken: true,
           next: "sent",
         });
-        // The shortest watchdog timeout, past which the cut fails its purpose.
-        expect(crossing).toBeLessThan(1_000);
+        // The shortest watchdog timeout, past which the cut fails its purpose. The span contains
+        // the crossing, so it holds the crossing under the timeout without trusting the clocks of
+        // two processes.
+        expect(span).toBeLessThan(1_000);
       } finally {
         worker.terminate();
         await closed;

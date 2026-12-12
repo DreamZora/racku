@@ -5,8 +5,9 @@
  * message has 2^24 - 1 characters of that width, marked at both ends, and whose data is a text of
  * 4,096 characters that `writeLogData()` writes, and takes the notice as `outbound()` returns it.
  * It then says that it is ready, and once its parent's Worker answers `send`, sends the notice
- * with `process.send()`, in the host's envelope, as the host sends. Its next message says how long
- * that `send()` held the child.
+ * with `process.send()`, in the host's envelope, as the host sends. Its next message says when
+ * that `send()` started, by the child's clock, `performance.timeOrigin + performance.now()`, and
+ * how long it held the child.
  *
  * It isn't a device. It exits when its channel closes, and lives 20 s at most, less than the
  * test's timeout of 30 s: bun:test runs no `finally` of a test that times out, so a child that
@@ -37,6 +38,6 @@ process.on("message", (word) => {
   const start = performance.now();
   send({ k: "control", m: outcome.message });
   const held = performance.now() - start;
-  send({ k: "sent", held });
+  send({ k: "sent", start: performance.timeOrigin + start, held });
 });
 send({ k: "ready" });
