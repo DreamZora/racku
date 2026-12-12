@@ -14,7 +14,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 import { childEnvironment } from "../src/chassis/child.ts";
 import {
   bridgeUrl,
@@ -179,7 +179,8 @@ describe("the seams for tests", () => {
     expect(processId()).toBe(process.pid);
   });
 
-  test("take only what the rack could start or read", () => {
+  test("take only what the rack could start or read, and a refused one changes nothing", () => {
+    const ownStart = chassisStart();
     const bad: unknown[] = [
       { bridgeUrl: 1 },
       { command: [] },
@@ -188,9 +189,11 @@ describe("the seams for tests", () => {
       { processId: 0 },
       { processId: 1.5 },
       { processId: "1" },
+      { bridgeUrl: "file:///tests/faulty-bridge.ts", processId: -1 },
     ];
     for (const seams of bad) expect(() => setSeams(seams as never)).toThrow(TypeError);
-    expect(bridgeUrl()).toBe(pathToFileURL(fileURLToPath(new URL(bridgeUrl()))).href);
+    expect(bridgeUrl()).toBe(pathToFileURL(join(CHASSIS, "bridge.ts")).href);
+    expect(chassisStart()).toEqual(ownStart);
     expect(processId()).toBe(process.pid);
   });
 
