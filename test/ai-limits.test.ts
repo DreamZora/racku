@@ -10,6 +10,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, jest, test } from "bun:test";
 import {
   type AgentLimits,
+  type AgentResultParts,
   type AgentTool,
   type AiVendor,
   agent,
@@ -168,6 +169,8 @@ async function holdsCount(
   const bad: [number, string][] = [
     [least - 1, String(least - 1)],
     [1.5, "1.5"],
+    // A whole number is a safe integer.
+    [2 ** 53, "9007199254740992"],
     [Number.NaN, "NaN"],
     [Number.POSITIVE_INFINITY, "Infinity"],
   ];
@@ -283,6 +286,58 @@ describe("tools", () => {
     );
   });
 
+  test("a tool's timeout left out, undefined, or null takes the limit toolTimeout", async () => {
+    for (const given of [{}, { timeout: undefined }, { timeout: null as never }]) {
+      const ended: AgentResultParts[] = [];
+      const slow: AgentTool = { name: "slow", ...given, run: () => new Promise<never>(() => {}) };
+      const model = scripted(calls({ id: "c1", name: "slow" }), say("done"));
+      const result = await agent({ model, tools: [slow], limits: { toolTimeout: 50 } }).run("go", {
+        onEvent: (event) => {
+          if (event.type === "tool_end") ended.push(event.result);
+        },
+      }).done;
+      expect(result.status).toBe("done");
+      expect(ended).toEqual([
+        { content: [{ type: "text", text: "the call didn't end within 50 ms" }], error: true },
+      ]);
+    }
+  });
+
+  test("a run's calls wait each tool's timeout as the run checked it, whatever the tool says later", async () => {
+    const ended: AgentResultParts[] = [];
+    const slow: AgentTool = {
+      name: "slow",
+      timeout: 200,
+      run: async () => {
+        await Bun.sleep(50);
+        return "ok";
+      },
+    };
+    const model = scripted(calls({ id: "c1", name: "slow" }), say("done"));
+    const result = await agent({
+      model,
+      tools: [slow],
+      hooks: {
+        // The run checked the timeout before it called its model, and the call waits that value.
+        beforeTool: () => {
+          slow.timeout = Number.NaN;
+          return undefined;
+        },
+        // The run checks its tools again before its next model call.
+        afterTool: () => {
+          slow.timeout = 200;
+          return undefined;
+        },
+      },
+    }).run("go", {
+      onEvent: (event) => {
+        if (event.type === "tool_end") ended.push(event.result);
+      },
+    }).done;
+    expect(ended).toEqual([{ content: [{ type: "text", text: "ok" }] }]);
+    expect(result.status).toBe("done");
+  });
+
   test("commandTools() takes a timeout from 1 to 2 147 483 647 ms, and refuses any other before it calls list()", async () => {
     const listed: (number | undefined)[] = [];
     const port: CommandsPort = {
@@ -395,6 +450,74 @@ describe("the limits of a run", () => {
     expect(made.definition).toBe(definition);
     expect(made.definition.limits).toEqual({ maxSteps: 0 });
   });
+
+  test("retries left out, undefined, or null waits its default delays of 1 000, 4 000, and 15 000 ms", async () => {
+    for (const limits of [{}, { retries: undefined }, { retries: null }]) {
+      jest.useFakeTimers();
+      try {
+        const calledAt: number[] = [];
+        const model: ChatModel = {
+          async complete() {
+            calledAt.push(performance.now());
+            if (calledAt.length <= 3) throw aiError({ message: "busy", type: "overloaded" });
+            return say("ok");
+          },
+        };
+        let retried = 0;
+        const run = agent({ model, limits: limits as AgentLimits }).run("go", {
+          // Emitted just before each wait is armed.
+          onEvent: (event) => {
+            if (event.type === "retry") retried++;
+          },
+        });
+        for (const [attempt, delay] of [1_000, 4_000, 15_000].entries()) {
+          await until(() => retried === attempt + 1);
+          jest.advanceTimersByTime(delay - 1);
+          await until();
+          expect(calledAt).toHaveLength(attempt + 1);
+          jest.advanceTimersByTime(1);
+          await until(() => calledAt.length === attempt + 2);
+        }
+        expect(calledAt).toEqual([0, 1_000, 5_000, 20_000]);
+        expect((await run.done).status).toBe("done");
+      } finally {
+        jest.useRealTimers();
+      }
+    }
+  });
+
+  test("agent() keeps its own copy of retries: a change to the definition's array after it reaches no run", async () => {
+    jest.useFakeTimers();
+    try {
+      const calledAt: number[] = [];
+      const model: ChatModel = {
+        async complete() {
+          calledAt.push(performance.now());
+          if (calledAt.length === 1) throw aiError({ message: "busy", type: "overloaded" });
+          return say("ok");
+        },
+      };
+      const retries = [50];
+      const made = agent({ model, limits: { retries } });
+      retries[0] = Number.NaN;
+      let retried = false;
+      const run = made.run("go", {
+        onEvent: (event) => {
+          if (event.type === "retry") retried = true;
+        },
+      });
+      await until(() => retried);
+      jest.advanceTimersByTime(49);
+      await until();
+      expect(calledAt).toEqual([0]);
+      jest.advanceTimersByTime(1);
+      await until(() => calledAt.length === 2);
+      expect(calledAt).toEqual([0, 50]);
+      expect((await run.done).status).toBe("done");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 // @doc docs/reference/ai.md#the-agent-connector
@@ -412,6 +535,86 @@ describe("the agent host", () => {
     await holdsCount("maxEnded", 0, (value) => agentHost(made, { maxEnded: value as number }));
     const nulls = { maxRuns: null, maxEnded: null, stopTimeout: null, maxSnapshotBytes: null };
     expect(await failure(() => agentHost(made, nulls as never))).toBeUndefined();
+  });
+
+  /** The host's numbers left out, given as `undefined`, and given as `null`. */
+  const unset: readonly object[] = [
+    {},
+    {
+      maxRuns: undefined,
+      maxEnded: undefined,
+      stopTimeout: undefined,
+      maxSnapshotBytes: undefined,
+    },
+    { maxRuns: null, maxEnded: null, stopTimeout: null, maxSnapshotBytes: null },
+  ];
+
+  test("agentHost() takes maxRuns 64 and stopTimeout 10 000 ms for each left out, undefined, or null", async () => {
+    for (const options of unset) {
+      jest.useFakeTimers();
+      try {
+        let called = 0;
+        let aborted = 0;
+        const model: ChatModel = {
+          complete(_request, { signal }) {
+            called++;
+            signal.addEventListener("abort", () => aborted++);
+            return new Promise<never>(() => {});
+          },
+        };
+        const host = agentHost(agent({ model }), options as never);
+        await host.start();
+        for (let run = 0; run < 64; run++) await host.port.start({ input: "go" });
+        const over = await failure(() => host.port.start({ input: "go" }));
+        expect([over?.code, over?.data]).toEqual(["RACK_OVERLOADED", { maxRuns: 64 }]);
+        await until(() => called === 64);
+        let stopped = false;
+        const stopping = host.stop().then(() => {
+          stopped = true;
+        });
+        jest.advanceTimersByTime(9_999);
+        await until();
+        expect(aborted).toBe(0);
+        jest.advanceTimersByTime(1);
+        await until(() => aborted === 64);
+        expect(aborted).toBe(64);
+        // stop() lets the runs' ends update their entries, with a timer of 0.
+        for (let tick = 0; tick < 10 && !stopped; tick++) {
+          jest.advanceTimersByTime(1);
+          await until(() => stopped);
+        }
+        await stopping;
+      } finally {
+        jest.useRealTimers();
+      }
+    }
+  });
+
+  test("agentHost() takes maxEnded 64 and maxSnapshotBytes 256 MiB for each left out, undefined, or null", async () => {
+    for (const options of unset) {
+      const host = agentHost(
+        agent({ model: { complete: async () => say("hi") } }),
+        options as never,
+      );
+      await host.start();
+      const ids: string[] = [];
+      for (let run = 0; run < 65; run++) {
+        const { id } = await host.port.start({ input: "go" });
+        ids.push(id);
+        await host.port.wait({ id }, { signal: new AbortController().signal });
+      }
+      await until();
+      // Of 65 ended runs, the host keeps the states of the 64 newest.
+      const gone = await failure(() => host.port.get({ id: ids[0] as string }));
+      expect([gone?.code, (gone?.data as { reason?: string } | undefined)?.reason]).toEqual([
+        "AI_AGENT",
+        "unknown_run",
+      ]);
+      expect((await host.port.get({ id: ids[1] as string })).status).toBe("done");
+      // Their states are far below 256 MiB, so a snapshot keeps every one.
+      expect((host.snapshot() as { states: unknown[] }).states).toHaveLength(64);
+      await host.stop();
+    }
   });
 });
 
