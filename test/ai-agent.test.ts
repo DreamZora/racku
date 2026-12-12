@@ -16,6 +16,8 @@ import {
   type ChatRequest,
   type ChatResponse,
   type ChatStreamEvent,
+  pack,
+  unpack,
 } from "racku/ai";
 import * as v from "valibot";
 import { RackError } from "../src/errors.ts";
@@ -592,6 +594,27 @@ describe("limits, retries, and failures", () => {
       },
     }).run("go").done;
     expect(broken.error).toMatchObject({ code: "AI_AGENT", data: { where: "tools" } });
+  });
+
+  // The state keeps an error's data by racku's rule, where JSON alone dropped what it can't write.
+  // @doc docs/reference/ai.md#the-state-of-a-run
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#rackuai
+  test("a run that fails with a bigint in its error's data keeps its digits and n in its state, which the container holds", async () => {
+    const loop: Record<string, unknown> = {};
+    loop.self = loop;
+    for (const [data, written] of [
+      [{ count: 12345678901234567890n }, { count: "12345678901234567890n" }],
+      [loop, "[object Object]"],
+    ] as const) {
+      const failure = new RackError("MODEL_DOWN", "the model failed", data);
+      const result = await agent({ model: scripted(failure) }).run("go").done;
+      expect(result.status).toBe("failed");
+      const expected = { code: "MODEL_DOWN", message: "the model failed", data: written };
+      expect(result.error).toEqual(expected);
+      expect(result.state.error).toEqual(expected);
+      const { value } = unpack(pack("agent.state", result.state), "agent.state");
+      expect((value as AgentState).error).toEqual(expected);
+    }
   });
 
   test("a state beyond maxStateBytes fails the run", async () => {

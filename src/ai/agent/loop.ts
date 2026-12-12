@@ -10,7 +10,7 @@
  */
 
 import * as v from "valibot";
-import { RackError } from "../../errors.ts";
+import { RackError, writtenData } from "../../errors.ts";
 import { formatIssues } from "../../schema.ts";
 import {
   type ChatMessage,
@@ -123,17 +123,18 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** A run's error as plain data, its `data` kept only when it is JSON. */
+/**
+ * A run's error as plain data, which the container holds: its `data` as racku's rule writes it, a
+ * `bigint` as its digits followed by `n`, and data that JSON can't write, such as cyclic data, as
+ * its text. Its work isn't bounded, as the state's own bounds are where the state goes.
+ *
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#rackuai
+ */
 function errorData(error: unknown): AgentError {
   if (error instanceof RackError) {
     const result: AgentError = { code: error.code, message: error.message };
-    if (error.data !== undefined) {
-      try {
-        result.data = JSON.parse(JSON.stringify(error.data));
-      } catch {
-        // Data that isn't JSON stays out of the state, which must survive the container.
-      }
-    }
+    const data = error.data === undefined ? undefined : writtenData(error.data);
+    if (data !== undefined) result.data = data;
     return result;
   }
   return { code: "AI_AGENT", message: messageOf(error), data: { where: "loop" } };

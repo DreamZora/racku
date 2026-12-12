@@ -765,6 +765,7 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 ### The state of a run
 
 - `AgentState` is plain data: `version`, `id`, `status`, `messages` without the system prompt, the counts `steps`, `toolCalls`, and `continues`, `pending` calls, `pause`, `held`, `stopReason`, `error`, and summed `usage`. The container holds it as `agent.state`.
+- A failed run's `error` is `{ code, message, data? }`, its `data` as racku's rule writes it: what JSON writes, a `bigint`, boxed or not, as a string of its digits followed by `n`, and data that JSON can't write, such as cyclic data, as its text. This takes as long as the data needs, in the thread of the loop: no bound of the reports applies to a state.
 - Safe points: after the input is added, after each model answer, after the calls of an answer are gated, before calls start, with their status `running`, after each call ends, and when the run stops.
 - `run.done` resolves, and never rejects, with `{ status, state, response?, text?, stopReason?, error?, pending?, usage }`.
 
