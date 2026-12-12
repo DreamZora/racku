@@ -355,8 +355,9 @@ describe("active rollback", () => {
     expect(counterStatus(running)?.probationUntil).toBeUndefined();
   });
 
-  // A restart of an unchanged file, or a reload that changes only the configuration, records the
-  // same firmware before and after. rollback() took the newest record that ended at the current
+  // A restart whose build comes out the same, as one of a device whose file and the modules it
+  // imports are unchanged, or a reload that changes only the configuration, records the same
+  // firmware before and after. rollback() took the newest record that ended at the current
   // firmware, so it aimed at that same firmware, and refused with "already runs firmware".
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
   test("after a restart, rollback goes back to the firmware before the current one, past the restart's record", async () => {

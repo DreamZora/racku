@@ -3534,9 +3534,9 @@ class Rack implements InstanceHost {
         new RackError("RACK_SWAP_REJECTED", message),
         slot,
       );
-    // An update that kept the firmware, such as a restart of an unchanged file or a reload that
-    // changes only the configuration, isn't the one to undo: going back to its `from` would
-    // change nothing.
+    // An update that kept the firmware, such as a restart whose build came out the same or a
+    // reload that changes only the configuration, isn't the one to undo: going back to its `from`
+    // would change nothing.
     // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
     const last = this.#history.findLast(
       (record) =>
