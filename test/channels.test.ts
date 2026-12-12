@@ -318,13 +318,23 @@ interface Lone {
   exits: string[];
 }
 
-/** Boots an instance of `devices/<model>.ts`, named by its model, and runs its `powerOn`. */
-async function powerOn(model: string): Promise<Lone> {
+/**
+ * Boots an instance of `devices/<model>.ts`, named by its model, and runs its `powerOn`.
+ *
+ * @param onLog Runs after each log notice of the instance is recorded.
+ */
+async function powerOn(
+  model: string,
+  onLog?: (instance: Instance, notice: LogNotice) => void,
+): Promise<Lone> {
   const firmware = await buildFirmware(join(FIXTURES, "devices", `${model}.ts`), FIXTURES);
   const lone: Omit<Lone, "instance"> = { logs: [], data: [], exits: [] };
   const host: InstanceHost = {
     onData: (_instance, message) => lone.data.push(message),
-    onLog: (_instance, notice) => lone.logs.push(notice),
+    onLog: (instance, notice) => {
+      lone.logs.push(notice);
+      onLog?.(instance, notice);
+    },
     onExit: (_instance, _deliberate, detail) => lone.exits.push(detail),
     onBite: () => {},
     onAsk: () => Promise.resolve(undefined),
@@ -853,6 +863,32 @@ describe("the control port", () => {
     await Bun.sleep(100);
     expect(logs.map((notice) => notice.message)).not.toContain("posted before the end");
     expect(data).toEqual([]);
+    expect(exits).toEqual(["terminated by the rack"]);
+    await instance.end(5_000);
+  });
+
+  test("what the relay hands on of the control port after the instance's end, in the run that ended it, is dropped, though the port's close comes too late for it", async () => {
+    // The host ends the instance as it takes the first of two log entries.
+    const { instance, logs, exits } = await powerOn("forger", (lone, notice) => {
+      if (notice.message === "first") lone.terminate();
+    });
+    for (const [id, message] of [
+      [1, "first"],
+      [2, "second"],
+    ] as const) {
+      instance.post(outsideCall(id, "forger", "post", { op: "log", level: "info", message }));
+    }
+    const until = Date.now() + 300;
+    while (Date.now() < until) {
+      // Busy on purpose: the Worker posts both entries meanwhile, so that the main thread takes
+      // both off the port before the relay runs, and the second one's task comes after the end.
+    }
+    await Bun.sleep(100);
+    // The first entry shows that the forger posts on the port while the instance lives.
+    const entries = logs.map((notice) => notice.message);
+    expect(entries.filter((message) => message === "first" || message === "second")).toEqual([
+      "first",
+    ]);
     expect(exits).toEqual(["terminated by the rack"]);
     await instance.end(5_000);
   });
