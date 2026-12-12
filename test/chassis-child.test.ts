@@ -127,7 +127,9 @@ describe("chassisStart()", () => {
       );
       const rackEnv: Record<string, string | undefined> = {
         ...process.env,
-        BUN_OPTIONS: `--preload ${join(dir, "options.ts")}`,
+        // A path from the runs' working directory: Bun reads a backslash in BUN_OPTIONS as an
+        // escape, so an absolute path on Windows would name no file.
+        BUN_OPTIONS: "--preload ./options.ts",
         BUN_INSPECT_PRELOAD: join(dir, "inspect.ts"),
       };
       delete rackEnv.RACKU_TEST_DOTENV;
