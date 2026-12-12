@@ -317,34 +317,45 @@ describe("details and errors by the rule of the reports", () => {
     expect(JSON.parse(formatLogJson(entry)).data).toEqual({ count: "1n" });
   });
 
-  // A device's log data isn't an error's: the logger and each listener get an entry of their own,
-  // with the data as the device logged it, one object that they share, and the feed keeps its
-  // record before they get it, so that none of them changes the record.
+  // The device's thread writes its log data, and the logger and each listener get an entry of
+  // their own, its data parsed from that text for each, after the feed kept its record, so that
+  // none of them changes what another gets or the record.
   // @doc docs/reference/reports.md#errors-in-reports
+  // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
-  test("a device's log data reaches the logger and the listeners as the device logged it, after the feed kept its record", async () => {
-    let seen: unknown;
-    let shared: unknown;
+  // @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
+  // @decision .agents/decisions/261211_073412-device-log-data.md#tests
+  test("a logger and a listener that change a device's data change neither what the other gets nor the feed's record", async () => {
+    const written = { count: "12345678901234567890n" };
+    let logged: unknown;
     const logger = (entry: LogEntry) => {
       if (entry.message !== "a big number") return;
-      shared = entry.data;
-      seen = (entry.data as { count: unknown }).count;
-      // A logger that changes the entry: its message is its own, and its data the device's.
+      // A logger that changes its entry: its message and its data are its own.
+      logged = entry.data;
       entry.message = "changed by the logger";
       (entry.data as { count: unknown }).count = 0;
     };
     const { running } = await talkerRack({ logger });
-    const heard: RackEvent[] = [];
+    const first: unknown[] = [];
     running.subscribe((event) => {
-      if (event.type === "log" && event.device === "talker") heard.push(event);
+      if (event.type !== "log" || event.device !== "talker") return;
+      first.push(structuredClone(event.data));
+      // A listener that changes its data, ahead of a second listener.
+      (event.data as { count: unknown }).count = 1;
+    });
+    const second: RackEvent[] = [];
+    running.subscribe((event) => {
+      if (event.type === "log" && event.device === "talker") second.push(event);
     });
     await say(running, { level: "info", message: "a big number", details: "bigint" });
     const record = await logRecord(running, (message) => message === "a big number");
-    expect(record).toMatchObject({ data: { count: "12345678901234567890n" } });
-    expect(seen).toBe(12345678901234567890n);
-    expect(heard).toHaveLength(1);
-    expect(heard[0]).toMatchObject({ message: "a big number" });
-    expect(heard[0]?.type === "log" && heard[0].data).toBe(shared);
+    expect(record).toMatchObject({ data: written });
+    // The logger got the data as the rack writes it, a bigint as its digits and n, and the change
+    // that a listener made later isn't in it.
+    expect(logged).toEqual({ count: 0 });
+    expect(first).toEqual([written]);
+    expect(second).toHaveLength(1);
+    expect(second[0]).toMatchObject({ message: "a big number", data: written });
   });
 
   test("the rack's entry of a hook that failed with data that JSON can't write keeps the error's code and message", async () => {
@@ -430,11 +441,14 @@ describe("the bounds", () => {
     expect(running.events(newest + 100)).toEqual([]);
   });
 
+  // @doc docs/reference/reports.md#the-log
   test("a record over 4 096 characters as JSON loses its data and has its message cut to 1 024 characters, with cut: true", async () => {
-    const { running } = await talkerRack();
+    const { running, rec } = await talkerRack();
     const message = `long ${"m".repeat(9_000)}`;
     await say(running, { level: "error", message, details: "large" });
     const record = await logRecord(running, (text) => text.startsWith("long "));
+    // The logger gets the device's message whole.
+    expect(rec.logs.find((entry) => entry.message.startsWith("long "))?.message).toBe(message);
     expect(eventOf(record)).toEqual({
       type: "log",
       time: record.time,

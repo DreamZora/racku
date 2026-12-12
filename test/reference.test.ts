@@ -203,6 +203,19 @@ test("the bounds of the feed, the dashboard, and its page in the reference are t
   );
 });
 
+// @doc docs/reference/limits.md#supervision-and-history
+// @decision .agents/decisions/261211_073412-device-log-data.md#bounds
+test("the bound of a device's log data in the reference is the one the code has", async () => {
+  const { LOG_DATA_MAX } = await import("../src/errors.ts");
+  const limits = await read("docs/reference/limits.md");
+  const bounds = new Map(
+    rows(limits, "| Bound | Value | Beyond it |").map(([bound = "", value = ""]) => [bound, value]),
+  );
+  expect(
+    bounds.get("A device's log data, as JSON, which its own thread writes as it calls `ctx.log`"),
+  ).toBe(`${String(LOG_DATA_MAX).replace(/\B(?=(\d{3})+$)/g, " ")} characters`);
+});
+
 // @doc docs/reference/api.md#the-rack-handle
 test("the rack handle's table lists every method of RackHandle, with the type it returns", async () => {
   const source = await read("src/rack.ts");

@@ -3,13 +3,18 @@
  *
  * @decision .agents/decisions/261115_222025-p0-api-details.md#rack-handle
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#what-the-rule-writes
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
  */
 import { bigints, detailText } from "./errors.ts";
 
 /** Log levels of a device's `ctx.log`, and of the rack's own entries. */
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
-/** One log entry, written by a device (`device` set) or by the rack itself. */
+/**
+ * One log entry, written by a device (`device` set) or by the rack itself. Each receiver, the
+ * `logger` option and each listener of `subscribe()`, gets an object of its own, its `data`
+ * included.
+ */
 export interface LogEntry {
   /** Millisecond timestamp. */
   time: number;
@@ -17,27 +22,41 @@ export interface LogEntry {
   /** The device that wrote the entry; absent for entries written by the rack. */
   device?: string;
   message: string;
+  /**
+   * The entry's details, as `JSON.parse` makes them: plain objects, arrays, strings, finite
+   * numbers, booleans, and `null`. A device's are what JSON writes of the values that it gave
+   * `ctx.log`, written in its own thread within 4,096 characters, a `bigint` as a string of its
+   * digits followed by `n`, and data that JSON can't write even so, such as cyclic data, as its
+   * `String()`.
+   */
   data?: unknown;
+  /**
+   * Present on a device's entry whose data the rack cut: written as JSON, it took more than 4,096
+   * characters, or the work to write it passed its budget, so the entry carries no `data`.
+   */
+  cut?: true;
 }
 
 /** Receives every log entry of a rack. */
 export type Logger = (entry: LogEntry) => void;
 
 /**
- * Formats an entry as one line: `[device] level message {data}`. Control characters in the
- * message, such as a newline or the escape that starts a terminal's command, are escaped as JSON
- * escapes them, so that one entry stays one line, and text that a client chose can't forge
- * another.
+ * Formats an entry as one line: `[device] level message {data}`, with `(data cut)` in place of
+ * the data of an entry whose data the rack cut. Control characters in the message, such as a
+ * newline or the escape that starts a terminal's command, are escaped as JSON escapes them, so
+ * that one entry stays one line, and text that a client chose can't forge another.
  *
  * @param entry The entry.
  * @returns The line, without a trailing newline.
  * @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
  */
 export function formatLogEntry(entry: LogEntry): string {
   const source = oneLine(entry.device ?? "rack");
   const written = entry.data === undefined ? undefined : stringify(entry.data);
   const data = written === undefined ? "" : ` ${oneLine(written)}`;
-  return `[${source}] ${entry.level} ${oneLine(entry.message)}${data}`;
+  const cut = entry.cut === true ? " (data cut)" : "";
+  return `[${source}] ${entry.level} ${oneLine(entry.message)}${data}${cut}`;
 }
 
 /** Details as the rule writes them; `undefined` for details that have no text. */
@@ -84,22 +103,25 @@ export function oneLine(text: string): string {
 }
 
 /**
- * Formats an entry as one line of JSON, `{ time, level, device?, message, data? }`. A `bigint`,
- * boxed or not, is written as a string ending in `n`, and details that JSON can't hold otherwise,
- * such as circular ones, as their `String()`, as {@link formatLogEntry} writes them.
+ * Formats an entry as one line of JSON, `{ time, level, device?, message, data?, cut? }`, with
+ * `cut: true` for an entry whose data the rack cut. A `bigint`, boxed or not, is written as a
+ * string ending in `n`, and details that JSON can't hold otherwise, such as circular ones, as their
+ * `String()`, as {@link formatLogEntry} writes them.
  *
  * @decision .agents/decisions/261118_173838-running-under-another-program.md#logs-as-json
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
  * @param entry The entry.
  * @returns The line, without a trailing newline.
  */
 export function formatLogJson(entry: LogEntry): string {
-  const { time, level, device, message, data } = entry;
+  const { time, level, device, message, data, cut } = entry;
   const fields = {
     time,
     level,
     ...(device === undefined ? {} : { device }),
     message,
     ...(data === undefined ? {} : { data }),
+    ...(cut === true ? { cut } : {}),
   };
   try {
     return JSON.stringify(fields, bigints);

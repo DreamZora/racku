@@ -333,6 +333,27 @@ describe("the bench", () => {
   });
 
   // @doc docs/guides/testing.md#members-of-a-bench
+  // @decision .agents/decisions/261211_073412-device-log-data.md#tests
+  test("logs hold a device's log data as the rack writes it, and cut: true for data beyond the bound", async () => {
+    await using logging = await bench("./devices/log-data.ts", { baseDir: FIXTURES });
+    for (const kind of ["buffer-3", "lossy", "string"]) {
+      expect(await logging.call("logs", "log", kind)).toBeNull();
+    }
+    const entry = (kind: string) =>
+      waitFor(() =>
+        logging.logs.find((each) => each.device === "log-data" && each.message === kind),
+      );
+    // A Buffer by its own toJSON, and a bigint, a Map, and a Date as JSON writes them.
+    expect(await entry("buffer-3")).toMatchObject({ data: { type: "Buffer", data: [1, 2, 3] } });
+    expect(await entry("lossy")).toMatchObject({
+      data: { bigint: "12345678901234567890n", map: {}, date: "1970-01-01T00:00:00.000Z" },
+    });
+    const cut = await entry("string");
+    expect(cut.cut).toBe(true);
+    expect("data" in cut).toBe(false);
+  });
+
+  // @doc docs/guides/testing.md#members-of-a-bench
   test("a device's listener answers at the URL that status() shows", async () => {
     await using orders = await bench(ORDERS, {
       baseDir: FIXTURES,

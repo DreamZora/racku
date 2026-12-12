@@ -208,7 +208,10 @@ describe("configuration from the program", () => {
   });
 });
 
-/** A device that logs a `bigint`, a warning, and circular details. */
+/**
+ * A device that logs a `bigint`, a warning, circular details, details longer than the bound of a
+ * device's log data, and a `Buffer`, which JSON writes by its own `toJSON`.
+ */
 const NOISY = `import { device } from "racku";
 
 export default device({
@@ -219,6 +222,8 @@ export default device({
     ctx.log.info("big", { value: 2n ** 64n });
     ctx.log.warn("a warning");
     ctx.log.info("circular", loop);
+    ctx.log.info("too much", { text: "x".repeat(5_000) });
+    ctx.log.info("bytes", Buffer.from([1, 2, 3]));
     // Text that a client could choose, which would forge a line of a text log.
     ctx.log.info("forged\\n[rack] error everything failed \\u001b[31mred");
   },
@@ -345,6 +350,23 @@ describe("running under another program", () => {
     expect(entries).toContainEqual(
       expect.objectContaining({ device: "noisy", message: "circular", data: "[object Object]" }),
     );
+    // Details longer than the bound are cut, and a Buffer is written by its own toJSON.
+    // @decision .agents/decisions/261211_073412-device-log-data.md#tests
+    const tooMuch = entries.find((entry) => entry.message === "too much");
+    expect(tooMuch).toEqual({
+      time: tooMuch?.time,
+      level: "info",
+      device: "noisy",
+      message: "too much",
+      cut: true,
+    });
+    expect(entries).toContainEqual(
+      expect.objectContaining({
+        device: "noisy",
+        message: "bytes",
+        data: { type: "Buffer", data: [1, 2, 3] },
+      }),
+    );
     expect(entries).toContainEqual(
       expect.objectContaining({
         device: "noisy",
@@ -409,6 +431,25 @@ describe("running under another program", () => {
     const lines = cli.output.split("\n");
     expect(lines).toContain("[noisy] info forged\\n[rack] error everything failed \\u001b[31mred");
     expect(lines.some((line) => line.startsWith("[rack] error everything failed"))).toBe(false);
+  });
+
+  // @doc docs/reference/cli.md#flags-of-rack-start-and-rack-dev
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_073412-device-log-data.md#tests
+  test("a text log writes (data cut) for details that the rack cut, and data that JSON can't write as its text in quotes", async () => {
+    const created = await app(
+      MANIFEST.replace("4: httpPanel", '2: slot("./devices/noisy.ts"),\n    4: httpPanel'),
+    );
+    await created.write("devices/noisy.ts", NOISY);
+    const cli = run(["start"], created.dir);
+    await cli.waitFor(/control listening/);
+    cli.kill("SIGINT");
+    expect(await cli.exited()).toBe(0);
+    const lines = cli.output.split("\n");
+    expect(lines).toContain("[noisy] info too much (data cut)");
+    expect(lines).toContain('[noisy] info circular "[object Object]"');
+    expect(lines).toContain('[noisy] info bytes {"type":"Buffer","data":[1,2,3]}');
+    expect(lines).toContain('[noisy] info big {"value":"18446744073709551616n"}');
   });
 
   // @doc docs/reference/cli.md#exit-codes

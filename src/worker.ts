@@ -7,8 +7,8 @@
  * results, subscriptions, and events between devices travel on links that the backplane hands
  * over the control channel. The host validates RPC input and output for the ports the device
  * provides and the payloads it publishes, owns the timeouts of the calls the device makes, queues
- * calls and events while a slot is held, moves the buffers that calls and results transfer, and
- * counts calls and events.
+ * calls and events while a slot is held, moves the buffers that calls and results transfer,
+ * counts calls and events, and writes the data of the device's log entries within a bound.
  *
  * @decision .agents/decisions/261116_024226-backplane-links.md#links
  * @decision .agents/decisions/261116_024226-backplane-links.md#boot-and-fru
@@ -35,6 +35,7 @@
  * @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
+ * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
  */
 import { type ConnectorInfo, describeConnector, type EventSpec } from "./connector.ts";
 import {
@@ -56,7 +57,14 @@ import {
   type ReachedDevice,
   type Watchdog,
 } from "./device.ts";
-import { fromWireError, isCloneable, RackError, toWireError, type WireError } from "./errors.ts";
+import {
+  fromWireError,
+  isCloneable,
+  RackError,
+  toWireError,
+  type WireError,
+  writeLogData,
+} from "./errors.ts";
 import { importFirmware } from "./firmware.ts";
 import { ListenerHost } from "./listeners.ts";
 import type {
@@ -348,18 +356,17 @@ function post(message: ControlNotice): void {
   controlPort.postMessage(message);
 }
 
+/**
+ * Posts a log entry: one that the device gave `ctx.log`, or one of the host's own. Its data is
+ * written here, in the device's thread, from the values themselves, by the rule of the reported
+ * form within 4,096 characters of JSON, and goes as that text, or as `cut: true` without data, so
+ * that the rack's main thread neither clones nor writes more than the bound; the device's
+ * event-loop watchdog sees the work. The message goes as its `String()`, whole.
+ *
+ * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ */
 function log(level: LogLevel, message: string, data?: unknown): void {
-  const text = String(message);
-  if (data === undefined) {
-    post({ op: "log", level, message: text });
-    return;
-  }
-  try {
-    post({ op: "log", level, message: text, data });
-  } catch {
-    // The details are not structured-cloneable; the message alone still reaches the rack.
-    post({ op: "log", level, message: `${text} (details dropped: not structured-cloneable)` });
-  }
+  post({ op: "log", level, message: String(message), ...writeLogData(data) });
 }
 
 /** Reports an error from a timer task or an event handler without crashing the device. */

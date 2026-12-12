@@ -637,8 +637,14 @@ class Rack implements InstanceHost {
     this.#backplane.onData(instance, message);
   }
 
+  /**
+   * Logs a device's entry, whose data its Worker host wrote in the device's thread as JSON text
+   * within the bound, which `isControlNotice()` checked, or cut.
+   *
+   * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
+   */
   onLog(instance: Instance, notice: LogNotice): void {
-    this.#log(notice.level, notice.message, notice.data, instance.slot, true);
+    this.#entry(notice.level, notice.message, instance.slot, notice.data, notice.cut === true);
   }
 
   /**
@@ -4268,27 +4274,41 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Logs an entry: the feed keeps its record first, then the logger and each listener get an entry
-   * of their own. The data of the rack's own entries, which the rack makes, is each receiver's own
-   * too; a device's log data, `shared`, stays one object as it arrived.
+   * Logs an entry of the rack's own, whose data the rack makes, and writes once as JSON.
    *
    * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
    */
-  #log(
+  #log(level: LogEntry["level"], message: string, data?: unknown, device?: string): void {
+    this.#entry(level, message, device, data === undefined ? undefined : plainText(data), false);
+  }
+
+  /**
+   * Logs an entry whose data is the JSON text `text`: the feed keeps its record first, then the
+   * logger and each listener get an entry of their own, its data parsed from that text for each of
+   * them, so that none of them changes what another gets or what the rack keeps. `cut` marks a
+   * device's entry whose data its Worker host cut.
+   *
+   * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
+   * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
+   */
+  #entry(
     level: LogEntry["level"],
     message: string,
-    data?: unknown,
-    device?: string,
-    shared = false,
+    device: string | undefined,
+    text: string | undefined,
+    cut: boolean,
   ): void {
     const entry: LogEntry = { time: Date.now(), level, message };
     if (device !== undefined) entry.device = device;
-    if (data !== undefined) entry.data = data;
-    // Kept before the logger runs, so that neither it nor a listener changes the record.
-    this.#keep({ type: "log", ...entry });
-    const text = shared || data === undefined ? undefined : plainText(data);
-    const own = (): LogEntry =>
-      text === undefined ? { ...entry } : { ...entry, data: JSON.parse(text) };
+    const own = (): LogEntry => {
+      const fresh: LogEntry =
+        text === undefined ? { ...entry } : { ...entry, data: JSON.parse(text) };
+      if (cut) fresh.cut = true;
+      return fresh;
+    };
+    // Kept before the logger runs, so that neither it nor a listener changes the record. The feed
+    // leaves out entries of level debug, whose data isn't parsed for it then.
+    if (level !== "debug") this.#keep({ type: "log", ...own() });
     try {
       this.#logger(own());
     } catch {
@@ -4543,15 +4563,17 @@ function readRecord(record: KeptRecord): UpdateRecord {
 }
 
 /**
- * The rack's own log data as JSON text, of which each receiver parses an object of its own;
- * `undefined` for data that JSON doesn't write, which the rack doesn't make.
+ * The rack's own log data as JSON text, of which each receiver parses an object of its own:
+ * written by the rule, so that data that JSON can't write, which the rack doesn't make, is its
+ * text. `undefined` for data of which JSON writes nothing, or that has no text either.
  */
 function plainText(data: unknown): string | undefined {
   try {
     return JSON.stringify(data, bigints);
   } catch {
-    // The receivers share such data, as they share a device's.
-    return undefined;
+    // Data that JSON can't write even so is written as its text, as a device's is.
+    const text = detailText(data);
+    return text === undefined ? undefined : JSON.stringify(text);
   }
 }
 

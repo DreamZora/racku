@@ -62,7 +62,7 @@ When it stops, the bench deletes its own files, under `.rack/bench/`, and leaves
 |---|---|
 | `call(port, member, input, options?)` | Call a port of the device, as `rack.call()` calls `<device>.<port>`. It resolves with the result, or rejects with the `RackError` of the failed call, so `await expect(bench.call(…)).rejects.toMatchObject({ code })` checks a failure. |
 | `events` | The events the device emitted, as `{ port, event, payload, at }`. They come through the probe's Worker, so one can arrive just after the call that emitted it returns. |
-| `logs` | The rack's log entries, the device's included. |
+| `logs` | The rack's log entries, the device's included, each with its `data` as the rack writes it, within 4 096 characters as JSON, and `cut: true` where the rack cut a device's data, as [The log](../reference/reports.md#the-log) describes. |
 | `faults` | The device's crashes and watchdog bites, as `{ firmware, error, reset, at }`, with `error` in its reported form, as the rack's reports hold it: see [Errors in reports](../reference/reports.md#errors-in-reports). |
 | `swap(source?)`, `restart()`, `reload()` | Replace the device, as the rack handle's methods do; see [Swaps](#swaps). |
 | `injectFault(kind)` | Make the device crash or hang on purpose, as [Crashes and hangs](#crashes-and-hangs) describes. |

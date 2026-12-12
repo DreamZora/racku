@@ -23,7 +23,7 @@
  */
 import type { ConnectorInfo } from "./connector.ts";
 import type { HookName, LogLevel } from "./device.ts";
-import type { WireError } from "./errors.ts";
+import { LOG_DATA_MAX, type WireError } from "./errors.ts";
 import type { InstanceMetrics } from "./metrics.ts";
 import type { CertificateInfo } from "./reports.ts";
 import { STREAM_PIECE, type StreamMessage, type StreamSlot } from "./streams.ts";
@@ -448,12 +448,22 @@ export interface ControlFailure {
   error: WireError;
 }
 
-/** Worker to main thread: a log entry for the management bus. */
+/**
+ * Worker to main thread: a log entry for the management bus.
+ *
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ */
 export interface LogNotice {
   op: "log";
   level: LogLevel;
   message: string;
-  data?: unknown;
+  /**
+   * The entry's data as JSON text, of at most {@link LOG_DATA_MAX} characters, which the Worker
+   * host wrote in the device's thread.
+   */
+  data?: string;
+  /** The Worker host cut the entry's data, which didn't fit the bound, and posts none. */
+  cut?: true;
 }
 
 /** Worker to main thread: the device armed or cancelled one of its watchdogs. */
@@ -503,6 +513,7 @@ const PORT_MAX = 65_535;
  * @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
  * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
  * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
  */
 export function isControlNotice(value: unknown): value is ControlNotice {
   if (!isRecord(value)) return false;
@@ -515,7 +526,12 @@ export function isControlNotice(value: unknown): value is ControlNotice {
         (value.ok === true || (value.ok === false && isWireError(value.error)))
       );
     case "log":
-      return LOG_LEVELS.has(value.level) && typeof value.message === "string";
+      return (
+        LOG_LEVELS.has(value.level) &&
+        typeof value.message === "string" &&
+        (value.data === undefined || isLogData(value.data)) &&
+        (value.cut === undefined || value.cut === true)
+      );
     case "watchdog":
       return (
         isIndex(value.index, WATCHDOG_LIMIT) &&
@@ -585,6 +601,24 @@ const FRU_FIELDS: readonly (readonly [string, (fru: Record<string, unknown>) => 
   ["swap", (fru) => fru.swap === "hot" || fru.swap === "cold"],
   ["computedNeeds", (fru) => typeof fru.computedNeeds === "boolean"],
 ];
+
+/**
+ * Whether `value` is a log notice's data as the Worker host writes it: JSON text of at most
+ * {@link LOG_DATA_MAX} characters, which `JSON.parse` takes. So the main thread takes no more of a
+ * device's log data than the bound, whoever posts the notice.
+ *
+ * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ */
+function isLogData(value: unknown): boolean {
+  if (typeof value !== "string" || value.length > LOG_DATA_MAX) return false;
+  try {
+    JSON.parse(value);
+    return true;
+  } catch {
+    // Text that JSON doesn't take isn't data that the Worker host wrote.
+    return false;
+  }
+}
 
 /** Whether `value` is an object, not an array, whose fields can be read. */
 function isRecord(value: unknown): value is Record<string, unknown> {

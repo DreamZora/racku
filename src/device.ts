@@ -341,11 +341,22 @@ export type PortImpls<P extends Ports> = { [K in keyof P]: PortImpl<P[K]["member
 
 export type { LogLevel } from "./log.ts";
 
-/** Device logging; entries reach the rack over the management bus. */
+/**
+ * Device logging; entries reach the rack over the management bus.
+ *
+ * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ */
 export interface DeviceLog {
   /**
-   * @param message Human-readable message.
-   * @param data Optional structured-cloneable details; dropped when they cannot be cloned.
+   * Logs an entry. It doesn't throw, whatever the data does.
+   *
+   * @param message Human-readable message, which the rack takes as its `String()`, whole.
+   * @param data Optional details. They are written here, in the device's own thread, from the
+   *   values themselves: what JSON writes of them, a `bigint` as a string of its digits followed by
+   *   `n`, and data that JSON can't write even so, such as cyclic data, as its `String()`. JSON
+   *   calls a value's own `toJSON`, such as a `Buffer`'s, and writes an `Error` by its own
+   *   enumerable fields, without its message: log an error's text to keep it. Details that take
+   *   more than 4,096 characters as JSON are cut, and the entry carries `cut: true` without them.
    */
   debug(message: string, data?: unknown): void;
   /** @see DeviceLog.debug */

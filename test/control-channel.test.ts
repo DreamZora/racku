@@ -329,6 +329,44 @@ describe("replies", () => {
   });
 });
 
+// The main thread takes a log notice's data only as JSON text within the bound of a device's log
+// data, as the Worker host writes it in the device's thread.
+// @doc docs/reference/reports.md#the-log
+// @doc docs/reference/limits.md#dropped-messages
+// @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+// @decision .agents/decisions/261211_073412-device-log-data.md#tests
+describe("log notices", () => {
+  const notice = { op: "log", level: "info", message: "forged" };
+  const forged = (rec: Recorder) => rec.logs.filter((entry) => entry.message === "forged");
+
+  test.each([
+    ["a notice whose data is an object", { ...notice, data: { a: 1 } }],
+    ["a notice whose data is a number", { ...notice, data: 7 }],
+    [
+      "a notice whose data is a text of 4,097 characters",
+      { ...notice, data: JSON.stringify("x".repeat(4_095)) },
+    ],
+    ["a notice whose data is a text that JSON doesn't take", { ...notice, data: '{"a":' }],
+    ['a notice whose cut is "yes"', { ...notice, cut: "yes" }],
+  ])("%s is dropped, with the one warning", async (_, message) => {
+    const { running, rec } = await startRack(RACK);
+    await call(running, "post", message);
+    await droppedOnce(running, rec);
+    expect(forged(rec)).toEqual([]);
+  });
+
+  test("a notice whose data is a text of 4,096 characters passes, and the logger gets the data that it holds", async () => {
+    const { running, rec } = await startRack(RACK);
+    const data = JSON.stringify("x".repeat(4_094));
+    expect(data).toHaveLength(4_096);
+    await call(running, "post", { ...notice, data });
+    const entry = await waitFor(() => forged(rec)[0]);
+    expect(entry).toMatchObject({ level: "info", device: "forger", data: "x".repeat(4_094) });
+    expect("cut" in entry).toBe(false);
+    expect(dropped(rec)).toEqual([]);
+  });
+});
+
 describe("the two channels' warnings", () => {
   // @doc docs/reference/reports.md#the-log
   // @doc docs/reference/limits.md#dropped-messages

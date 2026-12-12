@@ -182,15 +182,17 @@ export type EventRecord = RackEvent & {
   /** When the rack emitted the event, a millisecond timestamp; a log entry keeps its own. */
   time: number;
   /**
-   * Present when the record was cut, or its error was. A record longer than 4,096 characters as
-   * JSON lost its `data` and its error's `data`, and its messages were cut to 1,024 characters,
-   * the last of them `…`; an error that it cut that way carries `cut: true` too. A record still too
-   * long then, such as one whose messages are full of characters that JSON escapes, had its
-   * messages, its device's name, its error's code, and a swap's `from` and `to` cut shorter, until
-   * it fit. A record that JSON can't write, or that its cuts leave too long, keeps only its `seq`,
-   * `time`, `type`, and device's name, cut short.
+   * Present when the record was cut, or what it holds was: its error, or the data of a device's
+   * log entry, which the rack cut in the device's thread when it took more than 4,096 characters
+   * as JSON. A record longer than 4,096 characters as JSON lost its `data` and its error's `data`,
+   * and its messages were cut to 1,024 characters, the last of them `…`; an error that it cut that
+   * way carries `cut: true` too. A record still too long then, such as one whose messages are full
+   * of characters that JSON escapes, had its messages, its device's name, its error's code, and a
+   * swap's `from` and `to` cut shorter, until it fit. A record that JSON can't write, or that its
+   * cuts leave too long, keeps only its `seq`, `time`, `type`, and device's name, cut short.
    *
    * @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
+   * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
    */
   cut?: true;
 };

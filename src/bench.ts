@@ -578,7 +578,13 @@ export interface Bench<N extends BenchNeeds = BenchNeeds> extends AsyncDisposabl
   readonly needs: N;
   /** The events the device emitted to installed subscribers, oldest first: the last 10 000. */
   readonly events: readonly BenchEvent[];
-  /** The rack's log entries, the device's included, oldest first: the last 10 000. */
+  /**
+   * The rack's log entries, the device's included, oldest first: the last 10 000. A device's
+   * entry holds its data as the rack writes it, within 4,096 characters as JSON, or `cut: true`
+   * where the rack cut it, as the `logger` option of `start()` gets it.
+   *
+   * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
+   */
   readonly logs: readonly LogEntry[];
   /** The device's faults, oldest first: the last 10 000. */
   readonly faults: readonly BenchFault[];
