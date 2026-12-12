@@ -1,0 +1,227 @@
+/**
+ * Tests of the process groups of chassis children, `src/chassis/group.ts`: a process leads a group
+ * of its own when it starts detached; the kill of a group ends its processes, and the wait returns
+ * once they have ended, passing over a zombie and a process that left the group; and the ids that
+ * a kill refuses. On Windows, which has no process groups, the helpers have nothing to do.
+ *
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#tests
+ * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  groupRuns,
+  killGroup,
+  leadsOwnGroup,
+  ownGroup,
+  psRuns,
+  statRuns,
+  waitGroup,
+} from "../src/chassis/group.ts";
+
+const WINDOWS = process.platform === "win32";
+const LINUX = process.platform === "linux";
+const CHILD = join(import.meta.dir, "fixtures", "group-child.ts");
+
+/** The processes that a test started, which it ends if they still run. */
+const started: number[] = [];
+
+afterEach(() => {
+  for (const pid of started.splice(0)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Ended already, as the test expects of most.
+    }
+  }
+});
+
+/** Starts `group-child.ts` with `mode`, and returns it with the first line that it prints. */
+async function child(
+  mode: string,
+  detached: boolean,
+): Promise<{ proc: Bun.Subprocess<"ignore", "pipe", "inherit">; line: string }> {
+  const proc = Bun.spawn([process.execPath, CHILD, mode], {
+    stdio: ["ignore", "pipe", "inherit"],
+    detached,
+  });
+  started.push(proc.pid);
+  return { proc, line: await firstLine(proc.stdout) };
+}
+
+/** The first line of a stream, or what it held when it ended without one. */
+async function firstLine(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+    if (text.includes("\n")) break;
+  }
+  reader.releaseLock();
+  return text.split("\n")[0]?.trim() ?? "";
+}
+
+/** A process's state, `Z` for a zombie, or `gone`, and its group, from the system's own view. */
+function look(pid: number): { state: string; pgid: number | undefined } {
+  if (LINUX) {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      return { state: fields[0] ?? "gone", pgid: Number(fields[2]) };
+    } catch {
+      return { state: "gone", pgid: undefined };
+    }
+  }
+  const ps = Bun.spawnSync(["ps", "-o", "stat=", "-o", "pgid=", "-p", String(pid)]);
+  const [state, pgid] = ps.stdout.toString().trim().split(/\s+/);
+  return state === undefined || state === ""
+    ? { state: "gone", pgid: undefined }
+    : { state: state.charAt(0), pgid: Number(pgid) };
+}
+
+/** Whether a process runs: it is there, and isn't a zombie. */
+function runs(pid: number): boolean {
+  const { state } = look(pid);
+  return state !== "gone" && state !== "Z" && state !== "X";
+}
+
+/** Polls `check` every 10 ms until it holds, at most `ms`. */
+async function until(check: () => boolean, ms = 5000): Promise<boolean> {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) return false;
+    await Bun.sleep(10);
+  }
+  return true;
+}
+
+describe.skipIf(WINDOWS)("on Linux and macOS", () => {
+  test("a process leads a group of its own when it starts detached, and not when it doesn't", async () => {
+    expect((await child("leads", true)).line).toBe("true");
+    expect((await child("leads", false)).line).toBe("false");
+  });
+
+  test("the kill of a child's group ends a process that the child started, and the wait returns once it has ended", async () => {
+    const { proc, line } = await child("sleep", true);
+    const sleeper = Number(line);
+    started.push(sleeper);
+    expect(look(sleeper).pgid).toBe(proc.pid);
+    expect(await groupRuns(proc.pid)).toBe(true);
+    expect(killGroup(proc.pid)).toBe("killed");
+    expect(await waitGroup(proc.pid, AbortSignal.timeout(10_000))).toBe(true);
+    expect(runs(sleeper)).toBe(false);
+    expect(runs(proc.pid)).toBe(false);
+    await proc.exited;
+  });
+
+  test("the wait doesn't wait for a process that left the group", async () => {
+    const { proc, line } = await child("sleep-detached", true);
+    const sleeper = Number(line);
+    started.push(sleeper);
+    expect(await until(() => look(sleeper).pgid === sleeper)).toBe(true);
+    expect(killGroup(proc.pid)).toBe("killed");
+    expect(await waitGroup(proc.pid, AbortSignal.timeout(10_000))).toBe(true);
+    expect(runs(sleeper)).toBe(true);
+    await proc.exited;
+  });
+
+  test("a kill of an id that leads no group finds no process", async () => {
+    const { proc, line } = await child("sleep", false);
+    started.push(Number(line));
+    expect(look(proc.pid).pgid).not.toBe(proc.pid);
+    expect(killGroup(proc.pid)).toBe("gone");
+    expect(runs(proc.pid)).toBe(true);
+  });
+
+  test("the wait ends with false when its signal aborts", async () => {
+    const { proc, line } = await child("sleep", true);
+    started.push(Number(line));
+    expect(await waitGroup(proc.pid, AbortSignal.abort())).toBe(false);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 50);
+    const waited = Date.now();
+    expect(await waitGroup(proc.pid, controller.signal)).toBe(false);
+    expect(Date.now() - waited).toBeLessThan(2000);
+    expect(killGroup(proc.pid)).toBe("killed");
+    await proc.exited;
+  });
+
+  test("the calling process's group is the one that ps names", () => {
+    const ps = Bun.spawnSync(["ps", "-o", "pgid=", "-p", String(process.pid)]);
+    expect(ownGroup()).toBe(Number(ps.stdout.toString().trim()));
+    expect(ownGroup()).toBe(ownGroup());
+  });
+
+  test("an id that can't name a child's group is no group to look at", async () => {
+    for (const pgid of [0, 1, -1, -process.pid, 1.5, Number.NaN]) {
+      await expect(groupRuns(pgid)).rejects.toThrow(RangeError);
+    }
+  });
+});
+
+// Bash with job control runs its background job in a group of its own, which its parent, a
+// `sleep` that took the shell's place, doesn't reap once the job has ended.
+test.skipIf(!LINUX)(
+  "the wait passes over a process that has ended and that nothing has reaped",
+  async () => {
+    const shell = Bun.spawn(["bash", "-c", "set -m; sleep 0.1 & echo $!; exec sleep 30"], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    started.push(shell.pid);
+    const zombie = Number(await firstLine(shell.stdout));
+    expect(await until(() => look(zombie).state === "Z")).toBe(true);
+    expect(look(zombie).pgid).toBe(zombie);
+    // The zombie keeps its group, which a signal 0 finds.
+    expect(() => process.kill(-zombie, 0)).not.toThrow();
+    expect(await groupRuns(zombie)).toBe(false);
+    expect(await waitGroup(zombie, AbortSignal.timeout(10_000))).toBe(true);
+  },
+);
+
+describe("the kill's checks, and the lists that tell what runs", () => {
+  test("refuses an id that can't name a child's group, and its own", () => {
+    for (const pgid of [0, 1, -1, -7, 1.5, Number.NaN, Number.POSITIVE_INFINITY, process.pid]) {
+      expect(killGroup(pgid)).toBe("refused");
+    }
+  });
+
+  test("a /proc stat line counts a process of the group that isn't a zombie or dead", () => {
+    const line = (state: string, pgrp: number) =>
+      `4321 (sleep (x) y) ${state} 4300 ${pgrp} ${pgrp} 0 -1 4194560 120 0 0 0 0`;
+    expect(statRuns(line("S", 4300), 4300)).toBe(true);
+    expect(statRuns(line("R", 4300), 4300)).toBe(true);
+    expect(statRuns(line("T", 4300), 4300)).toBe(true);
+    expect(statRuns(line("D", 4300), 4300)).toBe(true);
+    expect(statRuns(line("Z", 4300), 4300)).toBe(false);
+    expect(statRuns(line("X", 4300), 4300)).toBe(false);
+    expect(statRuns(line("S", 4301), 4300)).toBe(false);
+    expect(statRuns("", 4300)).toBe(false);
+    expect(statRuns("4321 no parentheses", 4300)).toBe(false);
+  });
+
+  test("the list of ps counts a process of the group whose state isn't a zombie's", () => {
+    const output = ["  101   100 Ss", "  102   100 Z+", "  103   200 S", "garbage", ""].join("\n");
+    expect(psRuns(output, 100)).toBe(true);
+    expect(psRuns(output, 200)).toBe(true);
+    expect(psRuns("  102   100 Z\n  104   100 Z+\n", 100)).toBe(false);
+    expect(psRuns(output, 300)).toBe(false);
+    expect(psRuns("", 100)).toBe(false);
+  });
+});
+
+test.skipIf(!WINDOWS)(
+  "on Windows, which has no process groups, there is nothing to kill or wait for",
+  async () => {
+    expect(leadsOwnGroup()).toBe(false);
+    expect(ownGroup()).toBeUndefined();
+    expect(killGroup(4321)).toBe("refused");
+    expect(await groupRuns(4321)).toBe(false);
+    expect(await waitGroup(4321)).toBe(true);
+  },
+);
