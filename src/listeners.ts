@@ -19,7 +19,15 @@
 import { X509Certificate } from "node:crypto";
 import { resolve } from "node:path";
 import type { LogLevel } from "./device.ts";
-import { fromWireError, RackError, reportedError, toWireError, type WireError } from "./errors.ts";
+import {
+  cutText,
+  fromWireError,
+  LOG_DATA_MAX,
+  RackError,
+  reportedError,
+  toWireError,
+  type WireError,
+} from "./errors.ts";
 import {
   type CertificateInfo,
   type InheritedListener,
@@ -27,6 +35,7 @@ import {
   type ListenerReport,
   type ReserveAsk,
 } from "./protocol.ts";
+import type { ReportedError } from "./reports.ts";
 
 const MiB = 1024 * 1024;
 const DEFAULT_HOSTNAME = "127.0.0.1";
@@ -403,6 +412,41 @@ export interface ListenerHostOptions {
 
 function invalid(message: string, data?: unknown): RackError {
   return new RackError("RACK_INVALID_CONFIG", message, data);
+}
+
+/**
+ * The most characters of a listener's URL in an entry of the host's that carries a device's
+ * error, the last of them `…`.
+ *
+ * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ */
+const ENTRY_URL_MAX = 1_024;
+
+/** The characters of `{"url":`, `,"error":`, and `}`, around such an entry's URL and error. */
+const ENTRY_FRAME = 17;
+
+/**
+ * The data of an entry of the host's that carries a device's error, `a request handler failed` or
+ * `certificates rejected`: `{ url, error }`, which shares the bound of a device's log data. The
+ * URL is cut first, to 1,024 characters, the last of them `…`, and the error takes the rest of the
+ * bound in its reported form: it loses its data first, then a code beyond 256 characters, then the
+ * end of its message, and carries `cut: true`. So the entry keeps its data, with the error's code
+ * and the start of its message, and carries no `cut` of its own.
+ *
+ * A listener's URL, made of its protocol, the host name that its device gave, and its port, holds
+ * no character that JSON escapes, so its JSON takes 1,026 characters at most, and the error more
+ * than 3,000. Exported for its test; racku's entry points don't export it.
+ *
+ * @param url The listener's URL.
+ * @param error The device's error.
+ * @returns The entry's data, whose JSON takes at most 4,096 characters.
+ * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
+ */
+export function errorEntryData(url: string, error: unknown): { url: string; error: ReportedError } {
+  const shown = cutText(url, ENTRY_URL_MAX);
+  const room = LOG_DATA_MAX - ENTRY_FRAME - JSON.stringify(shown).length;
+  return { url: shown, error: reportedError(error, room) };
 }
 
 function isFunction(value: unknown): value is (...args: never[]) => unknown {
@@ -1083,12 +1127,15 @@ export class ListenerHost {
         const handler = state.handlers.error;
         if (handler !== undefined) return handler(error);
         // The error that the device's handler threw, in its reported form, so that the log and
-        // the feed keep its code and message whatever its data holds.
+        // the feed keep its code and message whatever its data holds, within the bound of a
+        // device's log data, which it shares with the URL.
         // @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
-        this.#options.log("error", "a request handler failed", {
-          url: state.url.href,
-          error: reportedError(error),
-        });
+        // @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+        this.#options.log(
+          "error",
+          "a request handler failed",
+          errorEntryData(state.url.href, error),
+        );
         return new Response("Internal Server Error", { status: 500 });
       },
     };
@@ -1307,10 +1354,8 @@ export class ListenerHost {
           ? error
           : invalid(`the certificates don't load: ${toWireError(error).message}`);
       // @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
-      this.#options.log("error", "certificates rejected", {
-        url: where,
-        error: reportedError(failure),
-      });
+      // @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+      this.#options.log("error", "certificates rejected", errorEntryData(where, failure));
       throw failure.code === "RACK_INVALID_CONFIG" ? failure : invalid(failure.message);
     }
     state.pairs = pairs;

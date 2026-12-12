@@ -144,6 +144,8 @@ A device's `data` is written in its own thread, as it calls `ctx.log`, from the 
 - Data that JSON writes as nothing, such as a function, leaves the entry without `data`.
 - `ctx.log` doesn't throw, whatever the data does: data whose getter, `toJSON`, or proxy throws is written as its text or its tag, or cut. Work that the writing can't stop, such as a `toJSON` that loops, runs in the device's thread, where the device's event-loop watchdog bites it as it bites any block of the device's event loop, as [Hangs and watchdogs](../guides/faults.md#hangs-and-watchdogs) describes.
 
+The Worker host's own entries that carry a device's error, `a request handler failed` and `certificates rejected`, hold `{ url, error }`: the listener's URL, cut to 1 024 characters when it is longer, and the error in its reported form, within the rest of the 4 096 characters. So such an entry keeps the error's code and the start of its message, and the error carries `cut: true` when it was cut.
+
 The rack's entries that a program or an operator may look for:
 
 | Message | Level | When | `data` |

@@ -3,8 +3,9 @@
  * values themselves, by the rule of the reported form within 4,096 characters of JSON, and posts
  * as text, or as `cut: true` without data: what the logger, a listener of `subscribe()`, the feed,
  * the text log, and `--log json` get of each kind of data, through a real rack with the device of
- * `fixtures/devices/log-data.ts`; and the device's event-loop watchdog for the work that the
- * budget can't stop.
+ * `fixtures/devices/log-data.ts`; the device's event-loop watchdog for the work that the budget
+ * can't stop; and the Worker host's own entries that carry a device's error, which share the
+ * bound with the listener's URL.
  *
  * @decision .agents/decisions/261211_073412-device-log-data.md#tests
  * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
@@ -12,18 +13,21 @@
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
  * @decision .agents/decisions/261211_073412-device-log-data.md#failure-modes
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import {
   type EventRecord,
   type LogEntry,
+  RackError,
   type RackEvent,
   type RackHandle,
   rack,
   slot,
   start,
 } from "racku";
+import { writeLogData } from "../src/errors.ts";
+import { errorEntryData } from "../src/listeners.ts";
 import { formatLogEntry, formatLogJson, oneLine } from "../src/log.ts";
-import { errorOf, FIXTURES, useRacks, waitFor } from "./fixtures/app.ts";
+import { errorOf, FIXTURES, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
 
 const startRack = useRacks();
 
@@ -284,3 +288,105 @@ test("the device's event-loop watchdog bites a toJSON that loops, the rack reset
   expect(await running.call("slow.logs", "ping", undefined)).toBe("pong");
   expect(gaps.stop()).toBeLessThan(1_000);
 }, 30_000);
+
+/**
+ * A device whose listener's handler throws a `RackError` of the kind that the request's path
+ * names: `big`, with data beyond the bound; `long`, with a message of 5,000 characters.
+ */
+const WEB = `import { device, RackError } from "racku";
+
+export default device({
+  model: "web",
+  async powerOn(ctx) {
+    await ctx.serve({
+      port: 0,
+      fetch: (request) => {
+        if (new URL(request.url).pathname === "/big") {
+          throw new RackError("WEB_FAILED", "the handler failed", { text: "x".repeat(10_000) });
+        }
+        throw new RackError("WEB_FAILED", "m".repeat(5_000));
+      },
+    });
+  },
+});
+`;
+
+describe("the Worker host's own entries that carry a device's error", () => {
+  const apps: TempApp[] = [];
+  afterEach(async () => {
+    await Promise.all(apps.splice(0).map((app) => app.remove()));
+  });
+
+  /** The data of the `a request handler failed` entry for a request to `path`, and its record. */
+  async function failedRequest(path: string) {
+    const created = await tempApp();
+    apps.push(created);
+    await created.write("devices/web.ts", WEB);
+    const { running, rec } = await startRack(
+      { slots: { 1: slot("./devices/web.ts") } },
+      { baseDir: created.dir },
+    );
+    const url = rec.panelUrl("web");
+    expect((await fetch(new URL(path, url))).status).toBe(500);
+    const entry = await waitFor(() =>
+      rec.logs.find((each) => each.message === "a request handler failed"),
+    );
+    const record = await waitFor(() =>
+      running
+        .events()
+        .find((each) => each.type === "log" && each.message === "a request handler failed"),
+    );
+    return { url, entry, record };
+  }
+
+  // @doc docs/reference/reports.md#the-log
+  test("a request handler's error whose data is beyond the bound keeps the URL, the code, and the message, and the error's cut: true", async () => {
+    const { url, entry, record } = await failedRequest("/big");
+    const data = {
+      url,
+      error: { code: "WEB_FAILED", message: "the handler failed", cut: true },
+    };
+    for (const got of [entry, record]) {
+      expect(got).toMatchObject({ level: "error", device: "web", data });
+      expect("cut" in got).toBe(false);
+    }
+  });
+
+  // @doc docs/reference/reports.md#the-log
+  test("a request handler's error whose message takes 5,000 characters keeps the URL, the code, and the start of the message, within 4,096 characters", async () => {
+    const { url, entry } = await failedRequest("/long");
+    const data = entry.data as { url: string; error: Record<string, unknown> };
+    expect(data.url).toBe(url);
+    expect(data.error.code).toBe("WEB_FAILED");
+    expect(data.error.cut).toBe(true);
+    expect("data" in data.error).toBe(false);
+    const message = data.error.message as string;
+    expect(message).toMatch(/^m+…$/);
+    expect(JSON.stringify(data).length).toBeLessThanOrEqual(4_096);
+    // As much of the message as fits.
+    expect(JSON.stringify(data).length).toBeGreaterThan(4_080);
+    expect("cut" in entry).toBe(false);
+  });
+
+  // The function that makes the data of such an entry, which racku's entry points don't export.
+  test("the URL of such an entry is cut to 1,024 characters, and its error keeps its code and the start of its message", () => {
+    const url = `http://127.0.0.1:8080/${"p".repeat(2_000 - 22)}`;
+    expect(url).toHaveLength(2_000);
+    const data = errorEntryData(url, new RackError("WEB_FAILED", "m".repeat(5_000)));
+    expect(data.url).toBe(`${url.slice(0, 1_023)}…`);
+    expect(data.error.code).toBe("WEB_FAILED");
+    expect(data.error.cut).toBe(true);
+    expect(data.error.message).toMatch(/^m+…$/);
+    expect(data.error.message.length).toBeGreaterThan(2_000);
+    const text = JSON.stringify(data);
+    expect(text.length).toBeLessThanOrEqual(4_096);
+    // The Worker host writes it as it is: the entry keeps its data, and carries no cut.
+    expect(writeLogData(data)).toEqual({ data: text });
+    // A URL that fits stays whole.
+    const short = errorEntryData("http://127.0.0.1:8080/", new RackError("WEB_FAILED", "m"));
+    expect(short).toEqual({
+      url: "http://127.0.0.1:8080/",
+      error: { code: "WEB_FAILED", message: "m" },
+    });
+  });
+});
