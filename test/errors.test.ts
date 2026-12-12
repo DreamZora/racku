@@ -1,8 +1,10 @@
 /**
- * Tests for structured errors, their wire form, and the reported form in which reports hold them.
+ * Tests for structured errors, their wire form, the reported form in which reports hold them, and
+ * the writing of a device's log data by the same rule.
  *
  * @decision .agents/decisions/261116_024226-backplane-links.md#error-model
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
+ * @decision .agents/decisions/261211_073412-device-log-data.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import {
@@ -11,6 +13,7 @@ import {
   fromWireError,
   isCloneable,
   isRackError,
+  measureLogData,
   measureReported,
   RackError,
   type ReportedWork,
@@ -18,6 +21,7 @@ import {
   reportedText,
   toWireError,
   type WireError,
+  writeLogData,
   writtenData,
 } from "../src/errors.ts";
 import type { ReportedError } from "../src/reports.ts";
@@ -502,5 +506,87 @@ describe("the rule that the log and the feed share", () => {
     });
     expect(writtenData(cyclic())).toBe("[object Object]");
     expect(writtenData(() => 1)).toBeUndefined();
+  });
+});
+
+describe("a device's log data", () => {
+  // @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+  // @decision .agents/decisions/261211_073412-device-log-data.md#bounds
+  test.each([
+    ["a Uint8Array of 64 MiB", () => new Uint8Array(64 * 1024 * 1024)],
+    ["a Float64Array of 64 MiB", () => new Float64Array(8 * 1024 * 1024)],
+    [
+      "a Buffer of 1 MiB, which its toJSON makes an array of bytes",
+      () => Buffer.alloc(1024 * 1024),
+    ],
+    ["an array of 2 million objects", () => Array.from({ length: 2_000_000 }, (_, i) => ({ i }))],
+    ["an object of 2 million keys", () => wide(2_000_000)],
+    ["a bigint of a million bits", () => 2n ** 1_000_000n],
+    [
+      "a cyclic array of 4,000 references to one chain of arrays 4,000 deep",
+      () => cycleFirst(4_000, chain(4_000)),
+    ],
+    ["a string of 8 MiB", () => "x".repeat(8 * 1024 * 1024)],
+  ])("is cut, within the budget, for %s", (_shape, make) => {
+    const data = make();
+    const started = performance.now();
+    const { written, work } = measureLogData(data);
+    const ms = performance.now() - started;
+    expect(written).toEqual({ cut: true });
+    // About 4,096 values at most, and texts of at most about six times the bound.
+    expect(work.visits).toBeLessThanOrEqual(4_200);
+    expect(work.longest).toBeLessThanOrEqual(6 * 4_096 + 100);
+    // A loose guard for the work that the count can't see: the Buffer's toJSON, and JSON's
+    // enumeration of keys.
+    expect(ms).toBeLessThan(1_000);
+  });
+
+  // @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+  test("goes as its JSON text within 4,096 characters, is cut beyond them, and never throws", () => {
+    expect(writeLogData({ count: 1n, boxed: Object(2n) })).toEqual({
+      data: '{"count":"1n","boxed":"2n"}',
+    });
+    // A string whose JSON, with its quotes, takes 4,096 characters fits; one character more doesn't.
+    const fits = "x".repeat(4_094);
+    expect(writeLogData(fits)).toEqual({ data: JSON.stringify(fits) });
+    expect(writeLogData(`${fits}x`)).toEqual({ cut: true });
+    // Characters that JSON escapes count as JSON writes them.
+    expect(writeLogData("\u0001".repeat(1_000))).toEqual({ cut: true });
+    expect(writeLogData(cyclic())).toEqual({ data: '"[object Object]"' });
+    expect(writeLogData(null)).toEqual({ data: "null" });
+    // Data of which JSON writes nothing leaves the entry without data, and without cut.
+    for (const nothing of [undefined, () => 1, Symbol("s")])
+      expect(writeLogData(nothing)).toEqual({});
+    // Data without a text, which only code in the device's thread gives, is cut.
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    expect(writeLogData(proxy)).toEqual({ cut: true });
+  });
+
+  // The Worker host's own entries share the bound of log data with an error in its reported form.
+  // @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+  test("an error made within less than the bound loses its data first, then a long code, then the end of its message", () => {
+    const max = 3_053;
+    expect(reportedError(new RackError("C", "m", { a: 1 }), max)).toEqual({
+      code: "C",
+      message: "m",
+      data: { a: 1 },
+    });
+    expect(reportedError(new RackError("C", "m", { text: "x".repeat(3_100) }), max)).toEqual({
+      code: "C",
+      message: "m",
+      cut: true,
+    });
+    const text = reportedText(new RackError("C".repeat(5_000), "m".repeat(5_000)), max);
+    expect(text.length).toBeLessThanOrEqual(max);
+    expect(text.length).toBeGreaterThan(max - 10);
+    const cut = JSON.parse(text) as ReportedError;
+    expect(cut.code).toBe(`${"C".repeat(255)}…`);
+    expect(cut.message).toMatch(/^m+…$/);
+    expect(cut.cut).toBe(true);
+    // A bound past the reports' own is the reports' own.
+    expect(reportedText(new RackError("C", "m".repeat(5_000)), 10_000)).toBe(
+      reportedText(new RackError("C", "m".repeat(5_000))),
+    );
   });
 });

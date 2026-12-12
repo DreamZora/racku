@@ -5,10 +5,13 @@
  * `Error` loses custom properties under structured clone, so errors cross threads as plain
  * {@link WireError} objects and are revived into {@link RackError} on arrival. A report holds an
  * error in its reported form, which {@link reportedText} makes: what JSON writes of it, within a
- * bound, by one rule for values that JSON can't write, which the log and the feed share.
+ * bound, by one rule for values that JSON can't write, which the log and the feed share. The same
+ * encoder writes a device's log data in the device's thread, within a bound of its own, as
+ * {@link writeLogData} does.
  *
  * @decision .agents/decisions/261116_024226-backplane-links.md#error-model
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-reported-form-of-an-error
+ * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
  */
 import type { ReportedError } from "./reports.ts";
 
@@ -308,13 +311,18 @@ export interface ReportedWork {
  * It never throws, whatever it is given.
  *
  * @param error The error.
+ * @param max The most characters of its JSON, {@link REPORTED_MAX} by default. The Worker host
+ *   gives less for the error in an entry of its own, which shares the bound of a device's log data
+ *   with the entry's other fields; 300 or more, so that a code cut to {@link REPORTED_CODE_MAX}
+ *   fits.
  * @returns The JSON text of its reported form.
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-reported-form-of-an-error
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#what-the-rule-writes
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-bound
+ * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
  */
-export function reportedText(error: unknown): string {
-  return writeReported(error, { visits: 0, longest: 0 });
+export function reportedText(error: unknown, max = REPORTED_MAX): string {
+  return writeReported(error, { visits: 0, longest: 0 }, Math.min(max, REPORTED_MAX));
 }
 
 /**
@@ -322,11 +330,12 @@ export function reportedText(error: unknown): string {
  * {@link reportedText}.
  *
  * @param error The error.
+ * @param max The most characters of its JSON, as {@link reportedText} takes it.
  * @returns Its reported form.
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-reported-form-of-an-error
  */
-export function reportedError(error: unknown): ReportedError {
-  return JSON.parse(reportedText(error)) as ReportedError;
+export function reportedError(error: unknown, max = REPORTED_MAX): ReportedError {
+  return JSON.parse(reportedText(error, max)) as ReportedError;
 }
 
 /**
@@ -339,7 +348,81 @@ export function reportedError(error: unknown): ReportedError {
  */
 export function measureReported(error: unknown): { text: string; work: ReportedWork } {
   const work: ReportedWork = { visits: 0, longest: 0 };
-  return { text: writeReported(error, work), work };
+  return { text: writeReported(error, work, REPORTED_MAX), work };
+}
+
+// ---- A device's log data ----
+
+/**
+ * The most characters of a device's log data, as JSON. Longer data is cut: its entry carries
+ * `cut: true` instead, without data.
+ *
+ * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ * @decision .agents/decisions/261211_073412-device-log-data.md#bounds
+ */
+export const LOG_DATA_MAX = 4_096;
+
+/**
+ * What a log entry carries of its data, as the Worker host posts it: the data's JSON text, of at
+ * most {@link LOG_DATA_MAX} characters, or `cut: true` without data; neither when JSON writes
+ * nothing of the data, as for a function.
+ */
+export interface WrittenLogData {
+  data?: string;
+  cut?: true;
+}
+
+/**
+ * Writes a device's log data, or that of the Worker host's own entries, in the device's thread,
+ * before the host posts the entry: from the values themselves, not a clone of them, by the rule of
+ * the reported form, within {@link LOG_DATA_MAX} characters of JSON.
+ *
+ * - Each value pays the budget before JSON writes it, a typed array its number of elements and a
+ *   `bigint` its digits, and the writing stops once the data can no longer fit, so it visits about
+ *   {@link LOG_DATA_MAX} values at most. Beyond the budget, its work holds what JSON does before
+ *   the budget can stop it: the data's own `toJSON` methods and getters, JSON's enumeration of the
+ *   keys of the objects on one path, and the text of a `RegExp` or an `Error` in a text.
+ * - Data that JSON can't write even so, such as cyclic data, is written as its text, or its tag
+ *   when `String()` throws, within the same budget.
+ * - JSON calls the data's own `toJSON`, such as a `Buffer`'s, and writes the enumerable fields of
+ *   its own that an `Error`, a `RegExp`, a typed array, a `DataView`, an `ArrayBuffer`, a
+ *   `SharedArrayBuffer`, or a `Blob` has, which a clone of them drops.
+ *
+ * It never throws, whatever the data does.
+ *
+ * @param data The data that a device gave `ctx.log`, or the host gave an entry of its own.
+ * @returns The data's JSON text when it fits; `cut: true` when it doesn't, or its writing spent
+ *   the budget, or it has no text; nothing when JSON writes nothing of it.
+ * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ * @decision .agents/decisions/261211_073412-device-log-data.md#values-that-json-writes-otherwise-than-their-clone
+ */
+export function writeLogData(data: unknown): WrittenLogData {
+  return writeLog(data, { visits: 0, longest: 0 });
+}
+
+/**
+ * A device's log data as {@link writeLogData} writes it, with the work that it took, for the tests
+ * of its bound. racku's entry points don't export it.
+ *
+ * @param data The data.
+ * @returns What a log entry carries of it, and the values visited and the longest text made.
+ * @decision .agents/decisions/261211_073412-device-log-data.md#tests
+ */
+export function measureLogData(data: unknown): { written: WrittenLogData; work: ReportedWork } {
+  const work: ReportedWork = { visits: 0, longest: 0 };
+  return { written: writeLog(data, work), work };
+}
+
+function writeLog(data: unknown, work: ReportedWork): WrittenLogData {
+  if (data === undefined) return {};
+  try {
+    const written = dataJson(data, LOG_DATA_MAX, work);
+    if (written === undefined) return {};
+    return written !== null && written.length <= LOG_DATA_MAX ? { data: written } : { cut: true };
+  } catch {
+    // Only a defect of this module gets here: the data is cut, so that ctx.log still doesn't throw.
+    return { cut: true };
+  }
 }
 
 /**
@@ -380,9 +463,10 @@ interface Parts {
   cut: boolean;
 }
 
-function writeReported(error: unknown, work: ReportedWork): string {
+/** The reported form of an error within `max` characters, {@link REPORTED_MAX} at most. */
+function writeReported(error: unknown, work: ReportedWork, max: number): string {
   try {
-    return fitted(partsOf(error, work), work);
+    return fitted(partsOf(error, work, max), work, max);
   } catch {
     // Only a defect of this module, or code in the rack's process that throws from a getter of
     // the error itself, gets here; the reported form still holds what it can.
@@ -390,32 +474,35 @@ function writeReported(error: unknown, work: ReportedWork): string {
   }
 }
 
-function partsOf(error: unknown, work: ReportedWork): Parts {
+function partsOf(error: unknown, work: ReportedWork, max: number): Parts {
   if (error instanceof RackError && typeof error.code === "string") {
-    return { code: error.code, data: error.data, ...messageOf(error.message, true, work) };
+    return { code: error.code, data: error.data, ...messageOf(error.message, true, work, max) };
   }
   if (isReportedShape(error)) {
     return { code: error.code, message: error.message, data: error.data, cut: error.cut === true };
   }
   const message =
-    error instanceof Error ? messageOf(error.message, true, work) : messageOf(error, false, work);
+    error instanceof Error
+      ? messageOf(error.message, true, work, max)
+      : messageOf(error, false, work, max);
   return { code: "RACK_DEVICE_FAULT", data: undefined, ...message };
 }
 
 /**
  * An error's message, or the text of a thrown value, as {@link toWireError} makes it, made only as
- * far as the bound: a message that isn't text is written as its text, within a budget, and when the
- * budget is spent, its start, cut.
+ * far as the bound, `max`: a message that isn't text is written as its text, within a budget, and
+ * when the budget is spent, its start, cut.
  */
 function messageOf(
   value: unknown,
   ofError: boolean,
   work: ReportedWork,
+  max: number,
 ): { message: string; cut: boolean } {
   if (typeof value === "string") return { message: value, cut: false };
   // An error made without a message has the empty one.
   if (ofError && value === undefined) return { message: "", cut: false };
-  const maker = new TextMaker(new Budget(REPORTED_MAX, work));
+  const maker = new TextMaker(new Budget(max, work));
   try {
     return { message: maker.text(value), cut: false };
   } catch (error) {
@@ -451,16 +538,16 @@ function frame(code: number, message: number, cut: boolean): number {
   return 20 + code + message + (cut ? CUT_KEY : 0);
 }
 
-/** The JSON of an error's parts, fitted to the bound. */
-function fitted(parts: Parts, work: ReportedWork): string {
+/** The JSON of an error's parts, fitted to the bound, `max`. */
+function fitted(parts: Parts, work: ReportedWork, max: number): string {
   const { code, message, data } = parts;
   let cut = parts.cut;
   // A code or a message longer than the bound can't fit whole, so neither is read further.
-  if (code.length <= REPORTED_MAX && message.length <= REPORTED_MAX) {
+  if (code.length <= max && message.length <= max) {
     const codeJson = json(code, work);
     const messageJson = json(message, work);
     if (data !== undefined) {
-      const room = REPORTED_MAX - frame(codeJson.length, messageJson.length, cut) - DATA_KEY;
+      const room = max - frame(codeJson.length, messageJson.length, cut) - DATA_KEY;
       const written = room > 0 ? dataJson(data, room, work) : null;
       if (written !== undefined) {
         if (written !== null && written.length <= room) {
@@ -469,13 +556,13 @@ function fitted(parts: Parts, work: ReportedWork): string {
         cut = true;
       }
     }
-    if (frame(codeJson.length, messageJson.length, cut) <= REPORTED_MAX) {
+    if (frame(codeJson.length, messageJson.length, cut) <= max) {
       return assemble(codeJson, messageJson, undefined, cut);
     }
   }
   // Still too long without its data: a long code is cut first, then the end of the message.
   const codeJson = json(cutText(code, REPORTED_CODE_MAX), work);
-  const room = REPORTED_MAX - frame(codeJson.length, 0, true);
+  const room = max - frame(codeJson.length, 0, true);
   return assemble(codeJson, json(fitText(message, room), work), undefined, true);
 }
 
