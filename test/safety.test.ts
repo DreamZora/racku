@@ -12,6 +12,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type RackHandle,
+  type RackSpec,
   rack,
   type SlotStatus,
   slot,
@@ -47,8 +48,14 @@ export const Store = connector("demo.store/v1", { id: rpc(v.undefined(), v.strin
 export const Client = connector("demo.client/v1", { seen: rpc(v.undefined(), v.string()) });
 `;
 
-/** A counter whose version shows in its answers; it can crash on demand or on every inc. */
-function counter(version: string, options: { crashOnInc?: boolean; needsBase?: boolean } = {}) {
+/**
+ * A counter whose version shows in its answers; it can crash on demand or on every inc. With
+ * `labelled`, its answers add the `label` of its configuration after the version.
+ */
+function counter(
+  version: string,
+  options: { crashOnInc?: boolean; needsBase?: boolean; labelled?: boolean } = {},
+) {
   return `import { device } from "racku";
 import { Base, Count } from "../connectors.ts";
 
@@ -57,11 +64,11 @@ let n = 0;
 export default device({
   model: "counter",${options.needsBase ? "\n  needs: { base: Base }," : ""}
   provides: { count: Count },
-  powerOn: () => ({
+  powerOn: (${options.labelled ? "ctx" : ""}) => ({
     count: {
       inc: () => {
         ${options.crashOnInc ? "setTimeout(() => process.exit(3), 0);" : ""}
-        return { n: ++n, version: "${version}" };
+        return { n: ++n, version: ${options.labelled ? `"${version} " + ctx.config.label` : `"${version}"`} };
       },
       crash: () => {
         setTimeout(() => process.exit(3), 0);
@@ -346,6 +353,69 @@ describe("active rollback", () => {
     });
     // A rollback to the known-good firmware starts no probation.
     expect(counterStatus(running)?.probationUntil).toBeUndefined();
+  });
+
+  // A restart of an unchanged file, or a reload that changes only the configuration, records the
+  // same firmware before and after. rollback() took the newest record that ended at the current
+  // firmware, so it went back to that same firmware, and refused with "already runs firmware".
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+  test("after a restart, rollback goes back to the firmware before the current one, past the restart's record", async () => {
+    const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
+    const { running } = await startRack(COUNTER_RACK, { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware ?? null;
+    await created.write("devices/counter.ts", counter("v2"));
+    await running.reload();
+    const v2 = counterStatus(running)?.firmware ?? null;
+    const restarted = await running.restart("counter");
+    expect(restarted.map((result) => [result.device, result.from, result.to])).toEqual([
+      ["counter", v2, v2],
+    ]);
+    const results = await running.rollback("counter");
+    expect(results.map((result) => [result.device, result.from, result.to, result.mode])).toEqual([
+      ["counter", v2, v1, "hot"],
+    ]);
+    expect((await inc(running)).version).toBe("v1");
+    const records = running.history("counter").slice(0, 2);
+    expect(records.map((record) => [record.cause, record.from, record.to, record.ok])).toEqual([
+      ["rollback", v2, v1, true],
+      ["restart", v2, v2, true],
+    ]);
+  });
+
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+  test("after a reload that changes only the configuration, rollback goes back to the firmware before the current one, and keeps the configuration", async () => {
+    const created = await app({
+      "devices/base.ts": BASE,
+      "devices/counter.ts": counter("v1", { labelled: true }),
+    });
+    const labelled = (label: string): RackSpec => ({
+      slots: {
+        1: slot("./devices/base.ts"),
+        2: slot("./devices/counter.ts", { config: { label } }),
+      },
+    });
+    const { running } = await startRack(labelled("first"), { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware ?? null;
+    await created.write("devices/counter.ts", counter("v2", { labelled: true }));
+    await running.reload();
+    const v2 = counterStatus(running)?.firmware ?? null;
+    const reloaded = await running.reload(rack("test", labelled("second")));
+    expect(reloaded.map((result) => [result.device, result.from, result.to])).toEqual([
+      ["counter", v2, v2],
+    ]);
+    expect((await inc(running)).version).toBe("v2 second");
+    const results = await running.rollback("counter");
+    expect(results.map((result) => [result.device, result.from, result.to, result.mode])).toEqual([
+      ["counter", v2, v1, "hot"],
+    ]);
+    // A rollback restores code only: the earlier firmware runs with the configuration of now.
+    expect((await inc(running)).version).toBe("v1 second");
+    expect(running.history("counter")[0]).toMatchObject({
+      cause: "rollback",
+      from: v2,
+      to: v1,
+      ok: true,
+    });
   });
 
   test("rollback with to goes back to any firmware the history keeps", async () => {

@@ -3513,7 +3513,8 @@ class Rack implements InstanceHost {
 
   /**
    * Replaces a device's firmware with an earlier one: by default the firmware before the
-   * current one, undoing the update that installed it, together with its group.
+   * current one, undoing the newest update that changed its firmware to the current one,
+   * together with its group.
    *
    * @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#active-rollback
    */
@@ -3533,9 +3534,17 @@ class Rack implements InstanceHost {
         new RackError("RACK_SWAP_REJECTED", message),
         slot,
       );
+    // An update that kept the firmware, such as a restart of an unchanged file or a reload that
+    // changes only the configuration, isn't the one to undo: going back to its `from` would
+    // change nothing.
+    // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
     const last = this.#history.findLast(
       (record) =>
-        record.device === name && record.ok && record.to === current && record.from !== null,
+        record.device === name &&
+        record.ok &&
+        record.to === current &&
+        record.from !== null &&
+        record.from !== record.to,
     );
     const target = to ?? last?.from ?? undefined;
     if (target === undefined || target === null)
