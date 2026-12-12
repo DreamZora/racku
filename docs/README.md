@@ -16,7 +16,7 @@ This directory holds the documentation of racku, for builders of apps on it, peo
 Each guide covers one part of racku. Together they build one small app, a greeter, file by file: its connector in Connectors, its device in Devices, its manifest in Racks, its web device in The HTTP panel, the program that runs it in Running a rack, and its test in Testing a device. Read those six in that order; the others stand on their own.
 
 - [Connectors](guides/connectors.md): contracts between devices, with RPC methods, events, schemas, and versions.
-- [Devices](guides/devices.md): device files, hooks, the context, background work, errors, the environment, and needs from configuration.
+- [Devices](guides/devices.md): device files, hooks, the context, background work, errors, the environment, the Worker that a device shares with racku, and needs from configuration.
 - [Racks](guides/racks.md): manifests, scanned racks, shared instances and own copies, and the plan file.
 - [Hot-plug devices](guides/hotplug.md): directories of devices that come and go with their files, every needs that reach them, extension points, and commands that hosts discover.
 - [The HTTP panel](guides/http.md): routes, requests and a file store, WebSocket and a chat room, certificates, and the `http/v2` connector.
