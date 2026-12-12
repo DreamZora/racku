@@ -8,7 +8,7 @@ Status: accepted
 - Each of them can hold an error, `{ code, message, data? }`, whose `data` can come from a device:
   - from a hook's error whose code is `RACK_HOOK_FAILED`, a code that a device isn't to use but can;
   - from a device file that fails to load or boot, whose error the rack keeps in `data.cause`;
-  - from a reply that device code posts on its Worker's channel ahead of the Worker host.
+  - from a reply that device code posts on its instance's control port ahead of the Worker host, which only code that replaces built-ins of its Worker can do.
 - Such data is whatever `structuredClone` carries: a `bigint`, a `Map`, a `Date`, cyclic data, data tens of thousands of levels deep, or megabytes.
 - The rack's own errors can be long too. A build failure joins every error of the build, each with its place, into one message, which an agent reads through `rack ctl` to learn why its change failed.
 - The rack keeps that data as it came, shares one object between the reports, and bounds none of it. JSON can't write a `bigint` or a cycle. racku writes what JSON can't in two ways that disagree, the feed's and the logs' on one side and racku/ai's on the other, and in no way for `status()`, `history()`, and results. [Evidence](#evidence) shows what follows:
@@ -278,7 +278,7 @@ A record of the feed keeps its own cut, which [events()](../../docs/reference/re
 | A message of the rack's own longer than the bound, such as a build failure's, which joins every error of the build | its length | Reports, results, and the endpoint's answers hold its start, 32 of 40 build errors, with `cut: true`, and `rack ctl` says that the rack cut it. The rejection in process, and the log line as printed, hold it whole. The feed's record of the line holds 1,024 characters. |
 | A record of the feed whose error is near the bound | the record's length | The feed cuts the error's message to 1,024 characters, and the record and its error carry `cut: true`. |
 | Such an error with no operation: a failed reset, a fallback, a hot-plug file, a reload by `rack dev` or `--watch` | as above | `status` and `history` keep answering, and the dashboard keeps its operations. |
-| A reply that device code posted ahead of the Worker host | none | Its error is in its reported form in every report, as any error is. A `cut` beside its code and message is dropped. |
+| A reply that device code posted on the control port ahead of the Worker host | none | Its error is in its reported form in every report, as any error is. A `cut` beside its code and message is dropped. |
 | A reader changes what `status()`, `history()`, an event, a log entry, or a result gave it | none | Nothing that the rack keeps changes, the feed's records included, nor what another listener or the logger gets, but for a device's log data. |
 | The endpoint can't encode a result: a defect | JSON throws | HTTP 200 with `{ "ok": true, "value": null, "cut": true }`, and an error in the log. `rack ctl` prints `null`, says that the rack couldn't write the result, and exits with code 0. The page says that the operation ran, or that the rack couldn't write its answer to a read. |
 | The endpoint can't encode an error: a defect | JSON throws | HTTP 200 with the error's code and message alone, and `cut: true`. `rack ctl` prints them, and says that the rack cut the error. |
@@ -328,7 +328,7 @@ The tests drive a fixture device whose hooks, or whose file's top level, throw w
   - `history()` and `rack ctl history` hold the start of the message, as much as fits, without data, with `cut: true`. `rack ctl swap` prints that start, and the line that says that the rack cut the error.
   - The rejection in process, and the log line as the text log and `--log json` print it, hold the whole message.
   - The feed's records of the swap and of its log line hold 1,024 characters of it. Each record carries `cut: true`, and so does the swap's error.
-- A reply that device code posts ahead of the Worker host, with `test/fixtures/devices/forger.ts`:
+- A reply that device code posts on the control port ahead of the Worker host, with `test/fixtures/devices/forger.ts`, which takes the port by replacing a built-in:
   - a failure reply to `activate`, with `RACK_HOOK_FAILED`, whose data holds a `bigint` and more than the bound: `status()` and `history()` hold the reported form, cut, and `rack ctl status` and `rack ctl history` answer;
   - one whose data holds a `bigint` within the bound, with `cut: true` beside its code and message: the reports hold `"…n"`, and no `cut`.
 - Without an operation: a crash whose reset fails with such data, in `test/reset.test.ts`, and a hot-plug file that fails to load with it at a reload, in `test/hotplug.test.ts`. `status()` and `history()` keep answering.
