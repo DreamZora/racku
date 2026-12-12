@@ -317,6 +317,36 @@ describe("details and errors by the rule of the reports", () => {
     expect(JSON.parse(formatLogJson(entry)).data).toEqual({ count: "1n" });
   });
 
+  // A device's log data isn't an error's: the logger and each listener get an entry of their own,
+  // with the data as the device logged it, one object that they share, and the feed keeps its
+  // record before they get it, so that none of them changes the record.
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
+  test("a device's log data reaches the logger and the listeners as the device logged it, after the feed kept its record", async () => {
+    let seen: unknown;
+    let shared: unknown;
+    const logger = (entry: LogEntry) => {
+      if (entry.message !== "a big number") return;
+      shared = entry.data;
+      seen = (entry.data as { count: unknown }).count;
+      // A logger that changes the entry: its message is its own, and its data the device's.
+      entry.message = "changed by the logger";
+      (entry.data as { count: unknown }).count = 0;
+    };
+    const { running } = await talkerRack({ logger });
+    const heard: RackEvent[] = [];
+    running.subscribe((event) => {
+      if (event.type === "log" && event.device === "talker") heard.push(event);
+    });
+    await say(running, { level: "info", message: "a big number", details: "bigint" });
+    const record = await logRecord(running, (message) => message === "a big number");
+    expect(record).toMatchObject({ data: { count: "12345678901234567890n" } });
+    expect(seen).toBe(12345678901234567890n);
+    expect(heard).toHaveLength(1);
+    expect(heard[0]).toMatchObject({ message: "a big number" });
+    expect(heard[0]?.type === "log" && heard[0].data).toBe(shared);
+  });
+
   test("the rack's entry of a hook that failed with data that JSON can't write keeps the error's code and message", async () => {
     process.env.RACKU_TEST_NEAR = "loop";
     let running: RackHandle;
