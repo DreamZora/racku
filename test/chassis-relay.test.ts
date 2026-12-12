@@ -246,12 +246,14 @@ describe("outbound()", () => {
 
     // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
     test("sends a message of 2^24 - 1 characters as it is, and leaves one that isn't text to the bridge's check", () => {
+      // Identity is compared as a boolean: toBe() of objects that hold millions of characters
+      // prints them whole when it fails.
       const below = { op: "log", level: "info", message: "x".repeat(2 ** 24 - 1), data: "{}" };
-      expect(sentNotice(outbound(below, toRack), 2 ** 24 - 1)).toBe(below);
+      expect(sentNotice(outbound(below, toRack), 2 ** 24 - 1) === below).toBe(true);
       // A boxed string isn't text, which isControlNotice() refuses.
       const boxed = { op: "log", level: "info", message: Object("x".repeat(2 ** 24)) };
       const outcome = outbound(boxed, toRack);
-      expect(outcome.act === "send" && outcome.message).toBe(boxed);
+      expect(outcome.act === "send" && outcome.message === boxed).toBe(true);
       expect(isControlNotice(boxed)).toBe(false);
     });
 
