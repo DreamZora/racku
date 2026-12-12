@@ -79,13 +79,11 @@ describe("crossing()", () => {
     }
   });
 
-  test("finds them at any place that a structured clone carries", () => {
+  test("finds them at any place that a structured clone carries, and in the clone", () => {
     const holey: unknown[] = [1];
     holey[5] = sab();
     const named: unknown[] & { extra?: unknown } = [1, 2];
     named.extra = sab();
-    const error = new Error("with a buffer") as Error & { buffer?: unknown };
-    error.buffer = sab();
     for (const value of [
       [1, "two", [3, [sab()]]],
       holey,
@@ -94,12 +92,36 @@ describe("crossing()", () => {
       new Map([[sab(), "a key"]]),
       new Map([["a value", sab()]]),
       new Set([1, sab()]),
-      error,
-      new Error("with a cause", { cause: sab() }),
+      // Bun 1.4.4's clone carries the own enumerable properties of a map and a set.
+      Object.assign(new Map([["k", 1]]), { extra: sab() }),
+      Object.assign(new Set([1]), { extra: new Blob(["x"]) }),
+      Object.assign(new Map(), { inner: Object.assign(new Map(), { deep: new DataView(sab()) }) }),
       { t: "call", id: 1, member: "set", input: { key: "k", value: new Uint16Array(sab()) } },
     ]) {
       expect(crossing(value)).toBeUndefined();
+      expect(crossing(structuredClone(value))).toBeUndefined();
     }
+  });
+
+  test("reads an error's own properties and its cause too, which Bun 1.4.4's clone drops, in case a later Bun carries them", () => {
+    const withBuffer = Object.assign(new Error("with a buffer"), { buffer: sab() });
+    const withCause = new Error("with a cause", { cause: new Blob(["x"]) });
+    expect(crossing(withBuffer)).toBeUndefined();
+    expect(crossing(withCause)).toBeUndefined();
+    // A relay receives the clone: the walk refuses it exactly when the clone kept the value.
+    const buffered = structuredClone(withBuffer);
+    expect(crossing(buffered) === undefined).toBe(Object.hasOwn(buffered, "buffer"));
+    const caused = structuredClone(withCause);
+    expect(crossing(caused) === undefined).toBe(Object.hasOwn(caused, "cause"));
+  });
+
+  test("reads a boxed string's value only, so its time doesn't grow with the string's length", () => {
+    // Bun's clone keeps a String object, whose indices are its characters, and none of its
+    // properties.
+    const message = structuredClone({ input: Object("x".repeat(10_000_000)), n: Object(1) });
+    const started = performance.now();
+    expect(crossing(message)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 
   test("finds them in a structured clone, as a relay receives a message", () => {
@@ -173,6 +195,11 @@ describe("crossing()", () => {
     let list: unknown = [sab()];
     for (let level = 0; level < 200_000; level++) list = [list];
     expect(crossing(list)).toBeUndefined();
+  });
+
+  test("walks a clone as deep as Bun's serializer carries, the deepest that a relay receives", () => {
+    // 40 001 levels with Bun 1.4.4, counting the message's own, and a level more throws.
+    expect(crossing(structuredClone(chain(40_001, sab())))).toBeUndefined();
   });
 
   test("walks only the items that a sparse array holds, whatever its length", () => {

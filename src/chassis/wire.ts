@@ -196,10 +196,19 @@ function isBuffers(value: unknown): value is ArrayBuffer[] | undefined {
  *
  * It visits every value of the message, at any depth, each object once, with a stack of its own,
  * so it ends for cycles, and for values nested deeper than a recursion could reach: the stack
- * holds at most one entry for each object of the message. It reads what a structured clone
- * carries: the items and the other properties of arrays, sparse ones included, the properties of
- * objects and errors, and the keys and values of maps and sets. Its time grows with the number of
- * values, not with the length of a buffer or a string, nor with the holes of a sparse array.
+ * holds at most one entry for each object of the message.
+ *
+ * It reads what Bun 1.4.4's structured clone carries, as probed: the items of arrays, sparse ones
+ * included, and their other own enumerable properties; the own enumerable properties of objects;
+ * the keys and values of maps, the values of sets, and the own enumerable properties of both; and
+ * the buffer behind each view. The clone keeps nothing else of the containers that it carries: of
+ * an error, only its message and stack, and the line, column, and source of the place where it
+ * was thrown; of a boxed primitive, only its value; and no property of a date, a regular
+ * expression, a buffer, or a view. The walk reads an error's own properties all the same, its
+ * `cause` included, in case a later Bun carries them.
+ *
+ * Its time grows with the number of values, not with the length of a buffer or a string, a boxed
+ * one included, nor with the holes of a sparse array.
  *
  * @param value A message as a relay received it: a structured clone, which runs no code of a
  *   device as it is read.
@@ -244,24 +253,47 @@ export function crossing(value: unknown): ArrayBuffer[] | undefined {
       }
       continue;
     }
+    // A map and a set carry their own enumerable properties beside their entries.
     if (item instanceof Map) {
       for (const [key, child] of item) {
         visit(key);
         visit(child);
       }
+      visitOwn(item, visit);
       continue;
     }
     if (item instanceof Set) {
       for (const child of item) visit(child);
+      visitOwn(item, visit);
       continue;
     }
-    // An error's own properties include those that aren't enumerable, such as `cause`; any other
-    // object, such as a `Date` or a boxed primitive, carries only its own enumerable ones.
-    const record = item as Record<string, unknown>;
-    const keys = item instanceof Error ? Object.getOwnPropertyNames(item) : Object.keys(item);
-    for (const key of keys) visit(record[key]);
+    // A boxed primitive carries its value only. The indices of a `String` object are its
+    // characters, which would make the walk's time grow with the string's length.
+    if (
+      item instanceof String ||
+      item instanceof Number ||
+      item instanceof Boolean ||
+      item instanceof BigInt
+    ) {
+      continue;
+    }
+    // An error's own properties include those that aren't enumerable, such as `cause`, which
+    // Bun 1.4.4's clone drops, as it drops every other property of an error but its message and
+    // place. Any other object, such as a `Date`, has its own enumerable properties read.
+    if (item instanceof Error) {
+      const record = item as unknown as Record<string, unknown>;
+      for (const key of Object.getOwnPropertyNames(item)) visit(record[key]);
+      continue;
+    }
+    visitOwn(item, visit);
   }
   return buffers;
+}
+
+/** Visits the values of an object's own enumerable properties, whose keys are text. */
+function visitOwn(item: object, visit: (child: unknown) => void): void {
+  const record = item as Record<string, unknown>;
+  for (const key of Object.keys(item)) visit(record[key]);
 }
 
 /** How many more holes than items an array may have before {@link walkArray} lists its keys. */
