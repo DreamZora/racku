@@ -634,6 +634,38 @@ export default rack("malformed", {
   });
 });
 
+// A throw there is a fault of racku's own code, which the relay reports as uncaught, and it hands
+// on the messages after it.
+// @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
+describe("a throw of the main thread while it handles a data channel's message that passed", () => {
+  /** Runs `fixtures/throwing-host.ts`, whose entry module awaits or ends at once, by `mode`. */
+  async function throwing(mode: "await" | "none") {
+    const program = Bun.spawn([process.execPath, join(FIXTURES, "throwing-host.ts"), mode], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [code, stdout, stderr] = await Promise.all([
+      program.exited,
+      new Response(program.stdout).text(),
+      new Response(program.stderr).text(),
+    ]);
+    return { code, stdout: stdout.trim(), reported: stderr.includes("the host threw on purpose") };
+  }
+
+  test("in a program whose entry module still awaits, as a test file's does, is reported, the next messages are handled, and the program exits with code 1 when its await ends", async () => {
+    expect(await throwing("await")).toEqual({
+      code: 1,
+      // The two messages after the throw: a result that the device made, and its call's.
+      stdout: JSON.stringify({ after: [101, 1] }),
+      reported: true,
+    });
+  }, 30_000);
+
+  test("in a program whose entry module has ended, as under rack start, is reported, and ends the program at once with exit code 1", async () => {
+    expect(await throwing("none")).toEqual({ code: 1, stdout: "", reported: true });
+  }, 30_000);
+});
+
 // ---- The Worker's own channel and the control port ----
 
 /** The warnings that the main thread dropped what device code posted on its Worker's channel. */
