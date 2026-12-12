@@ -15,7 +15,8 @@
  * @decision .agents/decisions/261210_142909-chassis-processes.md#when-a-bridge-ends-without-ending-its-child
  * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
  */
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 
 const WINDOWS = process.platform === "win32";
 const LINUX = process.platform === "linux";
@@ -130,10 +131,11 @@ export function killGroup(pgid: number): GroupKill {
 
 /**
  * Whether a process of the group still runs: one that hasn't ended. A process that has ended and
- * that nothing has reaped, a zombie, doesn't count, as it holds only its id. It reads every process's `/proc/<pid>/stat` on Linux, and on macOS, when a signal 0 to
- * the group finds a process of it, the list of `ps`, which takes tens of milliseconds and at most
- * {@link PS_MS}. A list that can't be read counts as a process that runs. Always `false` on
- * Windows, which has no process groups.
+ * that nothing has reaped, a zombie, doesn't count, as it holds only its id. When a signal 0 to
+ * the group finds a process of it, it reads every process's `/proc/<pid>/stat` on Linux, which
+ * takes a few milliseconds for a thousand processes, without blocking its thread, and on macOS
+ * the list of `ps`, which takes tens of milliseconds and at most {@link PS_MS}. A list that can't
+ * be read counts as a process that runs. Always `false` on Windows, which has no process groups.
  *
  * @param pgid The group's id, a safe integer above 1.
  * @throws RangeError for any other id, which would name the caller's group or every process.
@@ -150,7 +152,7 @@ export async function groupRuns(pgid: number): Promise<boolean> {
     // EPERM: a process of the group is there, which the list below tells about. macOS answers so
     // for a group that holds zombies only.
   }
-  return LINUX ? procRuns(pgid) : await psListRuns(pgid);
+  return LINUX ? await procRuns(pgid) : await psListRuns(pgid);
 }
 
 /**
@@ -200,25 +202,30 @@ function isGroupId(pgid: number): boolean {
   return Number.isSafeInteger(pgid) && pgid > 1;
 }
 
-/** Whether a process of the group runs, by the `/proc/<pid>/stat` of every process, on Linux. */
-function procRuns(pgid: number): boolean {
+/** How many `/proc/<pid>/stat` files {@link procRuns} reads at once. */
+const PROC_BATCH = 32;
+
+/**
+ * Whether a process of the group runs, by the `/proc/<pid>/stat` of every process, on Linux. It
+ * reads them in batches, without blocking its thread, so that the main thread's wait for the group
+ * of a bridge that ended too soon holds up nothing else.
+ */
+async function procRuns(pgid: number): Promise<boolean> {
   let entries: string[];
   try {
-    entries = readdirSync("/proc");
+    entries = (await readdir("/proc")).filter((entry) => /^\d+$/.test(entry));
   } catch {
     // No /proc to read: the group may run, as the signal found.
     return true;
   }
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
-    let stat: string;
-    try {
-      stat = readFileSync(`/proc/${entry}/stat`, "utf8");
-    } catch {
-      // The process ended, and was reaped, since the directory was read.
-      continue;
-    }
-    if (statRuns(stat, pgid)) return true;
+  for (let start = 0; start < entries.length; start += PROC_BATCH) {
+    const batch = entries.slice(start, start + PROC_BATCH);
+    // A file that can't be read is of a process that ended, and was reaped, since the directory
+    // was read: "" names no process.
+    const stats = await Promise.all(
+      batch.map((entry) => readFile(`/proc/${entry}/stat`, "utf8").catch(() => "")),
+    );
+    if (stats.some((stat) => statRuns(stat, pgid))) return true;
   }
   return false;
 }
