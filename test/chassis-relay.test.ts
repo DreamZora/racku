@@ -495,6 +495,8 @@ describe("a log notice just below the cut, through Bun's IPC", () => {
         await closed;
       }
     },
+    // More than the child's limit of 20 s, so that a child that hangs ends, and the Worker
+    // answers, within the test.
     30_000,
   );
 });
