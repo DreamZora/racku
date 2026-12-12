@@ -143,6 +143,7 @@ describe("the reports of a failed swap", () => {
   // @doc docs/reference/reports.md#history
   // @doc docs/reference/reports.md#errors-in-reports
   // @doc docs/reference/limits.md#supervision-and-history
+  // @doc docs/guides/devices.md#data-and-errors
   test.each(KINDS)(
     "hold the reported form of an error whose data is %s, and the rejection the data as it came",
     async (kind, data) => {
@@ -354,6 +355,31 @@ describe("the reports of each failed operation", () => {
     });
   });
 
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @doc docs/reference/errors.md#rackerror
+  test("the rejection of start() keeps the device's data, of a hook's error and of a file that fails to load", async () => {
+    const config = { failAt: "activate", kind: "bigint" };
+    const failed = await errorOf(
+      startRack({ slots: { 1: slot("./devices/error-data.ts", { name: "data", config }) } }),
+    );
+    expect([failed.code, failed.message]).toEqual([
+      "RACK_HOOK_FAILED",
+      "activate failed with data",
+    ]);
+    expect((failed.data as { count: unknown }).count).toBe(12345678901234567890n);
+
+    const created = await app();
+    await created.write(
+      "devices/broken-load.ts",
+      `import { RackError } from "racku";\nthrow new RackError("INIT_FAILED", "broken at load", { count: 12345678901234567890n });\n`,
+    );
+    const broken = await errorOf(
+      startRack({ slots: { 1: slot("./devices/broken-load.ts") } }, { baseDir: created.dir }),
+    );
+    const cause = (broken.data as { cause: { code: string; data: { count: unknown } } }).cause;
+    expect([cause.code, cause.data.count]).toEqual(["INIT_FAILED", 12345678901234567890n]);
+  });
+
   // @doc docs/guides/devices.md#data-and-errors
   test("a hook's error of another code is wrapped, without the device's data, in the rejection and the reports", async () => {
     const created = await app();
@@ -394,6 +420,9 @@ export default device({ model: "error-data" });
 describe("a long message of the rack's own", () => {
   // @doc docs/reference/reports.md#history
   // @doc docs/reference/reports.md#events
+  // @doc docs/reference/cli.md#operations-of-rack-ctl
+  // @doc docs/guides/managing.md#rack-ctl
+  // @doc docs/guides/updates.md#history
   test("a swap and a reload to a file with 40 build errors keep the start of the message, cut, and the log its whole", async () => {
     const created = await app();
     const logs: LogEntry[] = [];
@@ -532,6 +561,7 @@ describe("an entry of the Worker host that carries a device's error", () => {
 
 describe("a reply that device code posts ahead of the Worker host", () => {
   // @doc docs/reference/reports.md#status
+  // @doc docs/reference/cli.md#operations-of-rack-ctl
   test("a forged failure with a bigint and more than the bound is cut in every report, and rack ctl answers", async () => {
     const created = await app();
     const { running } = await startRack(

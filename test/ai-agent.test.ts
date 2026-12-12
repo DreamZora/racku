@@ -604,6 +604,7 @@ describe("limits, retries, and failures", () => {
     loop.self = loop;
     for (const [data, written] of [
       [{ count: 12345678901234567890n }, { count: "12345678901234567890n" }],
+      [{ count: Object(1n) }, { count: "1n" }],
       [loop, "[object Object]"],
     ] as const) {
       const failure = new RackError("MODEL_DOWN", "the model failed", data);

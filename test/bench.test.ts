@@ -480,6 +480,7 @@ describe("injected faults", () => {
 
   // @doc docs/guides/testing.md#members-of-a-bench
   // @doc docs/reference/reports.md#errors-in-reports
+  // @doc docs/reference/api.md#the-bench
   // @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
   test("faults hold errors in their reported form, as the rack's reports do", async () => {
     const dir = await mkdtemp(join(tmpdir(), "racku-armed-"));
