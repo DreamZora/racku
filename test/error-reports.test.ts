@@ -31,6 +31,7 @@ import {
   tempApp,
   useControlDir,
   useRacks,
+  waitFor,
 } from "./fixtures/app.ts";
 
 const startRack = useRacks();
@@ -447,6 +448,86 @@ describe("a long message of the rack's own", () => {
     expect(results[0]?.error).toMatchObject({ code: "RACK_SWAP_REJECTED", cut: true });
     expect(failed.message.startsWith((results[0]?.error?.message ?? "").slice(0, -1))).toBe(true);
   }, 30_000);
+});
+
+/** A device whose listener's handler throws an error whose data JSON can't write, a cycle. */
+const WEB = `import { device, RackError } from "racku";
+
+export default device({
+  model: "web",
+  async powerOn(ctx) {
+    const loop: Record<string, unknown> = { name: "loop" };
+    loop.self = loop;
+    await ctx.serve({
+      port: 0,
+      fetch: () => {
+        throw new RackError("WEB_FAILED", "the handler failed", loop);
+      },
+    });
+  },
+});
+`;
+
+describe("an entry of the Worker host that carries a device's error", () => {
+  // The Worker host logs the error of a handler that has no error handler of its own; its data
+  // turned all the entry's data into "[object Object]", the URL and the code included.
+  test("a request handler's error whose data JSON can't write keeps its code and message in the feed and the logs", async () => {
+    const created = await app();
+    await created.write("devices/web.ts", WEB);
+    const { running, rec } = await startRack(
+      { slots: { 1: slot("./devices/web.ts") } },
+      { baseDir: created.dir },
+    );
+    const url = rec.panelUrl("web");
+    expect((await fetch(url)).status).toBe(500);
+    const data = {
+      url,
+      error: { code: "WEB_FAILED", message: "the handler failed", data: "[object Object]" },
+    };
+    const record = await waitFor(() =>
+      running.events().find((r) => r.type === "log" && r.message === "a request handler failed"),
+    );
+    expect(record).toMatchObject({ level: "error", device: "web", data });
+    const entry = rec.logs.find((e) => e.message === "a request handler failed") as LogEntry;
+    expect(JSON.parse(formatLogJson(entry)).data).toEqual(data);
+    expect(formatLogEntry(entry)).toContain("WEB_FAILED");
+  });
+
+  // Device code that gives setTls() an option whose getter throws makes the Worker host log the
+  // device's own error as it rejects the certificates.
+  test("a rejection of certificates whose error holds data that JSON can't write keeps its code and message", async () => {
+    const created = await app();
+    await created.write(
+      "devices/web.ts",
+      WEB.replace(
+        "    await ctx.serve({",
+        `    const tls = {
+      get cert(): string {
+        throw new RackError("CERT_FAILED", "no certificate", loop);
+      },
+      key: "",
+    };
+    const listener = await ctx.serve({`,
+      ).replace(
+        "    });\n  },\n});",
+        "    });\n    await listener.setTls(tls).catch(() => {});\n  },\n});",
+      ),
+    );
+    const { running, rec } = await startRack(
+      { slots: { 1: slot("./devices/web.ts") } },
+      { baseDir: created.dir },
+    );
+    const data = {
+      url: rec.panelUrl("web"),
+      error: { code: "CERT_FAILED", message: "no certificate", data: "[object Object]" },
+    };
+    const record = await waitFor(() =>
+      running.events().find((r) => r.type === "log" && r.message === "certificates rejected"),
+    );
+    expect(record).toMatchObject({ level: "error", device: "web", data });
+    const entry = rec.logs.find((e) => e.message === "certificates rejected") as LogEntry;
+    expect(JSON.parse(formatLogJson(entry)).data).toEqual(data);
+  });
 });
 
 describe("a reply that device code posts ahead of the Worker host", () => {

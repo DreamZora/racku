@@ -19,7 +19,7 @@
 import { X509Certificate } from "node:crypto";
 import { resolve } from "node:path";
 import type { LogLevel } from "./device.ts";
-import { fromWireError, RackError, toWireError, type WireError } from "./errors.ts";
+import { fromWireError, RackError, reportedError, toWireError, type WireError } from "./errors.ts";
 import {
   type CertificateInfo,
   type InheritedListener,
@@ -1082,9 +1082,12 @@ export class ListenerHost {
       error: (error: Error) => {
         const handler = state.handlers.error;
         if (handler !== undefined) return handler(error);
+        // The error that the device's handler threw, in its reported form, so that the log and
+        // the feed keep its code and message whatever its data holds.
+        // @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
         this.#options.log("error", "a request handler failed", {
           url: state.url.href,
-          error: toWireError(error),
+          error: reportedError(error),
         });
         return new Response("Internal Server Error", { status: 500 });
       },
@@ -1303,9 +1306,10 @@ export class ListenerHost {
         error instanceof RackError
           ? error
           : invalid(`the certificates don't load: ${toWireError(error).message}`);
+      // @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
       this.#options.log("error", "certificates rejected", {
         url: where,
-        error: toWireError(failure),
+        error: reportedError(failure),
       });
       throw failure.code === "RACK_INVALID_CONFIG" ? failure : invalid(failure.message);
     }
