@@ -545,6 +545,23 @@ describe("fresh objects", () => {
     expect(swaps(running.events()).at(-1)?.error).toEqual(ACTIVATE);
   });
 
+  // The instance keeps the certificates that its Worker reported, which status() once handed out.
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @doc docs/reference/api.md#the-rack-handle
+  test("each read of status() gets a listener's certificates of its own", async () => {
+    const tls = { cert: "certs/one.crt", key: "certs/one.key" };
+    const { running } = await startRack({
+      slots: { 1: slot("./devices/listener.ts", { config: { tls } }) },
+    });
+    const read = () => running.status()[0]?.listeners[0]?.certificates ?? [];
+    const first = read();
+    expect(first).toEqual([{ subject: "CN=one.test", notAfter: expect.any(Number) }]);
+    const kept = structuredClone(first);
+    (first[0] as { subject: string }).subject = "changed by a reader";
+    first.push({ subject: "pushed by a reader", notAfter: 0 });
+    expect(read()).toEqual(kept);
+  });
+
   // @doc docs/reference/api.md#the-rack-handle
   test("a listener that changes its event changes nothing that a second listener gets", async () => {
     const created = await app();

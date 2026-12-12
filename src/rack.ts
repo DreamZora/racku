@@ -761,14 +761,20 @@ class Rack implements InstanceHost {
     return stopped;
   }
 
-  /** The listeners of an instance as `status()` shows them; with `listening`, those that listen. */
+  /**
+   * The listeners of an instance as `status()` shows them; with `listening`, those that listen.
+   * Each read gets certificates of its own, since the instance keeps the ones that its Worker
+   * reported.
+   *
+   * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
+   */
   #listenerStatus(instance: Instance | null, listening = false): ListenerStatus[] {
     if (instance === null) return [];
     return instance.listeners
       .filter((l) => !listening || l.listening)
       .map(({ url, certificates, requests, webSockets }) => ({
         url,
-        certificates,
+        certificates: certificates.map((certificate) => ({ ...certificate })),
         requests,
         webSockets,
       }));
