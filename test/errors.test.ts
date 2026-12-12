@@ -369,8 +369,14 @@ describe("the reported form of an error", () => {
       cut: true,
     });
     for (const [_label, message] of MESSAGES) {
-      const { text, form: cut } = reported(new RackError("RACK_HOOK_FAILED", message, { a: 1 }));
+      const {
+        text,
+        form: cut,
+        work,
+      } = reported(new RackError("RACK_HOOK_FAILED", message, { a: 1 }));
       expect(text.length).toBeLessThanOrEqual(4_096);
+      // It reads the message only as far as the bound: the JSON of the whole would pass it.
+      expect(work.longest).toBeLessThanOrEqual(6 * 4_096 + 100);
       expect(cut.cut).toBe(true);
       expect(cut.data).toBeUndefined();
       expect(cut.message.endsWith("…")).toBe(true);
@@ -382,6 +388,31 @@ describe("the reported form of an error", () => {
       const last = cut.message.charCodeAt(cut.message.length - 2);
       expect(last >= 0xd800 && last <= 0xdbff).toBe(false);
       expect(reportedText(cut)).toBe(text);
+    }
+  });
+
+  // Only code in the rack's process gives an error whose own parts throw as they are read.
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-reported-form-of-an-error
+  test("never throws for an error whose own parts throw: its form is RACK_DEVICE_FAULT, cut", () => {
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    const message = new RackError("RACK_HOOK_FAILED", "m");
+    Object.defineProperty(message, "message", {
+      get() {
+        throw new Error("message getter");
+      },
+    });
+    for (const error of [
+      proxy,
+      {
+        get code(): string {
+          throw new Error("code getter");
+        },
+        message: "m",
+      },
+      message,
+    ]) {
+      expect(reportedText(error)).toBe('{"code":"RACK_DEVICE_FAULT","message":"","cut":true}');
     }
   });
 
