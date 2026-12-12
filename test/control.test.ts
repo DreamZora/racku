@@ -24,6 +24,7 @@ import {
   CONTROL_DIR,
   errorOf,
   FIXTURES,
+  ROOT,
   type TempApp,
   tempApp,
   useControlDir,
@@ -776,6 +777,131 @@ describe("the endpoint's fallbacks", () => {
       await control.close();
     }
   });
+
+  // The Unix socket is the endpoint by default on Linux and macOS, and has its own server.
+  test.skipIf(WINDOWS)(
+    "on the Unix socket, an exception that leaves its handler is answered with JSON, and logged",
+    async () => {
+      const created = await app();
+      const logged: string[] = [];
+      const handle = { history: () => [] } as unknown as RackHandle;
+      const control = await openControl(handle, {
+        baseDir: created.dir,
+        stop: () => {},
+        log: (level, message) => logged.push(`${level}: ${message}`),
+      });
+      const socket = controlPaths(created.dir).socket;
+      expect(control.address).toBe(`unix:${socket}`);
+      const post = async (op: string) => {
+        const response = await fetch(`http://localhost/v1/${op}`, {
+          method: "POST",
+          unix: socket,
+          body: JSON.stringify({ args: [] }),
+        });
+        return {
+          status: response.status,
+          type: response.headers.get("content-type"),
+          body: (await response.json()) as unknown,
+        };
+      };
+      try {
+        const always = spyOn(Response, "json").mockImplementation(() => {
+          throw new TypeError("a defect");
+        });
+        let failed: Awaited<ReturnType<typeof post>>;
+        try {
+          failed = await post("history");
+        } finally {
+          always.mockRestore();
+        }
+        const message =
+          "the management endpoint failed to answer: a defect; an operation may have run, and rack ctl history shows its outcome";
+        expect(failed.status).toBe(500);
+        expect(failed.type).toContain("application/json");
+        expect(failed.body).toEqual({ ok: false, error: { code: "RACK_INVALID_OUTPUT", message } });
+        expect(logged).toEqual([
+          "error: the management endpoint couldn't write the result of history: a defect",
+          `error: ${message}`,
+        ]);
+        expect(await post("history")).toMatchObject({ status: 200, body: { ok: true, value: [] } });
+      } finally {
+        await control.close();
+      }
+    },
+  );
+
+  // start() opens the endpoint of the control option with the rack's own log.
+  test("the endpoint that start() opens logs its defects in the rack's log and its feed", async () => {
+    const created = await app();
+    const { running, rec } = await startRack(
+      { slots: { 1: slot("./devices/counter.ts") } },
+      { baseDir: created.dir, control: { port: 0, token: TOKEN } },
+    );
+    const listening = rec.logs.find((entry) => entry.message === "control listening");
+    const address = (listening?.data as { address?: string } | undefined)?.address;
+    const once = spyOn(Response, "json").mockImplementationOnce(() => {
+      throw new TypeError("a defect");
+    });
+    let answer: Response;
+    try {
+      answer = await fetch(`${address}/v1/status`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}` },
+        body: JSON.stringify({ args: [] }),
+      });
+    } finally {
+      once.mockRestore();
+    }
+    expect(answer.status).toBe(200);
+    expect(await answer.json()).toEqual({ ok: true, value: null, cut: true });
+    const message = "the management endpoint couldn't write the result of status: a defect";
+    expect(rec.logs).toContainEqual(expect.objectContaining({ level: "error", message }));
+    expect(running.events()).toContainEqual(
+      expect.objectContaining({ type: "log", level: "error", message }),
+    );
+  });
+
+  // rack start opens its endpoint outside the rack, with rackLog(); a preload gives it a defect:
+  // Response.json throws once, for the first result that is a list.
+  test("the endpoint that rack start opens logs its defects in the rack's log and its feed", async () => {
+    const created = await app();
+    await created.write(
+      "defect.ts",
+      `const json = Response.json.bind(Response);
+let armed = true;
+Response.json = ((body: unknown, init?: ResponseInit) => {
+  const value = (body as { value?: unknown } | null)?.value;
+  if (armed && Array.isArray(value)) {
+    armed = false;
+    throw new TypeError("a defect");
+  }
+  return json(body, init);
+}) as typeof Response.json;
+`,
+    );
+    const rack = new Cli([], created.dir, {}, [
+      process.execPath,
+      "--preload",
+      join(created.dir, "defect.ts"),
+      join(ROOT, "src", "cli.ts"),
+      "start",
+    ]);
+    processes.push(rack);
+    await rack.waitFor(/control listening/);
+    const status = run(["ctl", "status"], created.dir);
+    expect(await status.exited()).toBe(0);
+    expect(status.stdout.trim()).toBe("null");
+    expect(status.output).toContain(
+      "rack: the rack ran status, but couldn't write its result; the rack's log says why",
+    );
+    const message = "the management endpoint couldn't write the result of status: a defect";
+    await rack.waitFor(/the management endpoint couldn't write the result of status: a defect/);
+    const events = run(["ctl", "events"], created.dir);
+    expect(await events.exited()).toBe(0);
+    expect(JSON.parse(events.stdout)).toContainEqual(
+      expect.objectContaining({ type: "log", level: "error", message }),
+    );
+  }, 30_000);
 
   // @doc docs/reference/cli.md#operations-of-rack-ctl
   test("rack ctl prints the code and message of an HTTP 500, and a line on standard error for a cut result or a cut error", async () => {
