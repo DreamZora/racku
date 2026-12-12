@@ -440,7 +440,7 @@ describe("a long message of the rack's own", () => {
     expect(await swapped.exited()).toBe(1);
     expect(swapped.output).toContain(`rack: RACK_SWAP_REJECTED: ${error.message}`);
     expect(swapped.output).toContain(
-      "rack: the rack cut this error to fit 4096 characters as JSON",
+      "rack: the rack cut this error: it dropped its data, or the end of its message",
     );
 
     // A reload's result holds the same start, cut.

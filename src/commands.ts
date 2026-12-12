@@ -19,7 +19,7 @@ import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { alive, type Control, type ControlFile, controlPaths, openControl } from "./control.ts";
 import { isDeviceFileOrJson, type WatchOptions, watchAndReload } from "./dev.ts";
-import { RackError, REPORTED_MAX } from "./errors.ts";
+import { RackError } from "./errors.ts";
 import { consoleLogger, jsonLogger, type LogEntry } from "./log.ts";
 import { isRackManifest, type RackManifest } from "./manifest.ts";
 import {
@@ -203,7 +203,9 @@ export async function sendOperation(
     const failed = `${body.error.code}: ${body.error.message}`;
     if (body.error.cut !== true) fail(failed);
     console.error(`${program}: ${failed}`);
-    fail(`the rack cut this error to fit ${REPORTED_MAX} characters as JSON`);
+    // The rack cuts an error to fit its bound, and the endpoint answers an error that it can't
+    // write with its code and message alone: the line names no cause, which fits both.
+    fail("the rack cut this error: it dropped its data, or the end of its message");
   }
   console.log(JSON.stringify(body.value, null, 2));
   if (body.cut === true) {

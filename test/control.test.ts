@@ -823,7 +823,9 @@ describe("the endpoint's fallbacks", () => {
       const swap = run(["ctl", "swap", "data", "--url", url], FIXTURES, env);
       expect(await swap.exited()).toBe(1);
       expect(swap.output).toContain("rack: RACK_SWAP_REJECTED: the start of a long message…");
-      expect(swap.output).toContain("rack: the rack cut this error to fit 4096 characters as JSON");
+      expect(swap.output).toContain(
+        "rack: the rack cut this error: it dropped its data, or the end of its message",
+      );
     } finally {
       await stand.stop(true);
     }

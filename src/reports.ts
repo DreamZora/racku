@@ -17,9 +17,10 @@ import type { LogEntry } from "./log.ts";
  */
 export interface ReportedError extends WireError {
   /**
-   * Present when the rack cut the error to fit 4,096 characters as JSON: it lost its data, and
+   * Present when the rack cut the error: it lost its data, to fit 4,096 characters as JSON, and
    * then, should it still not fit, a code longer than 256 characters was cut to 256, and its
-   * message at its end, each ending in `…`. Only the rack sets it. A record of `events()` may cut
+   * message at its end, each ending in `…`. Only the rack sets it, and its management endpoint for
+   * an error that it could answer only with its code and message. A record of `events()` may cut
    * its error further, as its `cut` says.
    */
   cut?: true;
