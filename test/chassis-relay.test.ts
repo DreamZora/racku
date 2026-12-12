@@ -2,9 +2,10 @@
  * Tests of what the chassis relays do with the messages that they send over the channel between
  * them, `src/chassis/relay.ts`: the outcome of a message that can't cross a process by its kind
  * and channel, the drop of a malformed one, a log notice that crosses with its data as the Worker
- * host writes it, and is dropped as malformed when it can't cross, the errors of `send()` that Bun
- * throws, the counts of a link's events with which a relay reports a dropped event as taken, and
- * the relays' warnings, whose data the main thread's check of a log notice takes.
+ * host writes it, and is dropped as malformed when it can't cross, the cut of a log message too
+ * long to cross, the errors of `send()` that Bun throws, the counts of a link's events with which
+ * a relay reports a dropped event as taken, and the relays' warnings, whose data the main thread's
+ * check of a log notice takes.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
@@ -210,6 +211,59 @@ describe("outbound()", () => {
         });
       }
     }
+  });
+
+  describe("the cut of a log message too long to cross a process", () => {
+    const note = "… (message cut: too long to cross a process)";
+
+    /** The notice that an outcome sends, its message's length checked before the whole notice. */
+    const sentNotice = (outcome: Outcome, length: number): unknown => {
+      if (outcome.act !== "send") throw new Error(`expected a send, not ${outcome.act}`);
+      expect((outcome.message as { message: string }).message).toHaveLength(length);
+      expect(outcome.x).toEqual([]);
+      expect(outcome.back).toEqual([]);
+      return outcome.message;
+    };
+
+    // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+    test("cuts a message of 2^24 characters to 1,024, its first 980 and the note, and keeps the notice's other fields", () => {
+      const data = '{"order":42}';
+      for (const fill of ["x", "Ā"]) {
+        const long = fill.repeat(2 ** 24);
+        const cut = `${fill.repeat(980)}${note}`;
+        const withData = { op: "log", level: "warn", message: long, data };
+        expect(sentNotice(outbound(withData, toRack), 1_024)).toEqual({
+          ...withData,
+          message: cut,
+        });
+        const withCut = { op: "log", level: "error", message: long, cut: true, other: [1] };
+        expect(sentNotice(outbound(withCut, toRack), 1_024)).toEqual({ ...withCut, message: cut });
+        // The notice that the host received doesn't change.
+        expect(withData.message).toBe(long);
+      }
+    });
+
+    // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+    test("sends a message of 2^24 - 1 characters as it is, and leaves one that isn't text to the bridge's check", () => {
+      const below = { op: "log", level: "info", message: "x".repeat(2 ** 24 - 1), data: "{}" };
+      expect(sentNotice(outbound(below, toRack), 2 ** 24 - 1)).toBe(below);
+      // A boxed string isn't text, which isControlNotice() refuses.
+      const boxed = { op: "log", level: "info", message: Object("x".repeat(2 ** 24)) };
+      const outcome = outbound(boxed, toRack);
+      expect(outcome.act === "send" && outcome.message).toBe(boxed);
+      expect(isControlNotice(boxed)).toBe(false);
+    });
+
+    // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+    test("keeps 979 characters where the 980th is the first half of a surrogate pair", () => {
+      const message = `${"x".repeat(979)}😀${"x".repeat(2 ** 24 - 981)}`;
+      expect(message).toHaveLength(2 ** 24);
+      const notice = { op: "log", level: "info", message };
+      expect(sentNotice(outbound(notice, toRack), 1_023)).toEqual({
+        ...notice,
+        message: `${"x".repeat(979)}${note}`,
+      });
+    });
   });
 });
 

@@ -2,7 +2,8 @@
  * Tests of the wire between a chassis bridge and its host, `src/chassis/wire.ts`: the walk that
  * finds what can't cross a process, at any depth and in every container that a structured clone
  * carries; the child's first message and its token; the envelopes that the bridge checks; the
- * ports and counters that a control request hands over; and the errors of refusals.
+ * ports and counters that a control request hands over; the errors of refusals; and the cut of a
+ * log message too long to cross, with its note.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261210_082430-chassis-form.md#the-channel
@@ -10,6 +11,7 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
  */
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
@@ -17,11 +19,14 @@ import {
   bunBuild,
   COUNTERS_MS,
   type CrossingRequest,
+  CUT_LOG_MESSAGE_MAX,
   crossing,
   HOST_ARGUMENT,
   inputError,
   isHello,
   isToBridge,
+  LOG_MESSAGE_TOO_LONG,
+  MESSAGE_CUT,
   newToken,
   outputError,
   PROTOCOL,
@@ -477,5 +482,14 @@ describe("the errors of refusals", () => {
       code: "RACK_HOOK_FAILED",
       message: "snapshot returned a value that can't cross a process",
     });
+  });
+});
+
+describe("the cut of a log message too long to cross a process", () => {
+  // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+  test("starts at 2^24 characters, keeps 1,024 at most, and ends with the note", () => {
+    expect(LOG_MESSAGE_TOO_LONG).toBe(16_777_216);
+    expect(CUT_LOG_MESSAGE_MAX).toBe(1_024);
+    expect(MESSAGE_CUT).toBe(" (message cut: too long to cross a process)");
   });
 });

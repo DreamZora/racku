@@ -1,22 +1,27 @@
 /**
  * What the chassis relays, the bridge and the host, do with each message that they send over the
  * channel between them: they walk it, and refuse one that holds a value that can't cross a
- * process by its kind; they take an error of `send()` for a refusal, a closed channel, or a
- * failure of their own; at the relay that sends a link's events over the channel, they count the
- * events that it sends and drops, and report each dropped one as taken; and they word their own
- * warnings, whose data they write as the Worker host writes its own.
+ * process by its kind, once the host has cut the message of a log notice too long to cross; they
+ * take an error of `send()` for a refusal, a closed channel, or a failure of their own; at the
+ * relay that sends a link's events over the channel, they count the events that it sends and
+ * drops, and report each dropped one as taken; and they word their own warnings, whose data they
+ * write as the Worker host writes its own.
  *
  * A relay reads the fields of a message that it passes on only to act on it: to refuse it, or to
  * drop the data of its error, it reads the message's kind, id, and stream, an event's name, a
- * reply's id, or an error's code and message; to count a link's events, the kind of each message
- * and the count of each `taken`. Every other message passes unread, and its receiver checks it,
- * as for `sled`. A message whose fields that a relay reads to refuse it fail is dropped, with the
- * relay's warning, and the relay goes on.
+ * reply's id, or an error's code and message; to cut a log notice's message, the notice's `op`
+ * and the length of its message; to count a link's events, the kind of each message and the count
+ * of each `taken`. Every other message passes unread, and its receiver checks it, as for `sled`.
+ * A message whose fields that a relay reads to refuse it fail is dropped, with the relay's
+ * warning, and the relay goes on.
  *
  * A relay has no rule for a log notice's data: the Worker host writes it as JSON text, which
  * crosses a process, and the relay reads none of it. A log notice has no refusal, so one that
  * can't cross, which only code that took the device's control port, or a defect of racku's,
- * posts, is dropped as malformed, with the host's warning for the control port.
+ * posts, is dropped as malformed, with the host's warning for the control port. The host cuts a
+ * log message of 2^24 characters or more to at most 1,024 characters, with a note, so that no log
+ * entry holds the channel, and the counters behind it, for long, nor comes near what Bun's IPC
+ * can't carry.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261210_082430-chassis-form.md#bounds
@@ -29,11 +34,21 @@
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#the-rule-for-log-data
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-log-notice-that-cant-cross
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
  */
-import { type WireError, writeLogData } from "../errors.ts";
+import { cutText, type WireError, writeLogData } from "../errors.ts";
 import type { LogNotice, Taken } from "../protocol.ts";
 import type { StreamSlot } from "../streams.ts";
-import { crossing, inputError, outputError, replyError, requestError } from "./wire.ts";
+import {
+  CUT_LOG_MESSAGE_MAX,
+  crossing,
+  inputError,
+  LOG_MESSAGE_TOO_LONG,
+  MESSAGE_CUT,
+  outputError,
+  replyError,
+  requestError,
+} from "./wire.ts";
 
 /** A relay: the bridge, in a Worker of the rack's process, or the host, on the child's main thread. */
 export type RelaySide = "bridge" | "host";
@@ -60,10 +75,11 @@ export type Lane =
 /**
  * What a relay does with a message that it would send over its channel:
  * - `send`: it sends `message` over the channel, moving the buffers `x`, and posts `back` where
- *   the message came from. For a message that can cross, `message` is the message itself. For one
- *   that can't, it is the failure that replaces a result or a reply, or the message without the
- *   data of its error, and holds text and numbers only; `back` is the cancel of a refused result's
- *   output stream;
+ *   the message came from. For a message that can cross, `message` is the message itself, or for a
+ *   log notice whose message was too long to cross, the notice with its message cut. For one that
+ *   can't, it is the failure that replaces a result or a reply, or the message without the data of
+ *   its error, and holds text and numbers only; `back` is the cancel of a refused result's output
+ *   stream;
  * - `back`: it sends nothing, and posts `back` where the message came from: the failed result of a
  *   refused call, with the cancel of its input stream, or the failed reply to a refused request;
  * - `event`: it drops the event, reports it as taken toward its provider with
@@ -83,15 +99,38 @@ const MALFORMED: Outcome = { act: "malformed" };
 /**
  * What a relay does with a message that it would send over its channel: it walks the message,
  * sends one that can cross with the buffers to move, and refuses one that can't by its kind, as
- * {@link refusal} does.
+ * {@link refusal} does. Toward the rack, at the host, it first cuts the message of a log notice
+ * that is too long to cross a process, as {@link cutLogMessage} does, and goes on with the notice
+ * so cut.
  *
  * @param message The message as the relay received it, a structured clone.
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
  */
 export function outbound(message: unknown, lane: Lane): Outcome {
-  const buffers = crossing(message);
-  if (buffers !== undefined) return { act: "send", message, x: buffers, back: [] };
-  return refusal(message, lane);
+  const sent = lane.to === "rack" ? cutLogMessage(message) : message;
+  const buffers = crossing(sent);
+  if (buffers !== undefined) return { act: "send", message: sent, x: buffers, back: [] };
+  return refusal(sent, lane);
+}
+
+/**
+ * A message toward the rack, with the message of a log notice cut when it is text of
+ * {@link LOG_MESSAGE_TOO_LONG} characters or more, too long to cross a process: to its start, the
+ * last character of which is `…`, and {@link MESSAGE_CUT}, {@link CUT_LOG_MESSAGE_MAX} characters
+ * in all, or one fewer where the cut would fall between the two halves of a character outside the
+ * Basic Multilingual Plane. The notice keeps its level, its data, its `cut`, and any other field,
+ * as they came. Any other message, and a log notice whose message is shorter or isn't text, comes
+ * back as it came. It acts on a message's `op` and on the length of a log notice's message only.
+ *
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+ */
+function cutLogMessage(message: unknown): unknown {
+  if (!isRecord(message) || message.op !== "log") return message;
+  const text = message.message;
+  if (typeof text !== "string" || text.length < LOG_MESSAGE_TOO_LONG) return message;
+  const kept = cutText(text, CUT_LOG_MESSAGE_MAX - MESSAGE_CUT.length);
+  return { ...message, message: `${kept}${MESSAGE_CUT}` };
 }
 
 /**
@@ -109,10 +148,11 @@ export function outbound(message: unknown, lane: Lane): Outcome {
  *   sent on in its place.
  * - Anything else is malformed: no message of racku's of its kind holds such a value. That holds
  *   for a log notice too, whose fields the Worker host gives as text, its data included, or as
- *   `true`, its `cut`: the host drops one that can't cross, with its warning for the control port,
- *   {@link forgedControl}. So is a message whose fields that the outcome reads fail: a kind, an
- *   id, or a stream slot of the wrong type, an event's name or an error's code or message that
- *   isn't text.
+ *   `true`, its `cut`, and whose message {@link outbound} has cut when it was too long to cross:
+ *   the host drops one that can't cross, with its warning for the control port,
+ *   {@link forgedControl}. So is a message whose fields that the outcome reads fail: a kind, an id,
+ *   or a stream slot of the wrong type, an event's name or an error's code or message that isn't
+ *   text.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check

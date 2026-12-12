@@ -1,8 +1,9 @@
 /**
  * The wire between a chassis bridge and its host: the constants that both share, the envelopes of
  * the one IPC channel between them, the child's first message and its token, the walk that finds
- * what can't cross a process, the ports and counters that a control request hands over, and the
- * errors with which a relay refuses what can't cross.
+ * what can't cross a process, the ports and counters that a control request hands over, the
+ * errors with which a relay refuses what can't cross, and the length from which the host cuts a
+ * log message too long to cross, with the note of the cut.
  *
  * ```text
  * rack process                                     child process, one per instance
@@ -20,6 +21,7 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import racku from "../../package.json" with { type: "json" };
@@ -473,6 +475,36 @@ export function requestError(where: string, what: string): WireError {
 export function replyError(what: string): WireError {
   return { code: "RACK_HOOK_FAILED", message: `${what} returned a value that ${CANT_CROSS}` };
 }
+
+/**
+ * The length, in characters, from which the message of a log notice that the host sends toward
+ * the rack is too long to cross a process: 2^24. The host cuts such a message to at most
+ * {@link CUT_LOG_MESSAGE_MAX} characters before it sends the notice, so that no log entry holds
+ * the channel, and the counters that the watchdogs read behind it, for more than a small part of
+ * the shortest watchdog timeout, 1,000 ms, and none comes near what Bun 1.4.4's IPC can't carry: a
+ * string of 2^30 - 1 characters, which its receiver fails to take, and a message whose strings
+ * pass about 2 GiB, for which `send()` throws. The length rests on how much Bun's IPC carries, and
+ * how fast, on each system, so a minor or a patch version may lower it.
+ *
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+ */
+export const LOG_MESSAGE_TOO_LONG = 2 ** 24;
+
+/**
+ * The most characters of a log notice's message that the host cut, {@link MESSAGE_CUT} included,
+ * as many as the feed of `events()` keeps of a message too long for its record.
+ *
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+ */
+export const CUT_LOG_MESSAGE_MAX = 1_024;
+
+/**
+ * The note that ends a log notice's message that the host cut, after the message's first
+ * characters and `…`, so that the entry says why its message changed.
+ *
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+ */
+export const MESSAGE_CUT = " (message cut: too long to cross a process)";
 
 /** Whether `value` is an object, not an array, whose fields can be read. */
 function isRecord(value: unknown): value is Record<string, unknown> {
