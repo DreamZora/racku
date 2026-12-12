@@ -382,6 +382,32 @@ describe("active rollback", () => {
     ]);
   });
 
+  // rollback() passes over a record by its firmware, not by its cause. A restart rebuilds the
+  // device from its file, so one after an edit that changed its build changes the firmware, and
+  // rollback() undoes it as any other update, to the firmware that ran before it.
+  // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#active-rollback
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+  test("after a restart that rebuilt an edited file, rollback goes back to the firmware before the restart", async () => {
+    const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
+    const { running } = await startRack(COUNTER_RACK, { baseDir: created.dir });
+    await created.write("devices/counter.ts", counter("v2"));
+    await running.reload();
+    const v2 = counterStatus(running)?.firmware ?? null;
+    await created.write("devices/counter.ts", counter("v3"));
+    const restarted = await running.restart("counter");
+    const v3 = counterStatus(running)?.firmware ?? null;
+    expect(v3).not.toBe(v2);
+    expect(restarted.map((result) => [result.device, result.from, result.to])).toEqual([
+      ["counter", v2, v3],
+    ]);
+    expect((await inc(running)).version).toBe("v3");
+    const results = await running.rollback("counter");
+    expect(results.map((result) => [result.device, result.from, result.to, result.mode])).toEqual([
+      ["counter", v3, v2, "hot"],
+    ]);
+    expect((await inc(running)).version).toBe("v2");
+  });
+
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
   test("after a reload that changes only the configuration, rollback goes back to the firmware before the current one, and keeps the configuration", async () => {
     const created = await app({
