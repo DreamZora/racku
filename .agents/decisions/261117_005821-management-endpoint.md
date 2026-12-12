@@ -153,6 +153,7 @@ Measured on 2026-11-17 on Bun 1.4.4 and Linux, with probes outside the repositor
   - `start()` opens the endpoint with the `control` option, once the rack runs, and closes it in `stop()`.
   - `rack start` and `rack dev` open their own in `src/cli.ts`, whose `stop` runs the same shutdown as a signal, so the process exits after `rack ctl stop`.
 - **The command:** `rack ctl`, `--control-port`, and flags that take values are in `src/cli.ts`.
+- **Answers that are always JSON**, as [The management endpoint](261210_222701-error-data-in-reports.md#the-management-endpoint) decides, which comes first in [The protocol](#the-protocol): `serve` encodes a result with `resultAnswer`, which answers `{ "ok": true, "value": null, "cut": true }` for a result that JSON can't write, and an error in its reported form with `errorAnswer`. Both servers have `failedAnswer` as their `error` handler, which answers HTTP 500 with the JSON of a `RACK_INVALID_OUTPUT` error, and each logs through `ControlOptions.log`. `rack ctl` reads the JSON error of an answer other than HTTP 200, and says on standard error when a result or an error was cut.
 - **Details that Bun shaped.**
   - Bun creates a socket with the mode its umask allows, 775 in the probe. The private directory keeps others out until `chmod` narrows the socket to 600.
   - Bun removes the socket file when the server stops.
