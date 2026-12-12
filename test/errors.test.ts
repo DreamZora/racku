@@ -563,6 +563,41 @@ describe("a device's log data", () => {
     expect(writeLogData(proxy)).toEqual({ cut: true });
   });
 
+  // A device's own typed array, unlike a clone, can have a length of its own, or a class whose
+  // getter gives less; read so, 4,000,000 bytes held the device's thread for 1.5 to 1.9 s while
+  // JSON enumerated their indices.
+  // @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+  // @decision .agents/decisions/261211_073412-device-log-data.md#bounds
+  test("charges a typed array each of its elements, whatever its own length or its class's says", () => {
+    class Shorter extends Uint8Array {}
+    Object.defineProperty(Shorter.prototype, "length", { get: () => 0 });
+    const own = Object.defineProperty(new Uint8Array(4_000_000), "length", { value: 0 });
+    const shorter = new Shorter(4_000_000);
+    expect([own.length, shorter.length]).toEqual([0, 0]);
+    for (const data of [own, shorter, { own }]) {
+      const started = performance.now();
+      const { written, work } = measureLogData(data);
+      const ms = performance.now() - started;
+      expect(written).toEqual({ cut: true });
+      // Cut as the typed array pays, before JSON enumerates its indices.
+      expect(work.visits).toBeLessThanOrEqual(2);
+      expect(ms).toBeLessThan(1_000);
+    }
+    // So does an error's data, which the Worker host's own entries write from the device's error.
+    expect(measureReported(new RackError("C", "m", { shorter })).work.visits).toBeLessThan(3);
+    // In a text, String() joins every element, so the typed array pays for each there too.
+    expect(writeLogData(cycleFirst(1, own))).toEqual({ cut: true });
+    const small = Object.defineProperty(new Uint8Array([1, 2, 3]), "length", { value: 0 });
+    for (const typed of [small, new Shorter([4, 5])]) {
+      const loop = cycleFirst(1, typed);
+      expect(writeLogData(loop)).toEqual({ data: JSON.stringify(String(loop)) });
+    }
+    // A DataView has no elements, so one with a field named length pays for that field alone.
+    const view = Object.assign(new DataView(new ArrayBuffer(2)), { length: 1_000_000_000 });
+    expect(writeLogData(view)).toEqual({ data: '{"length":1000000000}' });
+    expect(writeLogData(cycleFirst(1, view))).toEqual({ data: '",[object DataView]"' });
+  });
+
   // The Worker host's own entries share the bound of log data with an error in its reported form.
   // @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
   test("an error made within less than the bound loses its data first, then a long code, then the end of its message", () => {

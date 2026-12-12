@@ -741,11 +741,37 @@ function objectCharge(value: object, budget: Budget, entered: Set<unknown>): [un
       return [flag, flag ? 4 : 5];
     }
   }
-  // JSON enumerates a typed array's indices before it hands the replacer the first. A DataView
-  // passes ArrayBuffer.isView too, without a length: JSON writes it as {}.
-  const elements = ArrayBuffer.isView(value) ? (value as { length?: unknown }).length : undefined;
+  // JSON enumerates a typed array's indices before it hands the replacer the first.
+  const elements = elementsOf(value);
   entered.add(value);
-  return [value, 2 + (typeof elements === "number" ? elements : 0)];
+  return [value, 2 + (elements ?? 0)];
+}
+
+/** The prototype from which every kind of typed array inherits. */
+const TYPED_ARRAY: object = Object.getPrototypeOf(Uint8Array.prototype);
+
+/** The getter of {@link TYPED_ARRAY}'s tag: a typed array's kind; `undefined` for any other value. */
+const typedArrayKind = Object.getOwnPropertyDescriptor(TYPED_ARRAY, Symbol.toStringTag)?.get;
+
+/** The getter of {@link TYPED_ARRAY}'s `length`: a typed array's number of elements. */
+const typedArrayLength = Object.getOwnPropertyDescriptor(TYPED_ARRAY, "length")?.get;
+
+/**
+ * A typed array's number of elements, which JSON enumerates as indices, and `join` writes;
+ * `undefined` for any other value, a `DataView` included. It calls the getters of the prototype of
+ * every typed array, which read what makes the value one, and which no field or class of the value
+ * shadows. So a device's own typed array pays for each element also when it has a `length` of its
+ * own, or its class's getter gives less, and a `DataView` with a field named `length` pays for no
+ * elements.
+ *
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-bound
+ * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ */
+function elementsOf(value: object): number | undefined {
+  // Neither getter throws: the first gives undefined for a value that isn't a typed array.
+  if (typedArrayKind?.call(value) === undefined) return undefined;
+  const length: unknown = typedArrayLength?.call(value);
+  return typeof length === "number" ? length : undefined;
 }
 
 /**
@@ -877,8 +903,8 @@ class TextMaker {
         return;
       }
     }
-    const length = ArrayBuffer.isView(value) ? (value as { length?: unknown }).length : undefined;
-    if (typeof length === "number") {
+    const length = elementsOf(value);
+    if (length !== undefined) {
       this.#typed(value as unknown as ArrayLike<number | bigint>, length);
       return;
     }
