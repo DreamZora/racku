@@ -14,7 +14,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { type RackHandle, slot } from "racku";
-import { CUT_ERROR, shortHash } from "../src/dashboard/page/format.ts";
+import { CUT_ERROR, CUT_RECORD, shortHash } from "../src/dashboard/page/format.ts";
 import {
   Cli,
   CONTROL_DIR,
@@ -504,8 +504,9 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
 
   // @doc docs/guides/managing.md#the-dashboard
   // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
+  // @decision .agents/decisions/261211_073412-device-log-data.md#impact
   test(
-    "marks an error that the rack cut, in a device's details, its updates, and the history",
+    "marks an error that the rack cut, in a device's details, its updates, and the history, and a record of the feed whose data it cut",
     async () => {
       const cut = {
         code: "RACK_SWAP_REJECTED",
@@ -535,6 +536,12 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
         { ...update, seq: 2, from: "aaaa1111", to: "cccc3333", error: cut },
         { ...update, seq: 1, from: "aaaa1111", to: "bbbb2222", error: whole },
       ];
+      // A device's log entry whose data the rack cut in the device's thread, and one whole.
+      const entry = { type: "log", level: "info", device: "cache", time: Date.now() };
+      const records = [
+        { ...entry, seq: 1, message: "logged too much", cut: true },
+        { ...entry, seq: 2, message: "logged a little", data: { a: 1 } },
+      ];
       const endpoint = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
@@ -548,6 +555,7 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
           }
           if (op === "status") return Response.json({ ok: true, value: [device] });
           if (op === "history") return Response.json({ ok: true, value: history });
+          if (op === "events") return Response.json({ ok: true, value: records });
           return Response.json({ ok: true, value: [] });
         },
       });
@@ -581,6 +589,13 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
       const updates = ".device-view .history-table tbody tr[data-seq";
       expect(await markOf(`${updates}="2"]`)).toBe(CUT_ERROR);
       expect(await markOf(`${updates}="1"]`)).toBeNull();
+      const events = ".event-list li[data-seq";
+      await page.waitFor(
+        `document.querySelectorAll(${JSON.stringify(`${events}]`)}).length === 2`,
+        SHOWN_MS,
+      );
+      expect(await markOf(`${events}="1"]`)).toBe(CUT_RECORD);
+      expect(await markOf(`${events}="2"]`)).toBeNull();
       expect(page.messages).toEqual([]);
     },
     TEST_MS,

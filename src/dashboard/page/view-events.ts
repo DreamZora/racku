@@ -16,7 +16,7 @@ import {
   type Level,
   levelOf,
 } from "./feed.ts";
-import { formatCount, formatTime } from "./format.ts";
+import { CUT_RECORD, formatCount, formatTime } from "./format.ts";
 import { icon } from "./icons.ts";
 
 const ALL = "*";
@@ -181,17 +181,7 @@ export class EventsView {
         { class: "event-text" },
         el("span", { class: "event-type" }, record.type),
         el("span", { class: "event-summary" }, text.summary),
-        record.cut === true
-          ? el(
-              "span",
-              {
-                class: "mark cut",
-                title:
-                  "The rack cut this record, or its error, to fit 4,096 characters as JSON: it dropped data, and cut messages",
-              },
-              "cut",
-            )
-          : null,
+        record.cut === true ? el("span", { class: "mark cut", title: CUT_RECORD }, "cut") : null,
         text.error === null ? null : el("span", { class: "error-text" }, text.error),
         text.data === null ? null : el("code", { class: "data" }, text.data),
       ),

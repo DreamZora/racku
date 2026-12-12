@@ -307,6 +307,16 @@ export function visibleText(text: string): string {
 export const CUT_ERROR = "cut by the rack, which dropped its data, or the end of its message";
 
 /**
+ * The title of the page's mark of a record of the feed that carries `cut: true`: the rack cut the
+ * record, or what it holds, such as its error, or the data of a device's log entry, which the rack
+ * cuts in the device's thread.
+ *
+ * @decision .agents/decisions/261211_073412-device-log-data.md#impact
+ */
+export const CUT_RECORD =
+  "The rack cut this record, or what it holds, such as its error or a device's log data, to fit 4,096 characters as JSON: it dropped data, or cut messages";
+
+/**
  * Writes an error as the page shows it: `CODE: message`, its message's control characters escaped,
  * and a mark after it when the rack cut it.
  *
