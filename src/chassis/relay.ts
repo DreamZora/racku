@@ -223,7 +223,10 @@ function cancelOf(slot: StreamSlot | undefined, error: WireError): unknown[] {
   return slot === undefined ? [] : [{ t: "stream", k: "cancel", s: slot[1], error }];
 }
 
-/** The messages of `Subprocess.send()` on a channel that has closed, or of a child that exited. */
+/** The code of the error of `Subprocess.send()` on a closed channel, or to a child that exited. */
+const CLOSED_CODE = "ERR_IPC_CHANNEL_CLOSED";
+
+/** The messages of that error, for a later Bun that gives it without its code. */
 const CLOSED: ReadonlySet<string> = new Set([
   "Subprocess.send() can only be used if an IPC channel is open.",
   "Subprocess.send() cannot be used after the process has exited.",
@@ -235,7 +238,8 @@ const CLOSED: ReadonlySet<string> = new Set([
  *   gets the outcome of {@link refusal}, while the channel carries the next message;
  * - `closed`: the bridge's channel has closed, or its child has exited, which can come before the
  *   bridge learns of either. The bridge drops the message and goes on: the child's end follows,
- *   and names the crash;
+ *   and names the crash. Bun 1.4.4 throws an `Error` whose code is `ERR_IPC_CHANNEL_CLOSED` then,
+ *   with one of two messages, by either of which the relay knows it;
  * - `failed`: any other error, a failure of the relay itself.
  *
  * The host's `process.send()` drops a message on a closed channel without an error.
@@ -245,7 +249,12 @@ const CLOSED: ReadonlySet<string> = new Set([
 export function sendFailure(error: unknown): "refused" | "closed" | "failed" {
   if (error instanceof RangeError) return "refused";
   if (isRecord(error) && error.name === "DataCloneError") return "refused";
-  if (error instanceof Error && CLOSED.has(error.message)) return "closed";
+  if (
+    error instanceof Error &&
+    ((error as { code?: unknown }).code === CLOSED_CODE || CLOSED.has(error.message))
+  ) {
+    return "closed";
+  }
   return "failed";
 }
 

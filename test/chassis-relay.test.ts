@@ -268,6 +268,12 @@ describe("sendFailure()", () => {
     expect(
       sendFailure(new Error("Subprocess.send() cannot be used after the process has exited.")),
     ).toBe("closed");
+    // By its code, whatever a later Bun words it.
+    const reworded = Object.assign(new Error("the channel is closed"), {
+      code: "ERR_IPC_CHANNEL_CLOSED",
+    });
+    expect(sendFailure(reworded)).toBe("closed");
+    expect(sendFailure(Object.assign(new Error("closed"), { code: "EPIPE" }))).toBe("failed");
     expect(sendFailure(new Error("Subprocess.send() failed"))).toBe("failed");
     expect(sendFailure(new TypeError("x is not a function"))).toBe("failed");
     expect(sendFailure("a thrown string")).toBe("failed");
@@ -285,13 +291,17 @@ describe("sendFailure()", () => {
     });
     try {
       await ready.promise;
-      const outcome = (value: unknown): string => {
+      const thrown = (value: unknown): unknown => {
         try {
           child.send(value);
-          return "sent";
+          return undefined;
         } catch (error) {
-          return sendFailure(error);
+          return error;
         }
+      };
+      const outcome = (value: unknown): string => {
+        const error = thrown(value);
+        return error === undefined ? "sent" : sendFailure(error);
       };
       let deep: unknown = 0;
       for (let level = 0; level < 100_000; level++) deep = { deep };
@@ -300,9 +310,13 @@ describe("sendFailure()", () => {
       // The channel carries the next message.
       expect(outcome({ next: 1 })).toBe("sent");
       child.disconnect();
-      expect(outcome({ after: "disconnect" })).toBe("closed");
+      const afterDisconnect = thrown({ after: "disconnect" });
+      expect(sendFailure(afterDisconnect)).toBe("closed");
+      expect((afterDisconnect as { code?: unknown }).code).toBe("ERR_IPC_CHANNEL_CLOSED");
       await child.exited;
-      expect(outcome({ after: "exit" })).toBe("closed");
+      const afterExit = thrown({ after: "exit" });
+      expect(sendFailure(afterExit)).toBe("closed");
+      expect((afterExit as { code?: unknown }).code).toBe("ERR_IPC_CHANNEL_CLOSED");
     } finally {
       child.kill();
     }
