@@ -24,8 +24,11 @@ import {
   chatClient,
   commandTools,
   type DecisionPort,
+  type DecisionRequest,
   decisionClient,
   type GenerationPort,
+  type GenerationRequest,
+  type GenerationTask,
   generationClient,
   sendChat,
   sendDecision,
@@ -263,6 +266,37 @@ describe("clients", () => {
     });
     await chatClient(port, vendor, { timeout: 5_000 }).complete(chat(), { timeout: undefined });
     expect(seen).toEqual([600_000, 5_000]);
+  });
+
+  test("a client's call that fails its checks returns a promise that rejects with AI_INVALID, before the port gets the call", async () => {
+    let called = 0;
+    const port = () => {
+      called++;
+      return Promise.resolve(undefined as never);
+    };
+    const chatting = chatClient({ complete: port, stream: port }, { api: "openai.chat" });
+    const images = generationClient({ start: port, get: port, cancel: port }, { api: "bfl.flux" });
+    const deciding = decisionClient({ decide: port }, { api: "typesafe.systemone" });
+    const bad = { timeout: Number.NaN };
+    const attempts: (() => Promise<unknown>)[] = [
+      () => chatting.complete(chat(), bad),
+      () => chatting.stream(chat(), bad),
+      () => images.start({} as GenerationRequest, bad),
+      () => images.get({} as GenerationTask, bad),
+      () => images.cancel({} as GenerationTask, bad),
+      () => deciding.decide({} as DecisionRequest, bad),
+      // The setting that a call's headers make is checked as it starts too.
+      () => chatting.complete(chat(), { headers: { "not a token": "x" } }),
+    ];
+    for (const attempt of attempts) {
+      let returned: Promise<unknown> | undefined;
+      expect(() => {
+        returned = attempt();
+      }).not.toThrow();
+      expect(returned).toBeInstanceOf(Promise);
+      expect((await failure(() => returned))?.code).toBe("AI_INVALID");
+    }
+    expect(called).toBe(0);
   });
 });
 

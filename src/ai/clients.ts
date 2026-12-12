@@ -27,7 +27,8 @@ export interface AiCallOptions {
   signal?: AbortSignal;
   /**
    * The call's timeout, in milliseconds from 1 to 2 147 483 647: the client's, by default, or for
-   * `undefined` or `null`. The client checks it before the port gets the call.
+   * `undefined` or `null`. The client checks it before the port gets the call, and the call rejects
+   * with `AI_INVALID` for another value.
    */
   timeout?: number;
   /** Headers that this request adds, over the setting's. */
@@ -151,9 +152,10 @@ function callOptionsOf(options: AiCallOptions, timeout: number): PortCallOptions
  * @param options `timeout`, of each call: 600 000 ms by default.
  * @returns The client.
  * @throws RackError `AI_INVALID` for a setting that doesn't fit, here and in `use()`, and for a
- *   `timeout` of the client, or of a call, that isn't a number of milliseconds from 1 to
- *   2 147 483 647, before the port gets the call. Its calls fail as the port's calls do, such as
- *   with `AI_VENDOR` for the vendor's error.
+ *   `timeout` that isn't a number of milliseconds from 1 to 2 147 483 647. A call rejects with
+ *   `AI_INVALID`, before the port gets it, for such a `timeout` of its own, or for `headers` and
+ *   `body` that make a setting that doesn't fit; otherwise its calls fail as the port's calls do,
+ *   such as with `AI_VENDOR` for the vendor's error.
  */
 export function chatClient(
   port: ChatPort,
@@ -163,7 +165,8 @@ export function chatClient(
   let setting = checkVendor(vendor, "chat");
   const timeout = timeoutOf(options, 600_000);
   return {
-    complete: (request, call = {}) =>
+    // Each call is async, so a check of its options rejects the promise that it returns.
+    complete: async (request, call = {}) =>
       port.complete(
         { vendor: settingFor(setting, call, "chat"), request },
         callOptionsOf(call, timeout),
@@ -194,8 +197,9 @@ export function chatClient(
  * @param options `timeout`, of each call: 600 000 ms by default.
  * @returns The client.
  * @throws RackError `AI_INVALID` for a setting that doesn't fit, here and in `use()`, and for a
- *   `timeout` of the client, or of a call, that isn't a number of milliseconds from 1 to
- *   2 147 483 647, before the port gets the call.
+ *   `timeout` that isn't a number of milliseconds from 1 to 2 147 483 647. A call rejects with
+ *   `AI_INVALID`, before the port gets it, for such a `timeout` of its own, or for `headers` and
+ *   `body` that make a setting that doesn't fit.
  */
 export function generationClient(
   port: GenerationPort,
@@ -205,17 +209,18 @@ export function generationClient(
   let setting = checkVendor(vendor, "generation");
   const timeout = timeoutOf(options, 600_000);
   return {
-    start: (request, call = {}) =>
+    // Each call is async, so a check of its options rejects the promise that it returns.
+    start: async (request, call = {}) =>
       port.start(
         { vendor: settingFor(setting, call, "generation"), request },
         callOptionsOf(call, timeout),
       ),
-    get: (task, call = {}) =>
+    get: async (task, call = {}) =>
       port.get(
         { vendor: settingFor(setting, call, "generation"), task },
         callOptionsOf(call, timeout),
       ),
-    cancel: (task, call = {}) =>
+    cancel: async (task, call = {}) =>
       port.cancel(
         { vendor: settingFor(setting, call, "generation"), task },
         callOptionsOf(call, timeout),
@@ -235,8 +240,9 @@ export function generationClient(
  * @param options `timeout`, of each call: 30 000 ms by default.
  * @returns The client.
  * @throws RackError `AI_INVALID` for a setting that doesn't fit, here and in `use()`, and for a
- *   `timeout` of the client, or of a call, that isn't a number of milliseconds from 1 to
- *   2 147 483 647, before the port gets the call.
+ *   `timeout` that isn't a number of milliseconds from 1 to 2 147 483 647. A call rejects with
+ *   `AI_INVALID`, before the port gets it, for such a `timeout` of its own, or for `headers` and
+ *   `body` that make a setting that doesn't fit.
  */
 export function decisionClient(
   port: DecisionPort,
@@ -246,7 +252,8 @@ export function decisionClient(
   let setting = checkVendor(vendor, "decision");
   const timeout = timeoutOf(options, 30_000);
   return {
-    decide: (request, call = {}) =>
+    // Each call is async, so a check of its options rejects the promise that it returns.
+    decide: async (request, call = {}) =>
       port.decide(
         { vendor: settingFor(setting, call, "decision"), request },
         callOptionsOf(call, timeout),
