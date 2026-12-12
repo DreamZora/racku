@@ -325,6 +325,27 @@ export default device({
 });
 `;
 
+/**
+ * A device that gives its listener certificates whose `cert` throws a `RackError` with a message
+ * of 5,000 characters, so that the Worker host rejects them.
+ */
+const CERTS = `import { device, RackError } from "racku";
+
+export default device({
+  model: "web",
+  async powerOn(ctx) {
+    const listener = await ctx.serve({ port: 0, fetch: () => new Response("ok") });
+    const tls = {
+      get cert(): string {
+        throw new RackError("CERT_FAILED", "m".repeat(5_000));
+      },
+      key: "",
+    };
+    await listener.setTls(tls).catch(() => {});
+  },
+});
+`;
+
 describe("the Worker host's own entries that carry a device's error", () => {
   const apps: TempApp[] = [];
   afterEach(async () => {
@@ -380,6 +401,30 @@ describe("the Worker host's own entries that carry a device's error", () => {
     // As much of the message as fits.
     expect(JSON.stringify(data).length).toBeGreaterThan(4_080);
     expect("cut" in entry).toBe(false);
+  });
+
+  // @doc docs/reference/reports.md#the-log
+  test("a rejection of certificates whose error's message takes 5,000 characters keeps the URL, the code, and the start of the message, within 4,096 characters", async () => {
+    const created = await tempApp();
+    apps.push(created);
+    await created.write("devices/web.ts", CERTS);
+    const { rec } = await startRack(
+      { slots: { 1: slot("./devices/web.ts") } },
+      { baseDir: created.dir },
+    );
+    const entry = await waitFor(() =>
+      rec.logs.find((each) => each.message === "certificates rejected"),
+    );
+    expect(entry).toMatchObject({ level: "error", device: "web" });
+    expect("cut" in entry).toBe(false);
+    const data = entry.data as { url: string; error: Record<string, unknown> };
+    expect(data.url).toBe(rec.panelUrl("web"));
+    expect(data.error.code).toBe("CERT_FAILED");
+    expect(data.error.cut).toBe(true);
+    expect(data.error.message).toMatch(/^m+…$/);
+    expect(JSON.stringify(data).length).toBeLessThanOrEqual(4_096);
+    // As much of the message as fits.
+    expect(JSON.stringify(data).length).toBeGreaterThan(4_080);
   });
 
   // The function that makes the data of such an entry, which racku's entry points don't export.
