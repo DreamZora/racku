@@ -948,7 +948,15 @@ export class Backplane {
     }
     let counter = members.get(member);
     if (counter === undefined) {
-      counter = { kind: "rpc", calls: 0, ok: 0, errors: {}, pending: 0, queued: 0, timeMs: 0 };
+      counter = {
+        kind: "rpc",
+        calls: 0,
+        ok: 0,
+        errors: errorCounts(),
+        pending: 0,
+        queued: 0,
+        timeMs: 0,
+      };
       members.set(member, counter);
     }
     return counter;
@@ -1004,10 +1012,20 @@ function counted(counter: CalledRpcMetrics, started: number, outcome: Outcome): 
 /** The stream counters of a member, made when its calls first carry a stream. */
 function streamCounters(counter: CalledRpcMetrics | undefined): StreamMetrics {
   if (counter === undefined) {
-    return { opened: 0, open: 0, bytesSent: 0, bytesReceived: 0, errors: {} };
+    return { opened: 0, open: 0, bytesSent: 0, bytesReceived: 0, errors: errorCounts() };
   }
-  counter.streams ??= { opened: 0, open: 0, bytesSent: 0, bytesReceived: 0, errors: {} };
+  counter.streams ??= { opened: 0, open: 0, bytesSent: 0, bytesReceived: 0, errors: errorCounts() };
   return counter.streams;
+}
+
+/**
+ * An error-code counter that counts any code as a key of its own, `toString`, `constructor`, and
+ * `__proto__` included, as the Worker's counters do.
+ *
+ * @decision .agents/decisions/261117_185225-outside-call-metrics.md#decision
+ */
+function errorCounts(): Record<string, number> {
+  return Object.create(null) as Record<string, number>;
 }
 
 /** The code of an error that ends a call, as its caller receives it. */

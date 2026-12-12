@@ -420,4 +420,28 @@ export default device({
     await running.unplug("probe");
     expect((await running.metrics()).outside).toEqual({ ports: {}, unrouted: 0 });
   });
+
+  // Codes that name properties of every object count as any other, as the device counts them.
+  // @decision .agents/decisions/261117_185225-outside-call-metrics.md#decision
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#impact
+  test("errors count by code, toString, constructor, and __proto__ included, as the device counts them", async () => {
+    const { running } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });
+    for (const code of ["toString", "toString", "__proto__", "constructor", "NORMAL"]) {
+      const error = await errorOf(running.call("probe.probe", "fail", { code, message: code }));
+      expect(error.code).toBe(code);
+    }
+    const counted: [string, number][] = [
+      ["NORMAL", 1],
+      ["__proto__", 1],
+      ["constructor", 1],
+      ["toString", 2],
+    ];
+    const { devices, outside } = await running.metrics();
+    const errors = outside.ports["probe.probe"]?.fail?.errors ?? {};
+    expect(Object.entries(errors).sort()).toEqual(counted);
+    expect(JSON.parse(JSON.stringify(errors))).toEqual(Object.fromEntries(counted));
+    const served = devices[0]?.provides.probe?.fail;
+    const own = served !== undefined && "errors" in served ? served.errors : {};
+    expect(Object.entries(own).sort()).toEqual(counted);
+  });
 });
