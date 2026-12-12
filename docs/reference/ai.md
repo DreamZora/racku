@@ -780,9 +780,9 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 | `maxToolCalls` | 256 | a whole number of at least 1 | calls that run in a turn |
 | `maxParallelTools` | 8 | a whole number of at least 1 | calls that run at once |
 | `maxContinues` | 8 | a whole number of at least 0 | turns that `beforeStop` adds in a turn |
-| `modelTimeout` | 600,000 ms | 1 to 2 147 483 647 ms | each model call |
-| `toolTimeout` | 120,000 ms | 1 to 2 147 483 647 ms | each call, unless its tool gives its own |
-| `hookTimeout` | 30,000 ms | 1 to 2 147 483 647 ms | each hook, a `tools` function, and an `approval` function |
+| `modelTimeout` | 600 000 ms | 1 to 2 147 483 647 ms | each model call |
+| `toolTimeout` | 120 000 ms | 1 to 2 147 483 647 ms | each call, unless its tool gives its own |
+| `hookTimeout` | 30 000 ms | 1 to 2 147 483 647 ms | each hook, a `tools` function, and an `approval` function |
 | `retries` | `[1000, 4000, 15000]` | an array of 0 to 2 147 483 647 ms each | the delays before each retry of a model call |
 | `maxToolOutput` | 1 MiB | a whole number of at least 1 | the text and bytes of one result |
 | `maxStateBytes` | 64 MiB | a whole number of at least 1 | the text and bytes of a state |
@@ -806,7 +806,7 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 | `maxEnded` | 64 | states of ended runs kept, a whole number of at least 0, the oldest giving way |
 | `events` | `"steps"` | `"all"` emits `model` events too |
 | `emit` | none | sends each event, such as `ctx.emit.agent.event`; never awaited, and its failures counted in `host.dropped` |
-| `stopTimeout` | 10,000 ms | how long `stop()` waits for runs to pause before it interrupts them, from 1 to 2 147 483 647 ms, a fraction of a millisecond rounded up; keep it below the rack's `hookTimeout` |
+| `stopTimeout` | 10 000 ms | how long `stop()` waits for runs to pause before it interrupts them, from 1 to 2 147 483 647 ms, a fraction of a millisecond rounded up; keep it below the rack's `hookTimeout` |
 | `maxSnapshotBytes` | 256 MiB | the bound of `snapshot()`, a whole number of at least 1, beyond which the largest states of ended runs stay out |
 
 - `agentHost()` checks these numbers when it is called: one left out, or given as `undefined` or `null`, takes its default, and another value, `NaN`, `Infinity`, and a string included, fails with `AI_INVALID`.
