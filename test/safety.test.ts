@@ -480,6 +480,36 @@ describe("active rollback", () => {
     );
   });
 
+  // A restart of the store rebuilds its unchanged file, and reloads the client from the firmware
+  // that it runs, so both devices get a record that kept the firmware after the group's records.
+  // rollback() passes over them to the group replacement, and takes the whole group back.
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+  test("after a restart of its provider, rolling back a device of a group replacement takes the whole group back", async () => {
+    const created = await app({ "devices/store.ts": STORE, "devices/client.ts": CLIENT });
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/store.ts"), 2: slot("./devices/client.ts") } },
+      { baseDir: created.dir },
+    );
+    const before = running.status().map((s) => s.firmware);
+    await created.write("connectors.ts", CONNECTORS.replace("demo.store/v1", "demo.store/v2"));
+    await running.reload();
+    const [store = null, client = null] = running.status().map((s) => s.firmware);
+    const restarted = await running.restart("store");
+    expect(restarted.map((result) => [result.device, result.from, result.to])).toEqual([
+      ["store", store, store],
+      ["client", client, client],
+    ]);
+    const results = await running.rollback("store");
+    expect(results.map((result) => [result.device, result.mode])).toEqual([
+      ["store", "cold"],
+      ["client", "cold"],
+    ]);
+    expect(running.status().map((s) => s.firmware)).toEqual(before);
+    expect(await running.call("client.client", "seen", undefined)).toBe(
+      await running.call("store.store", "id", undefined),
+    );
+  });
+
   test("a rollback to firmware with other needs than the running plan is refused", async () => {
     const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
     const { running } = await startRack(COUNTER_RACK, { baseDir: created.dir });
