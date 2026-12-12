@@ -401,7 +401,9 @@ describe("LinkRelay", () => {
 
   test("passes a taken whose count isn't valid as it came, for the provider's host to drop", () => {
     const relay = new LinkRelay("bridge", "need");
-    relay.dropped();
+    for (let index = 0; index < 3; index++) relay.sent({ t: "event", event: "e" });
+    expect(relay.dropped()).toEqual({ t: "taken", count: 1 });
+    expect(relay.back({ t: "taken", count: 2 })).toEqual({ t: "taken", count: 3 });
     for (const message of [
       { t: "taken", count: -1 },
       { t: "taken", count: 1.5 },
@@ -415,6 +417,9 @@ describe("LinkRelay", () => {
     ]) {
       expect(relay.back(message)).toBe(message);
     }
+    // The relay's last count is still the newest valid one, 2.
+    expect(relay.dropped()).toEqual({ t: "taken", count: 4 });
+    expect(relay.back({ t: "taken", count: 3 })).toEqual({ t: "taken", count: 5 });
   });
 
   test("lets the event after a dropped one out with a queueLimit of 1", () => {
