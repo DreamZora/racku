@@ -792,12 +792,7 @@ class TextMaker {
     }
     const length = ArrayBuffer.isView(value) ? (value as { length?: unknown }).length : undefined;
     if (typeof length === "number") {
-      // A typed array pays its number of elements before its text is made.
-      this.budget.charge(Math.max(1, length));
-      const text = String(value);
-      this.budget.made(text);
-      this.budget.charge(Math.max(0, text.length - length));
-      this.out += text;
+      this.#typed(value as unknown as ArrayLike<number | bigint>, length);
       return;
     }
     // Every other kind that a clone carries has a short text, such as a Date's or a tag, but for
@@ -805,6 +800,25 @@ class TextMaker {
     const text = String(value);
     this.budget.made(text);
     this.#append(text);
+  }
+
+  /**
+   * Appends a typed array's text, as `join` makes it: the array pays its number of elements before
+   * its text is made, and then each element the rest of its text and the comma before it, before
+   * they are appended. So its text stays within the budget, where `String()` of the array made it
+   * whole first: 24 characters an element for a `Float64Array`.
+   *
+   * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-bound
+   */
+  #typed(elements: ArrayLike<number | bigint>, length: number): void {
+    this.budget.charge(Math.max(1, length));
+    for (let index = 0; index < length; index++) {
+      // `String()` writes each element as `join` does: a number's text, or a bigint's digits.
+      const text = String(elements[index]);
+      // Each element paid one character up front; it pays the rest, and the comma before it.
+      this.budget.charge(text.length - (index > 0 ? 0 : 1));
+      this.out += index > 0 ? `,${text}` : text;
+    }
   }
 
   /** Appends a text once it has paid its characters, one at least. */

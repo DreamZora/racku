@@ -315,6 +315,14 @@ describe("the reported form of an error", () => {
       loop(new Date(0), 12345678901234567890n, -0, Number.NaN),
       loop(x, x, [x, [x]]),
       loop(Object(5n), Object("boxed"), new Uint8Array([1, 2]), new BigInt64Array([3n])),
+      // A typed array's text is made element by element, as join makes it.
+      loop(
+        new Float64Array([-0, Number.NaN, 1.5, -1.2345678901234567e-308, Number.NEGATIVE_INFINITY]),
+        new Float32Array([0.1]),
+        new BigUint64Array([18446744073709551615n]),
+        new Uint8Array(0),
+        [new Int16Array([-32768, 32767])],
+      ),
     ];
     for (const sample of samples) {
       expect(reportedError(new RackError("X", "m", sample)).data).toBe(String(sample));
@@ -420,6 +428,15 @@ describe("the reported form of an error", () => {
     [
       "a cyclic array of 4,000 references to one chain of arrays 4,000 deep",
       () => cycleFirst(4_000, chain(4_000)),
+    ],
+    // String() of the typed array made 24 characters an element before the budget could stop.
+    [
+      "a cyclic array that holds a Float64Array of 4,000 elements",
+      () => cycleFirst(1, new Float64Array(4_000).fill(-1.2345678901234567e-308)),
+    ],
+    [
+      "a cyclic array that holds a BigInt64Array of 4,000 elements",
+      () => cycleFirst(1, new BigInt64Array(4_000).fill(-(2n ** 63n))),
     ],
   ])("the work stays within the budget for %s", (_shape, make) => {
     const data = make();
