@@ -872,24 +872,29 @@ describe("the control port", () => {
     const { instance, logs, exits } = await powerOn("forger", (lone, notice) => {
       if (notice.message === "first") lone.terminate();
     });
-    for (const [id, message] of [
-      [1, "first"],
-      [2, "second"],
-    ] as const) {
-      instance.post(outsideCall(id, "forger", "post", { op: "log", level: "info", message }));
+    try {
+      for (const [id, message] of [
+        [1, "first"],
+        [2, "second"],
+      ] as const) {
+        instance.post(outsideCall(id, "forger", "post", { op: "log", level: "info", message }));
+      }
+      const until = Date.now() + 300;
+      while (Date.now() < until) {
+        // Busy on purpose: the Worker posts both entries meanwhile, so that the main thread takes
+        // both off the port before the relay runs, and the second one's task comes after the end.
+      }
+      await waitFor(() => exits.length > 0, 3_000);
+      // Time for the second entry, which mustn't come.
+      await Bun.sleep(100);
+      // The first entry shows that the forger posts on the port while the instance lives.
+      const entries = logs.map((notice) => notice.message);
+      expect(entries.filter((message) => message === "first" || message === "second")).toEqual([
+        "first",
+      ]);
+      expect(exits).toEqual(["terminated by the rack"]);
+    } finally {
+      await instance.end(5_000);
     }
-    const until = Date.now() + 300;
-    while (Date.now() < until) {
-      // Busy on purpose: the Worker posts both entries meanwhile, so that the main thread takes
-      // both off the port before the relay runs, and the second one's task comes after the end.
-    }
-    await Bun.sleep(100);
-    // The first entry shows that the forger posts on the port while the instance lives.
-    const entries = logs.map((notice) => notice.message);
-    expect(entries.filter((message) => message === "first" || message === "second")).toEqual([
-      "first",
-    ]);
-    expect(exits).toEqual(["terminated by the rack"]);
-    await instance.end(5_000);
   });
 });
