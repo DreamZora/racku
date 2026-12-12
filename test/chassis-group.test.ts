@@ -159,12 +159,6 @@ describe.skipIf(WINDOWS)("on Linux and macOS", () => {
     expect(ownGroup()).toBe(ownGroup());
   });
 
-  test("an id that can't name a child's group is no group to look at", async () => {
-    for (const pgid of [0, 1, -1, -process.pid, 1.5, Number.NaN]) {
-      await expect(groupRuns(pgid)).rejects.toThrow(RangeError);
-    }
-  });
-
   // Bash with job control runs its background job in a group of its own, which its parent, a
   // `sleep` that took the shell's place, doesn't reap once the job has ended: the state of the
   // group of a child whose bridge ended too soon.
@@ -230,6 +224,14 @@ describe("the kill's checks, and the lists that tell what runs", () => {
       expect(kill).toHaveBeenCalledTimes(4);
     } finally {
       kill.mockRestore();
+    }
+  });
+
+  test("an id that can't name a child's group is no group to look at or wait for, on every system", async () => {
+    for (const pgid of [0, 1, -1, -process.pid, 1.5, Number.NaN]) {
+      await expect(groupRuns(pgid)).rejects.toThrow(RangeError);
+      await expect(waitGroup(pgid)).rejects.toThrow(RangeError);
+      await expect(waitGroup(pgid, AbortSignal.abort())).rejects.toThrow(RangeError);
     }
   });
 

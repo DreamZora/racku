@@ -138,12 +138,13 @@ export function killGroup(pgid: number): GroupKill {
  * be read counts as a process that runs. Always `false` on Windows, which has no process groups.
  *
  * @param pgid The group's id, a safe integer above 1.
- * @throws RangeError for any other id, which would name the caller's group or every process.
+ * @throws RangeError for any other id, which would name the caller's group or every process, on
+ *   every system.
  * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
  */
 export async function groupRuns(pgid: number): Promise<boolean> {
-  if (WINDOWS) return false;
   if (!isGroupId(pgid)) throw new RangeError(`${pgid} isn't the id of a child's process group`);
+  if (WINDOWS) return false;
   // At once when no process of the group is left, zombies included.
   try {
     process.kill(-pgid, 0);
@@ -164,11 +165,13 @@ export async function groupRuns(pgid: number): Promise<boolean> {
  * @param pgid The group's id, a safe integer above 1.
  * @param signal Ends the wait.
  * @returns `true` once no process of the group runs, `false` when `signal` aborted first.
- * @throws RangeError for an id that isn't a safe integer above 1.
+ * @throws RangeError for an id that isn't a safe integer above 1, on every system, before it looks
+ *   at `signal`.
  * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
  * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
  */
 export async function waitGroup(pgid: number, signal?: AbortSignal): Promise<boolean> {
+  if (!isGroupId(pgid)) throw new RangeError(`${pgid} isn't the id of a child's process group`);
   let pause = FIRST_PAUSE_MS;
   for (;;) {
     if (signal?.aborted === true) return false;
