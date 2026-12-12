@@ -201,11 +201,11 @@ function isBuffers(value: unknown): value is ArrayBuffer[] | undefined {
  * It reads what Bun 1.4.4's structured clone carries, as probed: the items of arrays, sparse ones
  * included, and their other own enumerable properties; the own enumerable properties of objects;
  * the keys and values of maps, the values of sets, and the own enumerable properties of both; and
- * the buffer behind each view. The clone keeps nothing else of the containers that it carries: of
- * an error, only its message and stack, and the line, column, and source of the place where it
- * was thrown; of a boxed primitive, only its value; and no property of a date, a regular
- * expression, a buffer, or a view. The walk reads an error's own properties all the same, its
- * `cause` included, in case a later Bun carries them.
+ * the buffer behind each view. The clone keeps none of the properties added to an error, a boxed
+ * primitive, a date, a regular expression, a buffer, or a view, nor an error's `cause`: of an
+ * error, only its message and stack, and the line, column, and source of the place where it was
+ * thrown. The walk reads an error's own properties all the same, its `cause` included, in case a
+ * later Bun carries them.
  *
  * Its time grows with the number of values, not with the length of a buffer or a string, a boxed
  * one included, nor with the holes of a sparse array.
@@ -278,8 +278,9 @@ export function crossing(value: unknown): ArrayBuffer[] | undefined {
       continue;
     }
     // An error's own properties include those that aren't enumerable, such as `cause`, which
-    // Bun 1.4.4's clone drops, as it drops every other property of an error but its message and
-    // place. Any other object, such as a `Date`, has its own enumerable properties read.
+    // Bun 1.4.4's clone drops, as it drops every property of an error but its message, its stack,
+    // and where it was thrown. Any other object, such as a `Date`, has its own enumerable
+    // properties read.
     if (item instanceof Error) {
       const record = item as unknown as Record<string, unknown>;
       for (const key of Object.getOwnPropertyNames(item)) visit(record[key]);
