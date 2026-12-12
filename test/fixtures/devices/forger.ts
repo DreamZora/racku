@@ -10,7 +10,8 @@
  * messages there.
  *
  * A test steers the next instance through `RACKU_TEST_FORGER` in the environment, which a Worker
- * copies when it starts: JSON, in which the text `<hole>` in a list leaves a hole, with
+ * copies when it starts: JSON, in which the text `<hole>` in a list leaves a hole, and the text
+ * `<bigint:N>` stands for the `bigint` N, with
  * - `boot`, a reply that the device posts for the request that loads it, ahead of the host's;
  * - `replies`, by the kind of a request, or by the hook of a `hook` request, the reply that the
  *   device posts for each later such request, with its id;
@@ -43,9 +44,14 @@ const Forger = connector("test.forger/v1", {
   seen: rpc(v.undefined(), v.object({ inherited: v.unknown(), answers: v.array(v.string()) })),
 });
 
-const steer = JSON.parse(process.env.RACKU_TEST_FORGER ?? "{}", (_key, value: unknown) =>
-  value === "<hole>" ? undefined : value,
-) as {
+const steer = JSON.parse(process.env.RACKU_TEST_FORGER ?? "{}", (_key, value: unknown) => {
+  if (value === "<hole>") return undefined;
+  // A reply's data may hold a bigint, which JSON can't.
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
+  if (typeof value === "string" && /^<bigint:-?\d+>$/.test(value))
+    return BigInt(value.slice(8, -1));
+  return value;
+}) as {
   boot?: Record<string, unknown>;
   replies?: Record<string, Record<string, unknown>>;
   serve?: number;

@@ -8,13 +8,15 @@
  * @decision .agents/decisions/261117_005821-management-endpoint.md#the-tcp-endpoint
  * @decision .agents/decisions/261117_005821-management-endpoint.md#the-protocol
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-rack-keeps-its-recent-events
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-management-endpoint
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { chmod, lstat, mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
-import { RackError, toWireError } from "./errors.ts";
+import { RackError, reportedError } from "./errors.ts";
+import type { LogEntry } from "./log.ts";
 import { slot } from "./manifest.ts";
 import type { RackHandle } from "./rack.ts";
 
@@ -31,6 +33,11 @@ export interface ControlOptions {
   token?: string;
   /** Runs for the `stop` operation, after its answer has gone out. */
   stop: () => void;
+  /**
+   * Logs an entry of the rack's own: an answer that the endpoint couldn't write, which only a
+   * defect of racku causes.
+   */
+  log: (level: LogEntry["level"], message: string, data?: unknown) => void;
 }
 
 /** A running management endpoint. */
@@ -228,7 +235,11 @@ async function openUnix(
     });
   }
   const server = listen(() =>
-    Bun.serve({ unix: paths.socket, fetch: (request) => serve(handle, options, request, null) }),
+    Bun.serve({
+      unix: paths.socket,
+      fetch: (request) => serve(handle, options, request, null),
+      error: (error) => failedAnswer(error, options),
+    }),
   );
   // The private directory keeps others out until the mode tightens.
   await chmod(paths.socket, 0o600);
@@ -265,6 +276,7 @@ async function openTcp(
       hostname: "127.0.0.1",
       port: options.port ?? 0,
       fetch: (request) => serve(handle, options, request, { token, host }),
+      error: (error) => failedAnswer(error, options),
     }),
   );
   host = `127.0.0.1:${server.port}`;
@@ -380,10 +392,84 @@ async function serve(
     setTimeout(options.stop, 0);
     return Response.json({ ok: true, value: null });
   }
+  // Each answer is encoded on its own, so that a result that the endpoint can't encode never
+  // becomes the operation's failure, and an error that it can't encode never leaves it.
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-management-endpoint
+  let value: unknown;
   try {
-    return Response.json({ ok: true, value: (await run(handle, op, args)) ?? null });
+    value = (await run(handle, op, args)) ?? null;
   } catch (error) {
-    return Response.json({ ok: false, error: toWireError(error) });
+    return errorAnswer(op, error, options);
+  }
+  return resultAnswer(op, value, options);
+}
+
+/**
+ * The answer to an operation that ran: `{ ok: true, value }`. A result that JSON can't write,
+ * which only a defect of racku causes, is answered `{ ok: true, value: null, cut: true }`, since
+ * the operation ran, and the rack logs why.
+ */
+function resultAnswer(op: string, value: unknown, options: ControlOptions): Response {
+  try {
+    return Response.json({ ok: true, value });
+  } catch (error) {
+    const reason = reasonOf(error);
+    logging(() =>
+      options.log("error", `the management endpoint couldn't write the result of ${op}: ${reason}`),
+    );
+    return Response.json({ ok: true, value: null, cut: true });
+  }
+}
+
+/**
+ * The answer to an operation that failed: `{ ok: false, error }`, the error in its reported form,
+ * which JSON always writes. Should that fail, through a defect, the answer holds the error's code
+ * and message alone, with `cut: true`, and the rack logs why.
+ */
+function errorAnswer(op: string, error: unknown, options: ControlOptions): Response {
+  const reported = reportedError(error);
+  try {
+    return Response.json({ ok: false, error: reported });
+  } catch (failure) {
+    const reason = reasonOf(failure);
+    logging(() =>
+      options.log("error", `the management endpoint couldn't write the error of ${op}: ${reason}`),
+    );
+    const { code, message } = reported;
+    return Response.json({ ok: false, error: { code, message, cut: true } });
+  }
+}
+
+/**
+ * The answer to an exception that left the endpoint's handler, which only a defect of racku
+ * causes: HTTP 500 with a JSON error, `RACK_INVALID_OUTPUT`, in place of Bun's page, and an entry
+ * in the log. It never throws.
+ */
+function failedAnswer(error: unknown, options: ControlOptions): Response {
+  const reason = reasonOf(error);
+  const failed = {
+    code: "RACK_INVALID_OUTPUT",
+    message: `the management endpoint failed to answer: ${reason}; an operation may have run, and rack ctl history shows its outcome`,
+  };
+  logging(() => options.log("error", failed.message));
+  const body = { ok: false, error: failed };
+  return new Response(JSON.stringify(body), {
+    status: 500,
+    headers: { "content-type": "application/json;charset=utf-8" },
+  });
+}
+
+/** Why something failed, as the message of its reported form, which is text within the bound. */
+function reasonOf(error: unknown): string {
+  return reportedError(error).message;
+}
+
+/** Runs a log call, whose failure leaves the answer be. */
+function logging(call: () => void): void {
+  try {
+    call();
+  } catch {
+    // The rack's log catches its logger's failures; a log that still throws changes no answer.
   }
 }
 

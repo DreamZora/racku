@@ -13,15 +13,23 @@
  * @decision .agents/decisions/261120_011627-single-executables.md#running-an-executable
  * @decision .agents/decisions/261120_221450-watching-outside-files.md#on-command-or-as-files-change
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#rack-dashboard
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#rack-ctl-and-the-dashboards-server
  */
 import { existsSync } from "node:fs";
 import { dirname } from "node:path";
 import { alive, type Control, type ControlFile, controlPaths, openControl } from "./control.ts";
 import { isDeviceFileOrJson, type WatchOptions, watchAndReload } from "./dev.ts";
-import { RackError } from "./errors.ts";
+import { RackError, REPORTED_MAX } from "./errors.ts";
 import { consoleLogger, jsonLogger, type LogEntry } from "./log.ts";
 import { isRackManifest, type RackManifest } from "./manifest.ts";
-import { planRack, type RackHandle, reloadHotplug, start, sweepUnneededFirmware } from "./rack.ts";
+import {
+  planRack,
+  type RackHandle,
+  rackLog,
+  reloadHotplug,
+  start,
+  sweepUnneededFirmware,
+} from "./rack.ts";
 
 /** The program that messages name: `rack`, or an executable's own name. */
 let program = "rack";
@@ -181,12 +189,51 @@ export async function sendOperation(
     if ((error as { name?: unknown }).name === "TimeoutError") fail(unanswered(op, limit));
     fail(`cannot reach the rack: ${describeError(error)}`);
   }
-  if (!response.ok) fail(`the rack answered ${response.status} ${response.statusText}`);
+  if (!response.ok) {
+    // The endpoint answers a defect of its own with HTTP 500 and the JSON of an error.
+    // @decision .agents/decisions/261210_222701-error-data-in-reports.md#rack-ctl-and-the-dashboards-server
+    const error = endpointError(text);
+    const status = `the rack answered ${response.status} ${response.statusText}`;
+    fail(error === undefined ? status : `${status}: ${error.code}: ${error.message}`);
+  }
   const body = JSON.parse(text) as
-    | { ok: true; value: unknown }
-    | { ok: false; error: { code: string; message: string } };
-  if (!body.ok) fail(`${body.error.code}: ${body.error.message}`);
+    | { ok: true; value: unknown; cut?: true }
+    | { ok: false; error: { code: string; message: string; cut?: true } };
+  if (!body.ok) {
+    const failed = `${body.error.code}: ${body.error.message}`;
+    if (body.error.cut !== true) fail(failed);
+    console.error(`${program}: ${failed}`);
+    fail(`the rack cut this error to fit ${REPORTED_MAX} characters as JSON`);
+  }
   console.log(JSON.stringify(body.value, null, 2));
+  if (body.cut === true) {
+    console.error(
+      `${program}: the rack ran ${op}, but couldn't write its result; the rack's log says why`,
+    );
+  }
+}
+
+/**
+ * The error that the body of an answer of the management endpoint holds, `{ ok: false, error: {
+ * code, message } }`, as that of its HTTP 500 does; `undefined` for any other body.
+ *
+ * @param text The body of the answer.
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#rack-ctl-and-the-dashboards-server
+ */
+export function endpointError(text: string): { code: string; message: string } | undefined {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    // Not JSON, such as an empty body: no error of the endpoint.
+    return undefined;
+  }
+  if (typeof body !== "object" || body === null) return undefined;
+  const { ok, error } = body as { ok?: unknown; error?: { code?: unknown; message?: unknown } };
+  if (ok !== false || typeof error?.code !== "string" || typeof error.message !== "string") {
+    return undefined;
+  }
+  return { code: error.code, message: error.message };
 }
 
 /**
@@ -521,6 +568,9 @@ export async function runRack(options: RunOptions): Promise<void> {
       baseDir,
       ...(port === undefined ? {} : { port }),
       stop: () => onSignal("SIGTERM"),
+      // What the endpoint does on its own reaches the rack's log and its feed of recent events.
+      // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-management-endpoint
+      log: rackLog(running),
     });
   } catch (error) {
     await running.stop().catch(() => undefined);

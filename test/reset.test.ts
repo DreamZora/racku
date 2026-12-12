@@ -5,6 +5,8 @@
  * @decision .agents/decisions/261115_222025-p0-api-details.md#resets
  */
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type RackEvent, type RackHandle, slot } from "racku";
 import { codeOf, type Recorder, useRacks, waitFor } from "./fixtures/app.ts";
@@ -106,6 +108,52 @@ describe("crash resets", () => {
     // With the system's separator, \ on Windows.
     // @decision .agents/decisions/261118_015204-windows.md#differences-the-readme-states
     expect(entry?.message).toContain(join("devices", "probe.ts"));
+  });
+
+  // A failed reset keeps its error without an operation: the reports still answer, in JSON.
+  // @doc docs/reference/reports.md#status
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
+  test("a crash whose reset fails with a bigint in its error leaves status() and history() answering", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "racku-armed-"));
+    try {
+      const armed = join(dir, "armed");
+      const config = { failAt: "activate", kind: "bigint", armed };
+      const { running, rec } = await startRack(
+        { slots: { 1: slot("./devices/error-data.ts", { name: "data", config }) } },
+        { faultInjection: true },
+      );
+      // The reset after the crash fails at activate, a crash more, and the next one succeeds.
+      await Bun.write(armed, "armed");
+      await running.injectFault("data", "crash");
+      await waitFor(() => count(rec, poweredOn) === 1);
+      const failed = {
+        code: "RACK_HOOK_FAILED",
+        message: "activate failed with data",
+        data: { count: "12345678901234567890n" },
+      };
+      const status = running.status();
+      expect(() => JSON.stringify(status)).not.toThrow();
+      expect(() => JSON.stringify(running.history())).not.toThrow();
+      expect(() => JSON.stringify(rec.events)).not.toThrow();
+      // A reset that succeeds leaves the error of the one that failed.
+      expect(status[0]).toMatchObject({ state: "online", crashes: 2, error: failed });
+      const faults = rec.events.filter((event) => event.type === "fault");
+      expect(faults.map((event) => event.type === "fault" && event.error)).toEqual([
+        expect.objectContaining({ code: "RACK_DEVICE_FAULT" }),
+        failed,
+      ]);
+      expect(
+        running
+          .events()
+          .filter((record) => record.type === "fault")
+          .at(-1),
+      ).toMatchObject({
+        error: failed,
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

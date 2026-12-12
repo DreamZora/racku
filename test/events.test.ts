@@ -61,7 +61,7 @@ export const Talk = connector("test.talk/v1", {
       level: v.picklist(["debug", "info", "warn", "error"]),
       message: v.string(),
       times: v.optional(v.number()),
-      details: v.optional(v.picklist(["bigint", "circular", "large"])),
+      details: v.optional(v.picklist(["bigint", "boxed", "circular", "large"])),
     }),
     v.undefined(),
   ),
@@ -79,6 +79,7 @@ import { Talk } from "../connectors.ts";
 
 function details(kind?: string): unknown {
   if (kind === "bigint") return { count: 12345678901234567890n };
+  if (kind === "boxed") return { count: Object(1n) };
   if (kind === "circular") {
     const loop: Record<string, unknown> = { name: "loop" };
     loop.self = loop;
@@ -116,6 +117,30 @@ const FAILING = TALKER.replace(
   powerOn: (ctx) => ({`,
 );
 
+/**
+ * The talker, with an activate that fails with an error whose reported form is near its bound of
+ * 4 096 characters, and a deactivate that fails with data that JSON can't write, as an instance
+ * whose Worker starts while `RACKU_TEST_NEAR` is `fail` or `loop` does.
+ */
+const NEAR = TALKER.replace(
+  'import { device } from "racku";',
+  'import { device, RackError } from "racku";',
+).replace(
+  "  powerOn: (ctx) => ({",
+  `  activate() {
+    if (process.env.RACKU_TEST_NEAR === "fail") {
+      throw new RackError("RACK_HOOK_FAILED", "near the bound", { text: "x".repeat(3_900) });
+    }
+  },
+  deactivate() {
+    if (process.env.RACKU_TEST_NEAR !== "loop") return;
+    const loop: Record<string, unknown> = {};
+    loop.self = loop;
+    throw new RackError("RACK_HOOK_FAILED", "deactivate failed with a loop", loop);
+  },
+  powerOn: (ctx) => ({`,
+);
+
 const SPEC = { slots: { 1: slot("./devices/talker.ts") } };
 
 /** Starts a rack of the talker alone in an app of its own. */
@@ -128,6 +153,7 @@ async function talkerRack(
   await created.write("connectors.ts", CONNECTORS);
   await created.write("devices/talker.ts", TALKER);
   await created.write("devices/failing.ts", FAILING);
+  await created.write("devices/near.ts", NEAR);
   return { created, ...(await startRack(spec, { baseDir: created.dir, ...options })) };
 }
 
@@ -135,7 +161,7 @@ interface Say {
   level: "debug" | "info" | "warn" | "error";
   message: string;
   times?: number;
-  details?: "bigint" | "circular" | "large";
+  details?: "bigint" | "boxed" | "circular" | "large";
 }
 
 function say(running: RackHandle, input: Say, device = "talker"): Promise<unknown> {
@@ -274,6 +300,72 @@ describe("the records", () => {
       const written = JSON.parse(formatLogJson(entry)) as { data: unknown };
       expect(record.type === "log" && record.data).toEqual(written.data);
     }
+  });
+});
+
+// The feed writes details by the rule of the reports, and keeps errors in their reported form.
+// @doc docs/reference/reports.md#events
+// @doc docs/reference/reports.md#errors-in-reports
+// @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
+describe("details and errors by the rule of the reports", () => {
+  test("a boxed BigInt in details is written as its digits and n", async () => {
+    const { running, rec } = await talkerRack();
+    await say(running, { level: "info", message: "a boxed number", details: "boxed" });
+    const record = await logRecord(running, (message) => message === "a boxed number");
+    expect(record).toMatchObject({ data: { count: "1n" } });
+    const entry = rec.logs.find((logged) => logged.message === "a boxed number") as LogEntry;
+    expect(JSON.parse(formatLogJson(entry)).data).toEqual({ count: "1n" });
+  });
+
+  test("the rack's entry of a hook that failed with data that JSON can't write keeps the error's code and message", async () => {
+    process.env.RACKU_TEST_NEAR = "loop";
+    let running: RackHandle;
+    try {
+      ({ running } = await talkerRack({}, { slots: { 1: slot("./devices/near.ts") } }));
+      // A restart is a cold replacement, whose old instance's deactivate fails without failing it.
+      await running.restart("talker");
+    } finally {
+      delete process.env.RACKU_TEST_NEAR;
+    }
+    const record = await logRecord(running, (message) => message === "talker: deactivate failed");
+    expect(record).toMatchObject({
+      level: "warn",
+      data: {
+        error: {
+          code: "RACK_HOOK_FAILED",
+          message: "deactivate failed with a loop",
+          data: "[object Object]",
+        },
+      },
+    });
+    expect("cut" in record).toBe(false);
+  });
+
+  test("a swap's record whose error is near the bound is cut, with cut: true on the record and on its error", async () => {
+    const { running, rec } = await talkerRack({}, { slots: { 1: slot("./devices/near.ts") } });
+    process.env.RACKU_TEST_NEAR = "fail";
+    try {
+      const failed = await errorOf(running.swap("talker"));
+      expect(failed.message).toBe("near the bound");
+    } finally {
+      delete process.env.RACKU_TEST_NEAR;
+    }
+    const whole = {
+      code: "RACK_HOOK_FAILED",
+      message: "near the bound",
+      data: { text: "x".repeat(3_900) },
+    };
+    // The reports keep the error whole; the feed's record, longer than its bound, cuts it.
+    expect(running.history()[0]?.error).toEqual(whole);
+    expect(rec.events.findLast((event) => event.type === "swap")).toMatchObject({ error: whole });
+    const swap = running.events().findLast((record) => record.type === "swap");
+    expect(swap).toMatchObject({
+      type: "swap",
+      error: { code: "RACK_HOOK_FAILED", message: "near the bound", cut: true },
+      cut: true,
+    });
+    expect(swap?.type === "swap" && "data" in (swap.error ?? {})).toBe(false);
+    expect(length(swap)).toBeLessThanOrEqual(4_096);
   });
 });
 

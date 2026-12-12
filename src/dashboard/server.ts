@@ -12,10 +12,12 @@
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#bounds
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#what-can-go-wrong
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#how-the-page-is-built
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#rack-ctl-and-the-dashboards-server
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   describeError,
+  endpointError,
   fail,
   findEndpoint,
   OPERATION_TIMEOUT_MS,
@@ -325,11 +327,15 @@ async function ask(
     }
     return { status: 502, message: `cannot reach the rack: ${describeError(error)}` };
   }
-  // Such as 401 to the token of --url.
+  // Such as 401 to the token of --url, or the HTTP 500 of a defect of the endpoint, whose error
+  // comes after the status.
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#rack-ctl-and-the-dashboards-server
   if (!response.ok) {
+    const status = `the rack answered ${response.status} ${response.statusText}`.trimEnd();
+    const error = endpointError(text);
     return {
       status: 502,
-      message: `the rack answered ${response.status} ${response.statusText}`.trimEnd(),
+      message: error === undefined ? status : `${status}: ${error.code}: ${error.message}`,
     };
   }
   const outcome = outcomeOf(text);
@@ -436,8 +442,11 @@ function takes(spec: Forwarded): string {
 }
 
 /**
- * The outcome of the endpoint's answer, `ok` or the error's code and message; `undefined` for an
- * answer that isn't the endpoint's `{ ok: true, value }` or `{ ok: false, error }`.
+ * The outcome of the endpoint's answer, `ok` or the error's code and message, each saying when it
+ * carries `cut: true`; `undefined` for an answer that isn't the endpoint's `{ ok: true, value }` or
+ * `{ ok: false, error }`.
+ *
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#rack-ctl-and-the-dashboards-server
  */
 function outcomeOf(text: string): string | undefined {
   let body: unknown;
@@ -448,12 +457,21 @@ function outcomeOf(text: string): string | undefined {
     return undefined;
   }
   if (typeof body !== "object" || body === null) return undefined;
-  const { ok, error } = body as { ok?: unknown; error?: { code?: unknown; message?: unknown } };
-  if (ok === true) return "ok";
+  const { ok, cut, error } = body as {
+    ok?: unknown;
+    cut?: unknown;
+    error?: { code?: unknown; message?: unknown; cut?: unknown };
+  };
+  if (ok === true) {
+    return cut === true
+      ? "ok, but the rack couldn't write its result; the rack's log says why"
+      : "ok";
+  }
   if (ok !== false || typeof error?.code !== "string" || typeof error.message !== "string") {
     return undefined;
   }
-  return `${error.code}: ${error.message}`;
+  const failed = `${error.code}: ${error.message}`;
+  return error.cut === true ? `${failed} (the rack cut this error)` : failed;
 }
 
 /** An answer of the API without a body, for a refused request. */

@@ -6,7 +6,8 @@
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RackError, type RackHandle } from "racku";
 import { bench, stub } from "racku/bench";
@@ -476,4 +477,30 @@ describe("injected faults", () => {
     await waitFor(() => online(orders), 10_000);
     expect(await orders.call("orders", "count", undefined)).toBe(0);
   }, 20_000);
+
+  // @doc docs/guides/testing.md#members-of-a-bench
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
+  test("faults hold errors in their reported form, as the rack's reports do", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "racku-armed-"));
+    try {
+      const armed = join(dir, "armed");
+      await using data = await bench("./devices/error-data.ts", {
+        baseDir: FIXTURES,
+        config: { failAt: "activate", kind: "bigint", armed },
+      });
+      // The reset after the crash fails with a bigint in its error's data, a fault of its own.
+      await Bun.write(armed, "armed");
+      await data.injectFault("crash");
+      await waitFor(() => data.faults.length === 2);
+      expect(() => JSON.stringify(data.faults)).not.toThrow();
+      expect(data.faults[1]?.error).toEqual({
+        code: "RACK_HOOK_FAILED",
+        message: "activate failed with data",
+        data: { count: "12345678901234567890n" },
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

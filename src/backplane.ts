@@ -119,7 +119,13 @@ export interface Slot {
    * window of the crash limit; 0 until then.
    */
   longestWatchdog: number;
-  error: WireError | undefined;
+  /**
+   * The last failed swap or crash, as the JSON text of its reported form, which each read of
+   * `status()` parses into an object of its own.
+   *
+   * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
+   */
+  error: string | undefined;
   /** Unplugged or powered off by `stop()`; calls fail with `RACK_LINK_DOWN`. */
   removed: boolean;
   /**

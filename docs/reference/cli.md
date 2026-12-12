@@ -28,7 +28,7 @@
 | `--no-plan` | Run a scanned rack without its plan file: the dependency graph and the priorities alone decide the order. See [The plan file](../guides/racks.md#the-plan-file). |
 | `--no-watchdog` | Turn off every watchdog, as the `start()` option `watchdog: 0` does, such as while a debugger holds devices at breakpoints. |
 | `--control-port <port>` | Open the management endpoint on loopback TCP at this port, with a token, in place of the Unix socket. See [Who can connect](../guides/managing.md#who-can-connect). |
-| `--log text`, `--log json` | `text`, the default, prints one line per entry, with warnings and errors on stderr. `json` prints each entry as one line of JSON on stdout, warnings and errors included: `{ time, level, device?, message, data? }`. A `bigint` in `data` is written as a string ending in `n`, and details that JSON can't hold, such as circular ones, as their `String()`. |
+| `--log text`, `--log json` | `text`, the default, prints one line per entry, with warnings and errors on stderr. `json` prints each entry as one line of JSON on stdout, warnings and errors included: `{ time, level, device?, message, data? }`. A `bigint` in `data`, boxed or not, is written as a string ending in `n`, and details that JSON can't hold, such as circular ones, as their `String()`. An error in the `data` of the rack's own entries, such as `<device>: deactivate failed`, is in its reported form, so its code and message stay whatever its data holds. |
 | `--stop-on-stdin-close` | Read standard input, drop what arrives, and shut down in order when it closes, as on `SIGTERM`. Signals and `rack ctl stop` work as before: whichever comes first starts the shutdown, and a second one ends it at once. |
 
 ## Flags of rack plan
@@ -50,6 +50,11 @@ The two exclude each other, and a rack placed by hand takes neither.
 ## Operations of rack ctl
 
 `rack ctl` runs one operation of the rack handle on the rack whose base directory is the current directory, prints its result as JSON, and exits with code 0, or prints the error and exits with code 1. It waits 60 s for the answer to a read, and 10 minutes for an operation that changes the rack, as [Limits](limits.md#rack-ctl) gives.
+
+- The errors in a report or a result that it prints are in their reported form, with their `cut`, as [Errors in reports](reports.md#errors-in-reports) describes.
+- A failed operation whose error carries `cut: true` prints its code and message, as any failed operation does, and a second line on standard error, which says that the rack cut the error; it exits with code 1.
+- A result that the rack couldn't write, which only a defect of racku causes, prints `null`, and on standard error that the rack ran the operation but couldn't write its result, and that the rack's log says why; it exits with code 0, since the operation ran.
+- An answer other than HTTP 200 prints `the rack answered <status>`, and after it the error's code and message when the answer holds the JSON of an error, as the HTTP 500 of an endpoint that failed to answer does; it exits with code 1.
 
 | Operation | Runs |
 |---|---|

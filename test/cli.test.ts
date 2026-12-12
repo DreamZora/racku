@@ -225,6 +225,25 @@ export default device({
 });
 `;
 
+/**
+ * A device that logs a boxed BigInt, and whose deactivate fails with data that JSON can't write,
+ * which the rack's entry `<device>: deactivate failed` carries.
+ */
+const BOXED = `import { device, RackError } from "racku";
+
+export default device({
+  model: "boxed",
+  activate(ctx) {
+    ctx.log.info("boxed", { value: Object(2n ** 64n) });
+  },
+  deactivate() {
+    const loop: Record<string, unknown> = {};
+    loop.self = loop;
+    throw new RackError("RACK_HOOK_FAILED", "deactivate failed with a loop", loop);
+  },
+});
+`;
+
 // @decision .agents/decisions/261118_173838-running-under-another-program.md#tests
 describe("running under another program", () => {
   // @doc docs/guides/running.md#running-a-rack-from-another-program
@@ -336,6 +355,44 @@ describe("running under another program", () => {
     const control = entries.find((entry) => entry.message === "control listening");
     expect(typeof (control?.data as { address?: unknown } | undefined)?.address).toBe("string");
     expect(entries).toContainEqual(expect.objectContaining({ message: "rack cli stopped" }));
+  });
+
+  // @doc docs/reference/cli.md#flags-of-rack-start-and-rack-dev
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
+  test("--log json writes a boxed BigInt as its digits and n, and keeps the code and message of an error whose data JSON can't write", async () => {
+    const created = await app(
+      MANIFEST.replace("4: httpPanel", '2: slot("./devices/boxed.ts"),\n    4: httpPanel'),
+    );
+    await created.write("devices/boxed.ts", BOXED);
+    const cli = run(["start", "--log", "json"], created.dir);
+    await cli.waitFor(/"message":"rack cli started"/);
+    cli.kill("SIGINT");
+    expect(await cli.exited()).toBe(0);
+    const entries = cli.stdout
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(entries).toContainEqual(
+      expect.objectContaining({
+        device: "boxed",
+        message: "boxed",
+        data: { value: "18446744073709551616n" },
+      }),
+    );
+    expect(entries).toContainEqual(
+      expect.objectContaining({
+        level: "warn",
+        message: "boxed: deactivate failed",
+        data: {
+          error: {
+            code: "RACK_HOOK_FAILED",
+            message: "deactivate failed with a loop",
+            data: "[object Object]",
+          },
+        },
+      }),
+    );
   });
 
   // @doc docs/reference/reports.md#the-log

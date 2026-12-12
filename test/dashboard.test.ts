@@ -10,6 +10,7 @@
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#what-the-dashboard-forwards
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#bounds
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#what-can-go-wrong
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#rack-ctl-and-the-dashboards-server
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { realpathSync } from "node:fs";
@@ -513,6 +514,63 @@ describe("forwarding to a running rack", () => {
       "reload: the rack answered 500 Internal Server Error",
     ]);
   }, 30_000);
+});
+
+// What a device's error holds reaches the dashboard in its reported form, and the answers that
+// only a defect of the endpoint gives reach it with their code and message.
+// @doc docs/guides/managing.md#the-dashboard
+// @doc docs/reference/cli.md#flags-of-rack-dashboard
+describe("errors that the rack reports", () => {
+  test("status and history that hold such errors are forwarded as values, and a failed swap shows the rack's code and message", async () => {
+    const created = await app();
+    const armed = join(created.dir, "armed");
+    const config = { failAt: "activate", kind: "bigint", armed };
+    await startRack(
+      { slots: { 1: slot("./devices/error-data.ts", { name: "data", config }) } },
+      { baseDir: created.dir, control: true },
+    );
+    const d = inProcess({ dir: created.dir }, {});
+    const error = {
+      code: "RACK_HOOK_FAILED",
+      message: "activate failed with data",
+      data: { count: "12345678901234567890n" },
+    };
+    await created.write("armed", "armed");
+    expect(await answer(api(d, "swap", ["data"]))).toEqual([200, { ok: false, error }]);
+    const [statusCode, status] = await answer(api(d, "status"));
+    expect(statusCode).toBe(200);
+    expect(status).toMatchObject({ ok: true, value: [{ name: "data", error }] });
+    const [historyCode, history] = await answer(api(d, "history"));
+    expect(historyCode).toBe(200);
+    expect(history).toMatchObject({ ok: true, value: [{ device: "data", ok: false, error }] });
+    expect(d.lines).toEqual([`swap data: ${error.code}: ${error.message}`]);
+  }, 30_000);
+
+  test("an HTTP 500 with a JSON error passes on its code and message, and the lines say when a result or an error was cut", async () => {
+    const failure = { code: "RACK_INVALID_OUTPUT", message: "the endpoint failed to answer" };
+    const endpoint = stub((op) => {
+      if (op === "status" || op === "restart") {
+        return Response.json({ ok: false, error: failure }, { status: 500 });
+      }
+      if (op === "reload") return Response.json({ ok: true, value: null, cut: true });
+      return Response.json({
+        ok: false,
+        error: { code: "RACK_SWAP_REJECTED", message: "the start of a message…", cut: true },
+      });
+    });
+    const d = inProcess({ url: endpoint.url, token: "r".repeat(43) }, {});
+    const rack500 = `the rack answered 500 Internal Server Error: ${failure.code}: ${failure.message}`;
+    expect(await answer(api(d, "status"))).toEqual([502, { error: rack500 }]);
+    expect(await answer(api(d, "restart", ["data"]))).toEqual([502, { error: rack500 }]);
+    expect(await answer(api(d, "reload"))).toEqual([200, { ok: true, value: null, cut: true }]);
+    expect((await api(d, "swap", ["data"])).status).toBe(200);
+    expect(d.lines).toEqual([
+      `the rack doesn't answer: ${rack500}`,
+      `restart data: ${rack500}`,
+      "reload: ok, but the rack couldn't write its result; the rack's log says why",
+      "swap data: RACK_SWAP_REJECTED: the start of a message… (the rack cut this error)",
+    ]);
+  });
 });
 
 describe("who can use the dashboard", () => {

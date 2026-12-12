@@ -66,6 +66,25 @@ describe("RPC", () => {
     });
   });
 
+  // Errors on the data bus keep their data as they were thrown, a bigint included: only reports
+  // hold errors in their reported form.
+  // @doc docs/guides/devices.md#data-and-errors
+  // @doc docs/reference/errors.md#rackerror
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#errors-thrown-to-callers
+  test("a RackError whose data holds a bigint reaches call() and a calling device with the bigint", async () => {
+    const { running, relay } = await pair();
+    const data = { count: 12345678901234567890n, nested: [Object(1n)] };
+    const input = { code: "ORDER_TOO_BIG", message: "too big", data };
+    const error = await errorOf(running.call("probe.probe", "fail", input));
+    expect([error.code, error.message]).toEqual(["ORDER_TOO_BIG", "too big"]);
+    const thrown = error.data as { count: unknown; nested: unknown[] };
+    expect(thrown.count).toBe(12345678901234567890n);
+    expect(BigInt.prototype.valueOf.call(thrown.nested[0])).toBe(1n);
+    const relayed = await relay("fail", input);
+    expect(relayed).toMatchObject({ ok: false, code: "ORDER_TOO_BIG", instance: true });
+    expect((relayed.data as { count: unknown }).count).toBe(12345678901234567890n);
+  });
+
   // @doc docs/guides/devices.md#data-and-errors
   // @doc docs/reference/errors.md#codes
   test("any other exception reaches the caller as RACK_DEVICE_FAULT with its message", async () => {

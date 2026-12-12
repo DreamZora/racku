@@ -1,6 +1,6 @@
 # Reports
 
-A running rack reports what it does in five ways: `status()`, `metrics()`, `history()`, `events()`, and the log. `rack ctl` prints the first four as JSON. [Managing a running rack](../guides/managing.md) shows how to reach them.
+A running rack reports what it does in five ways: `status()`, `metrics()`, `history()`, `events()`, and the log. `rack ctl` prints the first four as JSON. [Managing a running rack](../guides/managing.md) shows how to reach them. The errors that the reports hold are in a form that JSON always writes, within a bound, as [Errors in reports](#errors-in-reports) describes.
 
 ## status()
 
@@ -18,7 +18,7 @@ A running rack reports what it does in five ways: `status()`, `metrics()`, `hist
 | `packaged` | In an executable, `true` while the device runs the firmware packaged inside it; absent otherwise. |
 | `inFlight` | The calls the installed instance is serving, from other devices and from outside the rack. |
 | `crashes` | How many times the device crashed within the crash window, watchdog bites included: a number. The window is 60 seconds, or four times the device's longest watchdog timeout when that is longer than 15 seconds, as [Crashes](../guides/faults.md#crashes) describes. A swap that succeeds sets it back to 0. |
-| `error` | The last failed swap or crash, as `{ code, message, data? }`. |
+| `error` | The last failed swap or crash, in its reported form, `{ code, message, data?, cut? }`, as [Errors in reports](#errors-in-reports) describes. A reset that succeeds leaves it; a swap that succeeds clears it. |
 | `watchdogs` | The installed instance's watchdogs, the event loop's first, each with its `name`, `timeout`, and `lastFed`. |
 | `stuck` | The threads of earlier instances that are stuck in native code, each with its `firmware`, `since`, and the `listeners` it kept. |
 | `listeners` | The installed instance's listeners, each with its `url`, `certificates`, `requests` in flight, and open `webSockets`. |
@@ -85,7 +85,7 @@ A running rack reports what it does in five ways: `status()`, `metrics()`, `hist
 | `cause` | What asked for it: the operation, `"reload"`, `"swap"`, `"restart"`, `"rollback"`, `"plug"`, or `"unplug"`, or a `"fallback"`. A device that `reload()` plugs or unplugs has the cause `"reload"`. |
 | `from`, `to` | The firmware hash before the update, and the one it installed or tried to install. |
 | `ok` | Whether the update succeeded. |
-| `error` | Why it failed, or why the device fell back. |
+| `error` | Why it failed, or why the device fell back, in its reported form, as [Errors in reports](#errors-in-reports) describes. |
 | `group` | For a group replaced together, the `seq` of the group's first record. |
 
 The history keeps at most `historyLimit` records, 256 by default, in memory, and a restart of the rack starts it empty.
@@ -104,17 +104,33 @@ The history keeps at most `historyLimit` records, 256 by default, in memory, and
 |---|---|
 | `seq` | The number of the record. The rack numbers its records from 1 each time it starts, one more for each record. |
 | `time` | When the rack emitted the event, a millisecond timestamp. A log entry keeps its own `time`. |
-| `cut` | `true` for a record that was cut, as below; absent otherwise. |
+| `cut` | `true` for a record that was cut, as below, or whose error was; absent otherwise. |
 
 - With `after`, it lists the records whose `seq` is greater; without it, every record the rack keeps. `after` is a whole number, 0 or more, and another value fails with `RACK_INVALID_INPUT`.
 - It answers at once, not with a promise, and still answers after `stop()`.
 - The rack keeps the last 1 000 records, in memory: a new one beyond them drops the oldest. A restart of the rack starts the feed empty, from `seq` 1, as it does the history.
 - A reader that asks for the records after the last `seq` it read, and gets a first record whose `seq` is greater than that `seq` plus 1, knows that the records between them dropped out before it read them.
-- A record holds at most 4 096 characters as JSON. A longer one loses its `data` and its error's `data`, and its message and its error's message are cut to 1 024 characters, the last of them `…`; it then carries `cut: true`. One that is still longer, as when its messages are full of characters that JSON escapes, or its device's name, its error's code, or a swap's `to` runs to thousands of characters, has those texts cut shorter until it fits, and a `to` that isn't a string is cut as its `String()`.
+- A record's error is in its reported form, as [Errors in reports](#errors-in-reports) describes, and the record carries `cut: true` whenever its error does.
+- A record holds at most 4 096 characters as JSON. A longer one loses its `data` and its error's `data`, and its message and its error's message are cut to 1 024 characters, the last of them `…`; it then carries `cut: true`, and so does an error that this cut changed. One that is still longer, as when its messages are full of characters that JSON escapes, or its device's name, its error's code, or a swap's `to` runs to thousands of characters, has those texts cut shorter until it fits, and a `to` that isn't a string is cut as its `String()`. So a record can hold less of an error than `subscribe()` and `history()` do: of an error near its own bound, 1 024 characters of the message.
 - A record that JSON can't write keeps only its `seq`, `time`, `type`, and device's name, the name cut short when it is long, and carries `cut: true`. Only code that breaks the types makes one, such as code that gives `rollback()` a circular `to`.
-- `data` is kept as `--log json` writes it: a `bigint` as a string ending in `n`, such as `"12345678901234567890n"`, and details that JSON can't hold otherwise, such as circular ones, as their `String()`.
+- `data` is kept as `--log json` writes it, by the rule of the reports: a `bigint`, boxed or not, as a string ending in `n`, such as `"12345678901234567890n"`, and details that JSON can't hold otherwise, such as circular ones, as their `String()`. The `data` of the rack's own entries that carry an error, such as `<device>: deactivate failed`, holds the error in its reported form, so its code and message stay whatever its data holds.
 
 The management endpoint serves the same records as the operation `events`, `{ "args": [after?] }`, which `rack ctl events [--after <seq>]` runs.
+
+## Errors in reports
+
+Every error that a report holds, in `status()`, `history()`, `events()`, the events of `subscribe()`, the results of `reload()`, `restart()`, and `rollback()`, and the `faults` of a bench, is in its reported form, of the type `ReportedError`: `{ code, message, data?, cut? }`, which JSON always writes.
+
+- Its `data` is what JSON writes of the error's data, with one rule for what JSON can't hold, which the log and `--log json` share:
+  - a `bigint`, boxed or not, is a string of its digits followed by `n`, such as `"12345678901234567890n"`;
+  - data that JSON can't write even so, such as cyclic data, is its `String()`, or its `[object <Type>]` tag when `String()` throws;
+  - everything else is as JSON writes it: a `Date` its ISO string; a `Map`, a `Set`, a `RegExp`, an `ArrayBuffer`, a `DataView`, and an `Error` `{}`; a typed array an object keyed by index; `NaN` and `Infinity` `null`; `-0` `0`; and a hole of an array `null`.
+- It holds at most 4 096 characters as JSON. A longer error loses its `data`, and carries `cut: true`. Should it still not fit, a code longer than 256 characters is cut to 256, and then its message at its end, each ending in `…`, never between the two halves of a character outside the Basic Multilingual Plane.
+- The rack stops writing data as soon as it can no longer fit, so data of millions of values, nested thousands deep, a `bigint` of millions of bits, or a typed array of megabytes costs it little, and is cut.
+- `cut: true` is the mark of an error that the rack cut. It comes only from the rack: a device can't mark its error as cut.
+- Each read gets objects of its own, parsed from what the rack keeps: each call of `status()` and `history()`, each result, and each event that each listener gets. A reader that changes what it got changes nothing that the rack keeps, nor what a later read or another listener gets.
+
+An error that racku throws to a caller keeps the code, the message, and the data that it came with, a `bigint` included: a failed call, as [Data and errors](../guides/devices.md#data-and-errors) describes, and the rejection of `start()` or of an operation, such as `swap()`. So in process, a failed swap rejects with the device's data, at `data` for a hook's error of the code `RACK_HOOK_FAILED`, and at `data.cause.data` for a file that fails to load, while its record in the history holds `"…n"` for a `bigint`. The log line of a failed operation, `<action> of <device> failed: <message>`, holds the whole message: so a long message of the rack's own, such as a build failure's, which joins every error of the build, shows whole in the rejection and in the log as the rack prints it, while a report holds as much of its start as fits, and a record of `events()` 1 024 characters of it.
 
 ## The log
 
@@ -141,6 +157,9 @@ The rack's entries that a program or an operator may look for:
 | `<path> left out: <reason>` | warn | A hot-plug file can't run; at start, and at a reload when the file or the reason changed. | `code` |
 | `standard input closed` | info | With `--stop-on-stdin-close`, the rack's standard input closed, and the rack shuts down. | |
 | `firmware that nothing needs deleted` | info | At the start of a rack that holds its base directory's management endpoint, it deleted firmware that earlier runs or `rack plan` left. | `files`, how many |
+| `the management endpoint couldn't write the result of <operation>: <reason>` | error | The endpoint answered an operation that ran with `{ "ok": true, "value": null, "cut": true }`, since JSON couldn't write its result, which only a defect of racku causes. | |
+| `the management endpoint couldn't write the error of <operation>: <reason>` | error | The endpoint answered a failed operation with its error's code and message alone, and `cut: true`, which only a defect of racku causes. | |
+| `the management endpoint failed to answer: <reason>; an operation may have run, and rack ctl history shows its outcome` | error | An exception left the endpoint's handler, which only a defect of racku causes, and the endpoint answered HTTP 500 with this message, as the JSON of a `RACK_INVALID_OUTPUT` error. | |
 | `dropped a message that the device posted on its Worker's channel` | warn | Device code, or a library through `parentPort`, posted on its Worker's own channel, which racku uses for nothing else: the main thread drops every message there. Once per instance: later ones are dropped without a warning. `device` names the device, or the path of its device file while the rack loads that file without a name: for a device whose slot names none, until its boot answers, and for a file that the rack loads only to read what the device declares, as before a swap or while it plans a scanned rack. | |
 | `dropped a message on the device's control port that its Worker host doesn't send` | warn | A message on the port between the rack's main thread and the device's Worker host isn't one that the host sends: a defect of racku's host, or code of the device that took the port by replacing built-ins of its Worker, sent it. Once per instance, apart from the warning of the Worker's own channel. `device` names the device, or the path of its device file while the rack loads that file without a name, as for the warning above. | |
 | `dropped a malformed message that the device sent on its data channel` | warn | A message from the device's thread on the channel of its calls from outside the rack isn't one that its Worker host sends, so the main thread dropped it. Once per instance: later ones are dropped without a warning. `device` names the device. | |

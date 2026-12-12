@@ -18,6 +18,8 @@ rack ctl stop                            # shut down in order, like Ctrl-C
 
 `rack ctl` finds the rack whose base directory is the current directory, or `--dir <path>`, even when the rack and `rack ctl` reach that directory by different paths, such as through a symlink. It prints the result as JSON and exits with 0, or prints the error and exits with 1.
 
+The errors in what it prints are in their reported form, `{ code, message, data?, cut? }`: their `data` as JSON writes it, within 4 096 characters, and `cut: true` where the rack cut them, as [Errors in reports](../reference/reports.md#errors-in-reports) describes. So `rack ctl status` and `rack ctl history` answer whatever a device's error holds. A long message of the rack's own, such as a build failure's, shows whole in the rack's log, and its start in `rack ctl`. `rack ctl` also says on standard error when the rack cut an operation's error, or couldn't write its result.
+
 ## Who can connect
 
 Nothing listens on the network.
@@ -35,7 +37,9 @@ Nothing listens on the network.
 ## The protocol
 
 Each operation is `POST /v1/<operation>` with the body `{ "args": [...] }`, and runs the rack-handle method of the same name.
-- It answers `{ "ok": true, "value": ... }`, or `{ "ok": false, "error": { code, message } }`.
+- It answers JSON, with HTTP 200: `{ "ok": true, "value": ... }`, or `{ "ok": false, "error": { code, message, data?, cut? } }`, the error in its reported form, which JSON always writes.
+- An operation that ran is never answered as failed. A result that JSON can't write, which only a defect of racku causes, is answered `{ "ok": true, "value": null, "cut": true }`, and the rack's log says why.
+- An exception that leaves the endpoint, also a defect, is answered with HTTP 500 and the JSON of a `RACK_INVALID_OUTPUT` error, whose message says that an operation may have run, and that `rack ctl history` shows its outcome. `rack ctl` and `rack dashboard` show its code and message, and the rack logs it.
 - `plug` takes its slot spec as `{ source, name?, config? }`.
 - Operations from the endpoint and from code share one queue, so they run one at a time, in call order.
 

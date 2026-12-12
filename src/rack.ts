@@ -26,6 +26,8 @@
  * @decision .agents/decisions/261117_185225-outside-call-metrics.md#decision
  * @decision .agents/decisions/261120_011627-single-executables.md
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-rack-keeps-its-recent-events
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Dirent } from "node:fs";
@@ -36,7 +38,15 @@ import { Backplane, type EveryWiring, type Slot } from "./backplane.ts";
 import { type ConnectorInfo, isConnectorId } from "./connector.ts";
 import { alive, type Control, openControl } from "./control.ts";
 import type { CallOptions } from "./device.ts";
-import { RackError, toWireError, type WireError } from "./errors.ts";
+import {
+  bigints,
+  cutText,
+  detailText,
+  RackError,
+  reportedError,
+  reportedText,
+  toWireError,
+} from "./errors.ts";
 import {
   buildFirmware as buildBundle,
   explainMissingPackage,
@@ -45,7 +55,7 @@ import {
   sweepFirmware,
 } from "./firmware.ts";
 import { Instance, type InstanceHost, timedOut, type Wire } from "./instance.ts";
-import { bigints, consoleLogger, detailText, type LogEntry, type Logger } from "./log.ts";
+import { consoleLogger, type LogEntry, type Logger } from "./log.ts";
 import {
   checkDeviceName,
   isRackManifest,
@@ -89,6 +99,7 @@ import type {
   RackEvent,
   ReloadMode,
   ReloadResult,
+  ReportedError,
   SlotState,
   SlotStatus,
   StuckThread,
@@ -332,6 +343,26 @@ export function crashWindow(longestWatchdog: number): number {
 const RELOAD_HOTPLUG: unique symbol = Symbol("racku.reloadHotplug");
 /** The key of the handle's sweep of firmware that nothing needs; not part of the public API. */
 const SWEEP_FIRMWARE: unique symbol = Symbol("racku.sweepFirmware");
+/** The key of the handle's log of the rack's own entries; not part of the public API. */
+const LOG: unique symbol = Symbol("racku.log");
+
+/** Logs an entry of the rack's own, as {@link rackLog} returns it. */
+export type RackLog = (level: LogEntry["level"], message: string, data?: unknown) => void;
+
+/**
+ * The log of a rack's own entries, which reach its logger, its feed of recent events, and its
+ * listeners, as the management endpoint that `rack start` opens logs what it does on its own.
+ *
+ * @param running A handle that `start()` returned.
+ * @returns The rack's log of its own entries.
+ * @throws RackError `RACK_NO_ROUTE` for an object that isn't a rack handle.
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-management-endpoint
+ */
+export function rackLog(running: RackHandle): RackLog {
+  const log = (running as { [LOG]?: RackLog })[LOG];
+  if (log === undefined) throw new RackError("RACK_NO_ROUTE", "not a rack handle");
+  return log;
+}
 
 /**
  * Deletes the firmware of earlier runs that a rack doesn't need, once it holds its base
@@ -420,8 +451,8 @@ class Rack implements InstanceHost {
   readonly #faultInjection: boolean;
   /** The most unfinished calls of a need, or from outside the rack to a device. */
   readonly #queueLimit: number;
-  /** Update records, oldest first, at most `#historyLimit`. */
-  readonly #history: UpdateRecord[] = [];
+  /** Update records, oldest first, at most `#historyLimit`, each error as its kept text. */
+  readonly #history: KeptRecord[] = [];
   #seq = 0;
   /**
    * The feed of recent events, oldest first, at most {@link FEED_LIMIT} records. Each is kept as
@@ -563,6 +594,8 @@ class Rack implements InstanceHost {
       reload: (manifest?: RackManifest) => this.#operate("reload", () => this.#reload(manifest)),
       [RELOAD_HOTPLUG]: () => this.#operate("reload", () => this.#reload(undefined, true)),
       [SWEEP_FIRMWARE]: () => this.#sweepFirmware(),
+      [LOG]: (level: LogEntry["level"], message: string, data?: unknown) =>
+        this.#log(level, message, data),
       swap: (name: string, source?: string | URL) =>
         this.#operate("swap", () => this.#swap(name, source)),
       restart: (name: string, options: RestartOptions = {}) => {
@@ -575,8 +608,13 @@ class Rack implements InstanceHost {
         if (wrong !== undefined) return Promise.reject(wrong);
         return this.#operate("rollback", () => this.#rollback(name, options.to));
       },
+      // Each read gets objects of its own, its errors parsed from the text that the rack keeps.
+      // @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
       history: (name?: string) =>
-        this.#history.filter((record) => name === undefined || record.device === name).reverse(),
+        this.#history
+          .filter((record) => name === undefined || record.device === name)
+          .reverse()
+          .map(readRecord),
       events: (after?: number) => this.#events(after),
       plug: (u: number, spec: SlotSpec) => this.#operate("plug", () => this.#plug(u, spec)),
       unplug: (name: string) => this.#operate("unplug", () => this.#unplug(name)),
@@ -600,7 +638,7 @@ class Rack implements InstanceHost {
   }
 
   onLog(instance: Instance, notice: LogNotice): void {
-    this.#log(notice.level, notice.message, notice.data, instance.slot);
+    this.#log(notice.level, notice.message, notice.data, instance.slot, true);
   }
 
   /**
@@ -770,7 +808,7 @@ class Rack implements InstanceHost {
     if (this.#phase !== "running" || slot === undefined || slot.installed !== instance) return;
     slot.installed = null;
     instance.active = false;
-    this.#crashed(slot, instance, { code: "RACK_DEVICE_FAULT", message });
+    this.#crashed(slot, instance, reportedOf(new RackError("RACK_DEVICE_FAULT", message)));
   }
 
   /**
@@ -783,26 +821,20 @@ class Rack implements InstanceHost {
    */
   onBite(instance: Instance, name: string, timeout: number): void {
     const message = `${instance.slot}: watchdog "${name}" was not fed for ${timeout} ms`;
-    const error: WireError = {
-      code: "RACK_DEVICE_FAULT",
-      message,
-      data: { watchdog: name, timeout },
-    };
+    const bite = new RackError("RACK_DEVICE_FAULT", message, { watchdog: name, timeout });
     this.#log("error", message, { firmware: instance.firmware.hash });
     // Fail the calls in flight with the code of a crash before the exit reports the rest.
     this.#backplane.disconnect(instance, "RACK_DEVICE_FAULT", message);
     const stopped = this.#end(instance, instance.slot);
     if (this.#phase === "starting") {
       if (this.#slots.get(instance.slot)?.hotplug) {
-        this.#startCrashes.set(
-          instance.slot,
-          new RackError("RACK_DEVICE_FAULT", message, error.data),
-        );
+        this.#startCrashes.set(instance.slot, bite);
         return;
       }
-      this.#startFault ??= new RackError("RACK_DEVICE_FAULT", message, error.data);
+      this.#startFault ??= bite;
       return;
     }
+    const error = reportedOf(bite);
     const slot = this.#slots.get(instance.slot);
     if (this.#phase !== "running" || slot === undefined || slot.installed !== instance) return;
     slot.installed = null;
@@ -844,8 +876,10 @@ class Rack implements InstanceHost {
   /**
    * Recovers a slot whose instance crashed or bit: counts the crash, then falls back while on
    * probation, or resets from the same firmware within the crash limit.
+   *
+   * @param error The crash, as the JSON text of its reported form.
    */
-  #crashed(slot: Slot, instance: Instance, error: WireError): void {
+  #crashed(slot: Slot, instance: Instance, error: string): void {
     slot.longestWatchdog = instance.longestWatchdog;
     const reset = this.#countCrash(slot, instance.firmware.hash, error);
     const probation = this.#probation.get(slot.name);
@@ -887,6 +921,7 @@ class Rack implements InstanceHost {
           ...(port === undefined ? {} : { port }),
           ...(token === undefined ? {} : { token }),
           stop: () => void handle.stop(),
+          log: (level, message, data) => this.#log(level, message, data),
         });
         this.#log("info", "control listening", { address: this.#control.address });
         await this.#sweepFirmware();
@@ -958,7 +993,7 @@ class Rack implements InstanceHost {
   async #fallingBack(error: unknown): Promise<Map<string, Fallen>> {
     const fallen = new Map<string, Fallen>();
     if (error instanceof OutsideFailure) {
-      fallen.set(error.source, { error: toWireError(error.failure), from: error.from });
+      fallen.set(error.source, { failure: error.failure, from: error.from });
       return fallen;
     }
     if (!(error instanceof RackError) || error.code !== "RACK_MANIFEST") return fallen;
@@ -973,7 +1008,7 @@ class Rack implements InstanceHost {
         continue;
       }
       if (!sameDeclarations(fru, outside.fru)) {
-        fallen.set(source, { error: toWireError(error), from: outside.hash });
+        fallen.set(source, { failure: error, from: outside.hash });
       }
     }
     return fallen;
@@ -1010,13 +1045,17 @@ class Rack implements InstanceHost {
       this.#knownGood.set(slot.name, firmware);
       const fell = this.#fellBack.get(slot.source);
       if (fell !== undefined) {
+        const error = reportedOf(fell.failure);
         slot.state = "degraded";
-        slot.error = fell.error;
-        this.#log("warn", `${slot.name} runs its packaged firmware: ${fell.error.message}`, {
+        slot.error = error;
+        // The log line holds the whole message, as it came; the slot and the record its
+        // reported form.
+        // @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
+        this.#log("warn", `${slot.name} runs its packaged firmware: ${fell.failure.message}`, {
           file: slot.source,
-          code: fell.error.code,
+          code: fell.failure.code,
         });
-        const context = { cause: "fallback" as const, started: Date.now(), crash: fell.error };
+        const context = { cause: "fallback" as const, started: Date.now(), crash: error };
         updates.run(context, () =>
           this.#emit({
             type: "swap",
@@ -2226,7 +2265,7 @@ class Rack implements InstanceHost {
           from,
           to: null,
           mode: "hot",
-          error: toWireError(failure),
+          error: freshError(failure),
         });
         continue;
       }
@@ -2404,13 +2443,12 @@ class Rack implements InstanceHost {
         );
         results.push({ device: name, from: null, to: firmware.hash, mode: "plug" });
       } catch (error) {
-        const failure = toWireError(asRackError(error));
         results.push({
           device: name,
           from: null,
           to: firmware?.hash ?? null,
           mode: "plug",
-          error: failure,
+          error: freshError(asRackError(error)),
         });
         // A hot-plug group that doesn't plug is left out whole, copies included.
         // @decision .agents/decisions/261121_065823-hot-plug-directories.md#failures
@@ -2455,7 +2493,7 @@ class Rack implements InstanceHost {
         const shared = this.#ownershipProblem({ name: slot.name, fru: slot.fru, wiring });
         if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
       } catch (error) {
-        const failure = toWireError(asRackError(error));
+        const failure = freshError(asRackError(error));
         results.push({ device: slot.name, from: hash, to: hash, mode: "hot", error: failure });
         continue;
       }
@@ -2477,7 +2515,7 @@ class Rack implements InstanceHost {
       if (users.length > 0) {
         slot.removed = false;
         const message = `${slot.name} is still used by ${users.join(", ")}`;
-        const failure = toWireError(new RackError("RACK_SWAP_REJECTED", message));
+        const failure = freshError(new RackError("RACK_SWAP_REJECTED", message));
         results.push({ device: slot.name, from, to: from, mode: "unplug", error: failure });
         continue;
       }
@@ -2485,7 +2523,7 @@ class Rack implements InstanceHost {
         await this.#unplugSlot(slot, from);
         results.push({ device: slot.name, from, to: null, mode: "unplug" });
       } catch (error) {
-        const failure = toWireError(asRackError(error));
+        const failure = freshError(asRackError(error));
         results.push({ device: slot.name, from, to: from, mode: "unplug", error: failure });
       }
     }
@@ -2619,7 +2657,7 @@ class Rack implements InstanceHost {
       done.add(slot.name);
       return {
         results: [
-          { device: slot.name, from, to: firmware.hash, mode: "hot", error: toWireError(failure) },
+          { device: slot.name, from, to: firmware.hash, mode: "hot", error: freshError(failure) },
         ],
         error: failure,
       };
@@ -2638,7 +2676,7 @@ class Rack implements InstanceHost {
               from,
               to: firmware.hash,
               mode: "hot",
-              error: toWireError(failure),
+              error: freshError(failure),
             },
           ],
           error: failure,
@@ -2667,8 +2705,10 @@ class Rack implements InstanceHost {
       return { results };
     } catch (error) {
       const failure = asRackError(error);
-      const wire = toWireError(failure);
-      return { results: results.map((result) => ({ ...result, error: wire })), error: failure };
+      // Each result gets an error of its own.
+      // @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
+      const failed = results.map((result) => ({ ...result, error: freshError(failure) }));
+      return { results: failed, error: failure };
     }
   }
 
@@ -2763,7 +2803,7 @@ class Rack implements InstanceHost {
   async #replaceCold(
     members: Member[],
     fresh: ReadonlySet<string>,
-    crash?: { device: string; error: WireError },
+    crash?: { device: string; error: string },
   ): Promise<void> {
     const ordered = [...members].sort((a, b) => a.slot.u - b.slot.u);
     const modeOf = (member: Member): ReloadMode =>
@@ -2959,7 +2999,7 @@ class Rack implements InstanceHost {
     instance: Instance,
     firmware: Firmware,
     source: string,
-    outcome: { state: "online" | "degraded"; error?: WireError } = { state: "online" },
+    outcome: { state: "online" | "degraded"; error?: string } = { state: "online" },
   ): Promise<void> {
     slot.installed = instance;
     slot.firmware = firmware;
@@ -3019,7 +3059,7 @@ class Rack implements InstanceHost {
         });
       } catch (error) {
         this.#log("error", `${m.slot.name}: the old firmware did not start again`, {
-          error: toWireError(error),
+          error: reportedError(error),
         });
         m.slot.installed = null;
         m.slot.state = "faulted";
@@ -3078,7 +3118,7 @@ class Rack implements InstanceHost {
           from: hash,
           to: current.hash,
           mode: "hot",
-          error: toWireError(failure),
+          error: freshError(failure),
         });
       }
     }
@@ -3196,20 +3236,20 @@ class Rack implements InstanceHost {
       // A switch goes back: the old instance listens again while the new one still holds the
       // ports, then the new one answers the requests it held with 503.
       // @decision .agents/decisions/261118_070617-panels-as-devices.md#hot-swaps
-      let lost: WireError | undefined;
+      let lost: RackError | undefined;
       if (unconfirmed && old !== null) {
-        lost = {
-          code: "RACK_DEVICE_FAULT",
-          message: `${slot.name}: the old instance did not confirm within ${this.#hookTimeout} ms that its listeners stopped`,
-        };
+        lost = new RackError(
+          "RACK_DEVICE_FAULT",
+          `${slot.name}: the old instance did not confirm within ${this.#hookTimeout} ms that its listeners stopped`,
+        );
       } else if (switched && old !== null && !old.dead) {
         try {
           await this.#listen(old, true);
         } catch (relisten) {
-          lost = {
-            code: "RACK_DEVICE_FAULT",
-            message: `${slot.name}: the old instance did not listen again: ${asRackError(relisten).message}`,
-          };
+          lost = new RackError(
+            "RACK_DEVICE_FAULT",
+            `${slot.name}: the old instance did not listen again: ${asRackError(relisten).message}`,
+          );
         }
       }
       if (neo !== undefined) await this.#unlisten(neo, 1012, false);
@@ -3223,19 +3263,19 @@ class Rack implements InstanceHost {
       // @decision .agents/decisions/261117_185131-ending-instances.md#failed-hot-swaps
       if (lost === undefined && old !== null && !old.dead && deactivating) {
         if (!deactivated && timedOut(error)) {
-          lost = {
-            code: "RACK_DEVICE_FAULT",
-            message: `${slot.name}: the old instance did not answer deactivate within ${this.#hookTimeout} ms`,
-          };
+          lost = new RackError(
+            "RACK_DEVICE_FAULT",
+            `${slot.name}: the old instance did not answer deactivate within ${this.#hookTimeout} ms`,
+          );
         } else {
           try {
             await old.hook("activate", this.#hookTimeout);
             old.active = true;
           } catch (reactivation) {
-            lost = {
-              code: "RACK_DEVICE_FAULT",
-              message: `${slot.name}: the old instance did not activate again: ${asRackError(reactivation).message}`,
-            };
+            lost = new RackError(
+              "RACK_DEVICE_FAULT",
+              `${slot.name}: the old instance did not activate again: ${asRackError(reactivation).message}`,
+            );
           }
         }
       }
@@ -3254,7 +3294,7 @@ class Rack implements InstanceHost {
       await neoStopped;
       slot.busy = false;
       const reported = this.#swapFailed(slot.name, "swap", from, firmware.hash, failure, slot);
-      if (old !== null && lost !== undefined) this.#crashed(slot, old, lost);
+      if (old !== null && lost !== undefined) this.#crashed(slot, old, reportedOf(lost));
       else if (old === null) slot.state = "faulted";
       else if (old.dead) this.#recover(slot);
       throw reported;
@@ -3533,7 +3573,7 @@ class Rack implements InstanceHost {
    *
    * @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
    */
-  async #fallBack(slot: Slot, crash: WireError): Promise<void> {
+  async #fallBack(slot: Slot, crash: string): Promise<void> {
     const good = this.#knownGood.get(slot.name);
     const from = slot.firmware.hash;
     if (good === undefined || good.hash === from) {
@@ -3568,7 +3608,7 @@ class Rack implements InstanceHost {
    * Takes a group replaced together back to its known-good firmware after one of its devices
    * crashed on probation, so the providers and consumers keep matching contracts.
    */
-  async #fallBackGroup(names: readonly string[], crashed: string, crash: WireError): Promise<void> {
+  async #fallBackGroup(names: readonly string[], crashed: string, crash: string): Promise<void> {
     const members: Member[] = [];
     for (const name of names) {
       const slot = this.#slots.get(name);
@@ -3583,7 +3623,7 @@ class Rack implements InstanceHost {
       );
     } catch (error) {
       this.#log("error", "the group did not fall back to its known-good firmware", {
-        error: toWireError(error),
+        error: reportedError(error),
       });
       const slot = this.#slots.get(crashed);
       if (slot !== undefined && slot.installed === null && !slot.busy) this.#recover(slot);
@@ -3677,9 +3717,9 @@ class Rack implements InstanceHost {
   }
 
   /** Records a swap event in the history, and puts a successful update on probation. */
-  #record(event: Extract<RackEvent, { type: "swap" }>, group?: GroupKey): void {
+  #record(event: Extract<Emitted, { type: "swap" }>, group?: GroupKey): void {
     const context = updates.getStore();
-    const record: UpdateRecord = {
+    const record: KeptRecord = {
       seq: ++this.#seq,
       time: context?.started ?? Date.now(),
       device: event.device,
@@ -3756,6 +3796,9 @@ class Rack implements InstanceHost {
       const failure = asRackError(error);
       if (failure.code === "RACK_INVALID_CONFIG") throw failure;
       const why = explainMissingPackage(failure.message, firmware, this.#baseDir);
+      // The error that the operation throws keeps the device's data whole; the reports hold the
+      // reported form of this wrapping error.
+      // @decision .agents/decisions/261210_222701-error-data-in-reports.md#errors-thrown-to-callers
       throw new RackError(code, `${firmware.source}: ${failure.message}${why}`, {
         cause: toWireError(failure),
       });
@@ -3825,7 +3868,7 @@ class Rack implements InstanceHost {
           "error",
           `${instance.slot}: snapshot failed; the new instance starts without it`,
           {
-            error: toWireError(error),
+            error: reportedError(error),
           },
         );
         if (timedOut(error)) {
@@ -3894,19 +3937,17 @@ class Rack implements InstanceHost {
     };
     this.#stuck.set(instance, stuck);
     const what = device ?? instance.firmware.source;
-    const error: WireError = {
-      code: "RACK_DEVICE_FAULT",
-      message: `${what}: the thread of firmware ${stuck.firmware} did not stop within ${this.#hookTimeout} ms of its termination; it is stuck in native code`,
-    };
+    const message = `${what}: the thread of firmware ${stuck.firmware} did not stop within ${this.#hookTimeout} ms of its termination; it is stuck in native code`;
     const blocks =
       device === undefined
         ? "The rack doesn't load this firmware again until the thread stops"
         : `No other instance of ${device} starts until the thread stops`;
     this.#log(
       "error",
-      `${error.message}. ${blocks}; only a restart of the rack reclaims a thread that never stops.`,
+      `${message}. ${blocks}; only a restart of the rack reclaims a thread that never stops.`,
     );
     if (device !== undefined) {
+      const error = reportedOf(new RackError("RACK_DEVICE_FAULT", message));
       this.#emit({ type: "fault", device, firmware: stuck.firmware, error, reset: false });
     }
     void instance.closed.then(() => {
@@ -3958,7 +3999,7 @@ class Rack implements InstanceHost {
       await instance.hook(hook, this.#hookTimeout);
       return true;
     } catch (error) {
-      this.#log("warn", `${instance.slot}: ${hook} failed`, { error: toWireError(error) });
+      this.#log("warn", `${instance.slot}: ${hook} failed`, { error: reportedError(error) });
       return !timedOut(error);
     }
   }
@@ -3975,8 +4016,12 @@ class Rack implements InstanceHost {
 
   // ---- Faults ----
 
-  /** Records a crash; returns whether the slot may reset. */
-  #countCrash(slot: Slot, firmware: string, error: WireError): boolean {
+  /**
+   * Records a crash; returns whether the slot may reset.
+   *
+   * @param error The crash, as the JSON text of its reported form.
+   */
+  #countCrash(slot: Slot, firmware: string, error: string): boolean {
     const now = Date.now();
     const window = crashWindow(slot.longestWatchdog);
     slot.crashes = slot.crashes.filter((time) => now - time < window);
@@ -4008,10 +4053,11 @@ class Rack implements InstanceHost {
    * `activate`. A failed attempt counts as another crash. While a thread of the device is
    * stuck, the slot is faulted instead.
    *
-   * @param fallback For a fallback, the crash on probation that caused it: the slot reports
-   *   `degraded`, with this error, from the moment the new instance is installed.
+   * @param fallback For a fallback, the crash on probation that caused it, as the JSON text of its
+   *   reported form: the slot reports `degraded`, with this error, from the moment the new instance
+   *   is installed.
    */
-  async #reset(slot: Slot, fallback?: WireError): Promise<void> {
+  async #reset(slot: Slot, fallback?: string): Promise<void> {
     slot.busy = true;
     slot.state = "resetting";
     try {
@@ -4022,7 +4068,7 @@ class Rack implements InstanceHost {
         if (stuck !== undefined) {
           const failure = new RackError("RACK_DEVICE_FAULT", this.#stuckMessage(slot.name, stuck));
           slot.state = "faulted";
-          slot.error = toWireError(failure);
+          slot.error = reportedOf(failure);
           this.#log("error", `${slot.name} faulted instead of resetting: ${failure.message}`);
           return;
         }
@@ -4063,7 +4109,7 @@ class Rack implements InstanceHost {
         } catch (error) {
           if (instance !== undefined) await this.#end(instance, slot.name);
           if (this.#phase !== "running") return;
-          if (!this.#countCrash(slot, slot.firmware.hash, toWireError(error))) return;
+          if (!this.#countCrash(slot, slot.firmware.hash, reportedOf(error))) return;
         }
       }
     } finally {
@@ -4106,7 +4152,9 @@ class Rack implements InstanceHost {
       if (slot.firmware.packaged === true) status.packaged = true;
       const probation = this.#probation.get(slot.name);
       if (probation !== undefined) status.probationUntil = probation.until;
-      if (slot.error !== undefined) status.error = slot.error;
+      // Each read gets an error of its own, parsed from the text that the slot keeps.
+      // @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
+      if (slot.error !== undefined) status.error = readError(slot.error);
       return status;
     });
   }
@@ -4131,6 +4179,13 @@ class Rack implements InstanceHost {
     return { devices, outside: this.#backplane.outside() };
   }
 
+  /**
+   * Reports a failed operation on a device: the slot, the history, and the feed keep the reported
+   * form of its error, and the log line holds its whole message, as it came.
+   *
+   * @returns The error, which the operation throws as it came.
+   * @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
+   */
   #swapFailed(
     device: string,
     action: SwapAction,
@@ -4141,20 +4196,31 @@ class Rack implements InstanceHost {
     mode: ReloadMode = action === "swap" ? "hot" : action,
     group?: GroupKey,
   ): RackError {
-    const wire = toWireError(error);
-    if (slot !== undefined) slot.error = wire;
-    this.#emit({ type: "swap", device, action, mode, from, to, error: wire }, group);
-    this.#log("error", `${action} of ${device} failed: ${wire.message}`, { code: wire.code });
+    const reported = reportedOf(error);
+    if (slot !== undefined) slot.error = reported;
+    this.#emit({ type: "swap", device, action, mode, from, to, error: reported }, group);
+    this.#log("error", `${action} of ${device} failed: ${error.message}`, { code: error.code });
     return error;
   }
 
-  #emit(event: RackEvent, group?: GroupKey): void {
+  /**
+   * Emits an event: a swap goes into the history, the feed keeps its record, and each listener
+   * gets an object of its own, its error parsed from the text that the rack keeps.
+   *
+   * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
+   */
+  #emit(event: Emitted, group?: GroupKey): void {
     if (event.type === "swap") this.#record(event, group);
     // Kept before the listeners run, so that one that reads the feed finds the event there.
-    this.#keep(event);
+    this.#keep(readEvent(event));
+    this.#deliver(() => readEvent(event));
+  }
+
+  /** Hands each listener the event that `make` makes for it, an object of its own. */
+  #deliver(make: () => RackEvent): void {
     for (const listener of [...this.#listeners]) {
       try {
-        listener(event);
+        listener(make());
       } catch {
         // A failing listener must not break the rack or the other listeners.
       }
@@ -4195,16 +4261,34 @@ class Rack implements InstanceHost {
     return this.#feed.slice(first).map((text) => JSON.parse(text) as EventRecord);
   }
 
-  #log(level: LogEntry["level"], message: string, data?: unknown, device?: string): void {
+  /**
+   * Logs an entry: the feed keeps its record first, then the logger and each listener get an entry
+   * of their own. The data of the rack's own entries, which the rack makes, is each receiver's own
+   * too; a device's log data, `shared`, stays one object as it arrived.
+   *
+   * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
+   */
+  #log(
+    level: LogEntry["level"],
+    message: string,
+    data?: unknown,
+    device?: string,
+    shared = false,
+  ): void {
     const entry: LogEntry = { time: Date.now(), level, message };
     if (device !== undefined) entry.device = device;
     if (data !== undefined) entry.data = data;
+    // Kept before the logger runs, so that neither it nor a listener changes the record.
+    this.#keep({ type: "log", ...entry });
+    const text = shared || data === undefined ? undefined : plainText(data);
+    const own = (): LogEntry =>
+      text === undefined ? { ...entry } : { ...entry, data: JSON.parse(text) };
     try {
-      this.#logger(entry);
+      this.#logger(own());
     } catch {
       // A failing logger must not break the rack; listeners still receive the entry.
     }
-    this.#emit({ type: "log", ...entry });
+    this.#deliver(() => ({ type: "log", ...own() }));
   }
 
   #ordered(): Slot[] {
@@ -4301,17 +4385,27 @@ const MINIMAL_NAME = 256;
  * @decision .agents/decisions/261124_100151-after-the-dashboard-review.md#rollback-and-restart-check-their-options
  */
 export function recordText(record: EventRecord): string {
+  // A record carries `cut: true` whenever its error does.
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
+  const marked =
+    errorCut(record) && record.cut !== true ? { ...record, cut: true as const } : record;
   try {
-    let text = recordJson(record);
+    let text = recordJson(marked);
     for (let limit = CUT_MESSAGE; text.length > RECORD_MAX && limit >= 1; limit >>= 1) {
-      text = recordJson(cutRecord(record, limit, limit < CUT_MESSAGE));
+      text = recordJson(cutRecord(marked, limit, limit < CUT_MESSAGE));
     }
     if (text.length <= RECORD_MAX) return text;
   } catch {
     // A field other than the details holds what JSON can't write, such as a circular `to` that
     // code gave rollback() against its type; the minimum below holds none of those fields.
   }
-  return minimalText(record);
+  return minimalText(marked);
+}
+
+/** Whether a record's error carries `cut: true`. */
+function errorCut(record: EventRecord): boolean {
+  if (record.type === "power" || record.type === "log") return false;
+  return (record.error as { cut?: unknown } | undefined)?.cut === true;
 }
 
 /**
@@ -4366,7 +4460,7 @@ function cutRecord(record: EventRecord, limit: number, names: boolean): EventRec
   const shorten = (value: unknown) =>
     value === null || value === undefined
       ? value
-      : cutText(typeof value === "string" ? value : detailText(value), limit);
+      : cutText(typeof value === "string" ? value : (detailText(value) ?? ""), limit);
   const fields: Record<string, unknown> = { ...record, cut: true };
   // JSON leaves out a field that is undefined.
   fields.data = undefined;
@@ -4379,23 +4473,95 @@ function cutRecord(record: EventRecord, limit: number, names: boolean): EventRec
     }
   }
   if (record.type !== "power" && record.type !== "log" && record.error !== undefined) {
-    const { code, message } = record.error;
-    fields.error = { code: names ? shorten(code) : code, message: shorten(message) };
+    const { code, message, data, cut } = record.error;
+    const error: Record<string, unknown> = {
+      code: names ? shorten(code) : code,
+      message: shorten(message),
+    };
+    // An error that the feed cuts carries `cut: true` too, as one that the rack cut already does.
+    // @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
+    if (cut === true || data !== undefined || error.code !== code || error.message !== message) {
+      error.cut = true;
+    }
+    fields.error = error;
   }
   return fields as EventRecord;
 }
 
 /**
- * A text cut to `max` characters, the last of them `…`, and never between the two halves of a
- * character outside the Basic Multilingual Plane; a text that fits stays as it is.
+ * An error as a reader gets it, in its reported form: an object of its own, parsed from the text
+ * that the rack keeps.
+ *
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
  */
-function cutText(text: string, max: number): string {
-  if (text.length <= max) return text;
-  let end = max - 1;
-  const last = text.charCodeAt(end - 1);
-  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-  return `${text.slice(0, end)}…`;
+function readError(text: string): ReportedError {
+  return JSON.parse(text) as ReportedError;
 }
+
+/**
+ * The texts of the reported forms that the rack made, by the error they came from, so that the
+ * records, the events, and the results of one failure share one making.
+ */
+const reportedTexts = new WeakMap<object, string>();
+
+/**
+ * The reported form of an error, as the JSON text that the rack keeps, made once for each error.
+ *
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
+ */
+function reportedOf(error: unknown): string {
+  if (typeof error !== "object" || error === null) return reportedText(error);
+  let text = reportedTexts.get(error);
+  if (text === undefined) {
+    text = reportedText(error);
+    reportedTexts.set(error, text);
+  }
+  return text;
+}
+
+/** The reported form of an error, as an object of the reader's own, for a result. */
+function freshError(error: unknown): ReportedError {
+  return readError(reportedOf(error));
+}
+
+/** An event as a listener or the feed gets it: an object of its own, its error parsed. */
+function readEvent(event: Emitted): RackEvent {
+  if (event.type === "power" || event.error === undefined) return { ...event } as RackEvent;
+  return { ...event, error: readError(event.error) } as RackEvent;
+}
+
+/** A record of the history as a reader gets it: an object of its own, its error parsed. */
+function readRecord(record: KeptRecord): UpdateRecord {
+  const { error, ...fields } = record;
+  return error === undefined ? fields : { ...record, error: readError(error) };
+}
+
+/**
+ * The rack's own log data as JSON text, of which each receiver parses an object of its own;
+ * `undefined` for data that JSON doesn't write, which the rack doesn't make.
+ */
+function plainText(data: unknown): string | undefined {
+  try {
+    return JSON.stringify(data, bigints);
+  } catch {
+    // The receivers share such data, as they share a device's.
+    return undefined;
+  }
+}
+
+/**
+ * An event as the rack emits it, the error of a swap or a fault as the JSON text of its reported
+ * form, which each reader parses into an object of its own.
+ *
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
+ */
+type Emitted =
+  | Extract<RackEvent, { type: "power" }>
+  | (Omit<Extract<RackEvent, { type: "swap" }>, "error"> & { error?: string })
+  | (Omit<Extract<RackEvent, { type: "fault" }>, "error"> & { error: string });
+
+/** A record of the history as the rack keeps it, its error as the text of its reported form. */
+type KeptRecord = Omit<UpdateRecord, "error"> & { error?: string };
 
 /** An instance being ended: the device it belongs to, and whether its thread stopped in time. */
 interface Ending {
@@ -4448,7 +4614,7 @@ class OutsideFailure extends Error {
 
 /** Why a device file runs its packaged firmware after a start in an executable. */
 interface Fallen {
-  error: WireError;
+  failure: RackError;
   /** The hash of the outside file's firmware; `null` when it didn't build. */
   from: string | null;
 }
@@ -4468,7 +4634,8 @@ function sameDeclarations(a: Fru, b: Fru): boolean {
 interface UpdateContext {
   cause: UpdateCause;
   started: number;
-  crash?: WireError;
+  /** For a fallback, the crash that caused it, as the JSON text of its reported form. */
+  crash?: string;
 }
 
 /**

@@ -69,10 +69,11 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 
 | Export | Kind | What it is |
 |---|---|---|
-| `RackError` | class | An error with a stable code and optional data that can be cloned, which keeps both across the backplane. See [Error codes](errors.md). |
+| `RackError` | class | An error with a stable code and optional data that can be cloned, which keeps both across the backplane, and in what calls and operations throw: its whole message too. See [Error codes](errors.md). |
 | `isRackError(value)` | function | Whether a value is a `RackError`. |
 | `RackErrorCode` | type | The rack's own codes, which start with `RACK_`. |
 | `WireError` | type | An error as it travels between threads: its code, message, and data. |
+| `ReportedError` | type | An error as a report holds it: a `WireError` with `cut?: true`, its data as JSON writes it, within 4 096 characters. See [Errors in reports](reports.md#errors-in-reports). |
 
 ### Listeners
 
@@ -130,7 +131,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 
 ### The rack handle
 
-`start()` resolves with a `RackHandle`, whose methods are these. `status()`, `history()`, `events()`, and `subscribe()` answer at once, and the others return promises:
+`start()` resolves with a `RackHandle`, whose methods are these. `status()`, `history()`, `events()`, and `subscribe()` answer at once, and the others return promises. Each read, each result, and each event that each listener gets is an object of the reader's own, with its errors in their reported form, `ReportedError`, while an operation that fails rejects with its error as it came, the device's data and the whole message included, as [Errors in reports](reports.md#errors-in-reports) describes:
 
 | Method | Returns | Purpose |
 |---|---|---|
@@ -258,7 +259,7 @@ The test bench, which runs one device in a rack of its own. See [Testing a devic
 | `BenchOptions` | type | The options of `bench()`: `needs`, `config`, `name`, and those of `start()`. |
 | `BenchNeeds` | type | The stubs of `options.needs`: one per need, and for an every need, stubs by device name. |
 | `BenchEvent` | type | An event that the device on a bench emitted. |
-| `BenchFault` | type | A fault of the device on a bench: a crash, or a watchdog bite. |
+| `BenchFault` | type | A fault of the device on a bench: a crash, or a watchdog bite, with its error in its reported form. |
 | `Stub` | type | A stand-in for one need, as `stub()` returns it, with its `calls`, `dropped`, and `emit`. |
 | `StubCall` | type | One call that a stub received: its member, its input, and when. |
 

@@ -1,17 +1,26 @@
 /**
- * Tests for structured errors and their wire form.
+ * Tests for structured errors, their wire form, and the reported form in which reports hold them.
  *
  * @decision .agents/decisions/261116_024226-backplane-links.md#error-model
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import {
+  bigints,
+  detailText,
   fromWireError,
   isCloneable,
   isRackError,
+  measureReported,
   RackError,
+  type ReportedWork,
+  reportedError,
+  reportedText,
   toWireError,
   type WireError,
+  writtenData,
 } from "../src/errors.ts";
+import type { ReportedError } from "../src/reports.ts";
 
 describe("RackError", () => {
   // @doc docs/reference/errors.md#rackerror
@@ -96,5 +105,354 @@ describe("isCloneable", () => {
     for (const value of [() => 1, Symbol("s"), { run: () => 1 }]) {
       expect(isCloneable(value)).toBe(false);
     }
+  });
+});
+
+// ---- The reported form ----
+
+/** The reported form's text of an error, with what it is as an object, its work, and its time. */
+function reported(error: unknown): {
+  text: string;
+  form: ReportedError;
+  work: ReportedWork;
+  ms: number;
+} {
+  const started = performance.now();
+  const { text, work } = measureReported(error);
+  const ms = performance.now() - started;
+  return { text, form: JSON.parse(text) as ReportedError, work, ms };
+}
+
+/** A chain of arrays of one element each, `depth` deep. */
+function chain(depth: number): unknown[] {
+  let link: unknown[] = [];
+  for (let level = 1; level < depth; level++) link = [link];
+  return link;
+}
+
+/** An array that holds itself first, then `count` of `element`. */
+function cycleFirst(count: number, element: unknown): unknown[] {
+  const array: unknown[] = [];
+  array.push(array);
+  for (let index = 0; index < count; index++) array.push(element);
+  return array;
+}
+
+function cyclic(): Record<string, unknown> {
+  const loop: Record<string, unknown> = { name: "loop" };
+  loop.self = loop;
+  return loop;
+}
+
+function wide(keys: number): Record<string, number> {
+  const object: Record<string, number> = {};
+  for (let index = 0; index < keys; index++) object[`key${index}`] = index;
+  return object;
+}
+
+/** The data that the tests give errors, by kind, as the fixture device throws it, and more. */
+const KINDS: Array<[string, () => unknown]> = [
+  ["a bigint", () => ({ count: 12345678901234567890n })],
+  ["a boxed BigInt", () => ({ count: Object(12345678901234567890n) })],
+  ["a bigint of millions of bits", () => ({ count: 2n ** 4_000_000n })],
+  ["cyclic data", cyclic],
+  ["a cyclic array that shares one chain thousands deep", () => cycleFirst(4_000, chain(4_000))],
+  ["data deeper than JSON writes, under the clone's limit", () => chain(39_998)],
+  ["data of millions of values", () => Array.from({ length: 2_000_000 }, (_, index) => index)],
+  ["an object of 2 million keys", () => wide(2_000_000)],
+  ["a Uint8Array of 64 MiB", () => new Uint8Array(64 * 1024 * 1024)],
+  ["a Float64Array of 64 MiB", () => new Float64Array(8 * 1024 * 1024)],
+  ["data longer than the bound", () => ({ text: "x".repeat(10_000) })],
+  ["a forged Symbol.toStringTag", () => ({ [Symbol.toStringTag]: "BigInt" })],
+  // biome-ignore lint/suspicious/noSparseArray: a hole, which JSON writes as null.
+  ["a sparse array", () => [1, , 3, new Array(1e9)]],
+  ["-0", () => -0],
+  [
+    "an object of thousands of members that JSON leaves out",
+    () =>
+      Object.fromEntries(Array.from({ length: 10_000 }, (_, index) => [`k${index}`, undefined])),
+  ],
+  ["a key of a million characters", () => ({ ["k".repeat(1_000_000)]: 1 })],
+  [
+    "a getter that throws",
+    () => ({
+      get broken() {
+        throw new Error("getter");
+      },
+    }),
+  ],
+  [
+    "a toJSON that throws",
+    () => ({
+      toJSON() {
+        throw new Error("toJSON");
+      },
+    }),
+  ],
+  [
+    "an array whose element has no conversion to text, in a cycle",
+    () => {
+      const array: unknown[] = [Object.create(null)];
+      array.push(array);
+      return array;
+    },
+  ],
+  [
+    "a revoked proxy",
+    () => {
+      const { proxy, revoke } = Proxy.revocable({}, {});
+      revoke();
+      return proxy;
+    },
+  ],
+];
+
+/** The messages that the tests give errors. */
+const MESSAGES: Array<[string, string]> = [
+  ["a message of 1 MiB", "m".repeat(1024 * 1024)],
+  ["a message full of control characters", "\u0001\u001b[2J\n".repeat(2_000)],
+  ["a message of characters outside the BMP", "😀".repeat(3_000)],
+];
+
+describe("the reported form of an error", () => {
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-reported-form-of-an-error
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-bound
+  test.each(KINDS)("never throws, and holds at most 4,096 characters, for %s", (_kind, data) => {
+    for (const error of [
+      new RackError("RACK_HOOK_FAILED", "activate failed", data()),
+      { code: "RACK_HOOK_FAILED", message: "activate failed", data: data() },
+    ]) {
+      const { text, form } = reported(error);
+      expect(text.length).toBeLessThanOrEqual(4_096);
+      expect(form.code).toBe("RACK_HOOK_FAILED");
+      expect(form.message).toBe("activate failed");
+      expect(JSON.stringify(form)).toBe(text);
+      // Given its own output, it returns the same, its cut included.
+      expect(reportedText(form)).toBe(text);
+      expect(reportedText(reportedError(form))).toBe(text);
+    }
+  });
+
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#what-the-rule-writes
+  test("writes a bigint, boxed or not, as its digits and n, and what else JSON writes as JSON writes it", () => {
+    const written = (data: unknown) => reportedError(new RackError("X", "m", data)).data;
+    expect(written({ count: 12345678901234567890n })).toEqual({ count: "12345678901234567890n" });
+    expect(written({ count: Object(12345678901234567890n) })).toEqual({
+      count: "12345678901234567890n",
+    });
+    expect(written(Object(-7n))).toBe("-7n");
+    expect(
+      written({
+        map: new Map([[1, 2]]),
+        set: new Set([1]),
+        date: new Date(0),
+        pattern: /a/g,
+        buffer: new ArrayBuffer(2),
+        view: new DataView(new ArrayBuffer(2)),
+        error: new Error("inner"),
+        typed: new Uint8Array([1, 2]),
+        nan: Number.NaN,
+        infinite: Number.POSITIVE_INFINITY,
+        below: Number.NEGATIVE_INFINITY,
+        negative: -0,
+        // biome-ignore lint/suspicious/noSparseArray: a hole, which JSON writes as null.
+        holes: [1, , 3],
+        left: undefined,
+        boxed: [Object("text"), Object(2), Object(false)],
+      }),
+    ).toEqual({
+      map: {},
+      set: {},
+      date: "1970-01-01T00:00:00.000Z",
+      pattern: {},
+      buffer: {},
+      view: {},
+      error: {},
+      typed: { 0: 1, 1: 2 },
+      nan: null,
+      infinite: null,
+      below: null,
+      negative: 0,
+      holes: [1, null, 3],
+      boxed: ["text", 2, false],
+    });
+    // A forged tag isn't a boxed BigInt, which BigInt.prototype.valueOf tells.
+    expect(written({ [Symbol.toStringTag]: "BigInt" })).toEqual({});
+    // Data that JSON can't write even so is written as its String(), or its tag when that throws.
+    expect(written(cyclic())).toBe("[object Object]");
+    const array: unknown[] = ["x"];
+    array.push(array);
+    expect(written(array)).toBe("x,");
+    const broken: unknown[] = [Object.create(null)];
+    broken.push(broken);
+    expect(written(broken)).toBe("[object Array]");
+    // Only code in the rack's process gives data without a text, which is left out, and cut.
+    const { proxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    expect(reportedError(new RackError("X", "m", proxy))).toEqual({
+      code: "X",
+      message: "m",
+      cut: true,
+    });
+  });
+
+  // The text that the rule makes element by element matches String() on these samples.
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-bound
+  test("makes the text of data that JSON can't write as String() does", () => {
+    const loop = (...elements: unknown[]) => {
+      const array: unknown[] = [...elements];
+      array.push(array);
+      return array;
+    };
+    const x = [1];
+    const samples: unknown[][] = [
+      loop("x"),
+      loop(null, undefined, "s", true, [[null], [undefined, "t"]], [true]),
+      loop([], [[]], [[], []]),
+      loop(new Date(0), 12345678901234567890n, -0, Number.NaN),
+      loop(x, x, [x, [x]]),
+      loop(Object(5n), Object("boxed"), new Uint8Array([1, 2]), new BigInt64Array([3n])),
+    ];
+    for (const sample of samples) {
+      expect(reportedError(new RackError("X", "m", sample)).data).toBe(String(sample));
+    }
+    // A thrown value that isn't an Error becomes RACK_DEVICE_FAULT with its text as its message,
+    // as toWireError makes it.
+    for (const thrown of [
+      "boom",
+      undefined,
+      42,
+      { reason: "boom" },
+      Object.create(null),
+      [1, [2]],
+    ]) {
+      expect(reportedError(thrown)).toEqual(toWireError(thrown));
+    }
+    expect(reportedError(new TypeError("x is undefined"))).toEqual({
+      code: "RACK_DEVICE_FAULT",
+      message: "x is undefined",
+    });
+  });
+
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-bound
+  test("a longer error loses its data, then the end of its message, with cut: true", () => {
+    const { form } = reported(
+      new RackError("RACK_HOOK_FAILED", "short", { text: "x".repeat(5_000) }),
+    );
+    expect(form).toEqual({ code: "RACK_HOOK_FAILED", message: "short", cut: true });
+    // An error that fits keeps its data whole, and has no cut.
+    const fits = reportedError(
+      new RackError("RACK_HOOK_FAILED", "short", { text: "x".repeat(4_000) }),
+    );
+    expect(fits).toEqual({
+      code: "RACK_HOOK_FAILED",
+      message: "short",
+      data: { text: "x".repeat(4_000) },
+    });
+    // An error that came cut stays cut.
+    expect(reportedError({ code: "X", message: "m", cut: true })).toEqual({
+      code: "X",
+      message: "m",
+      cut: true,
+    });
+    for (const [_label, message] of MESSAGES) {
+      const { text, form: cut } = reported(new RackError("RACK_HOOK_FAILED", message, { a: 1 }));
+      expect(text.length).toBeLessThanOrEqual(4_096);
+      expect(cut.cut).toBe(true);
+      expect(cut.data).toBeUndefined();
+      expect(cut.message.endsWith("…")).toBe(true);
+      expect(message.startsWith(cut.message.slice(0, -1))).toBe(true);
+      // As much as fits: one character more would pass the bound.
+      const longer = `${message.slice(0, cut.message.length)}…`;
+      expect(JSON.stringify({ ...cut, message: longer }).length).toBeGreaterThan(4_096);
+      // No cut falls between the two halves of a character outside the BMP.
+      const last = cut.message.charCodeAt(cut.message.length - 2);
+      expect(last >= 0xd800 && last <= 0xdbff).toBe(false);
+      expect(reportedText(cut)).toBe(text);
+    }
+  });
+
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-bound
+  test("a code of thousands of characters is cut to 256 when the error doesn't fit without its data", () => {
+    const code = "C".repeat(5_000);
+    const { text, form } = reported(new RackError(code, "the message", { a: 1 }));
+    expect(form.code).toBe(`${"C".repeat(255)}…`);
+    expect(form.message).toBe("the message");
+    expect(form.cut).toBe(true);
+    expect(text.length).toBeLessThanOrEqual(4_096);
+    // With a long message too, the message keeps more than half of the bound.
+    const both = reportedError(new RackError(code, "m".repeat(10_000)));
+    expect(both.code).toHaveLength(256);
+    expect(both.message.length).toBeGreaterThan(2_048);
+    expect(JSON.stringify(both).length).toBeLessThanOrEqual(4_096);
+    // A code that fits without the data stays whole.
+    expect(
+      reportedError(new RackError("D".repeat(3_000), "m", { text: "x".repeat(2_000) })),
+    ).toEqual({ code: "D".repeat(3_000), message: "m", cut: true });
+    const pair = "😀".repeat(200);
+    const cutPair = reportedError(new RackError(`${pair}x`, "m".repeat(5_000)));
+    expect(cutPair.code.length).toBeLessThanOrEqual(256);
+    expect(cutPair.code.charCodeAt(cutPair.code.length - 2)).not.toBe(0xd83d);
+  });
+
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-bound
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
+  test.each([
+    ["an array of 2 million objects", () => Array.from({ length: 2_000_000 }, (_, i) => ({ i }))],
+    ["an object of 2 million keys", () => wide(2_000_000)],
+    ["a Uint8Array of 64 MiB", () => new Uint8Array(64 * 1024 * 1024)],
+    ["a Float64Array of 64 MiB", () => new Float64Array(8 * 1024 * 1024)],
+    ["a bigint of a million bits", () => 2n ** 1_000_000n],
+    ["a boxed bigint of a million bits", () => Object(2n ** 1_000_000n)],
+    ["a boxed String of 8 MiB", () => Object("s".repeat(8 * 1024 * 1024))],
+    [
+      "a cyclic array whose cycle comes first, then 2 million strings",
+      () => cycleFirst(2_000_000, "s"),
+    ],
+    [
+      "a cyclic array of 4,000 references to one chain of arrays 4,000 deep",
+      () => cycleFirst(4_000, chain(4_000)),
+    ],
+  ])("the work stays within the budget for %s", (_shape, make) => {
+    const data = make();
+    const { text, form, work, ms } = reported(new RackError("RACK_HOOK_FAILED", "failed", data));
+    expect(form).toEqual({ code: "RACK_HOOK_FAILED", message: "failed", cut: true });
+    expect(text.length).toBeLessThanOrEqual(4_096);
+    // About 4,096 values at most, and texts of at most about six times the bound.
+    expect(work.visits).toBeLessThanOrEqual(4_200);
+    expect(work.longest).toBeLessThanOrEqual(6 * 4_096 + 100);
+    // A loose guard for the work that the count can't see, such as JSON's enumeration of keys.
+    expect(ms).toBeLessThan(1_000);
+  });
+});
+
+describe("the rule that the log and the feed share", () => {
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#what-the-rule-writes
+  test("bigints writes a boxed BigInt as its digits and n, and leaves a forged tag to JSON", () => {
+    expect(JSON.stringify({ n: 1n, boxed: Object(1n) }, bigints)).toBe('{"n":"1n","boxed":"1n"}');
+    expect(JSON.stringify({ forged: { [Symbol.toStringTag]: "BigInt" } }, bigints)).toBe(
+      '{"forged":{}}',
+    );
+    expect(detailText(cyclic())).toBe("[object Object]");
+    expect(detailText(Object.create(null))).toBe("[object Object]");
+  });
+
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#rackuai
+  test("writtenData gives the data as JSON parses it back, and data that JSON can't write as its text", () => {
+    expect(writtenData({ count: 1n, boxed: Object(2n), date: new Date(0) })).toEqual({
+      count: "1n",
+      boxed: "2n",
+      date: "1970-01-01T00:00:00.000Z",
+    });
+    expect(writtenData(cyclic())).toBe("[object Object]");
+    expect(writtenData(() => 1)).toBeUndefined();
   });
 });

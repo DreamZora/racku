@@ -79,7 +79,8 @@ See [The HTTP panel](../guides/http.md).
 | Crashes, watchdog bites included | more than 3 within 60 s, or within four times the longest watchdog timeout when that is longer than 15 s | The slot is `faulted` until a swap succeeds. |
 | Armed watchdogs of a device | 16 | `scope.watchdog()` throws a `RangeError`. |
 | Fallbacks per update, a start in an executable included | 1 | |
-| `historyLimit`, a `start()` option: update records | 256 | The oldest records go. |
+| `historyLimit`, a `start()` option: update records | 256 | The oldest records go. A record whose error is at its bound takes up to about 16 KiB of memory, so the history takes about 4 MiB at most by default, and about 16 KiB more for each record of a larger `historyLimit`. |
+| An error in a report, as JSON: in `status()`, `history()`, `events()`, an event, or a result | 4 096 characters | It loses its data, then a code longer than 256 characters is cut to 256, and then the end of its message, and it carries `cut: true`. |
 | Records of the feed of recent events, which `events()` reads | 1 000 | The oldest records go. A reader sees how many by the gap in `seq`. |
 | One record of the feed, as JSON | 4 096 characters | The record loses its details, its messages are cut to 1 024 characters, and it carries `cut: true`. |
 | Firmware bundles under `.rack/firmware/`, with every file that their builds wrote | those that an instance, a known-good firmware, or a kept record needs | The rack deletes the others. A rack that holds its base directory's management endpoint, as under `rack start`, also deletes at its start those that earlier runs and `rack plan` left. |

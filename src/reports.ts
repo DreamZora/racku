@@ -8,6 +8,23 @@
 import type { WireError } from "./errors.ts";
 import type { LogEntry } from "./log.ts";
 
+/**
+ * An error as a report holds it, in its reported form: its code, its message, and its data as
+ * JSON writes it, a `bigint` as a string of its digits followed by `n`, at most 4,096 characters
+ * as JSON. Each read of a report gets objects of its own.
+ *
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-reported-form-of-an-error
+ */
+export interface ReportedError extends WireError {
+  /**
+   * Present when the rack cut the error to fit 4,096 characters as JSON: it lost its data, and
+   * then, should it still not fit, a code longer than 256 characters was cut to 256, and its
+   * message at its end, each ending in `…`. Only the rack sets it. A record of `events()` may cut
+   * its error further, as its `cut` says.
+   */
+  cut?: true;
+}
+
 /** Lifecycle state of a slot as reported by `status()`. */
 export type SlotState = "online" | "swapping" | "degraded" | "resetting" | "faulted";
 
@@ -57,8 +74,8 @@ export interface SlotStatus {
    * termination, stuck in native code. No other instance of the device starts until they stop.
    */
   stuck: StuckThread[];
-  /** The last failed swap or crash. */
-  error?: WireError;
+  /** The last failed swap or crash, in its reported form. */
+  error?: ReportedError;
   /** One entry per listener of the installed instance; empty when none is installed. */
   listeners: ListenerStatus[];
 }
@@ -147,9 +164,9 @@ export type RackEvent =
       mode: ReloadMode;
       from: string | null;
       to: string | null;
-      error?: WireError;
+      error?: ReportedError;
     }
-  | { type: "fault"; device: string; firmware: string; error: WireError; reset: boolean }
+  | { type: "fault"; device: string; firmware: string; error: ReportedError; reset: boolean }
   | ({ type: "log" } & LogEntry);
 
 /**
@@ -164,12 +181,15 @@ export type EventRecord = RackEvent & {
   /** When the rack emitted the event, a millisecond timestamp; a log entry keeps its own. */
   time: number;
   /**
-   * Present when the record was longer than 4,096 characters as JSON: it lost its `data` and its
-   * error's `data`, and its messages were cut to 1,024 characters, the last of them `…`. A record
-   * still too long then, such as one whose messages are full of characters that JSON escapes,
-   * had its messages, its device's name, its error's code, and a swap's `from` and `to` cut
-   * shorter, until it fit. A record that JSON can't write, or that its cuts leave too long, keeps
-   * only its `seq`, `time`, `type`, and device's name, cut short.
+   * Present when the record was cut, or its error was. A record longer than 4,096 characters as
+   * JSON lost its `data` and its error's `data`, and its messages were cut to 1,024 characters,
+   * the last of them `…`; an error that it cut that way carries `cut: true` too. A record still too
+   * long then, such as one whose messages are full of characters that JSON escapes, had its
+   * messages, its device's name, its error's code, and a swap's `from` and `to` cut shorter, until
+   * it fit. A record that JSON can't write, or that its cuts leave too long, keeps only its `seq`,
+   * `time`, `type`, and device's name, cut short.
+   *
+   * @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
    */
   cut?: true;
 };
@@ -180,7 +200,8 @@ export interface ReloadResult {
   from: string | null;
   to: string | null;
   mode: ReloadMode;
-  error?: WireError;
+  /** Why the replacement failed, in its reported form. */
+  error?: ReportedError;
 }
 
 /** What asked for an update. */
@@ -207,8 +228,8 @@ export interface UpdateRecord {
   /** Firmware hash the update installed, or tried to install. */
   to: string | null;
   ok: boolean;
-  /** Why the update failed, or why the device fell back. */
-  error?: WireError;
+  /** Why the update failed, or why the device fell back, in its reported form. */
+  error?: ReportedError;
   /** `seq` of the first record of the same group replacement. */
   group?: number;
 }

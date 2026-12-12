@@ -119,5 +119,5 @@ export {
   type UpdateCause,
   type UpdateRecord,
 } from "./rack.ts";
-export type { ListenerState, ListenerStatus, WatchdogStatus } from "./reports.ts";
+export type { ListenerState, ListenerStatus, ReportedError, WatchdogStatus } from "./reports.ts";
 export type { StandardSchemaV1 } from "./schema.ts";

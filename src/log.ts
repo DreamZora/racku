@@ -2,7 +2,10 @@
  * Log entries of the management bus and the default console logger.
  *
  * @decision .agents/decisions/261115_222025-p0-api-details.md#rack-handle
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#what-the-rule-writes
  */
+import { bigints, detailText } from "./errors.ts";
+
 /** Log levels of a device's `ctx.log`, and of the rack's own entries. */
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -32,11 +35,13 @@ export type Logger = (entry: LogEntry) => void;
  */
 export function formatLogEntry(entry: LogEntry): string {
   const source = oneLine(entry.device ?? "rack");
-  const data = entry.data === undefined ? "" : ` ${oneLine(stringify(entry.data))}`;
+  const written = entry.data === undefined ? undefined : stringify(entry.data);
+  const data = written === undefined ? "" : ` ${oneLine(written)}`;
   return `[${source}] ${entry.level} ${oneLine(entry.message)}${data}`;
 }
 
-function stringify(data: unknown): string {
+/** Details as the rule writes them; `undefined` for details that have no text. */
+function stringify(data: unknown): string | undefined {
   try {
     return JSON.stringify(data, bigints) ?? detailText(data);
   } catch {
@@ -79,41 +84,9 @@ export function oneLine(text: string): string {
 }
 
 /**
- * The replacer of `JSON.stringify` with which the log and the rack's feed of recent events write
- * details: a `bigint`, which JSON can't hold, as a string ending in `n`.
- *
- * @param _key The key of the value, which the replacer doesn't use.
- * @param value The value to write.
- * @returns The value, or for a `bigint`, its digits followed by `n`.
- * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-rack-keeps-its-recent-events
- */
-export function bigints(_key: string, value: unknown): unknown {
-  return typeof value === "bigint" ? `${value}n` : value;
-}
-
-/**
- * Details that JSON can't hold, such as circular ones, as the log and the rack's feed of recent
- * events write them: their `String()`, or the `[object <Type>]` tag of a value that has no
- * conversion to a string. It never throws.
- *
- * @param data The details.
- * @returns Their text.
- * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-rack-keeps-its-recent-events
- */
-export function detailText(data: unknown): string {
-  try {
-    return String(data);
-  } catch {
-    // `String()` throws for a value without a conversion to a primitive, such as
-    // `Object.create(null)`, and for an array too deep to join; the tag still names its type.
-    return Object.prototype.toString.call(data);
-  }
-}
-
-/**
- * Formats an entry as one line of JSON, `{ time, level, device?, message, data? }`. A `bigint`
- * is written as a string ending in `n`, and details that JSON can't hold otherwise, such as
- * circular ones, as their `String()`, as {@link formatLogEntry} writes them.
+ * Formats an entry as one line of JSON, `{ time, level, device?, message, data? }`. A `bigint`,
+ * boxed or not, is written as a string ending in `n`, and details that JSON can't hold otherwise,
+ * such as circular ones, as their `String()`, as {@link formatLogEntry} writes them.
  *
  * @decision .agents/decisions/261118_173838-running-under-another-program.md#logs-as-json
  * @param entry The entry.

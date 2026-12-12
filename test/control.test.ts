@@ -8,14 +8,17 @@
  * @decision .agents/decisions/261117_005821-management-endpoint.md#the-protocol
  * @decision .agents/decisions/261117_005821-management-endpoint.md#the-command
  * @decision .agents/decisions/261118_015210-ci-with-windows.md#decision
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-management-endpoint
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#rack-ctl-and-the-dashboards-server
  */
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, realpathSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, stat, symlink, unlink } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, posix, win32 } from "node:path";
-import { type SlotStatus, slot } from "racku";
-import { type ControlFile, controlPaths, controlTransport } from "../src/control.ts";
+import { RackError, type RackHandle, type SlotStatus, slot } from "racku";
+import { type ControlFile, controlPaths, controlTransport, openControl } from "../src/control.ts";
+import { rackLog } from "../src/rack.ts";
 import {
   Cli,
   CONTROL_DIR,
@@ -534,6 +537,296 @@ describe("the protocol", () => {
     const ctl = run(["ctl", "status"], created.dir);
     expect(await ctl.exited()).toBe(1);
     expect(ctl.output).toContain("no running rack has the base directory");
+  });
+});
+
+/** The error that the fixture device throws from activate, with a bigint, as answers hold it. */
+const ACTIVATE = {
+  code: "RACK_HOOK_FAILED",
+  message: "activate failed with data",
+  data: { count: "12345678901234567890n" },
+};
+
+/** A rack of the fixture device whose activate throws once each time a test arms it. */
+async function armedRack(created: TempApp) {
+  const armed = join(created.dir, "armed");
+  const config = { failAt: "activate", kind: "bigint", armed };
+  const { running } = await startRack(
+    { slots: { 1: slot("./devices/error-data.ts", { name: "data", config }) } },
+    { baseDir: created.dir, control: true },
+  );
+  const post = await endpointOf(created.dir);
+  const answer = async (op: string, args: unknown[] = []) => {
+    const response = await post(op, args);
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  };
+  return {
+    running,
+    answer,
+    arm: () => created.write("armed", "armed"),
+    edit: async (version: number) => {
+      const source = await created.read("devices/error-data.ts");
+      await created.write(
+        "devices/error-data.ts",
+        `${source}\nexport const version = ${version};\n`,
+      );
+    },
+  };
+}
+
+// @doc docs/guides/managing.md#the-protocol
+// @doc docs/guides/managing.md#rack-ctl
+describe("answers that are always JSON", () => {
+  test("status, history, and a reload that ran answer their values, whatever a device's error holds", async () => {
+    const created = await app();
+    const { answer, arm, edit } = await armedRack(created);
+    await arm();
+    expect(await answer("swap", ["data"])).toEqual({
+      status: 200,
+      body: { ok: false, error: ACTIVATE },
+    });
+    const status = await answer("status");
+    expect(status.status).toBe(200);
+    expect(status.body).toMatchObject({ ok: true, value: [{ name: "data", error: ACTIVATE }] });
+    const history = await answer("history");
+    expect(history.body).toMatchObject({
+      ok: true,
+      value: [{ device: "data", ok: false, error: ACTIVATE }],
+    });
+    await edit(2);
+    await arm();
+    // A reload that ran answers its results, its failures included, and never as failed.
+    const reload = await answer("reload");
+    expect(reload).toEqual({
+      status: 200,
+      body: {
+        ok: true,
+        value: [
+          {
+            device: "data",
+            from: expect.any(String),
+            to: expect.any(String),
+            mode: "hot",
+            error: ACTIVATE,
+          },
+        ],
+      },
+    });
+  });
+
+  test("a failed swap, plug, restart, and rollback answer HTTP 200 with their own code and message, which rack ctl prints", async () => {
+    const created = await app();
+    const { answer, arm, edit } = await armedRack(created);
+    const failed = { status: 200, body: { ok: false, error: ACTIVATE } };
+    await arm();
+    expect(await answer("restart", ["data"])).toEqual(failed);
+    const config = { failAt: "activate", kind: "bigint" };
+    expect(
+      await answer("plug", [5, { source: "./devices/error-data.ts", name: "plugged", config }]),
+    ).toEqual(failed);
+    await edit(2);
+    expect(await answer("swap", ["data"])).toEqual({
+      status: 200,
+      body: { ok: true, value: null },
+    });
+    await arm();
+    expect(await answer("rollback", ["data"])).toEqual(failed);
+    await arm();
+    const ctl = run(["ctl", "swap", "data"], created.dir);
+    expect(await ctl.exited()).toBe(1);
+    expect(ctl.output).toContain(`rack: ${ACTIVATE.code}: ${ACTIVATE.message}`);
+    expect(ctl.output).not.toContain("the rack answered");
+    expect(ctl.output).not.toContain("cut");
+  });
+
+  // Bun's error page and its exit code 1 came from an answer that the endpoint couldn't encode.
+  test("a program that ran start({ control: true }) and a failed operation through the endpoint exits with code 0", async () => {
+    const created = await app();
+    await created.write(
+      "program.ts",
+      `import { rack, slot, start } from "racku";
+
+const token = "t".repeat(40);
+const armed = process.argv[2] as string;
+let address = "";
+const config = { failAt: "activate", kind: "bigint", armed };
+const running = await start(rack("program", { slots: { 1: slot("./devices/error-data.ts", { name: "data", config }) } }), {
+  baseDir: import.meta.dir,
+  control: { port: 0, token },
+  logger: (entry) => {
+    if (entry.message === "control listening") address = (entry.data as { address: string }).address;
+  },
+});
+await Bun.write(armed, "armed");
+const answer = await fetch(address + "/v1/swap", {
+  method: "POST",
+  headers: { authorization: "Bearer " + token },
+  body: JSON.stringify({ args: ["data"] }),
+});
+console.log("answered", answer.status, await answer.text());
+await running.stop();
+`,
+    );
+    const program = new Cli([], created.dir, {}, [
+      process.execPath,
+      join(created.dir, "program.ts"),
+      join(created.dir, "armed"),
+    ]);
+    processes.push(program);
+    expect(await program.exited()).toBe(0);
+    expect(program.output).toContain(
+      `answered 200 ${JSON.stringify({ ok: false, error: ACTIVATE })}`,
+    );
+  }, 30_000);
+});
+
+/** The token of the endpoints that the tests of the fallbacks open. */
+const TOKEN = "t".repeat(40);
+
+// @doc docs/guides/managing.md#the-protocol
+// @doc docs/reference/errors.md#codes
+// @doc docs/reference/reports.md#the-log
+describe("the endpoint's fallbacks", () => {
+  // rack start and rack dev open their endpoint outside the rack, and log through the rack's log.
+  test("the log that rack start gives its endpoint reaches the rack's logger and its feed", async () => {
+    const { running, rec } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });
+    const message = "the management endpoint failed to answer: a defect";
+    rackLog(running)("error", message);
+    expect(rec.logs).toContainEqual(expect.objectContaining({ level: "error", message }));
+    expect(running.events().at(-1)).toMatchObject({ type: "log", level: "error", message });
+    expect(() => rackLog({} as RackHandle)).toThrow("not a rack handle");
+  });
+
+  test("a result or an error that it can't write, and an exception that leaves its handler, are answered with JSON, and logged", async () => {
+    const created = await app();
+    const logged: string[] = [];
+    // A stand-in for a rack, whose answers only a defect of racku would give.
+    const handle = {
+      status: () => [{ count: 1n }],
+      swap: () => Promise.reject(new RackError("RACK_HOOK_FAILED", "swap failed", { count: 1n })),
+      history: () => [],
+    } as unknown as RackHandle;
+    const control = await openControl(handle, {
+      baseDir: created.dir,
+      port: 0,
+      token: TOKEN,
+      stop: () => {},
+      log: (level, message) => logged.push(`${level}: ${message}`),
+    });
+    const post = async (op: string, args: unknown[] = []) => {
+      const response = await fetch(`${control.address}/v1/${op}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}` },
+        body: JSON.stringify({ args }),
+      });
+      return {
+        status: response.status,
+        type: response.headers.get("content-type"),
+        body: (await response.json()) as unknown,
+      };
+    };
+    try {
+      // The operation ran: its result is answered null, cut.
+      expect(await post("status")).toMatchObject({
+        status: 200,
+        body: { ok: true, value: null, cut: true },
+      });
+      expect(logged).toEqual([
+        "error: the management endpoint couldn't write the result of status: JSON.stringify cannot serialize BigInt.",
+      ]);
+      // An error that JSON can't write, through a defect: its code and message alone, cut.
+      const once = spyOn(Response, "json").mockImplementationOnce(() => {
+        throw new TypeError("a defect");
+      });
+      let error: Awaited<ReturnType<typeof post>>;
+      try {
+        error = await post("swap", ["x"]);
+      } finally {
+        once.mockRestore();
+      }
+      expect(error).toMatchObject({
+        status: 200,
+        body: { ok: false, error: { code: "RACK_HOOK_FAILED", message: "swap failed", cut: true } },
+      });
+      expect(logged[1]).toBe(
+        "error: the management endpoint couldn't write the error of swap: a defect",
+      );
+      // An exception that leaves the handler: HTTP 500 with a JSON error, not Bun's page.
+      const always = spyOn(Response, "json").mockImplementation(() => {
+        throw new TypeError("another defect");
+      });
+      let failed: Awaited<ReturnType<typeof post>>;
+      try {
+        failed = await post("history");
+      } finally {
+        always.mockRestore();
+      }
+      const message =
+        "the management endpoint failed to answer: another defect; an operation may have run, and rack ctl history shows its outcome";
+      expect(failed.status).toBe(500);
+      expect(failed.type).toContain("application/json");
+      expect(failed.body).toEqual({ ok: false, error: { code: "RACK_INVALID_OUTPUT", message } });
+      expect(logged.slice(2)).toEqual([
+        "error: the management endpoint couldn't write the result of history: another defect",
+        `error: ${message}`,
+      ]);
+      // The endpoint answers the next request.
+      expect(await post("history")).toMatchObject({ status: 200, body: { ok: true, value: [] } });
+    } finally {
+      await control.close();
+    }
+  });
+
+  // @doc docs/reference/cli.md#operations-of-rack-ctl
+  test("rack ctl prints the code and message of an HTTP 500, and a line on standard error for a cut result or a cut error", async () => {
+    const stand = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        switch (new URL(request.url).pathname) {
+          case "/v1/status":
+            return Response.json(
+              {
+                ok: false,
+                error: { code: "RACK_INVALID_OUTPUT", message: "the endpoint failed to answer" },
+              },
+              { status: 500 },
+            );
+          case "/v1/reload":
+            return Response.json({ ok: true, value: null, cut: true });
+          default:
+            return Response.json({
+              ok: false,
+              error: {
+                code: "RACK_SWAP_REJECTED",
+                message: "the start of a long message…",
+                cut: true,
+              },
+            });
+        }
+      },
+    });
+    try {
+      const url = stand.url.origin;
+      const env = { RACK_CONTROL_TOKEN: TOKEN };
+      const status = run(["ctl", "status", "--url", url], FIXTURES, env);
+      expect(await status.exited()).toBe(1);
+      expect(status.output).toContain(
+        "rack: the rack answered 500 Internal Server Error: RACK_INVALID_OUTPUT: the endpoint failed to answer",
+      );
+      const reload = run(["ctl", "reload", "--url", url], FIXTURES, env);
+      expect(await reload.exited()).toBe(0);
+      expect(reload.stdout.trim()).toBe("null");
+      expect(reload.output).toContain(
+        "rack: the rack ran reload, but couldn't write its result; the rack's log says why",
+      );
+      const swap = run(["ctl", "swap", "data", "--url", url], FIXTURES, env);
+      expect(await swap.exited()).toBe(1);
+      expect(swap.output).toContain("rack: RACK_SWAP_REJECTED: the start of a long message…");
+      expect(swap.output).toContain("rack: the rack cut this error to fit 4096 characters as JSON");
+    } finally {
+      await stand.stop(true);
+    }
   });
 });
 

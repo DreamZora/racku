@@ -6,6 +6,8 @@ Errors cross the backplane as `RackError`s with a `code`, a `message`, and optio
 
 A device gives its callers codes of its own by throwing `new RackError(code, message, data?)`. Its codes must not start with `RACK_`, except `RACK_OVERLOADED` for a limit of its own; any other exception reaches the caller as `RACK_DEVICE_FAULT`, as [Data and errors](../guides/devices.md#data-and-errors) describes.
 
+An error that racku throws to a caller, a failed call or the rejection of an operation of the rack handle, keeps the code, the message, and the data that it came with, a `bigint` included. A report holds the same error in its reported form: its data as JSON writes it, a `bigint` as a string ending in `n`, within 4 096 characters, its long message cut at its end, and `cut: true` when the rack cut it, as [Errors in reports](reports.md#errors-in-reports) describes.
+
 ## Codes
 
 | Code | Meaning |
@@ -14,7 +16,7 @@ A device gives its callers codes of its own by throwing `new RackError(code, mes
 | `RACK_CANCELLED` | The caller cancelled the call. |
 | `RACK_LINK_DOWN` | The provider is offline, resetting, faulted, or retired, or the rack is stopped. |
 | `RACK_NO_ROUTE` | No such device, port, or method. |
-| `RACK_INVALID_INPUT` / `RACK_INVALID_OUTPUT` | Input or output failed its schema, cannot be cloned, or lists a buffer that cannot be transferred. A method of the rack handle also fails with `RACK_INVALID_INPUT` for an argument of the wrong kind, such as `events()`'s `after`, `rollback()`'s `to`, or `restart()`'s `cascade`, before it does anything. |
+| `RACK_INVALID_INPUT` / `RACK_INVALID_OUTPUT` | Input or output failed its schema, cannot be cloned, or lists a buffer that cannot be transferred. A method of the rack handle also fails with `RACK_INVALID_INPUT` for an argument of the wrong kind, such as `events()`'s `after`, `rollback()`'s `to`, or `restart()`'s `cascade`, before it does anything. The management endpoint answers `RACK_INVALID_OUTPUT`, with HTTP 500, when it failed to answer, which only a defect of racku causes: an operation may have run, and the history shows its outcome. |
 | `RACK_INVALID_CONFIG` | A device's configuration failed its schema. |
 | `RACK_DEVICE_FAULT` | The device threw a non-`RackError` exception, crashed, hung until a watchdog bit, stopped answering its hooks while it stopped, or has a stuck thread. |
 | `RACK_OVERLOADED` | The call would exceed `queueLimit`, or the device refused it for a limit of its own. |

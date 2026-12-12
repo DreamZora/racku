@@ -199,6 +199,48 @@ export default device({
     expect(await host(running).names()).toEqual(["lower", "twice", "upper"]);
   });
 
+  // A hot-plug file that fails at a reload, with no operation of a user, leaves the reports
+  // answering, in JSON.
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
+  test("a file that fails to load or to plug at a reload, with a bigint in its error, leaves status() and history() answering", async () => {
+    const app = await hotplugApp();
+    const { running, rec } = await startRack(SPEC, { baseDir: app.dir });
+    const thrown =
+      'new RackError("RACK_HOOK_FAILED", "failed with data", { count: 12345678901234567890n })';
+    // One fails as it loads, and is left out before it plugs; the other fails in activate.
+    await app.write("plugins/broken.ts", `import { RackError } from "racku";\nthrow ${thrown};\n`);
+    await app.write(
+      "plugins/active.ts",
+      tool("active", "text")
+        .replace('import { device } from "racku";', 'import { device, RackError } from "racku";')
+        .replace("  powerOn:", `  activate() {\n    throw ${thrown};\n  },\n  powerOn:`),
+    );
+    const results = await running.reload();
+    const failed = {
+      code: "RACK_HOOK_FAILED",
+      message: "failed with data",
+      data: { count: "12345678901234567890n" },
+    };
+    expect(results).toEqual([
+      { device: "active", from: null, to: expect.any(String), mode: "plug", error: failed },
+    ]);
+    for (const report of [running.status(), running.history(), running.events(), rec.events]) {
+      expect(() => JSON.stringify(report)).not.toThrow();
+    }
+    expect(running.history()[0]).toMatchObject({
+      device: "active",
+      cause: "reload",
+      error: failed,
+    });
+    expect(names(running)).toEqual(["lower", "upper", "host"]);
+    expect(rec.logs.map((entry) => entry.message)).toContainEqual(
+      expect.stringMatching(
+        new RegExp(`^${RegExp.escape(join("plugins", "broken.ts"))} left out: .*failed with data`),
+      ),
+    );
+  });
+
   test("a changed file that doesn't build keeps its device on the firmware it runs, degraded", async () => {
     const app = await hotplugApp();
     const { running } = await startRack(SPEC, { baseDir: app.dir });

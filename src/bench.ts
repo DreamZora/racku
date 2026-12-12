@@ -34,6 +34,7 @@ import type { LogEntry } from "./log.ts";
 import { checkDeviceName, rack, type SlotSpec, slot } from "./manifest.ts";
 import type { Fru } from "./protocol.ts";
 import type { RackHandle, ReloadResult, StartOptions } from "./rack.ts";
+import type { ReportedError } from "./reports.ts";
 import { type StandardSchemaV1, validate } from "./schema.ts";
 import { takeStream } from "./streams.ts";
 import { armTimer, type LongTimer } from "./timers.ts";
@@ -535,7 +536,12 @@ export interface BenchEvent {
 export interface BenchFault {
   /** The firmware of the instance that failed. */
   firmware: string;
-  error: WireError;
+  /**
+   * Its error, in its reported form, as the rack's reports hold it.
+   *
+   * @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
+   */
+  error: ReportedError;
   /** Whether the rack reset the device after it. */
   reset: boolean;
   at: number;
