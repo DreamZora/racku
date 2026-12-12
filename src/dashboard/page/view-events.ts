@@ -187,7 +187,7 @@ export class EventsView {
               {
                 class: "mark cut",
                 title:
-                  "Longer than 4,096 characters as JSON: the rack dropped its data and cut its messages",
+                  "The rack cut this record, or its error, to fit 4,096 characters as JSON: it dropped data, and cut messages",
               },
               "cut",
             )

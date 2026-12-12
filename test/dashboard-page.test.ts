@@ -8,6 +8,7 @@
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#tests
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-page
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#bounds
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
  */
 import { describe, expect, test } from "bun:test";
 import {
@@ -19,7 +20,7 @@ import {
   type Outcome,
   READ_WAIT_MS,
 } from "../src/dashboard/page/api.ts";
-import { connectionOf, Freshness, isFinal } from "../src/dashboard/page/connection.ts";
+import { connectionOf, Freshness, isFinal, rackAnswers } from "../src/dashboard/page/connection.ts";
 import {
   describeRecord,
   FEED_LIMIT,
@@ -29,6 +30,7 @@ import {
   levelOf,
 } from "../src/dashboard/page/feed.ts";
 import {
+  CUT_ERROR,
   errorText,
   formatAge,
   formatBytes,
@@ -1190,6 +1192,130 @@ describe("operations", () => {
     });
     expect(text.headline).toBe("Restart cache with its consumers didn't end within 10 minutes");
     expect(text.lines[0]).toBe("It may still run. The history will show its outcome.");
+  });
+});
+
+// ---- Answers without the rack's state ----
+
+// An error, a cut result, or a value that the page doesn't recognize, answered to status with
+// HTTP 200, is the rack's answer: the page says what came, and keeps its data and operations.
+// @doc docs/guides/managing.md#the-dashboard
+describe("answers without the rack's state", () => {
+  const cache: SlotStatus = {
+    name: "cache",
+    model: "memkv",
+    u: 1,
+    height: 1,
+    state: "degraded",
+    firmware: "aaaa1111",
+    source: "/srv/shop/devices/cache.ts",
+    inFlight: 0,
+    crashes: 0,
+    knownGood: "aaaa1111",
+    watchdogs: [],
+    stuck: [],
+    listeners: [],
+  };
+
+  test.each([
+    [
+      "an error",
+      { kind: "error", error: { code: "RACK_DEVICE_FAULT", message: "status failed" } },
+      "RACK_DEVICE_FAULT: status failed",
+    ],
+    [
+      "a cut result",
+      { kind: "cut" },
+      "the rack couldn't write its answer to status; the rack's log says why",
+    ],
+    [
+      "a value that the page doesn't recognize",
+      { kind: "value", value: { not: "a list" } },
+      "the answer to status isn't one that the rack sends",
+    ],
+  ] as Array<[string, Outcome, string]>)(
+    "status answered with %s keeps the page live with its operations, and says what came",
+    (_kind, outcome, reason) => {
+      const model = new Model();
+      model.takeStatus({ kind: "value", value: [cache] }, 1_000);
+      model.takeStatus(outcome, 2_000);
+      model.takeStatus(outcome, 3_000);
+      // The last data stays, with its age.
+      expect(model.status).toEqual([cache]);
+      const connection = connectionOf(model.fresh.status, 5_000);
+      expect(connection).toEqual({ state: "answering", since: 2_000, reason, age: 4_000 });
+      expect(rackAnswers(connection)).toBe(true);
+      // An answer with data makes it live again.
+      model.takeStatus({ kind: "value", value: [cache] }, 6_000);
+      expect(connectionOf(model.fresh.status, 6_000)).toEqual({ state: "live", age: 0 });
+    },
+  );
+
+  test("only an answer with HTTP 200 is the rack's: a 502 that carries the rack's HTTP 500 is no answer", () => {
+    const model = new Model();
+    model.takeStatus({ kind: "error", error: { code: "X", message: "m" } }, 1_000);
+    const reason =
+      "the rack answered 500 Internal Server Error: RACK_INVALID_OUTPUT: the management endpoint failed to answer";
+    model.takeStatus({ kind: "failed", status: 502, reason }, 2_000);
+    const connection = connectionOf(model.fresh.status, 3_000);
+    expect(connection).toEqual({ state: "down", since: 2_000, reason, status: 502, age: null });
+    expect(rackAnswers(connection)).toBe(false);
+    expect(rackAnswers({ state: "live", age: 0 })).toBe(true);
+    expect(rackAnswers({ state: "connecting" })).toBe(false);
+  });
+
+  test("a cut result of another read says that the rack couldn't write its answer", () => {
+    const model = new Model();
+    model.takeHistory({ kind: "cut" }, 1_000);
+    expect(model.fresh.history.failure).toEqual({
+      status: 200,
+      reason: "the rack couldn't write its answer to history; the rack's log says why",
+      answered: true,
+    });
+  });
+
+  test("the client takes a result that the rack couldn't write for the rack's answer", async () => {
+    const c = new Client({
+      token: "t",
+      fetch: () => Promise.resolve(new Response('{"ok":true,"value":null,"cut":true}')),
+      timeout: () => undefined,
+    });
+    expect(await c.call("restart", ["cache"])).toEqual({ kind: "cut" });
+  });
+
+  test("an operation whose result was cut ran, and the history shows its outcome", () => {
+    expect(describeOutcome(restartOperation(cache, true), { kind: "cut" })).toEqual({
+      ok: true,
+      headline: "Restart cache with its consumers ran",
+      lines: [
+        "The rack ran it, but couldn't write its result; the rack's log says why.",
+        "The history shows its outcome.",
+      ],
+    });
+  });
+
+  test("an error that the rack cut is marked cut", () => {
+    const cut = { code: "RACK_SWAP_REJECTED", message: "the start…", cut: true as const };
+    expect(errorText(cut)).toBe(`RACK_SWAP_REJECTED: the start… (${CUT_ERROR})`);
+    expect(errorText({ code: "RACK_SWAP_REJECTED", message: "whole" })).toBe(
+      "RACK_SWAP_REJECTED: whole",
+    );
+    expect(describeOutcome(swapOperation(cache), { kind: "error", error: cut }).lines).toEqual([
+      `RACK_SWAP_REJECTED: the start… (${CUT_ERROR})`,
+    ]);
+    const record = {
+      seq: 3,
+      time: 1,
+      type: "swap",
+      device: "cache",
+      action: "swap",
+      mode: "hot",
+      from: "a",
+      to: "b",
+      error: cut,
+      cut: true,
+    } as EventRecord;
+    expect(describeRecord(record).error).toBe(`RACK_SWAP_REJECTED: the start… (${CUT_ERROR})`);
   });
 });
 

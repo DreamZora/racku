@@ -2,14 +2,16 @@
  * The page: the rack, its front, the selected device, the calls from outside, the history, and the
  * events, drawn from what the page knows of the rack; and the operations, each asked first in a
  * dialog, one at a time. While the rack doesn't answer, the page says since when and why, and
- * dims the last data.
+ * dims the last data. While it answers without its state, the page says what it answered, and
+ * keeps its operations.
  *
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-page
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#operations-from-the-page
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#what-can-go-wrong
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
  */
 import type { SlotStatus } from "../../reports.ts";
-import { type Connection, connectionOf } from "./connection.ts";
+import { type Connection, connectionOf, rackAnswers } from "./connection.ts";
 import { button, el, replace } from "./dom.ts";
 import { formatAge, formatCount, formatRate, formatTime, shortHash } from "./format.ts";
 import { icon } from "./icons.ts";
@@ -187,8 +189,8 @@ export class Page {
       return;
     }
     const connection = connectionOf(model.fresh.status, now);
-    const live = connection.state === "live";
-    const canOperate = live && this.#operations.running === null;
+    // A rack that answers without its state keeps the operations, one of which may clear the cause.
+    const canOperate = rackAnswers(connection) && this.#operations.running === null;
     this.#target.textContent = model.target ?? "…";
     this.#target.title = model.target ?? "";
     this.#drawConnection(connection, now);
@@ -236,28 +238,50 @@ export class Page {
           `since ${formatTime(connection.since, now)}`,
         ];
         break;
+      case "answering":
+        content = [
+          icon("warn"),
+          el("strong", null, "answers"),
+          `without its state since ${formatTime(connection.since, now)}`,
+        ];
+        break;
       default:
         content = [icon("waiting"), el("strong", null, "connecting"), "asking the rack…"];
     }
     replace(this.#connection, ...content);
     this.#connection.dataset.state = connection.state;
-    if (connection.state === "down") {
+    if (connection.state === "down" || connection.state === "answering") {
+      const down = connection.state === "down";
       const since = `${formatTime(connection.since, now)}, ${formatAge(now - connection.since)} ago`;
       const data =
         connection.age === null
           ? "The page has no data of the rack yet, and goes on asking every second."
-          : `The page shows the last data, from ${formatAge(connection.age)} ago, dimmed, and goes on asking every second.`;
+          : `The page shows the last data, from ${formatAge(connection.age)} ago${down ? ", dimmed," : ""} and goes on asking every second.`;
       replace(
         this.#banner,
-        icon("down"),
+        icon(down ? "down" : "warn"),
         el(
           "div",
           null,
-          el("strong", null, `No answer from the rack since ${since}`),
+          el(
+            "strong",
+            null,
+            down
+              ? `No answer from the rack since ${since}`
+              : `The rack answers without its state since ${since}`,
+          ),
           el("p", { class: "reason" }, connection.reason),
           el("p", null, data),
+          down
+            ? null
+            : el(
+                "p",
+                null,
+                "Reload, Stop, and the operations of a device stay, since one of them may clear the cause.",
+              ),
         ),
       );
+      this.#banner.dataset.state = connection.state;
       this.#banner.hidden = false;
     } else {
       this.#banner.hidden = true;
@@ -295,7 +319,7 @@ export class Page {
   /** Notes the reads other than `status` that fail while the rack answers it. */
   #drawNotes(connection: Connection, now: number): void {
     const notes: HTMLLIElement[] = [];
-    if (connection.state === "live") {
+    if (rackAnswers(connection)) {
       const names: Record<Exclude<ReadKind, "status">, string> = {
         metrics: "The counters",
         history: "The history",

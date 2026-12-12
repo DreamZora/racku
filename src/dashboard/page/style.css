@@ -291,7 +291,7 @@ select {
   gap: 8px;
 }
 
-/* ---- The banner while the rack doesn't answer ---- */
+/* ---- The banner while the rack doesn't answer, or answers without its state ---- */
 
 .banner {
   display: flex;
@@ -301,6 +301,11 @@ select {
   border: 1px solid var(--critical);
   border-radius: 10px;
   background: var(--panel);
+}
+
+/* The rack answers, without its state: a warning, with the operations kept. */
+.banner[data-state="answering"] {
+  border-color: var(--warning);
 }
 
 .banner .icon {

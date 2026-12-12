@@ -303,14 +303,20 @@ export function visibleText(text: string): string {
   return from === 0 ? text : result + text.slice(from);
 }
 
+/** What the page says of an error that carries `cut: true`, after its message. */
+export const CUT_ERROR = "cut by the rack, which dropped its data, or the end of its message";
+
 /**
- * Writes an error as the page shows it: `CODE: message`, its message's control characters escaped.
+ * Writes an error as the page shows it: `CODE: message`, its message's control characters escaped,
+ * and a mark after it when the rack cut it.
  *
- * @param error The error's code and message.
+ * @param error The error's code and message, and its `cut`.
  * @returns The text.
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
  */
-export function errorText(error: { code: string; message: string }): string {
-  return `${visibleText(error.code)}: ${visibleText(error.message)}`;
+export function errorText(error: { code: string; message: string; cut?: true }): string {
+  const text = `${visibleText(error.code)}: ${visibleText(error.message)}`;
+  return error.cut === true ? `${text} (${CUT_ERROR})` : text;
 }
 
 /**

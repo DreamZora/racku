@@ -5,6 +5,7 @@
  * it in Bun.
  *
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#operations-from-the-page
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
  */
 import type { ReloadResult, SlotStatus, UpdateRecord } from "../../reports.ts";
 import { OPERATION_WAIT_MS, type Outcome } from "./api.ts";
@@ -274,6 +275,17 @@ export function describeOutcome(operation: Operation, outcome: Outcome): Outcome
           lines: ["It may still run. The history will show its outcome.", outcome.reason],
         }
       : { ok: false, headline: `${operation.title} failed`, lines: [outcome.reason] };
+  }
+  if (outcome.kind === "cut") {
+    // The operation ran; only its result is missing, which only a defect of racku causes.
+    return {
+      ok: true,
+      headline: `${operation.title} ran`,
+      lines: [
+        "The rack ran it, but couldn't write its result; the rack's log says why.",
+        "The history shows its outcome.",
+      ],
+    };
   }
   const value = outcome.value;
   if (Array.isArray(value)) {

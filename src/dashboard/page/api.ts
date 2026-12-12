@@ -6,12 +6,13 @@
  *
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#what-the-dashboard-forwards
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#who-can-use-the-dashboard
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
  */
 import type { SlotStatus } from "../../reports.ts";
 import { visibleText } from "./format.ts";
 import { bearer } from "./token.ts";
 
-/** An error as the rack sends it, `{ code, message, data? }`. */
+/** An error as the rack sends it, in its reported form: `{ code, message, data?, cut? }`. */
 export type RackFailure = NonNullable<SlotStatus["error"]>;
 
 /** How one request to the dashboard ended. */
@@ -20,6 +21,11 @@ export type Outcome<T = unknown> =
   | { kind: "value"; value: T }
   /** The rack answered `{ ok: false, error }`: the operation failed with a code of the rack's. */
   | { kind: "error"; error: RackFailure }
+  /**
+   * The rack answered `{ ok: true, value: null, cut: true }`: it ran the operation, or the read,
+   * but couldn't write its result, which only a defect of racku causes; its log says why.
+   */
+  | { kind: "cut" }
   /**
    * The request failed before the rack could answer it: the dashboard's HTTP status, such as 502
    * when no rack answers, or 0 when the dashboard didn't answer at all; and a reason for people.
@@ -151,8 +157,13 @@ function rackAnswer<T>(text: string): Outcome<T> {
     return malformed;
   }
   if (typeof body !== "object" || body === null) return malformed;
-  const { ok, value, error } = body as { ok?: unknown; value?: unknown; error?: unknown };
-  if (ok === true) return { kind: "value", value: value as T };
+  const { ok, value, error, cut } = body as {
+    ok?: unknown;
+    value?: unknown;
+    error?: unknown;
+    cut?: unknown;
+  };
+  if (ok === true) return cut === true ? { kind: "cut" } : { kind: "value", value: value as T };
   if (ok === false && isRackFailure(error)) return { kind: "error", error };
   return malformed;
 }

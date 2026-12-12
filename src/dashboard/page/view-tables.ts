@@ -13,6 +13,7 @@ import type {
 import type { UpdateRecord } from "../../reports.ts";
 import { type Child, el, reconcile } from "./dom.ts";
 import {
+  CUT_ERROR,
   formatBytes,
   formatCount,
   formatErrorCodes,
@@ -146,6 +147,10 @@ export class HistoryTable {
               { class: "error-text" },
               el("span", { class: "mono" }, visibleText(record.error.code)),
               `: ${visibleText(record.error.message)}`,
+              // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
+              record.error.cut === true
+                ? el("span", { class: "mark cut", title: CUT_ERROR }, "cut")
+                : null,
             ),
       ),
     );

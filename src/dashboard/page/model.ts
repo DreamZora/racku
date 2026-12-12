@@ -6,6 +6,7 @@
  *
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-page
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#what-can-go-wrong
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
  */
 import type { DeviceMetrics, RackMetrics } from "../../metrics.ts";
 import type { EventRecord, SlotState, SlotStatus, UpdateRecord } from "../../reports.ts";
@@ -169,7 +170,13 @@ export class Model {
     return this.status?.find((device) => device.name === name);
   }
 
-  /** Records an outcome; returns whether it brought data, which `apply` then took. */
+  /**
+   * Records an outcome; returns whether it brought data, which `apply` then took. An answer of the
+   * rack without the data, an error, a result that it couldn't write, or a value that the page
+   * doesn't recognize, is still the rack's answer.
+   *
+   * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
+   */
   #settle<T>(
     kind: ReadKind,
     outcome: Outcome,
@@ -185,9 +192,13 @@ export class Model {
         this.fresh[kind].ok(time);
         return true;
       }
-      failure = { status: 200, reason: `the answer to ${kind} isn't one that the rack sends` };
+      const reason = `the answer to ${kind} isn't one that the rack sends`;
+      failure = { status: 200, reason, answered: true };
     } else if (outcome.kind === "error") {
-      failure = { status: 200, reason: errorText(outcome.error) };
+      failure = { status: 200, reason: errorText(outcome.error), answered: true };
+    } else if (outcome.kind === "cut") {
+      const reason = `the rack couldn't write its answer to ${kind}; the rack's log says why`;
+      failure = { status: 200, reason, answered: true };
     } else {
       failure = { status: outcome.status, reason: outcome.reason };
     }

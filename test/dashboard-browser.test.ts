@@ -396,6 +396,112 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
     TEST_MS,
   );
 
+  /** Whether each of the page's operations is disabled: Reload, Stop, and a device's Swap and Restart. */
+  const DISABLED =
+    "['reload', 'stop', 'swap', 'restart'].map((op) => document.querySelector('button[data-op=\"' + op + '\"]').disabled)";
+
+  // An error answered to status with HTTP 200 is the rack's answer, which leaves the page its data
+  // and its operations; the HTTP 500 of an endpoint that failed to answer, which the dashboard
+  // passes on in a 502, isn't.
+  // @doc docs/guides/managing.md#the-dashboard
+  // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
+  test(
+    "keeps its data and its operations while the rack answers status with an error, and disables them for an HTTP 500",
+    async () => {
+      const device = {
+        name: "cache",
+        model: "memkv",
+        u: 1,
+        height: 1,
+        state: "online",
+        firmware: "aaaa1111",
+        source: "/srv/shop/devices/cache.ts",
+        inFlight: 0,
+        crashes: 0,
+        knownGood: "aaaa1111",
+        watchdogs: [],
+        stuck: [],
+        listeners: [],
+      };
+      let status: "value" | "error" | "500" = "value";
+      const endpoint = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          const op = new URL(request.url).pathname.slice("/v1/".length);
+          if (op === "metrics") {
+            return Response.json({
+              ok: true,
+              value: { devices: [], outside: { ports: {}, unrouted: 0 } },
+            });
+          }
+          if (op !== "status") return Response.json({ ok: true, value: [] });
+          if (status === "error") {
+            return Response.json({
+              ok: false,
+              error: { code: "RACK_DEVICE_FAULT", message: "status failed" },
+            });
+          }
+          if (status === "500") {
+            return Response.json(
+              {
+                ok: false,
+                error: { code: "RACK_INVALID_OUTPUT", message: "the endpoint failed to answer" },
+              },
+              { status: 500 },
+            );
+          }
+          return Response.json({ ok: true, value: [device] });
+        },
+      });
+      servers.push(endpoint);
+      const cli = new Cli(["dashboard", "--url", endpoint.url.origin], FIXTURES, {
+        RACK_CONTROL_TOKEN: "r".repeat(43),
+      });
+      processes.push(cli);
+      const [, url = ""] = await cli.waitFor(URL_LINE);
+      const page = await newPage();
+      await page.navigate(url);
+      await page.waitFor(
+        "document.querySelector('.connection')?.dataset.state === 'live'",
+        SHOWN_MS,
+      );
+
+      status = "error";
+      await page.waitFor(
+        "document.querySelector('.connection')?.dataset.state === 'answering'",
+        SHOWN_MS,
+      );
+      const banner = await page.evaluate<string>("document.querySelector('.banner').innerText");
+      expect(banner).toContain("The rack answers without its state since");
+      expect(banner).toContain("RACK_DEVICE_FAULT: status failed");
+      // The last data stays, undimmed, and so do Reload, Stop, and the device's operations.
+      expect(
+        await page.evaluate(
+          "[...document.querySelectorAll('button[data-device]')].map((block) => block.dataset.device)",
+        ),
+      ).toEqual(["cache"]);
+      expect(await page.evaluate("document.querySelector('.front-panel.stale') === null")).toBe(
+        true,
+      );
+      await page.click('button[data-device="cache"]');
+      await page.waitFor("document.querySelector('button[data-op=\"swap\"]') !== null", SHOWN_MS);
+      expect(await page.evaluate(DISABLED)).toEqual([false, false, false, false]);
+      expect(page.messages).toEqual([]);
+
+      status = "500";
+      await page.waitFor(
+        "document.querySelector('.connection')?.dataset.state === 'down'",
+        SHOWN_MS,
+      );
+      expect(await page.evaluate<string>("document.querySelector('.banner').innerText")).toContain(
+        "the rack answered 500 Internal Server Error: RACK_INVALID_OUTPUT: the endpoint failed to answer",
+      );
+      expect(await page.evaluate(DISABLED)).toEqual([true, true, true, true]);
+    },
+    TEST_MS,
+  );
+
   test(
     "keeps a device's details within the screen's width on a phone 320 px wide",
     async () => {

@@ -9,6 +9,7 @@
 import type { SlotStatus } from "../../reports.ts";
 import { button, type Child, el, reconcile, replace } from "./dom.ts";
 import {
+  CUT_ERROR,
   formatAge,
   formatCount,
   formatData,
@@ -259,6 +260,10 @@ export class DeviceView {
                 el("span", { class: "mono" }, visibleText(error.code)),
                 `: ${visibleText(error.message)}`,
               ),
+              // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
+              error.cut === true
+                ? el("span", { class: "mark cut", title: CUT_ERROR }, "cut")
+                : null,
               error.data === undefined
                 ? null
                 : el("pre", { class: "data" }, formatData(error.data)),

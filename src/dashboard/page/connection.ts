@@ -5,6 +5,7 @@
  *
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-page
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#what-can-go-wrong
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
  */
 
 /** Why a request failed: the dashboard's HTTP status, 0 when it didn't answer, and a reason. */
@@ -13,6 +14,11 @@ export interface Failure {
   status: number;
   /** A reason for people. */
   reason: string;
+  /**
+   * The rack answered, with HTTP 200, but not with the data asked for: an error, a result that it
+   * couldn't write, or a value that the page doesn't recognize.
+   */
+  answered?: true;
 }
 
 /** The outcomes of one kind of request: when it last succeeded, and since when it fails. */
@@ -42,7 +48,9 @@ export class Freshness {
    * @param failure Why.
    */
   fail(time: number, failure: Failure): void {
-    if (this.failingSince === null) this.failingSince = time;
+    // An answer without data after no answer, or no answer after one, starts a failure of its own.
+    const turned = (this.failure?.answered === true) !== (failure.answered === true);
+    if (this.failingSince === null || turned) this.failingSince = time;
     this.failure = failure;
   }
 
@@ -73,6 +81,12 @@ export type Connection =
    * has none.
    */
   | { state: "down"; since: number; reason: string; status: number; age: number | null }
+  /**
+   * The rack answers, but not with its state: since when, what it answered, and how old the last
+   * data is, `null` when the page has none. The page keeps its operations, one of which may clear
+   * the cause.
+   */
+  | { state: "answering"; since: number; reason: string; age: number | null }
   /** The dashboard refused the page's token, with 401: only the URL it printed helps. */
   | { state: "unauthorized" }
   /** The dashboard refused the page itself, with 403, such as one reached by a domain name. */
@@ -90,6 +104,16 @@ export function connectionOf(status: Freshness, now: number): Connection {
   if (failure?.status === 401) return { state: "unauthorized" };
   if (failure?.status === 403) return { state: "refused" };
   if (status.failingSince !== null && failure !== null) {
+    // Only an answer with HTTP 200 counts as the rack's.
+    // @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
+    if (failure.answered === true) {
+      return {
+        state: "answering",
+        since: status.failingSince,
+        reason: failure.reason,
+        age: status.age(now),
+      };
+    }
     return {
       state: "down",
       since: status.failingSince,
@@ -100,6 +124,18 @@ export function connectionOf(status: Freshness, now: number): Connection {
   }
   if (status.lastOk !== null) return { state: "live", age: status.age(now) ?? 0 };
   return { state: "connecting" };
+}
+
+/**
+ * Whether the rack answers, so that the page keeps its operations: its data is live, or the rack
+ * answers without it, with an error, a result that it couldn't write, or a value that the page
+ * doesn't recognize, which one of the operations may clear.
+ *
+ * @param connection The state of the connection.
+ * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-dashboard
+ */
+export function rackAnswers(connection: Connection): boolean {
+  return connection.state === "live" || connection.state === "answering";
 }
 
 /**

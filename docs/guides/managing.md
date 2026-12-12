@@ -55,7 +55,7 @@ rack dashboard
 ```
 
 Open the URL that it prints. The page reads the rack every second, and its counters every 2 seconds, and shows:
-- the rack: how many devices are in each state, the calls from outside per second, and how old what it shows is; while the rack doesn't answer, since when and why;
+- the rack: how many devices are in each state, the calls from outside per second, and how old what it shows is; while the rack doesn't answer, since when and why; and while it answers the read of its state with an error, or without the state, what it answered, keeping the last data and the operations;
 - the rack's front, with each device in its slots, and its state as a word and an icon. Select a device for its details: everything `status()` reports, its calls and errors per second, the mean duration of its calls, its event loop's delay, a chart of its calls over the last 2 minutes, and its updates;
 - the calls from outside the rack, the history of updates, and the rack's recent events, which `events()` keeps, narrowed to a level or a device.
 
