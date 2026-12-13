@@ -390,7 +390,10 @@ describe("strings too long to cross a process", () => {
   const note = "… (message cut: too long to cross a process)";
   /** `long` as a refusal cuts it: its first 980 characters and the note, 1,024 in all. */
   const cut = `${"x".repeat(980)}${note}`;
-  /** What makes a message one that can't cross: a string of the bound's length, and boxed strings of the boxed bound's length in all. */
+  /**
+   * What makes a message one that can't cross: a string of the bound's length, and boxed strings of
+   * the boxed bound's length in all.
+   */
   const tooLong = (): unknown[] => [long, Object("x".repeat(bounds.boxed))];
   /** The same a character shorter, which crosses. */
   const fits = (): unknown[] => [shorter, Object("x".repeat(bounds.boxed - 1))];

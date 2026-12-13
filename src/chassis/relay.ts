@@ -95,8 +95,8 @@ export type Lane =
  *   can't, it is the failure that replaces a result or a reply, the message without the data of
  *   its error, whose message is cut when it was too long to cross a process, and whose code is
  *   replaced by the refusal of the message's kind when it was, or a `down` or a `drop` request with
- *   its error so cut; it holds text and numbers only, and crosses. `back` is the cancel of a
- *   refused result's output stream;
+ *   its error so cut, and holds text and numbers only; `back` is the cancel of a refused result's
+ *   output stream;
  * - `back`: it sends nothing, and posts `back` where the message came from: the failed result of a
  *   refused call, with the cancel of its input stream, or the failed reply to a refused request;
  * - `event`: it drops the event, reports it as taken toward its provider with

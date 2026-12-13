@@ -231,7 +231,7 @@ export const BOXED_TOO_LONG = 2 ** 16;
 export interface StringBounds {
   /** The length from which one string can't cross: {@link STRING_TOO_LONG}. */
   readonly string: number;
-  /** The characters in all from which a message's boxed strings can't cross: {@link BOXED_TOO_LONG}. */
+  /** The characters in all from which boxed strings can't cross: {@link BOXED_TOO_LONG}. */
   readonly boxed: number;
 }
 
