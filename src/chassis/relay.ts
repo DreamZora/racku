@@ -6,7 +6,8 @@
  * error for a message too large to serialize among them, a closed channel, or a failure of their
  * own; at the relay that sends a link's events over the channel, they count the events that it
  * sends and drops, and report each dropped one as taken; and they word their own warnings, whose
- * data they write as the Worker host writes its own.
+ * data they write as the Worker host writes its own, with each name that a warning holds, an
+ * event's or a device's, cut to 1,024 characters.
  *
  * A relay reads the fields of a message that it passes on only to act on it: to refuse it, or to
  * drop the data of its error, it reads the message's kind, id, and stream, an event's name, a
@@ -46,6 +47,7 @@
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-too-large-to-serialize
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
  */
 import { cutText, type WireError, writeLogData } from "../errors.ts";
 import type { LogNotice, Taken } from "../protocol.ts";
@@ -98,7 +100,8 @@ export type Lane =
  * - `back`: it sends nothing, and posts `back` where the message came from: the failed result of a
  *   refused call, with the cancel of its input stream, or the failed reply to a refused request;
  * - `event`: it drops the event, reports it as taken toward its provider with
- *   {@link LinkRelay.dropped}, and warns once for the link;
+ *   {@link LinkRelay.dropped}, and warns once for the link, with the event's name cut, as
+ *   {@link droppedEvent} words it;
  * - `malformed`: it drops the message, with its warning for the channel, once for the link or the
  *   instance: a message whose fields that the outcome reads fail, or one that can't cross of a
  *   kind that has no refusal, such as a log notice, or a watchdog or an ask notice whose name or
@@ -542,26 +545,29 @@ function relayEntry(level: "warn" | "error", message: string, data: object): Log
 /**
  * The warning of a relay that dropped a malformed message from the device at a link's other end,
  * with the text of the receiver's warning for the same channel and direction, which the relay
- * logs once for the link. The main thread logs it for the relay's device.
+ * logs once for the link. The main thread logs it for the relay's device. The device's name is
+ * cut to {@link ENTRY_NAME_MAX} characters, in the message and in the data.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
  */
 export function malformedFrom(device: string, side: RelaySide): LogNotice {
-  return relayEntry("warn", `dropped a malformed message from ${device}`, {
-    from: device,
-    relay: side,
-  });
+  const from = entryName(device);
+  return relayEntry("warn", `dropped a malformed message from ${from}`, { from, relay: side });
 }
 
 /**
  * The warning of a relay that dropped a malformed message that its own device sent on a link,
- * which no receiver sees then. The relay logs it once for the link.
+ * which no receiver sees then. The relay logs it once for the link. The name of the device at the
+ * link's other end is cut to {@link ENTRY_NAME_MAX} characters, in the message and in the data.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
  */
 export function malformedTo(device: string, side: RelaySide): LogNotice {
-  return relayEntry("warn", `dropped a malformed message that the device sent to ${device}`, {
-    to: device,
+  const to = entryName(device);
+  return relayEntry("warn", `dropped a malformed message that the device sent to ${to}`, {
+    to,
     relay: side,
   });
 }
@@ -641,22 +647,48 @@ export function malformedRackControl(): LogNotice {
 /**
  * The warning of a relay that dropped an event that can't cross a process, which it logs once for
  * the link: the bridge, an event from the provider at the link's other end, and the host, an event
- * of its device to the consumer there.
+ * of its device to the consumer there. The event's name and the device's are each cut to
+ * {@link ENTRY_NAME_MAX} characters, in the message and in the data, so that the message has at
+ * most 2,094 characters, however long the names: an event whose name is too long to cross is one
+ * that a relay drops.
  *
  * @param event The event's name.
  * @param device The device at the link's other end.
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
  */
 export function droppedEvent(event: string, device: string, side: RelaySide): LogNotice {
+  const name = entryName(event);
+  const other = entryName(device);
   return side === "bridge"
-    ? relayEntry("warn", `dropped event ${event} from ${device}: it can't cross a process`, {
-        event,
-        from: device,
+    ? relayEntry("warn", `dropped event ${name} from ${other}: it can't cross a process`, {
+        event: name,
+        from: other,
       })
-    : relayEntry("warn", `dropped event ${event} to ${device}: it can't cross a process`, {
-        event,
-        to: device,
+    : relayEntry("warn", `dropped event ${name} to ${other}: it can't cross a process`, {
+        event: name,
+        to: other,
       });
+}
+
+/**
+ * The most characters of a name, an event's or a device's, that a relay's own entry holds, the
+ * last of them `…` where the relay cut it, as the Worker host cuts a listener's URL in the data of
+ * its own entries. A device declares its name and the events of its connectors with no bound on
+ * their length, and the main thread logs a relay's entry whole. So each relay cuts each name
+ * before it joins it into an entry's message and puts it into the entry's data: a cut of the
+ * message once joined would copy the whole of it first.
+ *
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
+ */
+const ENTRY_NAME_MAX = 1_024;
+
+/**
+ * A name, an event's or a device's, as a relay's own entry holds it: cut to {@link ENTRY_NAME_MAX}
+ * characters, the last of them `…`, by `cutText()`, when it has more; whole otherwise.
+ */
+function entryName(name: string): string {
+  return cutText(name, ENTRY_NAME_MAX);
 }
 
 /** Whether `value` is an object, not an array, whose fields can be read. */

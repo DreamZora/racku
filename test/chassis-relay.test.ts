@@ -1157,12 +1157,69 @@ describe("the relays' warnings", () => {
       expect(typeof warning.data).toBe("string");
       expect(isControlNotice(warning)).toBe(true);
     }
-    // An event's name is text that device code chooses, of any length, so a warning's data can
-    // pass the bound of log data: the relay cuts it then, as the Worker host cuts a device's, and
-    // the check still takes the warning.
+    // An event's name is text that device code chooses, of any length. The relay cuts each name
+    // to 1,024 characters, so a long name of letters keeps the data, cut. JSON writes a control
+    // character in 6, so a warning's data can still pass the bound of log data: the relay cuts it
+    // then, as the Worker host cuts a device's, and the check still takes the warning.
+    // @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
     const long = droppedEvent("e".repeat(LOG_DATA_MAX), "memkv", "host");
-    expect(long.data).toBeUndefined();
-    expect(long.cut).toBe(true);
+    expect(long.data).toBe(JSON.stringify({ event: `${"e".repeat(1_023)}…`, to: "memkv" }));
     expect(isControlNotice(long)).toBe(true);
+    const escaped = droppedEvent("\u0001".repeat(LOG_DATA_MAX), "memkv", "host");
+    expect(escaped.data).toBeUndefined();
+    expect(escaped.cut).toBe(true);
+    expect(isControlNotice(escaped)).toBe(true);
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
+  test("hold each name, an event's or a device's, cut to 1,024 characters, at the bridge and at the host", () => {
+    /** A name of more than 1,024 characters of `fill`, as the warnings hold it. */
+    const cut = (fill: string): string => `${fill.repeat(1_023)}…`;
+    const data = (warning: { data?: string }): unknown => JSON.parse(warning.data as string);
+    for (const length of [1_025, 1_000_000]) {
+      const event = "e".repeat(length);
+      const device = "d".repeat(length);
+      const bridge = droppedEvent(event, device, "bridge");
+      expect(bridge.message).toBe(
+        `dropped event ${cut("e")} from ${cut("d")}: it can't cross a process`,
+      );
+      expect(bridge.message).toHaveLength(2_094);
+      expect(data(bridge)).toEqual({ event: cut("e"), from: cut("d") });
+      const host = droppedEvent(event, device, "host");
+      expect(host.message).toBe(
+        `dropped event ${cut("e")} to ${cut("d")}: it can't cross a process`,
+      );
+      expect(host.message).toHaveLength(2_092);
+      expect(data(host)).toEqual({ event: cut("e"), to: cut("d") });
+      for (const side of ["bridge", "host"] as const) {
+        const from = malformedFrom(device, side);
+        expect(from.message).toBe(`dropped a malformed message from ${cut("d")}`);
+        expect(from.message).toHaveLength(1_057);
+        expect(data(from)).toEqual({ from: cut("d"), relay: side });
+        const to = malformedTo(device, side);
+        expect(to.message).toBe(`dropped a malformed message that the device sent to ${cut("d")}`);
+        expect(to.message).toHaveLength(1_076);
+        expect(data(to)).toEqual({ to: cut("d"), relay: side });
+        for (const warning of [from, to, droppedEvent(event, device, side)]) {
+          expect(warning.message.length).toBeLessThanOrEqual(2_094);
+          expect(isControlNotice(warning)).toBe(true);
+        }
+      }
+    }
+    // A name of 1,024 characters stays whole.
+    const event = "e".repeat(1_024);
+    const device = "d".repeat(1_024);
+    for (const side of ["bridge", "host"] as const) {
+      const dropped = droppedEvent(event, device, side);
+      expect(dropped.message).toContain(` ${event} `);
+      expect(dropped.message).toContain(` ${device}: `);
+      expect(data(dropped)).toEqual(
+        side === "bridge" ? { event, from: device } : { event, to: device },
+      );
+      expect(malformedFrom(device, side).message).toBe(
+        `dropped a malformed message from ${device}`,
+      );
+      expect(data(malformedTo(device, side))).toEqual({ to: device, relay: side });
+    }
   });
 });
