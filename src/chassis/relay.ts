@@ -2,10 +2,11 @@
  * What the chassis relays, the bridge and the host, do with each message that they send over the
  * channel between them: they walk it, and refuse one that holds a value that can't cross a
  * process by its kind, a string too long for Bun's IPC among them, once the host has cut the
- * message of a log notice too long to cross; they take an error of `send()` for a refusal, a
- * closed channel, or a failure of their own; at the relay that sends a link's events over the
- * channel, they count the events that it sends and drops, and report each dropped one as taken;
- * and they word their own warnings, whose data they write as the Worker host writes its own.
+ * message of a log notice too long to cross; they take an error of `send()` for a refusal, Bun's
+ * error for a message too large to serialize among them, a closed channel, or a failure of their
+ * own; at the relay that sends a link's events over the channel, they count the events that it
+ * sends and drops, and report each dropped one as taken; and they word their own warnings, whose
+ * data they write as the Worker host writes its own.
  *
  * A relay reads the fields of a message that it passes on only to act on it: to refuse it, or to
  * drop the data of its error, it reads the message's kind, id, and stream, an event's name, a
@@ -44,6 +45,7 @@
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-too-large-to-serialize
  */
 import { cutText, type WireError, writeLogData } from "../errors.ts";
 import type { LogNotice, Taken } from "../protocol.ts";
@@ -159,9 +161,10 @@ function cutLogMessage(message: unknown): unknown {
 
 /**
  * The outcome of a message that can't cross a process, by its kind: one in which the walk found a
- * value that can't cross, a string too long to cross among them, or one that `send()` refused with
- * a `DataCloneError` or a `RangeError`, such as one that holds a `WebAssembly.Module`, or nests
- * deeper than Bun's serializer carries.
+ * value that can't cross, a string too long to cross among them, or one that `send()` refused, as
+ * {@link sendFailure} tells: with a `DataCloneError` or a `RangeError`, such as one that holds a
+ * `WebAssembly.Module`, or nests deeper than Bun's serializer carries, or with the `TypeError` of
+ * a message whose serialized form passes Bun's cap.
  *
  * - A call fails with `RACK_INVALID_INPUT`, back to its caller, and so does its input stream.
  * - A result that succeeded fails with `RACK_INVALID_OUTPUT`, sent on in its place, and its output
@@ -390,9 +393,21 @@ const CLOSED: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * The message of the `TypeError`, with no code, that Bun 1.4.4's `send()` throws for a message
+ * whose serialized form passes its cap of 2^31 - 1 bytes, once its serializer has walked the
+ * whole message.
+ *
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-too-large-to-serialize
+ */
+const TOO_LARGE = "Type error";
+
+/**
  * How a relay takes an error that `send()` threw:
- * - `refused`: a `DataCloneError` or a `RangeError`, for a message that can't cross, which then
- *   gets the outcome of {@link refusal}, while the channel carries the next message;
+ * - `refused`: a `DataCloneError` or a `RangeError`, or an error named `TypeError` whose message
+ *   is `Type error` and that has no `code`, which Bun throws for a message whose serialized form
+ *   passes its cap of 2^31 - 1 bytes, such as one whose strings take it there. The message can't
+ *   cross: it then gets the outcome of {@link refusal}, while the channel carries the next message.
+ *   A `TypeError` with another message, or with a code, is a failure of the relay;
  * - `closed`: the bridge's channel has closed, or its child has exited, which can come before the
  *   bridge learns of either. The bridge drops the message and goes on: the child's end follows,
  *   and names the crash. Bun 1.4.4 throws an `Error` whose code is `ERR_IPC_CHANNEL_CLOSED` then,
@@ -402,10 +417,19 @@ const CLOSED: ReadonlySet<string> = new Set([
  * The host's `process.send()` drops a message on a closed channel without an error.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-too-large-to-serialize
  */
 export function sendFailure(error: unknown): "refused" | "closed" | "failed" {
   if (error instanceof RangeError) return "refused";
   if (isRecord(error) && error.name === "DataCloneError") return "refused";
+  if (
+    error instanceof Error &&
+    error.name === "TypeError" &&
+    error.message === TOO_LARGE &&
+    !("code" in error)
+  ) {
+    return "refused";
+  }
   if (
     error instanceof Error &&
     ((error as { code?: unknown }).code === CLOSED_CODE || CLOSED.has(error.message))

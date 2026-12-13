@@ -771,6 +771,23 @@ describe("sendFailure()", () => {
     expect(sendFailure(undefined)).toBe("failed");
   });
 
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-too-large-to-serialize
+  test("takes Bun's TypeError for a message too large to serialize for a refusal, and any other TypeError for a failure", () => {
+    // Bun 1.4.4's send() throws it, with no code, past its serializer's cap of 2^31 - 1 bytes.
+    expect(sendFailure(new TypeError("Type error"))).toBe("refused");
+    expect(sendFailure(Object.assign(new TypeError("Type error"), { code: "ERR_X" }))).toBe(
+      "failed",
+    );
+    expect(sendFailure(Object.assign(new TypeError("Type error"), { code: undefined }))).toBe(
+      "failed",
+    );
+    expect(sendFailure(new TypeError("Type error."))).toBe("failed");
+    expect(sendFailure(new TypeError("Unable to deserialize data."))).toBe("failed");
+    expect(sendFailure(new TypeError(""))).toBe("failed");
+    // An error of another name with the same message is no refusal either.
+    expect(sendFailure(new Error("Type error"))).toBe("failed");
+  });
+
   test("takes the errors that Bun's send() throws as they come", async () => {
     const ready = Promise.withResolvers<void>();
     const child = Bun.spawn([process.execPath, join(import.meta.dir, "fixtures", "ipc-child.ts")], {
