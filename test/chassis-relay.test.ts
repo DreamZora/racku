@@ -3,10 +3,10 @@
  * them, `src/chassis/relay.ts`: the outcome of a message that can't cross a process by its kind
  * and channel, the drop of a malformed one, a log notice that crosses with its data as the Worker
  * host writes it, and is dropped as malformed when it can't cross, the cut of a log message too
- * long to cross, and how long a message just below the cut takes to cross Bun's IPC, the errors of
- * `send()` that Bun throws, the counts of a link's events with which a relay reports a dropped
- * event as taken, and the relays' warnings, whose data the main thread's check of a log notice
- * takes.
+ * long to cross, and how long a message just below the cut takes to cross Bun's IPC, the outcomes
+ * of strings too long to cross and the cut of an error's message, the errors of `send()` that Bun
+ * throws, the counts of a link's events with which a relay reports a dropped event as taken, and
+ * the relays' warnings, whose data the main thread's check of a log notice takes.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
@@ -15,6 +15,7 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#tests
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#tests
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
@@ -33,8 +34,14 @@ import {
   refusal,
   sendFailure,
 } from "../src/chassis/relay.ts";
-import { inputError, outputError, replyError, requestError } from "../src/chassis/wire.ts";
-import { LOG_DATA_MAX, writeLogData } from "../src/errors.ts";
+import {
+  inputError,
+  outputError,
+  replyError,
+  requestError,
+  type StringBounds,
+} from "../src/chassis/wire.ts";
+import { LOG_DATA_MAX, type WireError, writeLogData } from "../src/errors.ts";
 import { isControlNotice, type Taken } from "../src/protocol.ts";
 
 /** The smallest WebAssembly module: its magic number and version. */
@@ -370,6 +377,368 @@ describe("refusal()", () => {
         outcome: { act: "malformed" },
       });
     }
+  });
+});
+
+describe("strings too long to cross a process", () => {
+  // Smaller bounds, of a few thousand characters, passed through outbound() and refusal(), so
+  // that no test holds a long string. The cut of an error's message, 1,024 characters, crosses.
+  const bounds: StringBounds = { string: 4_096, boxed: 2_048 };
+  const long = "x".repeat(bounds.string);
+  const shorter = "x".repeat(bounds.string - 1);
+  const note = "… (message cut: too long to cross a process)";
+  /** `long` as a refusal cuts it: its first 980 characters and the note, 1,024 in all. */
+  const cut = `${"x".repeat(980)}${note}`;
+  /** What makes a message one that can't cross: a string of the bound's length, and boxed strings of the boxed bound's length in all. */
+  const tooLong = (): unknown[] => [long, Object("x".repeat(bounds.boxed))];
+  /** The same a character shorter, which crosses. */
+  const fits = (): unknown[] => [shorter, Object("x".repeat(bounds.boxed - 1))];
+  const out = (message: unknown, lane: Lane): Outcome => outbound(message, lane, bounds);
+  const send = (message: unknown): Outcome => ({ act: "send", message, x: [], back: [] });
+
+  /**
+   * The messages whose error a refusal keeps, each with a lane that it travels: a failed result,
+   * a stream's error and cancel, a failed reply and a failed answer, and a `down` and a `drop`
+   * request.
+   */
+  const withError = (error: unknown): [Record<string, unknown>, Lane][] => [
+    [{ t: "result", id: 4, ok: false, error }, toConsumerOnLink],
+    [{ t: "result", id: 4, ok: false, error }, toConsumerOnData],
+    [{ t: "stream", k: "error", s: 6, error }, toProvider],
+    [{ t: "stream", k: "error", s: 6, error }, toConsumerOnLink],
+    [{ t: "stream", k: "cancel", s: 6, error }, toProvider],
+    [{ t: "stream", k: "cancel", s: 6, error }, toConsumerOnData],
+    [{ id: 9, ok: false, error }, toRack],
+    [{ op: "answer", id: 1, ok: false, error }, toDevice],
+    [{ id: 2, op: "down", need: "kv", link: 9, error }, toDevice],
+    [{ id: 3, op: "drop", link: 9, error }, toDevice],
+  ];
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("a call that holds one, in its input, its member, or another field, fails with RACK_INVALID_INPUT, back to its caller", () => {
+    const calls = (value: unknown): Record<string, unknown>[] => [
+      { t: "call", id: 7, member: "put", input: { key: value }, deadline: 1, idle: 1 },
+      { t: "call", id: 7, member: value, input: 1, deadline: 1, idle: 1 },
+      { t: "call", id: 7, member: "put", input: 1, deadline: 1, idle: 1, extra: [value] },
+    ];
+    const refused: Outcome = {
+      act: "back",
+      back: [{ t: "result", id: 7, ok: false, error: inputError("kv") }],
+    };
+    for (const value of tooLong()) {
+      for (const call of calls(value)) expect(out(call, toProvider)).toEqual(refused);
+    }
+    for (const value of fits()) {
+      for (const call of calls(value)) expect(out(call, toProvider)).toEqual(send(call));
+    }
+    // Its input stream is cancelled at the caller.
+    const streamed = { t: "call", id: 8, member: "put", input: long, stream: ["body", 3] };
+    expect(out(streamed, toProvider)).toEqual({
+      act: "back",
+      back: [
+        { t: "result", id: 8, ok: false, error: inputError("kv") },
+        { t: "stream", k: "cancel", s: 3, error: inputError("kv") },
+      ],
+    });
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("a result that succeeded and holds one gives RACK_INVALID_OUTPUT in its place, and its output stream is cancelled", () => {
+    const lanes: [Lane, string][] = [
+      [toConsumerOnLink, "memkv.kv"],
+      [toConsumerOnData, "memkv"],
+    ];
+    for (const [lane, where] of lanes) {
+      const failure = { t: "result", id: 2, ok: false, error: outputError(where) };
+      for (const value of tooLong()) {
+        expect(out({ t: "result", id: 2, ok: true, value: { v: value } }, lane)).toEqual(
+          send(failure),
+        );
+        expect(out({ t: "result", id: 2, ok: true, value: 1, extra: value }, lane)).toEqual(
+          send(failure),
+        );
+        const streamed = { t: "result", id: 2, ok: true, value, stream: [null, 5] };
+        expect(out(streamed, lane)).toEqual({
+          act: "send",
+          message: failure,
+          x: [],
+          back: [{ t: "stream", k: "cancel", s: 5, error: outputError(where) }],
+        });
+      }
+      for (const value of fits()) {
+        const result = { t: "result", id: 2, ok: true, value: { v: value } };
+        expect(out(result, lane)).toEqual(send(result));
+      }
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("an event whose name or payload holds one doesn't arrive, and is reported as taken", () => {
+    for (const value of tooLong()) {
+      const event = { t: "event", event: "changed", payload: [value] };
+      expect(out(event, toConsumerOnLink)).toEqual({ act: "event", event: "changed" });
+    }
+    const named = { t: "event", event: long, payload: 1 };
+    expect(out(named, toConsumerOnLink)).toEqual({ act: "event", event: long });
+    // A data channel carries no events.
+    expect(out(named, toConsumerOnData)).toEqual({ act: "malformed" });
+    const fitting = { t: "event", event: shorter, payload: fits() };
+    expect(out(fitting, toConsumerOnLink)).toEqual(send(fitting));
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("a request of the rack that holds one, in a configuration, a state, or another field, fails with RACK_INVALID_CONFIG, back to the rack", () => {
+    const requests = (value: unknown): [Record<string, unknown>, string][] => [
+      [{ id: 1, op: "boot", name: "store", config: { limit: value } }, "boot"],
+      [{ id: 2, op: "describe", config: [value] }, "describe"],
+      [{ id: 3, op: "hook", hook: "restore", state: value, from: "abc" }, "restore"],
+      [{ id: 4, op: "link", need: "kv", link: 9, provider: value }, "link"],
+      [{ id: 5, op: "down", need: value, link: 9, error: { code: "E", message: "m" } }, "down"],
+    ];
+    for (const value of tooLong()) {
+      for (const [request, what] of requests(value)) {
+        expect(out(request, toDevice)).toEqual({
+          act: "back",
+          back: [{ id: request.id, ok: false, error: requestError("store", what) }],
+        });
+      }
+    }
+    for (const value of fits()) {
+      for (const [request] of requests(value))
+        expect(out(request, toDevice)).toEqual(send(request));
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("a reply that succeeded and holds one gives RACK_HOOK_FAILED in its place", () => {
+    for (const value of tooLong()) {
+      const snapshot = { id: 4, ok: true, value: { counts: value } };
+      expect(out(snapshot, toRack)).toEqual(
+        send({ id: 4, ok: false, error: replyError("snapshot") }),
+      );
+      // FRU data, or any other value.
+      const fru = { id: 5, ok: true, value: { model: value, height: 1 } };
+      expect(out(fru, toRack)).toEqual(send({ id: 5, ok: false, error: replyError("a request") }));
+    }
+    for (const value of fits()) {
+      const snapshot = { id: 4, ok: true, value: { counts: value } };
+      expect(out(snapshot, toRack)).toEqual(send(snapshot));
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("an error's data that holds one is dropped, and its code and message cross", () => {
+    for (const value of tooLong()) {
+      const error = { code: "E_MINE", message: "failed", data: { value } };
+      for (const [message, lane] of withError(error).filter(([each]) => each.op === undefined)) {
+        expect(out(message, lane)).toEqual(
+          send({ ...message, error: { code: "E_MINE", message: "failed" } }),
+        );
+      }
+      const answer = { op: "answer", id: 1, ok: false, error };
+      expect(out(answer, toDevice)).toEqual(
+        send({ ...answer, error: { code: "E_MINE", message: "failed" } }),
+      );
+      // A down or a drop request whose error's message fits is a request of the rack, as any.
+      const down = { id: 2, op: "down", need: "kv", link: 9, error };
+      expect(out(down, toDevice)).toEqual({
+        act: "back",
+        back: [{ id: 2, ok: false, error: requestError("store", "down") }],
+      });
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+  test("an error's message of the bound's length crosses cut to 1,024 characters, its first 980 and the note, with its code and without its data", () => {
+    for (const fill of ["x", "Ā"]) {
+      const message = fill.repeat(bounds.string);
+      const error = { code: "RACK_DEVICE_FAULT", message, data: { more: 1 } };
+      const kept = { code: "RACK_DEVICE_FAULT", message: `${fill.repeat(980)}${note}` };
+      for (const [sent, lane] of withError(error)) {
+        const outcome = out(sent, lane);
+        expect(outcome).toEqual(send({ ...sent, error: kept }));
+        if (outcome.act !== "send") throw new Error(`expected a send, not ${outcome.act}`);
+        expect((outcome.message as { error: WireError }).error.message).toHaveLength(1_024);
+      }
+    }
+    // A message a character shorter crosses whole, with the error's data.
+    for (const [sent, lane] of withError({ code: "E", message: shorter, data: 1 })) {
+      expect(out(sent, lane)).toEqual(send(sent));
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+  test("keeps 979 characters of an error's message where the 980th is the first half of a surrogate pair", () => {
+    const message = `${"x".repeat(979)}😀${"x".repeat(bounds.string - 981)}`;
+    expect(message).toHaveLength(bounds.string);
+    const kept = { code: "E", message: `${"x".repeat(979)}${note}` };
+    expect(kept.message).toHaveLength(1_023);
+    for (const [sent, lane] of withError({ code: "E", message })) {
+      expect(out(sent, lane)).toEqual(send({ ...sent, error: kept }));
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+  test("walks a down or a drop request again once its message is cut, and gives one that still can't cross RACK_INVALID_CONFIG", () => {
+    const error = { code: "RACK_DEVICE_FAULT", message: long };
+    const refused = (id: number, what: string): Outcome => ({
+      act: "back",
+      back: [{ id, ok: false, error: requestError("store", what) }],
+    });
+    const down = { id: 2, op: "down", need: long, link: 9, error };
+    expect(out(down, toDevice)).toEqual(refused(2, "down"));
+    const boxed = { id: 2, op: "down", need: "kv", link: 9, error, other: tooLong()[1] };
+    expect(out(boxed, toDevice)).toEqual(refused(2, "down"));
+    const drop = { id: 3, op: "drop", link: 9, error, other: long };
+    expect(out(drop, toDevice)).toEqual(refused(3, "drop"));
+    // Once cut, a request that can cross crosses, its other fields as they came.
+    const crossing = { id: 2, op: "down", need: shorter, link: 9, error };
+    expect(out(crossing, toDevice)).toEqual(
+      send({ ...crossing, error: { code: "RACK_DEVICE_FAULT", message: cut } }),
+    );
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+  test("gives an error whose code has the bound's length the refusal of its kind, at once", () => {
+    for (const error of [
+      { code: long, message: "failed", data: 1 },
+      { code: long, message: long },
+    ]) {
+      // A failed result, a stream's error, and a stream's cancel: the error of their lane.
+      for (const [lane, refused] of [
+        [toConsumerOnLink, outputError("memkv.kv")],
+        [toConsumerOnData, outputError("memkv")],
+      ] as const) {
+        expect(out({ t: "result", id: 4, ok: false, error }, lane)).toEqual(
+          send({ t: "result", id: 4, ok: false, error: refused }),
+        );
+      }
+      for (const k of ["error", "cancel"]) {
+        for (const [lane, refused] of [
+          [toProvider, inputError("kv")],
+          [toConsumerOnLink, outputError("memkv.kv")],
+          [toConsumerOnData, outputError("memkv")],
+        ] as const) {
+          expect(out({ t: "stream", k, s: 6, error }, lane)).toEqual(
+            send({ t: "stream", k, s: 6, error: refused }),
+          );
+        }
+      }
+      // A failed reply: RACK_HOOK_FAILED, named by the request that it answers.
+      expect(out({ id: 4, ok: false, error }, toRack)).toEqual(
+        send({ id: 4, ok: false, error: replyError("snapshot") }),
+      );
+      expect(out({ id: 9, ok: false, error }, toRack)).toEqual(
+        send({ id: 9, ok: false, error: replyError("a request") }),
+      );
+      // A failed answer, whose codes are the rack's, is malformed, and a down or a drop request
+      // gets RACK_INVALID_CONFIG.
+      expect(out({ op: "answer", id: 1, ok: false, error }, toDevice)).toEqual({
+        act: "malformed",
+      });
+      for (const [request, what] of [
+        [{ id: 2, op: "down", need: "kv", link: 9, error }, "down"],
+        [{ id: 3, op: "drop", link: 9, error }, "drop"],
+      ] as const) {
+        expect(out(request, toDevice)).toEqual({
+          act: "back",
+          back: [{ id: request.id, ok: false, error: requestError("store", what) }],
+        });
+      }
+    }
+    // An error whose code is a character shorter keeps it.
+    for (const [sent, lane] of withError({ code: shorter, message: long, data: sab() })) {
+      expect(out(sent, lane)).toEqual(send({ ...sent, error: { code: shorter, message: cut } }));
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
+  test("drops as malformed a log notice whose data, message that isn't text, cut, or other field holds one", () => {
+    const notices = (value: unknown, boxed: unknown): unknown[] => [
+      { op: "log", level: "warn", message: "forged", data: value },
+      { op: "log", level: "warn", message: boxed },
+      { op: "log", level: "warn", message: "forged", cut: value },
+      { op: "log", level: "warn", message: "forged", data: "{}", other: [value] },
+    ];
+    const [longText, longBoxed] = tooLong();
+    for (const notice of notices(longText, longBoxed)) {
+      expect(out(notice, toRack)).toEqual({ act: "malformed" });
+    }
+    const [shortText, shortBoxed] = fits();
+    for (const notice of notices(shortText, shortBoxed))
+      expect(out(notice, toRack)).toEqual(send(notice));
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("drops as malformed a watchdog, an ask, or a listeners notice that holds one, as the Worker host sends them", () => {
+    const notices = (value: unknown): unknown[] => [
+      { op: "watchdog", index: 0, armed: { name: value, timeout: 1_000 } },
+      {
+        op: "ask",
+        id: 1,
+        ask: { kind: "reserve", hostname: value, declared: 8_080, ordinal: 0, port: 0 },
+      },
+      { op: "listeners", listeners: [{ index: 0, url: value, listening: true, certificates: [] }] },
+    ];
+    for (const value of tooLong()) {
+      for (const notice of notices(value))
+        expect(out(notice, toRack)).toEqual({ act: "malformed" });
+    }
+    for (const value of fits()) {
+      for (const notice of notices(value)) expect(out(notice, toRack)).toEqual(send(notice));
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("drops as malformed a hold, a taken, a sub, an unsub, a cancel, a stream's chunk, end, or credit, an answer that succeeded, and a message that is one", () => {
+    const messages = (value: unknown): [unknown, Lane][] => [
+      [{ t: "hold", token: 1, value }, toProvider],
+      [{ t: "hold", token: 1, value }, toConsumerOnLink],
+      [{ t: "taken", count: 1, value }, toProvider],
+      [{ t: "sub", event: value }, toProvider],
+      [{ t: "unsub", event: value }, toProvider],
+      [{ t: "cancel", id: 1, value }, toProvider],
+      [{ t: "stream", k: "chunk", s: 1, data: value }, toProvider],
+      [{ t: "stream", k: "chunk", s: 1, data: value }, toConsumerOnLink],
+      [{ t: "stream", k: "end", s: 1, value }, toProvider],
+      [{ t: "stream", k: "end", s: 1, value }, toConsumerOnData],
+      [{ t: "stream", k: "credit", s: 1, bytes: 1, value }, toProvider],
+      [{ t: "stream", k: "credit", s: 1, bytes: 1, value }, toConsumerOnLink],
+      [{ op: "answer", id: 1, ok: true, value }, toDevice],
+      [value, toProvider],
+      [value, toConsumerOnLink],
+      [value, toConsumerOnData],
+      [value, toDevice],
+      [value, toRack],
+    ];
+    for (const value of tooLong()) {
+      for (const [message, lane] of messages(value)) {
+        expect(out(message, lane)).toEqual({ act: "malformed" });
+      }
+    }
+    for (const value of fits()) {
+      for (const [message, lane] of messages(value))
+        expect(out(message, lane)).toEqual(send(message));
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+  test("refusal() takes the bounds too, and cuts no message shorter than the real bound", () => {
+    // send() refuses a failed result whose error's data holds a WebAssembly.Module, which the walk
+    // passes, and the relay then takes the outcome of its kind.
+    const module = new WebAssembly.Module(EMPTY_WASM);
+    const failed = {
+      t: "result",
+      id: 4,
+      ok: false,
+      error: { code: "E", message: long, data: module },
+    };
+    expect(refusal(failed, toConsumerOnLink, bounds)).toEqual(
+      send({ t: "result", id: 4, ok: false, error: { code: "E", message: cut } }),
+    );
+    expect(refusal(failed, toConsumerOnLink)).toEqual(
+      send({ t: "result", id: 4, ok: false, error: { code: "E", message: long } }),
+    );
   });
 });
 
