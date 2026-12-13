@@ -4,9 +4,10 @@
  * and channel, the drop of a malformed one, a log notice that crosses with its data as the Worker
  * host writes it, and is dropped as malformed when it can't cross, the cut of a log message too
  * long to cross, and how long a message just below the cut takes to cross Bun's IPC, the outcomes
- * of strings too long to cross and the cut of an error's message, the errors of `send()` that Bun
- * throws, the counts of a link's events with which a relay reports a dropped event as taken, and
- * the relays' warnings, whose data the main thread's check of a log notice takes.
+ * of strings too long to cross and the cut of an error's message, strings just below the bounds
+ * that cross Bun's IPC whole, the errors of `send()` that Bun throws, the counts of a link's events
+ * with which a relay reports a dropped event as taken, and the relays' warnings, whose data the
+ * main thread's check of a log notice takes.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
@@ -895,6 +896,116 @@ describe("a log notice just below the cut, through Bun's IPC", () => {
     // More than the child's limit of 20 s, so that a child that hangs ends, and the Worker
     // answers, within the test.
     30_000,
+  );
+});
+
+describe("strings at the edge of the bounds, through Bun's IPC", () => {
+  // Each test's crossings, its child's start, and the making of its strings take a few seconds on
+  // the workstation, longer on a slow runner, where bun:test ends a test after 5 s by default. More
+  // than the child's limit of 50 s, so that a child that hangs ends within its test.
+  const TIMEOUT = 60_000;
+
+  /** What `long-string-worker.ts`, which stands for the bridge, answers for one direction. */
+  interface Direction {
+    /** What arrived of the strings: a string's length and ends, or the boxed strings' lengths. */
+    seen: unknown;
+    /** From the start of `send()` by the sender's clock until the receiver had it, by its own. */
+    crossing: number;
+    /** How long `send()` held the sender. */
+    held: number;
+    next: boolean;
+    /** What `outbound()` gave the message with a character more. */
+    refused: unknown;
+  }
+
+  /**
+   * Runs a round in a Worker of the test's process, which starts the child as the bridge starts
+   * the host's process, so that a receiver's failure ends the Worker or the child, and fails the
+   * test, not the test's process.
+   */
+  async function round(name: "long" | "boxed"): Promise<{ down: Direction; up: Direction }> {
+    const worker = new Worker(join(import.meta.dir, "fixtures", "long-string-worker.ts"));
+    const closed = new Promise<void>((resolve) => {
+      worker.addEventListener("close", () => resolve());
+    });
+    try {
+      const answer = await new Promise<{ failed?: string; down: Direction; up: Direction }>(
+        (resolve, reject) => {
+          worker.addEventListener("message", (event) => resolve((event as MessageEvent).data));
+          worker.addEventListener("error", (event) => {
+            reject(new Error(`the Worker failed: ${(event as ErrorEvent).message}`));
+          });
+          void closed.then(() => reject(new Error("the Worker ended before it answered")));
+          worker.postMessage(name);
+        },
+      );
+      if (answer.failed !== undefined) throw new Error(answer.failed);
+      return answer;
+    } finally {
+      worker.terminate();
+      await closed;
+    }
+  }
+
+  /** Writes how long each direction's crossing took, and how long `send()` held its sender. */
+  function write(what: string, answer: { down: Direction; up: Direction }): void {
+    for (const [direction, { crossing, held }] of [
+      ["down, in a call from the bridge to the host", answer.down],
+      ["up, in a result from the host to the bridge", answer.up],
+    ] as const) {
+      console.log(
+        `chassis: ${what} crossed Bun's IPC ${direction} in ${crossing.toFixed(1)} ms, from the ` +
+          `start of send() until the receiver had it, by the two processes' clocks; send() held ` +
+          `the sender for ${held.toFixed(1)} ms`,
+      );
+    }
+  }
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
+  test(
+    "a one-byte string of 2^28 - 1 characters crosses whole each way, and outbound() refuses one a character longer",
+    async () => {
+      const answer = await round("long");
+      write("a string of 2^28 - 1 one-byte characters", answer);
+      const whole = { length: 2 ** 28 - 1, head: "<xx", tail: "xx>" };
+      const { down, up } = answer;
+      expect({ seen: down.seen, next: down.next, refused: down.refused }).toEqual({
+        seen: whole,
+        next: true,
+        refused: { act: "back", code: "RACK_INVALID_INPUT" },
+      });
+      expect({ seen: up.seen, next: up.next, refused: up.refused }).toEqual({
+        seen: whole,
+        next: true,
+        refused: { act: "send", code: "RACK_INVALID_OUTPUT" },
+      });
+    },
+    TIMEOUT,
+  );
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
+  test(
+    "boxed strings of 2^16 - 1 characters in all cross each way, send() holding its thread under 1,000 ms, and outbound() refuses 2^16",
+    async () => {
+      const answer = await round("boxed");
+      write("boxed strings of 2^16 - 1 characters in all", answer);
+      const { down, up } = answer;
+      const lengths = { boxed: [2 ** 15, 2 ** 15 - 1] };
+      expect({ seen: down.seen, next: down.next, refused: down.refused }).toEqual({
+        seen: lengths,
+        next: true,
+        refused: { act: "back", code: "RACK_INVALID_INPUT" },
+      });
+      expect({ seen: up.seen, next: up.next, refused: up.refused }).toEqual({
+        seen: lengths,
+        next: true,
+        refused: { act: "send", code: "RACK_INVALID_OUTPUT" },
+      });
+      // The shortest watchdog timeout, past which the bound fails its purpose.
+      expect(down.held).toBeLessThan(1_000);
+      expect(up.held).toBeLessThan(1_000);
+    },
+    TIMEOUT,
   );
 });
 
