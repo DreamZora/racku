@@ -1,9 +1,9 @@
 /**
  * Tests of the wire between a chassis bridge and its host, `src/chassis/wire.ts`: the walk that
  * finds what can't cross a process, at any depth and in every container that a structured clone
- * carries; the child's first message and its token; the envelopes that the bridge checks; the
- * ports and counters that a control request hands over; the errors of refusals; and the cut of a
- * log message too long to cross, with its note.
+ * carries, strings too long to cross among it; the child's first message and its token; the
+ * envelopes that the bridge checks; the ports and counters that a control request hands over; the
+ * errors of refusals; and the cut of a log message too long to cross, with its note.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261210_082430-chassis-form.md#the-channel
@@ -12,10 +12,12 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import {
+  BOXED_TOO_LONG,
   bunBuild,
   COUNTERS_MS,
   type CrossingRequest,
@@ -33,6 +35,9 @@ import {
   replyError,
   requestError,
   restorePorts,
+  STRING_BOUNDS,
+  STRING_TOO_LONG,
+  type StringBounds,
   sameToken,
   stripPorts,
   TOKEN_VAR,
@@ -119,12 +124,20 @@ describe("crossing()", () => {
     expect(crossing(caused) === undefined).toBe(Object.hasOwn(caused, "cause"));
   });
 
-  test("reads a boxed string's value only, so its time doesn't grow with the string's length", () => {
+  // The boxed string of 10,000,000 characters is past the bound on boxed strings, so the walk
+  // refuses it now, where it passed it before that bound.
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
+  test("refuses a boxed string past the boxed bound by its length, so its time doesn't grow with the string's length", () => {
     // Bun's clone keeps a String object, whose indices are its characters, and none of its
     // properties.
     const message = structuredClone({ input: Object("x".repeat(10_000_000)), n: Object(1) });
-    const started = performance.now();
-    expect(crossing(message)).toEqual([]);
+    let started = performance.now();
+    expect(crossing(message)).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(1000);
+    // Below a bound that it doesn't reach, the walk passes it as quickly: it reads the string's
+    // length, and lists none of its characters.
+    started = performance.now();
+    expect(crossing(message, { string: STRING_TOO_LONG, boxed: 2 ** 24 })).toEqual([]);
     expect(performance.now() - started).toBeLessThan(1000);
   });
 
@@ -215,6 +228,170 @@ describe("crossing()", () => {
     sparse[2 ** 32 - 2] = "text";
     expect(crossing(sparse)).toEqual([]);
     expect(performance.now() - started).toBeLessThan(1000);
+  });
+});
+
+describe("crossing() and strings too long to cross a process", () => {
+  // Smaller bounds, of a few thousand characters, so that no test holds a long string. The bound
+  // on strings stays above the 1,024 characters of an error's message that a refusal cuts.
+  const bounds: StringBounds = { string: 4_096, boxed: 2_048 };
+
+  /** A sparse array, which the walk lists by its keys, with `item` far past its first item. */
+  const sparse = (item: unknown): unknown[] => {
+    const array: unknown[] = [1];
+    array[10_000] = item;
+    return array;
+  };
+
+  /**
+   * Messages that hold `text` in each place that the walk reads a string, which Bun 1.4.4's clone
+   * keeps. An error's stack is set short, since the stack that Bun writes begins with the message.
+   */
+  const places = (text: string): [string, unknown][] => [
+    ["the message itself", text],
+    ["an array's item", [1, text]],
+    ["an item of a sparse array", sparse(text)],
+    ["the name of an array's other property", Object.assign([1], { [text]: 1 })],
+    ["the value of an array's other property", Object.assign([1], { extra: text })],
+    ["the name of a sparse array's other property", Object.assign(sparse(1), { [text]: 1 })],
+    ["the name of an object's property", { [text]: 1 }],
+    ["the value of an object's property", { key: text }],
+    ["a map's key", new Map([[text, 1]])],
+    ["a map's value", new Map([["key", text]])],
+    ["the name of a map's own property", Object.assign(new Map(), { [text]: 1 })],
+    ["the value of a map's own property", Object.assign(new Map(), { extra: text })],
+    ["a set's item", new Set([1, text])],
+    ["the name of a set's own property", Object.assign(new Set(), { [text]: 1 })],
+    ["the value of a set's own property", Object.assign(new Set(), { extra: text })],
+    ["an error's message", Object.assign(new Error(text), { stack: "Error: short" })],
+    ["an error's stack", Object.assign(new Error("short"), { stack: text })],
+    ["an error's source", Object.assign(new Error("short"), { stack: "s", sourceURL: text })],
+    ["a regular expression's source", new RegExp(text)],
+  ];
+
+  /** The places of {@link places} at depths that a message nests them in. */
+  const nested = (text: string): [string, unknown][] =>
+    places(text).flatMap(([place, value]): [string, unknown][] => [
+      [place, value],
+      [`${place}, 5 objects deep`, chain(5, value)],
+      [
+        `${place}, in a call's input`,
+        { t: "call", id: 1, member: "m", input: [{ list: [value] }] },
+      ],
+      [`${place}, in a map's value in a set`, new Set([new Map([["key", { value }]])])],
+    ]);
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
+  test("refuses a string of the bound's length in each place that it reads, at any depth, and in the clone", () => {
+    const long = "x".repeat(bounds.string);
+    for (const [place, value] of nested(long)) {
+      expect({ place, crosses: crossing(value, bounds) !== undefined }).toEqual({
+        place,
+        crosses: false,
+      });
+      const clone = structuredClone(value);
+      expect({ place, clone: crossing(clone, bounds) !== undefined }).toEqual({
+        place,
+        clone: false,
+      });
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
+  test("passes a string a character shorter in each place that it reads, at any depth, and in the clone", () => {
+    const shorter = "x".repeat(bounds.string - 1);
+    for (const [place, value] of nested(shorter)) {
+      expect({ place, buffers: crossing(value, bounds) }).toEqual({ place, buffers: [] });
+      expect({ place, clone: crossing(structuredClone(value), bounds) }).toEqual({
+        place,
+        clone: [],
+      });
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
+  test("reads the names and values of an error's own properties, which Bun 1.4.4's clone drops, in case a later Bun carries them", () => {
+    const long = "x".repeat(bounds.string);
+    const named = Object.assign(new Error("short"), { [long]: 1 });
+    const valued = Object.assign(new Error("short"), { extra: long });
+    const caused = new Error("short", { cause: long });
+    for (const error of [named, valued, caused]) {
+      expect(crossing(error, bounds)).toBeUndefined();
+      // The walk refuses the clone exactly when the clone kept the string.
+      const clone = structuredClone(error);
+      const kept = Object.getOwnPropertyNames(clone).some(
+        (key) => key === long || (clone as unknown as Record<string, unknown>)[key] === long,
+      );
+      expect(crossing(clone, bounds) === undefined).toBe(kept);
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
+  test("refuses boxed strings of the boxed bound's length in all, one alone or several together", () => {
+    const boxed = (length: number): unknown => Object("x".repeat(length));
+    const refused: unknown[] = [
+      boxed(bounds.boxed),
+      { input: boxed(bounds.boxed) },
+      [boxed(1_024), boxed(1_024)],
+      { a: boxed(1_000), b: new Map([["key", boxed(1_000)]]), c: new Set([boxed(48)]) },
+      chain(5, [boxed(2_000), { deeper: [boxed(48)] }]),
+    ];
+    for (const value of refused) {
+      expect(crossing(value, bounds)).toBeUndefined();
+      expect(crossing(structuredClone(value), bounds)).toBeUndefined();
+    }
+    const passed: unknown[] = [
+      boxed(bounds.boxed - 1),
+      { input: boxed(bounds.boxed - 1) },
+      [boxed(1_024), boxed(1_023)],
+      { a: boxed(1_000), b: new Map([["key", boxed(1_000)]]), c: new Set([boxed(47)]) },
+      chain(5, [boxed(2_000), { deeper: [boxed(47)] }]),
+    ];
+    for (const value of passed) {
+      expect(crossing(value, bounds)).toEqual([]);
+      expect(crossing(structuredClone(value), bounds)).toEqual([]);
+    }
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
+  test("counts a boxed string that a message holds twice once, as Bun sends it once", () => {
+    const held = Object("x".repeat(1_500));
+    const message = { input: [held, { again: held }], map: new Map([[held, held]]) };
+    expect(crossing(message, bounds)).toEqual([]);
+    // The clone keeps the one object in each place.
+    const clone = structuredClone(message);
+    expect(clone.input[0]).toBe((clone.input[1] as { again: unknown }).again);
+    expect(crossing(clone, bounds)).toEqual([]);
+    // Two boxed strings of the same characters are two objects, which Bun sends twice.
+    const twice = { input: [held, Object("x".repeat(1_500))] };
+    expect(crossing(twice, bounds)).toBeUndefined();
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
+  test("the two lengths are 2^28 and 2^16, which the walk takes when no bound is passed", () => {
+    expect(STRING_TOO_LONG).toBe(268_435_456);
+    expect(BOXED_TOO_LONG).toBe(65_536);
+    expect(STRING_BOUNDS).toEqual({ string: STRING_TOO_LONG, boxed: BOXED_TOO_LONG });
+    // Strings of 2^28 and 2^28 - 1 characters that concatenation makes of one of 2^20 without
+    // copying it, so that the test holds 1 MiB of characters. The walk reads only their length.
+    // Their checks compare booleans, which a failure prints, and not the strings.
+    const powers = ["x".repeat(2 ** 20)];
+    for (let power = 21; power <= 28; power++) {
+      const last = powers[powers.length - 1] as string;
+      powers.push(last + last);
+    }
+    const atBound = powers[8] as string;
+    let below = "x".repeat(2 ** 20 - 1);
+    for (const part of powers.slice(0, 8)) below = part + below;
+    expect(atBound.length === 2 ** 28 && below.length === 2 ** 28 - 1).toBe(true);
+    expect(crossing({ input: atBound }) === undefined).toBe(true);
+    expect(crossing([1, atBound]) === undefined).toBe(true);
+    expect(crossing(atBound) === undefined).toBe(true);
+    expect(crossing({ input: below })?.length).toBe(0);
+    expect(crossing(below)?.length).toBe(0);
+    expect(crossing([Object("x".repeat(2 ** 16))])).toBeUndefined();
+    expect(crossing([Object("x".repeat(2 ** 16 - 1))])).toEqual([]);
   });
 });
 

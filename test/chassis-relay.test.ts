@@ -251,10 +251,15 @@ describe("outbound()", () => {
       const below = { op: "log", level: "info", message: "x".repeat(2 ** 24 - 1), data: "{}" };
       expect(sentNotice(outbound(below, toRack), 2 ** 24 - 1) === below).toBe(true);
       // A boxed string isn't text, which isControlNotice() refuses.
-      const boxed = { op: "log", level: "info", message: Object("x".repeat(2 ** 24)) };
+      const boxed = { op: "log", level: "info", message: Object("x".repeat(2 ** 16 - 1)) };
       const outcome = outbound(boxed, toRack);
       expect(outcome.act === "send" && outcome.message === boxed).toBe(true);
       expect(isControlNotice(boxed)).toBe(false);
+      // Boxed strings of 2^16 characters or more in all can't cross, so the walk drops one of 2^24
+      // as malformed, as it drops any log notice that can't cross.
+      // @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
+      const longer = { op: "log", level: "info", message: Object("x".repeat(2 ** 24)) };
+      expect(outbound(longer, toRack)).toEqual({ act: "malformed" });
     });
 
     // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross

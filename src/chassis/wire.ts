@@ -1,9 +1,11 @@
 /**
  * The wire between a chassis bridge and its host: the constants that both share, the envelopes of
  * the one IPC channel between them, the child's first message and its token, the walk that finds
- * what can't cross a process, the ports and counters that a control request hands over, the
- * errors with which a relay refuses what can't cross, and the length from which the host cuts a
- * log message too long to cross, with the note of the cut.
+ * what can't cross a process, strings too long for Bun's IPC among it, with the lengths from which
+ * it refuses them, the ports and counters that a control request hands over, the errors with
+ * which a relay refuses what can't cross, and the length from which the host cuts a log message
+ * too long to cross, with the note of the cut, which also ends an error's message that a refusal
+ * cuts.
  *
  * ```text
  * rack process                                     child process, one per instance
@@ -22,6 +24,9 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import racku from "../../package.json" with { type: "json" };
@@ -190,11 +195,71 @@ function isBuffers(value: unknown): value is ArrayBuffer[] | undefined {
 }
 
 /**
+ * The length, in characters as `length` counts them, from which a string is too long to cross a
+ * process: 2^28, 268,435,456. A message that holds one anywhere, as a value, a key of an object or
+ * of a map, an item of an array or of a set, or an error's message, stack, or source, can't cross.
+ * Bun 1.4.4's `send()` passes a string of 2^30 - 1 characters or more, at both widths, as a value
+ * and as a key, and its receiver throws as it takes it, uncaught, which ends a relay. The bound
+ * lies four times below that. It rests on what Bun's IPC carries on each system and in each
+ * release, so a minor or a patch version may lower it.
+ *
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
+ */
+export const STRING_TOO_LONG = 2 ** 28;
+
+/**
+ * The characters, in all, from which a message's boxed strings, the objects that `new String()`
+ * and `Object()` of a string make, are too long to cross a process: 2^16, 65,536. Bun's IPC lists a
+ * boxed string's characters as its keys before it serializes it, so `send()` costs time and memory
+ * for each of them, as for an array of as many items, where a string itself costs only its bytes.
+ * A boxed string that a message holds twice counts once, as Bun sends it once. The bound rests on
+ * that cost on each system and in each release, so a minor or a patch version may lower it.
+ *
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
+ */
+export const BOXED_TOO_LONG = 2 ** 16;
+
+/**
+ * The lengths from which {@link crossing} refuses a message's strings: one string of `string`
+ * characters or more, or boxed strings of `boxed` characters or more in all. The relays walk with
+ * {@link STRING_BOUNDS}, the decision's lengths. Only tests pass others, such as smaller ones of a
+ * few thousand characters, so that they hold no long string. A `string` above
+ * {@link CUT_LOG_MESSAGE_MAX} lets the error's message that a refusal cuts cross.
+ *
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
+ */
+export interface StringBounds {
+  /** The length from which one string can't cross: {@link STRING_TOO_LONG}. */
+  readonly string: number;
+  /** The characters in all from which a message's boxed strings can't cross: {@link BOXED_TOO_LONG}. */
+  readonly boxed: number;
+}
+
+/** The lengths with which the relays walk: {@link STRING_TOO_LONG} and {@link BOXED_TOO_LONG}. */
+export const STRING_BOUNDS: StringBounds = Object.freeze({
+  string: STRING_TOO_LONG,
+  boxed: BOXED_TOO_LONG,
+});
+
+/**
+ * Visits a value of a message, and says whether it fits: a string does when it is shorter than
+ * the bound on strings, and any other value does. An object that the walk hasn't met goes on its
+ * stack.
+ */
+type Visit = (child: unknown) => boolean;
+
+/**
  * The `ArrayBuffer`s of a message that is to cross a process, each once, or `undefined` when the
- * message holds a value that can't cross: a `SharedArrayBuffer`, a typed array or a `DataView` on
- * one, or a `Blob`, which a `File` and `Bun.file()` are too. Bun's IPC would copy the first two
- * and empty the last without an error, so a relay refuses them instead. Bun's `send()` refuses
- * other values itself, such as a `WebAssembly.Module`.
+ * message holds a value that can't cross:
+ * - a `SharedArrayBuffer`, a typed array or a `DataView` on one, or a `Blob`, which a `File` and
+ *   `Bun.file()` are too, which Bun's IPC would copy, or empty, without an error;
+ * - a string of `bounds.string` characters or more, {@link STRING_TOO_LONG}: Bun's `send()` passes
+ *   one of 2^30 - 1 characters, and its receiver throws as it takes it;
+ * - boxed strings of `bounds.boxed` characters or more in all, {@link BOXED_TOO_LONG}, for each
+ *   character of which Bun's IPC holds the relay's thread.
+ *
+ * A relay refuses these, by the message's kind. Bun's `send()` refuses other values itself, such
+ * as a `WebAssembly.Module`, or a message whose serialized form passes its cap of 2^31 - 1 bytes.
  *
  * It visits every value of the message, at any depth, each object once, with a stack of its own,
  * so it ends for cycles, and for values nested deeper than a recursion could reach: the stack
@@ -206,39 +271,66 @@ function isBuffers(value: unknown): value is ArrayBuffer[] | undefined {
  * the buffer behind each view. The clone keeps none of the properties added to an error, a boxed
  * primitive, a date, a regular expression, a buffer, or a view, nor an error's `cause`: of an
  * error, only its message and stack, and the line, column, and source of the place where it was
- * thrown. The walk reads an error's own properties all the same, its `cause` included, in case a
- * later Bun carries them.
+ * thrown, or a stack and a source that code set. The walk reads an error's own properties all the
+ * same, its `cause` included, in case a later Bun carries them.
+ *
+ * It checks the length of each string that it reads, in each of those places, before `send()`:
+ * - the message itself, when it is a string;
+ * - an array's items, and its other properties' names and values;
+ * - the names and values of an object's own enumerable properties;
+ * - a map's keys and values, a set's items, and the names and values of the own enumerable
+ *   properties of both;
+ * - the names and values of an error's own properties, its message, stack, and source among them;
+ * - a boxed string's characters, which it adds to the message's sum of them, without listing
+ *   them. It visits each object once, so a boxed string that the message holds twice counts once;
+ * - a regular expression's source, which Bun 1.4.4 keeps under 2^20 characters, in case a later
+ *   Bun takes longer ones.
  *
  * Its time grows with the number of values, not with the length of a buffer or a string, a boxed
- * one included, nor with the holes of a sparse array.
+ * one included, nor with the holes of a sparse array: it reads each string's length, once. Only a
+ * regular expression's source, which its getter writes out, takes time that grows with its
+ * pattern, which Bun's serializer copies too.
  *
  * @param value A message as a relay received it: a structured clone, which runs no code of a
  *   device as it is read.
+ * @param bounds The lengths from which it refuses strings, {@link STRING_BOUNDS} unless a test
+ *   passes others.
  * @returns The buffers that the message holds, itself or behind views, for the receiving relay to
  *   move to their receiver instead of copying them again.
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
  */
-export function crossing(value: unknown): ArrayBuffer[] | undefined {
+export function crossing(
+  value: unknown,
+  bounds: StringBounds = STRING_BOUNDS,
+): ArrayBuffer[] | undefined {
   const buffers: ArrayBuffer[] = [];
+  const longest = bounds.string;
+  if (typeof value === "string") return value.length < longest ? buffers : undefined;
   if (typeof value !== "object" || value === null) return buffers;
+  let boxed = 0;
   const seen = new Set<object>([value]);
   const stack: object[] = [value];
-  const visit = (child: unknown): void => {
-    if (typeof child !== "object" || child === null || seen.has(child)) return;
+  const visit: Visit = (child) => {
+    if (typeof child === "string") return child.length < longest;
+    if (typeof child !== "object" || child === null || seen.has(child)) return true;
     seen.add(child);
     stack.push(child);
+    return true;
   };
   for (let item = stack.pop(); item !== undefined; item = stack.pop()) {
     // Arrays and plain objects first, the values most messages hold. A relay's realm runs racku's
     // code only, which adds no enumerable property to their prototypes, so `for...in` reads their
     // own properties.
     if (Array.isArray(item)) {
-      walkArray(item, visit);
+      if (!walkArray(item, visit, longest)) return undefined;
       continue;
     }
     if (Object.getPrototypeOf(item) === Object.prototype) {
       const record = item as Record<string, unknown>;
-      for (const key in record) visit(record[key]);
+      for (const key in record) {
+        if (key.length >= longest || !visit(record[key])) return undefined;
+      }
       continue;
     }
     if (item instanceof ArrayBuffer) {
@@ -258,58 +350,73 @@ export function crossing(value: unknown): ArrayBuffer[] | undefined {
     // A map and a set carry their own enumerable properties beside their entries.
     if (item instanceof Map) {
       for (const [key, child] of item) {
-        visit(key);
-        visit(child);
+        if (!visit(key) || !visit(child)) return undefined;
       }
-      visitOwn(item, visit);
+      if (!visitOwn(item, visit, longest)) return undefined;
       continue;
     }
     if (item instanceof Set) {
-      for (const child of item) visit(child);
-      visitOwn(item, visit);
+      for (const child of item) {
+        if (!visit(child)) return undefined;
+      }
+      if (!visitOwn(item, visit, longest)) return undefined;
       continue;
     }
     // A boxed primitive carries its value only. The indices of a `String` object are its
-    // characters, which would make the walk's time grow with the string's length.
-    if (
-      item instanceof String ||
-      item instanceof Number ||
-      item instanceof Boolean ||
-      item instanceof BigInt
-    ) {
+    // characters, which the walk counts by the string's length, without listing them, so that its
+    // time doesn't grow with the string's length; Bun's IPC lists them, at a cost for each.
+    // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
+    if (item instanceof String) {
+      const length = item.length;
+      boxed += length;
+      if (length >= longest || boxed >= bounds.boxed) return undefined;
       continue;
     }
+    if (item instanceof Number || item instanceof Boolean || item instanceof BigInt) continue;
     // An error's own properties include those that aren't enumerable, such as `cause`, which
     // Bun 1.4.4's clone drops, as it drops every property of an error but its message, its stack,
     // and where it was thrown. Any other object, such as a `Date`, has its own enumerable
     // properties read.
     if (item instanceof Error) {
       const record = item as unknown as Record<string, unknown>;
-      for (const key of Object.getOwnPropertyNames(item)) visit(record[key]);
+      for (const key of Object.getOwnPropertyNames(item)) {
+        if (key.length >= longest || !visit(record[key])) return undefined;
+      }
       continue;
     }
-    visitOwn(item, visit);
+    // A regular expression's source, which Bun 1.4.4 keeps under 2^20 characters, in case a later
+    // Bun takes longer ones.
+    if (item instanceof RegExp && item.source.length >= longest) return undefined;
+    if (!visitOwn(item, visit, longest)) return undefined;
   }
   return buffers;
 }
 
-/** Visits the values of an object's own enumerable properties, whose keys are text. */
-function visitOwn(item: object, visit: (child: unknown) => void): void {
+/**
+ * Visits the names and values of an object's own enumerable properties, whose keys are text, and
+ * says whether each fits.
+ */
+function visitOwn(item: object, visit: Visit, longest: number): boolean {
   const record = item as Record<string, unknown>;
-  for (const key of Object.keys(item)) visit(record[key]);
+  for (const key of Object.keys(item)) {
+    if (key.length >= longest || !visit(record[key])) return false;
+  }
+  return true;
 }
 
 /** How many more holes than items an array may have before {@link walkArray} lists its keys. */
 const HOLES = 1024;
 
 /**
- * Visits an array's items, and then its other properties, which a structured clone carries too.
- * It reads the items by their index, which is quick, while the array holds more items than holes.
- * `for...in` then lists the array's keys, its items' first, in order, then the others. A sparse
- * array, one with {@link HOLES} more holes than items, it walks by `for...in` alone, which lists
- * only the items that it holds, whatever its length.
+ * Visits an array's items, and then its other properties, with their names, which a structured
+ * clone carries too, and says whether each fits. It reads the items by their index, which is
+ * quick, while the array holds more items than holes. `for...in` then lists the array's keys, its
+ * items' first, in order, then the others. A sparse array, one with {@link HOLES} more holes than
+ * items, it walks by `for...in` alone, which lists only the items that it holds, whatever its
+ * length.
  */
-function walkArray(array: unknown[], visit: (child: unknown) => void): void {
+function walkArray(array: unknown[], visit: Visit, longest: number): boolean {
+  const record = array as unknown as Record<string, unknown>;
   let items = 0;
   let holes = 0;
   for (let index = 0; index < array.length; index++) {
@@ -318,13 +425,19 @@ function walkArray(array: unknown[], visit: (child: unknown) => void): void {
       holes++;
       if (holes > items + HOLES) {
         // An item that the loop visited is visited again here, and passes at once.
-        for (const key in array) visit((array as unknown as Record<string, unknown>)[key]);
-        return;
+        for (const key in array) {
+          if (key.length >= longest || !visit(record[key])) return false;
+        }
+        return true;
       }
       continue;
     }
     items++;
-    if (typeof child === "object" && child !== null) visit(child);
+    if (typeof child === "string") {
+      if (child.length >= longest) return false;
+    } else if (typeof child === "object" && child !== null) {
+      visit(child);
+    }
   }
   let passed = 0;
   for (const key in array) {
@@ -332,8 +445,9 @@ function walkArray(array: unknown[], visit: (child: unknown) => void): void {
       passed++;
       continue;
     }
-    visit((array as unknown as Record<string, unknown>)[key]);
+    if (key.length >= longest || !visit(record[key])) return false;
   }
+  return true;
 }
 
 /**
