@@ -216,6 +216,18 @@ test("the bound of a device's log data in the reference is the one the code has"
   ).toBe(`${String(LOG_DATA_MAX).replace(/\B(?=(\d{3})+$)/g, " ")} characters`);
 });
 
+// @doc docs/reference/limits.md#supervision-and-history
+// @decision .agents/decisions/261212_044259-log-entry-bounds.md#bounds
+test("the bound of a log entry's message in the reference is the one the code has", async () => {
+  const { LOG_MESSAGE_MAX } = await import("../src/errors.ts");
+  const limits = await read("docs/reference/limits.md");
+  const values = rows(limits, "| Bound | Value | Beyond it |")
+    .filter(([bound = ""]) => bound.startsWith("A log entry's message"))
+    .map(([, value = ""]) => value);
+  const bound = `${String(LOG_MESSAGE_MAX).replace(/\B(?=(\d{3})+$)/g, " ")} characters`;
+  expect(values).toEqual([bound]);
+});
+
 // @doc docs/reference/api.md#the-rack-handle
 test("the rack handle's table lists every method of RackHandle, with the type it returns", async () => {
   const source = await read("src/rack.ts");

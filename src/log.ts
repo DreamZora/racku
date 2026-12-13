@@ -4,8 +4,9 @@
  * @decision .agents/decisions/261115_222025-p0-api-details.md#rack-handle
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#what-the-rule-writes
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
  */
-import { bigints, detailText } from "./errors.ts";
+import { bigints, cutMessage, detailText } from "./errors.ts";
 
 /** Log levels of a device's `ctx.log`, and of the rack's own entries. */
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -21,6 +22,12 @@ export interface LogEntry {
   level: LogLevel;
   /** The device that wrote the entry; absent for entries written by the rack. */
   device?: string;
+  /**
+   * The entry's message, of at most 16,384 characters, whoever wrote it: a longer one keeps its
+   * start, its first 16,383 characters and `…`, or its first 16,382 and `…` when the 16,383rd is
+   * the first half of a pair of surrogates. A message of that length that ends in `…` was likely
+   * cut, though a device can write such a message whole. `cut` doesn't mark a cut message.
+   */
   message: string;
   /**
    * The entry's details, as `JSON.parse` makes them: plain objects, arrays, strings, finite
@@ -37,26 +44,32 @@ export interface LogEntry {
   cut?: true;
 }
 
-/** Receives every log entry of a rack. */
+/**
+ * Receives every log entry of a rack, each an object of its own, with a message of at most 16,384
+ * characters and data within the bound of its kind.
+ */
 export type Logger = (entry: LogEntry) => void;
 
 /**
  * Formats an entry as one line: `[device] level message {data}`, with `(data cut)` in place of
  * the data of an entry whose data the rack cut. Control characters in the message, such as a
  * newline or the escape that starts a terminal's command, are escaped as JSON escapes them, so
- * that one entry stays one line, and text that a client chose can't forge another.
+ * that one entry stays one line, and text that a client chose can't forge another. The message is
+ * cut to 16,384 characters before it is escaped, as the rack cuts it, also for an entry that
+ * `rack start` and `rack dev` log without the rack.
  *
  * @param entry The entry.
  * @returns The line, without a trailing newline.
  * @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
  */
 export function formatLogEntry(entry: LogEntry): string {
   const source = oneLine(entry.device ?? "rack");
   const written = entry.data === undefined ? undefined : stringify(entry.data);
   const data = written === undefined ? "" : ` ${oneLine(written)}`;
   const cut = entry.cut === true ? " (data cut)" : "";
-  return `[${source}] ${entry.level} ${oneLine(entry.message)}${data}${cut}`;
+  return `[${source}] ${entry.level} ${oneLine(cutMessage(entry.message))}${data}${cut}`;
 }
 
 /** Details as the rule writes them; `undefined` for details that have no text. */
@@ -106,15 +119,18 @@ export function oneLine(text: string): string {
  * Formats an entry as one line of JSON, `{ time, level, device?, message, data?, cut? }`, with
  * `cut: true` for an entry whose data the rack cut. A `bigint`, boxed or not, is written as a
  * string ending in `n`, and details that JSON can't hold otherwise, such as circular ones, as their
- * `String()`, as {@link formatLogEntry} writes them.
+ * `String()`, as {@link formatLogEntry} writes them. The message is cut to 16,384 characters, as
+ * the rack cuts it, also for an entry that `rack start` and `rack dev` log without the rack.
  *
  * @decision .agents/decisions/261118_173838-running-under-another-program.md#logs-as-json
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
  * @param entry The entry.
  * @returns The line, without a trailing newline.
  */
 export function formatLogJson(entry: LogEntry): string {
-  const { time, level, device, message, data, cut } = entry;
+  const { time, level, device, data, cut } = entry;
+  const message = cutMessage(entry.message);
   const fields = {
     time,
     level,
@@ -133,7 +149,8 @@ export function formatLogJson(entry: LogEntry): string {
 
 /**
  * The logger of `--log json`: one line of JSON per entry, warnings and errors included, all on
- * stdout, so that a program that runs the rack reads one stream in order.
+ * stdout, so that a program that runs the rack reads one stream in order. Each line holds at most
+ * 16,384 characters of the entry's message, as {@link formatLogJson} writes it.
  *
  * @decision .agents/decisions/261118_173838-running-under-another-program.md#logs-as-json
  * @param entry The entry to print.
@@ -143,7 +160,8 @@ export function jsonLogger(entry: LogEntry): void {
 }
 
 /**
- * The default logger: one line per entry, warnings and errors on stderr.
+ * The default logger: one line per entry, warnings and errors on stderr. Each line holds at most
+ * 16,384 characters of the entry's message, escaped, as {@link formatLogEntry} writes it.
  *
  * @param entry The entry to print.
  */

@@ -14,6 +14,7 @@
  */
 import { type FSWatcher, statSync, watch } from "node:fs";
 import { basename, dirname, extname, resolve, sep } from "node:path";
+import { cutMessage } from "./errors.ts";
 import { buildFirmware } from "./firmware.ts";
 import type { LogEntry } from "./log.ts";
 import { isRackManifest, type RackManifest } from "./manifest.ts";
@@ -90,7 +91,8 @@ export interface WatchOptions {
  * Watching never throws, and never ends the rack. A watch that can't start logs
  * `cannot watch <dir>`; a base directory that is removed, or a watch that fails, stops watching
  * and logs `stopped watching <dir>`; a parent that can't be watched logs a warning, and watching
- * goes on; a reload that fails logs `reload failed`, and watching goes on.
+ * goes on; a reload that fails logs `reload failed: <message>`, with at most 16,384 characters of
+ * the message, and watching goes on.
  *
  * @param running The rack to reload.
  * @param options Directory, manifest path, which changes count, and logger.
@@ -162,7 +164,9 @@ export function watchAndReload(
         if (results.length === 0) log("info", "reload: no firmware changed");
       } while (again && !closed);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      // Cut before it is joined, as the line of a failed operation cuts its error's message.
+      // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+      const message = cutMessage(String(error instanceof Error ? error.message : error));
       log("error", `reload failed: ${message}`);
     } finally {
       reloading = false;

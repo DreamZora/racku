@@ -7,11 +7,13 @@
  * error in its reported form, which {@link reportedText} makes: what JSON writes of it, within a
  * bound, by one rule for values that JSON can't write, which the log and the feed share. The same
  * encoder writes a device's log data in the device's thread, within a bound of its own, as
- * {@link writeLogData} does.
+ * {@link writeLogData} does. A log entry's message, and a device's text that the rack joins into a
+ * message or an error of its own, are cut to a bound of their own, as {@link cutMessage} cuts them.
  *
  * @decision .agents/decisions/261116_024226-backplane-links.md#error-model
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#the-reported-form-of-an-error
  * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-bound
  */
 import type { ReportedError } from "./reports.ts";
 
@@ -437,13 +439,59 @@ export function cutText(text: string, max: number): string {
   return text.length <= max ? text : cutAt(text, max - 1);
 }
 
+// ---- A log entry's message ----
+
+/**
+ * The most characters of a log entry's message, whoever makes the entry: a device through
+ * `ctx.log`, its Worker host, a `chassis` relay, the rack, the management endpoint, or `rack start`
+ * and `rack dev`. It bounds as well a device's text that the rack joins into a message or an error
+ * of its own: an error's message, a crash's report, a hot-plug file's reason, a watchdog's name,
+ * and a listener's host name. A longer text keeps its start, as {@link cutMessage} cuts it.
+ *
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-bound
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#bounds
+ */
+export const LOG_MESSAGE_MAX = 16_384;
+
+/**
+ * A text cut to {@link LOG_MESSAGE_MAX} characters, as {@link cutText} cuts it: its first 16,383
+ * characters and `…`, or its first 16,382 and `…` when the 16,383rd is the first half of a pair of
+ * surrogates. A text that fits comes back as it is.
+ *
+ * The cut is a text of its own, which holds its own characters only. Bun keeps a slice of a text
+ * as a view of that text, and a text joined of others, such as with a template, as its parts,
+ * until something reads its characters; a cut so made holds the whole text that it was cut from
+ * while it lives. So this cut copies the characters that it keeps into a text of its own, as an
+ * array's elements are joined, and a cut that the rack keeps, or builds an error or a line of,
+ * holds at most the bound. Reading a character of a cut made with a template would flatten it
+ * too, but an optimizing compiler drops such a read, whose value nothing uses.
+ *
+ * @param text Any text.
+ * @returns The text, or its cut.
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-bound
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+ */
+export function cutMessage(text: string): string {
+  if (text.length <= LOG_MESSAGE_MAX) return text;
+  return [text.slice(0, cutEnd(text, LOG_MESSAGE_MAX - 1)), "…"].join("");
+}
+
 /** The start of a text up to `end`, never between the halves of a pair of surrogates, and `…`. */
 function cutAt(text: string, end: number): string {
-  let at = end;
-  if (at > 0 && at < text.length && isHigh(text.charCodeAt(at - 1)) && isLow(text.charCodeAt(at))) {
-    at -= 1;
+  return `${text.slice(0, cutEnd(text, end))}…`;
+}
+
+/** `end`, or one less when a cut there would fall between the halves of a pair of surrogates. */
+function cutEnd(text: string, end: number): number {
+  if (
+    end > 0 &&
+    end < text.length &&
+    isHigh(text.charCodeAt(end - 1)) &&
+    isLow(text.charCodeAt(end))
+  ) {
+    return end - 1;
   }
-  return `${text.slice(0, at)}…`;
+  return end;
 }
 
 function isHigh(unit: number): boolean {

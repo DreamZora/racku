@@ -9,7 +9,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
-import type { LogEntry } from "racku";
+import { type LogEntry, RackError } from "racku";
 import { DEBOUNCE_MS, isDeviceFileOrJson, MAX_WAIT_MS, watchAndReload } from "../src/dev.ts";
 import { WINDOWS, waitFor } from "./fixtures/app.ts";
 
@@ -167,4 +167,24 @@ describe("watchAndReload", () => {
     expect(logs[0]?.message).toContain("ENOENT");
     stop();
   });
+
+  // The message is cut before it is joined, as the line of a failed operation cuts its error's.
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
+  test("logs a reload that fails with at most 16,384 characters of its message, the last …", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "racku-test-watch-"));
+    dirs.push(dir);
+    const logs: LogEntry[] = [];
+    const failing = {
+      reload: () => Promise.reject(new RackError("RACK_SWAP_REJECTED", "f".repeat(1024 * 1024))),
+    };
+    stops.push(watchAndReload(failing, { baseDir: dir, log: (entry) => logs.push(entry) }));
+    await Bun.write(join(dir, "device.ts"), "export {};\n");
+    const failed = await waitFor(() =>
+      logs.find((entry) => entry.message.startsWith("reload failed: ")),
+    );
+    expect(failed.level).toBe("error");
+    expect(failed.message.length).toBeLessThanOrEqual("reload failed: ".length + 16_384);
+    // Compared as a boolean: a failed toBe() of a text of 16,399 characters prints it whole.
+    expect(failed.message === `reload failed: ${"f".repeat(16_383)}…`).toBe(true);
+  }, 10_000);
 });

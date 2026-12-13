@@ -45,7 +45,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 | `CallContext` | type | `call`, the second argument of an RPC implementation: its signal, its deadline, and `transfer()` for its result. |
 | `CallOptions` | type | The options of an outgoing call: `timeout`, `streamTimeout`, `signal`, and `transfer`. |
 | `ConfigOf` | type | The configuration type that a device sees for its configuration schema. |
-| `DeviceLog` | type | `ctx.log`: `debug`, `info`, `warn`, and `error`, which reach the rack's log, with details that the device's own thread writes as JSON, within 4 096 characters. See [The log](reports.md#the-log). |
+| `DeviceLog` | type | `ctx.log`: `debug`, `info`, `warn`, and `error`, which reach the rack's log, with a message that the device's own thread cuts to 16 384 characters, and details that it writes as JSON, within 4 096 characters. See [The log](reports.md#the-log). |
 | `LogLevel` | type | `"debug"`, `"info"`, `"warn"`, or `"error"`. |
 | `Need` | type | One need: a connector, which shares its provider, an `own()` need, a `patched()` need, or an `every()` need. |
 | `Needs` | type | A device's needs, by name. |
@@ -191,7 +191,7 @@ The types of what the methods take and return:
 
 | Export | Kind | What it is |
 |---|---|---|
-| `LogEntry` | type | One entry of the log: its time, level, message, data, the device that wrote it, if one did, and `cut` when the rack cut that device's data. See [Reports](reports.md#the-log). |
+| `LogEntry` | type | One entry of the log: its time, level, message of at most 16 384 characters, data, the device that wrote it, if one did, and `cut` when the rack cut that device's data. See [Reports](reports.md#the-log). |
 | `Logger` | type | A function that receives every log entry of a rack, as the `logger` option of `start()`. |
 
 ### Schemas

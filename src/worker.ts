@@ -8,7 +8,8 @@
  * over the control channel. The host validates RPC input and output for the ports the device
  * provides and the payloads it publishes, owns the timeouts of the calls the device makes, queues
  * calls and events while a slot is held, moves the buffers that calls and results transfer,
- * counts calls and events, and writes the data of the device's log entries within a bound.
+ * counts calls and events, and writes the messages and the data of the device's log entries within
+ * their bounds.
  *
  * @decision .agents/decisions/261116_024226-backplane-links.md#links
  * @decision .agents/decisions/261116_024226-backplane-links.md#boot-and-fru
@@ -36,6 +37,7 @@
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
  * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
  */
 import { type ConnectorInfo, describeConnector, type EventSpec } from "./connector.ts";
 import {
@@ -58,6 +60,7 @@ import {
   type Watchdog,
 } from "./device.ts";
 import {
+  cutMessage,
   fromWireError,
   isCloneable,
   RackError,
@@ -361,18 +364,26 @@ function post(message: ControlNotice): void {
  * written here, in the device's thread, from the values themselves, by the rule of the reported
  * form within 4,096 characters of JSON, and goes as that text, or as `cut: true` without data, so
  * that the rack's main thread neither clones nor writes more than the bound; the device's
- * event-loop watchdog sees the work. The message goes as its `String()`, whole.
+ * event-loop watchdog sees the work. The message goes as its `String()`, cut here too to 16,384
+ * characters, its start with `…` last when it was longer, so that the main thread receives no more
+ * of it; a message that the device joined of others is joined here first.
  *
  * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
  */
 function log(level: LogLevel, message: string, data?: unknown): void {
-  post({ op: "log", level, message: String(message), ...writeLogData(data) });
+  post({ op: "log", level, message: cutMessage(String(message)), ...writeLogData(data) });
 }
 
-/** Reports an error from a timer task or an event handler without crashing the device. */
+/**
+ * Reports an error from a timer task or an event handler without crashing the device. The error's
+ * message is cut before it is joined, so that a long one isn't copied whole into the entry's.
+ *
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+ */
 function report(where: string, error: unknown): void {
   const wire = toWireError(error);
-  log("error", `${where} failed: ${wire.message}`, { code: wire.code });
+  log("error", `${where} failed: ${cutMessage(wire.message)}`, { code: wire.code });
 }
 
 /** Runs a task, logging both synchronous throws and asynchronous rejections. */

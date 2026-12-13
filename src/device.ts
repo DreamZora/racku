@@ -345,12 +345,15 @@ export type { LogLevel } from "./log.ts";
  * Device logging; entries reach the rack over the management bus.
  *
  * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-bound
  */
 export interface DeviceLog {
   /**
    * Logs an entry. It doesn't throw, whatever the data does.
    *
-   * @param message Human-readable message, which the rack takes as its `String()`, whole.
+   * @param message Human-readable message, which the device's own thread takes as its `String()`,
+   *   of at most 16,384 characters: a longer one keeps its start, its first 16,383 characters and
+   *   `…`, or its first 16,382 and `…` when the 16,383rd is the first half of a pair of surrogates.
    * @param data Optional details. They are written here, in the device's own thread, from the
    *   values themselves: what JSON writes of them, a `bigint` as a string of its digits followed by
    *   `n`, and data that JSON can't write even so, such as cyclic data, as its `String()`. JSON

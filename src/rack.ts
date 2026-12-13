@@ -28,6 +28,7 @@
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-rack-keeps-its-recent-events
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Dirent } from "node:fs";
@@ -40,6 +41,7 @@ import { alive, type Control, openControl } from "./control.ts";
 import type { CallOptions } from "./device.ts";
 import {
   bigints,
+  cutMessage,
   cutText,
   detailText,
   RackError,
@@ -141,7 +143,10 @@ export interface RestartOptions {
 export interface StartOptions {
   /** Base directory: relative slot paths resolve against it; defaults to the working directory. */
   baseDir?: string;
-  /** Receives every log entry; defaults to one console line per entry. */
+  /**
+   * Receives every log entry, each with a message of at most 16,384 characters; defaults to one
+   * console line per entry.
+   */
   logger?: Logger;
   /** Timeout of calls that set none, in ms; default 30 000. */
   callTimeout?: number;
@@ -4295,10 +4300,13 @@ class Rack implements InstanceHost {
    * Logs an entry whose data is the JSON text `text`: the feed keeps its record first, then the
    * logger and each listener get an entry of their own, its data parsed from that text for each of
    * them, so that none of them changes what another gets or what the rack keeps. `cut` marks a
-   * device's entry whose data its Worker host cut.
+   * device's entry whose data its Worker host cut. The message is cut to 16,384 characters first,
+   * for every entry: the rack's own, the instance's warnings, and the management endpoint's. A
+   * device's comes within the bound, as its Worker host cuts it.
    *
    * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
    * @decision .agents/decisions/261211_073412-device-log-data.md#what-each-receiver-gets
+   * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
    */
   #entry(
     level: LogEntry["level"],
@@ -4307,7 +4315,7 @@ class Rack implements InstanceHost {
     text: string | undefined,
     cut: boolean,
   ): void {
-    const entry: LogEntry = { time: Date.now(), level, message };
+    const entry: LogEntry = { time: Date.now(), level, message: cutMessage(message) };
     if (device !== undefined) entry.device = device;
     const own = (): LogEntry => {
       const fresh: LogEntry =
