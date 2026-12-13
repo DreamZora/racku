@@ -1009,6 +1009,73 @@ describe("strings at the edge of the bounds, through Bun's IPC", () => {
   );
 });
 
+describe("the serializer's cap, through Bun's IPC", () => {
+  /** What `serializer-cap-worker.ts` answers for one direction. */
+  interface CapAttempt {
+    thrown: { name: unknown; message: unknown; code?: unknown } | null;
+    verdict: string;
+    held: number;
+    /** What `refusal()` gave the message, and the code of its error. */
+    outcome: { act: unknown; code?: unknown };
+    next: boolean;
+  }
+
+  // Linux only: the error comes from Bun's serializer, before anything is written to the
+  // channel, in code with no branch by system; the Linux jobs of check.yml run both the minimum
+  // Bun and the latest release; and a macOS runner of GitHub has 7 GB, too little to spare the
+  // 4 GiB that the test holds beside the suite.
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
+  test.skipIf(process.platform !== "linux")(
+    "send() of a message of strings past the cap of 2^31 - 1 bytes throws an error that sendFailure() takes for a refusal, each way, and the next message crosses",
+    async () => {
+      // A process of its own, in which a Worker starts the child, so that what send() holds, about
+      // 4 GiB at a time, stays out of the test's process.
+      const run = Bun.spawn(
+        [process.execPath, join(import.meta.dir, "fixtures", "serializer-cap-process.ts")],
+        { stdin: "ignore", stdout: "pipe", stderr: "inherit" },
+      );
+      const output = await new Response(run.stdout).text();
+      await run.exited;
+      const answer = JSON.parse(output.trim().split("\n").at(-1) ?? "{}") as {
+        failed?: string;
+        up: CapAttempt;
+        down: CapAttempt;
+      };
+      if (answer.failed !== undefined) throw new Error(answer.failed);
+      for (const [direction, attempt] of [
+        ["up, by the child's process.send(), as the host sends", answer.up],
+        ["down, by the Worker's Subprocess.send(), as the bridge sends", answer.down],
+      ] as const) {
+        const { name, message, code } = attempt.thrown ?? {};
+        console.log(
+          `chassis: send() of two two-byte strings of 2^29 - 1 characters ${direction}, ` +
+            `threw ${String(name)} with the message ${JSON.stringify(message)} and the code ` +
+            `${String(code)} after ${attempt.held.toFixed(1)} ms; sendFailure() took it as ` +
+            `${attempt.verdict}`,
+        );
+      }
+      const outcome = (attempt: CapAttempt) => ({
+        verdict: attempt.verdict,
+        outcome: attempt.outcome,
+        next: attempt.next,
+      });
+      expect(outcome(answer.up)).toEqual({
+        verdict: "refused",
+        outcome: { act: "send", code: "RACK_INVALID_OUTPUT" },
+        next: true,
+      });
+      expect(outcome(answer.down)).toEqual({
+        verdict: "refused",
+        outcome: { act: "back", code: "RACK_INVALID_INPUT" },
+        next: true,
+      });
+    },
+    // Each direction takes about 2.4 s on the workstation. More than the process's own limit of
+    // 50 s, so that a process that hangs ends within the test.
+    60_000,
+  );
+});
+
 /**
  * A provider's Worker host, as the decision reads its arithmetic of a link's events: it sends an
  * event while fewer than `queueLimit` of the events that it sent aren't reported taken, counts the
