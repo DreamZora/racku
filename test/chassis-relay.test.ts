@@ -5,7 +5,9 @@
  * host writes it, and is dropped as malformed when it can't cross, or when its message passes the
  * bound of a log entry's message, a notice at that bound that crosses Bun's IPC whole, the
  * outcomes of strings too long to cross and the cut of an error's message, strings just below the
- * bounds that cross Bun's IPC whole, the errors of `send()` that Bun throws, the counts of a
+ * bounds that cross Bun's IPC whole, the outcomes of a message whose objects and keys reach the
+ * bound of their count, and an array just below it that crosses Bun's IPC whole, the names of a
+ * refusal's own error, which it cuts, the errors of `send()` that Bun throws, the counts of a
  * link's events with which a relay reports a dropped event as taken, and the relays' warnings,
  * whose names and messages they cut, and whose data the main thread's check of a log notice
  * takes.
@@ -19,6 +21,7 @@
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#tests
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
@@ -1427,6 +1430,22 @@ describe("strings at the edge of the bounds, through Bun's IPC", () => {
   );
 });
 
+/**
+ * The answer that the process of a test wrote as its last line of output, or `undefined` when
+ * that line is empty or isn't a JSON object, such as when the process ended before writing it.
+ */
+function answerOf(output: string): Record<string, unknown> | undefined {
+  try {
+    const answer: unknown = JSON.parse(output.trim().split("\n").at(-1) ?? "");
+    return typeof answer === "object" && answer !== null
+      ? (answer as Record<string, unknown>)
+      : undefined;
+  } catch {
+    // The line isn't JSON: the test says how the process ended instead.
+    return undefined;
+  }
+}
+
 describe("the serializer's cap, through Bun's IPC", () => {
   /** What `serializer-cap-worker.ts` answers for one direction. */
   interface CapAttempt {
@@ -1436,22 +1455,6 @@ describe("the serializer's cap, through Bun's IPC", () => {
     /** What `refusal()` gave the message, and the code of its error. */
     outcome: { act: unknown; code?: unknown };
     next: boolean;
-  }
-
-  /**
-   * The answer that the process of the test wrote as its last line of output, or `undefined` when
-   * that line is empty or isn't a JSON object, such as when the process ended before writing it.
-   */
-  function answerOf(output: string): Record<string, unknown> | undefined {
-    try {
-      const answer: unknown = JSON.parse(output.trim().split("\n").at(-1) ?? "");
-      return typeof answer === "object" && answer !== null
-        ? (answer as Record<string, unknown>)
-        : undefined;
-    } catch {
-      // The line isn't JSON: the test says how the process ended instead.
-      return undefined;
-    }
   }
 
   // Linux only: the error comes from Bun's serializer, before anything is written to the
@@ -1512,6 +1515,102 @@ describe("the serializer's cap, through Bun's IPC", () => {
     // Each direction takes about 2.4 s on the workstation. More than the process's own limit of
     // 50 s, so that a process that hangs ends within the test.
     60_000,
+  );
+});
+
+describe("a message at the edge of the count of objects and keys, through Bun's IPC", () => {
+  /** What `count-edge-worker.ts` answers for one direction. */
+  interface Direction {
+    /** What arrived of the array: its length and its last item. */
+    seen: unknown;
+    /** From the start of the sender's walk by its clock until the receiver had it, by its own. */
+    crossing: number;
+    /** How long the walk, `outbound()`, held the sender. */
+    walk: number;
+    /** How long `send()` held the sender. */
+    send: number;
+    /** How the sender's memory rose, as `riseFrom()` of `count-edge.ts` reads it. */
+    rise: { way: "reset" | "unreset" | "none"; bytes: number | null };
+    next: boolean;
+    /** What `outbound()` gave the message with a number more. */
+    refused: unknown;
+  }
+
+  /** About twice the rise of a sending process on the workstation, 0.64 to 0.69 GiB. */
+  const RISE_MAX = 1.5 * 2 ** 30;
+
+  // Each direction took about 3 s on the workstation, longer on a slow runner, where bun:test
+  // ends a test after 5 s by default. More than the process's own limit of 50 s, so that a
+  // process that hangs ends within the test.
+  const TIMEOUT = 60_000;
+
+  // It runs on every system, with the check of the rise on Linux, which reads it from /proc. A
+  // macOS runner of GitHub has 7 GB, and each process holds less than 1 GiB at a time.
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
+  test(
+    "an array of numbers that brings a call's or a result's count to 2^22 - 1 crosses each way, outbound() refuses one with a number more, and on Linux each sender's peak rises by less than 1.5 GiB",
+    async () => {
+      // A process of its own, in which a Worker starts the child, so that what the walk and send()
+      // hold stays out of the test's process.
+      const run = Bun.spawn(
+        [process.execPath, join(import.meta.dir, "fixtures", "count-edge-process.ts")],
+        { stdin: "ignore", stdout: "pipe", stderr: "inherit" },
+      );
+      const output = await new Response(run.stdout).text();
+      const exitCode = await run.exited;
+      const written = answerOf(output);
+      if (written === undefined) {
+        throw new Error(
+          `the process of the test ended with code ${exitCode} and signal ${run.signalCode} ` +
+            `without its answer, after writing ${JSON.stringify(output.slice(-200))}`,
+        );
+      }
+      const answer = written as { failed?: string; down: Direction; up: Direction };
+      if (answer.failed !== undefined) throw new Error(answer.failed);
+      const rises = {
+        reset: "read through /proc/self/clear_refs and VmHWM",
+        unreset: "read against VmRSS without a reset, which can only overstate it",
+      };
+      for (const [direction, what, { crossing, walk, send, rise }] of [
+        ["down, in a call from the bridge to the host", "4,194,295", answer.down],
+        ["up, in a result from the host to the bridge", "4,194,297", answer.up],
+      ] as const) {
+        const rose =
+          rise.way === "none" || rise.bytes === null
+            ? "wasn't read on this system"
+            : `rose by ${(rise.bytes / 2 ** 30).toFixed(2)} GiB, ${rises[rise.way]}`;
+        console.log(
+          `chassis: an array of ${what} numbers at a count of 2^22 - 1 crossed Bun's IPC ` +
+            `${direction} in ${crossing.toFixed(1)} ms, from the start of the walk until the ` +
+            `receiver had it, by the two processes' clocks; the walk held the sender for ` +
+            `${walk.toFixed(1)} ms and send() for ${send.toFixed(1)} ms; the sender's peak ${rose}`,
+        );
+      }
+      const outcome = (direction: Direction) => ({
+        seen: direction.seen,
+        next: direction.next,
+        refused: direction.refused,
+      });
+      expect(outcome(answer.down)).toEqual({
+        seen: { length: 4_194_295, last: 4_194_294 },
+        next: true,
+        refused: { act: "back", code: "RACK_INVALID_INPUT" },
+      });
+      expect(outcome(answer.up)).toEqual({
+        seen: { length: 4_194_297, last: 4_194_296 },
+        next: true,
+        refused: { act: "send", code: "RACK_INVALID_OUTPUT" },
+      });
+      // A sender that can read neither its peak nor its resident set fails the test on Linux,
+      // where the check finds a release or a system whose listing costs more.
+      if (process.platform === "linux") {
+        for (const { rise } of [answer.down, answer.up]) {
+          expect(rise.way).not.toBe("none");
+          expect(rise.bytes ?? Number.POSITIVE_INFINITY).toBeLessThan(RISE_MAX);
+        }
+      }
+    },
+    TIMEOUT,
   );
 });
 
