@@ -310,11 +310,16 @@ export class Instance {
       });
     });
     this.#control.start();
-    this.#worker.addEventListener("error", (event: ErrorEvent) => {
+    this.#worker.addEventListener("error", (event: Event) => {
+      // The HTML standard fires a plain Event, without a message, at a Worker whose script fails
+      // to load, where Bun 1.4.4 fires an ErrorEvent. A throw in this listener ends the rack's
+      // process, so an event without a message leaves the crash's text as it is.
+      const text = (event as { message?: unknown }).message;
+      if (typeof text !== "string") return;
       // Cut where it arrives: the crash's line, its error, and the errors of the requests and calls
       // that it fails each join it, and the crash's reported form reads it.
       // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
-      const message = cutMessage(event.message);
+      const message = cutMessage(text);
       relay.run(() => {
         this.#lastError = message;
       });

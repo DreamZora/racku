@@ -474,3 +474,36 @@ export default device({
     expect(leftOut("power.ts")[1]?.message.endsWith(`${"P".repeat(32)}…`)).toBe(true);
   }, 30_000);
 });
+
+// The instance cuts the crash's text from the message of the Worker's error event. The HTML
+// standard fires a plain Event, without a message, at a Worker whose script fails to load, where
+// Bun 1.4.4 fires an ErrorEvent, so the test dispatches one at the device's Worker; a throw where
+// the instance takes it would end the rack's process.
+test("an error event without a message, as the HTML standard fires at a Worker whose script fails to load, adds nothing to the crash's text, and the rack serves on", async () => {
+  const workers: Worker[] = [];
+  const Original = globalThis.Worker;
+  globalThis.Worker = class extends Original {
+    constructor(...args: ConstructorParameters<typeof Worker>) {
+      super(...args);
+      workers.push(this);
+    }
+  };
+  const entries: LogEntry[] = [];
+  let running: RackHandle;
+  try {
+    ({ running } = await startRack(RACK, { logger: (entry) => entries.push(entry) }));
+  } finally {
+    globalThis.Worker = Original;
+  }
+  const worker = workers.at(-1) as Worker;
+  expect(worker.dispatchEvent(new Event("error"))).toBe(true);
+  worker.terminate();
+  const line = await waitFor(() => entries.find((e) => e.message.startsWith("talker crashed: ")));
+  expect(line.message).toMatch(/^talker crashed: exited with code \d+$/);
+  // The rack resets the device, which serves on.
+  await waitFor(() => {
+    const status = running.status()[0];
+    return status?.crashes === 1 && status.state === "online";
+  });
+  expect(await running.call("talker.text", "ping", undefined)).toBe("pong");
+});
