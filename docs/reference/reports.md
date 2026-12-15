@@ -182,7 +182,7 @@ The rack's entries that a program or an operator may look for:
 | `<device> resetting` | warn | The rack resets a device after a crash or a watchdog bite. | |
 | `watching <directory> for changes` | info | `rack dev` watches the base directory, and `rack start` the hot-plug directories, which it names as `the hot-plug directories plugins/`. | |
 | `hot-plug directory <directory>/ holds <n> device files` | info | At start, for each hot-plug directory: `holds 1 device file` for one, and `doesn't exist` for a directory that doesn't. | |
-| `<path> left out: <reason>` | warn | A hot-plug file can't run; at start, and at a reload when the file or the reason changed. | `code` |
+| `<path> left out: <reason>` | warn | A hot-plug file can't run; at start, and at a reload when the file changed or its reason, cut to 16 384 characters as the rack keeps it, changed. | `code` |
 | `standard input closed` | info | With `--stop-on-stdin-close`, the rack's standard input closed, and the rack shuts down. | |
 | `firmware that nothing needs deleted` | info | At the start of a rack that holds its base directory's management endpoint, it deleted firmware that earlier runs or `rack plan` left. | `files`, how many |
 | `the management endpoint couldn't write the result of <operation>: <reason>` | error | The endpoint answered an operation that ran with `{ "ok": true, "value": null, "cut": true }`, since JSON couldn't write its result, which only a defect of racku causes. | |

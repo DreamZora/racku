@@ -162,7 +162,7 @@ See [Hot reload with rack dev](../guides/running.md#hot-reload-with-rack-dev) an
 | Calls that wait for one device of an every need | `queueLimit`, for each device on its own | A call fails at once with `RACK_OVERLOADED`. |
 | `changed()` calls | One for each change of what an every need reaches | |
 | Commands of one device | 256, each named with 1 to 64 letters, digits, `.`, `_`, and `-`, from a letter | `commands()` throws `RACK_INVALID_INPUT`, and the device fails to power on. |
-| Log entries about a file that is left out | One at each start, and one when the file or the reason changes | |
+| Log entries about a file that is left out | One at each start, and one when the file changes or its reason, cut to 16 384 characters as the rack keeps it, changes | |
 | The watch of `rack start` | As for `rack dev`, in [Watching](#watching) | |
 
 See [Hot-plug devices](../guides/hotplug.md).

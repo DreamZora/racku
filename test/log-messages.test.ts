@@ -485,6 +485,58 @@ export default device({
     expect(leftOut("loud.ts")[1]?.message.endsWith(`${"L".repeat(32)}…`)).toBe(true);
     expect(leftOut("power.ts")[1]?.message.endsWith(`${"P".repeat(32)}…`)).toBe(true);
   }, 30_000);
+
+  // @doc docs/reference/limits.md#hot-plug-devices
+  // @doc docs/guides/hotplug.md#watching-hot-plug-devices
+  test("a hot-plug file whose reason changes only past the cut is logged again only when the file changes", async () => {
+    const created = await tempApp();
+    apps.push(created);
+    await created.write("connectors.ts", CONNECTORS);
+    await created.write("devices/host.ts", HOST);
+    // Each powerOn logs a run of its own, and throws a reason that ends in it, past the cut.
+    const power = (fill: string) => `import { device, RackError } from "racku";
+import { Tool } from "../connectors.ts";
+
+export default device({
+  model: "power",
+  provides: { tool: Tool },
+  powerOn(ctx) {
+    const run = crypto.randomUUID();
+    ctx.log.info("powering on", { run });
+    throw new RackError("RACK_HOOK_FAILED", ${JSON.stringify(fill)}.repeat(1024 * 1024) + run);
+  },
+});
+`;
+    await created.write("plugins/power.ts", power("p"));
+    const spec = { devices: ["./devices"], hotplug: ["./plugins"], roots: ["host"] };
+    const entries: LogEntry[] = [];
+    const { running } = await startRack(spec, {
+      baseDir: created.dir,
+      logger: (entry) => entries.push(entry),
+    });
+    const leftOut = () =>
+      entries.filter((entry) =>
+        entry.message.startsWith(`${join("plugins", "power.ts")} left out: `),
+      );
+    const runs = () =>
+      new Set(
+        entries
+          .filter((entry) => entry.message === "powering on")
+          .map((entry) => (entry.data as { run: string }).run),
+      );
+    expect(leftOut()).toHaveLength(1);
+    // Unchanged, the file fails again, with a reason that differs from the first past the cut.
+    await running.reload();
+    await waitFor(() => runs().size === 2);
+    expect(leftOut()).toHaveLength(1);
+    // Changed, it is logged again.
+    await created.write("plugins/power.ts", power("q"));
+    await running.reload();
+    expect(leftOut().map((entry) => entry.message.endsWith(`${"q".repeat(32)}…`))).toEqual([
+      false,
+      true,
+    ]);
+  }, 30_000);
 });
 
 // The instance cuts the crash's text from the message of the Worker's error event. The HTML
