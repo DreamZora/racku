@@ -1486,5 +1486,23 @@ describe("the relays' warnings", () => {
       );
       expect(data(malformedTo(device, side))).toEqual({ to: device, relay: side });
     }
+    // A name whose 1,023rd and 1,024th characters are the two halves of a character outside the
+    // Basic Multilingual Plane keeps its first 1,022 and `…`, so that the cut doesn't split them.
+    const paired = (fill: string): string => `${fill.repeat(1_022)}😀${fill.repeat(10)}`;
+    const halved = (fill: string): string => `${fill.repeat(1_022)}…`;
+    for (const side of ["bridge", "host"] as const) {
+      const dropped = droppedEvent(paired("e"), paired("d"), side);
+      const other = side === "bridge" ? "from" : "to";
+      expect(dropped.message).toBe(
+        `dropped event ${halved("e")} ${other} ${halved("d")}: it can't cross a process`,
+      );
+      expect(data(dropped)).toEqual({ event: halved("e"), [other]: halved("d") });
+      const from = malformedFrom(paired("d"), side);
+      expect(from.message).toBe(`dropped a malformed message from ${halved("d")}`);
+      expect(data(from)).toEqual({ from: halved("d"), relay: side });
+      const to = malformedTo(paired("d"), side);
+      expect(to.message).toBe(`dropped a malformed message that the device sent to ${halved("d")}`);
+      expect(data(to)).toEqual({ to: halved("d"), relay: side });
+    }
   });
 });
