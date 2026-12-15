@@ -20,8 +20,13 @@
  *
  * An error that can't cross with its message still reaches its receiver, with its code and its
  * message cut: a relay's walk refuses a string of 2^28 characters or more, which its refusal cuts
- * to at most 1,024 characters, with the note of a cut message. An error whose code is that long
- * gets the refusal of its message's kind instead, as a value that can't cross does, at once.
+ * to at most 1,024 characters, with the note of a cut message. A `down` or a `drop` request so cut
+ * crosses when it passes the walk again, and gets `RACK_INVALID_CONFIG` otherwise. An error whose
+ * code is that long gets the refusal of its message's kind instead, at once, in a failed result, a
+ * stream's error or cancel, and a failed reply. Only a defect of racku's makes the code of a
+ * failed answer, or of a `down` or a `drop` request, so long: the answer is dropped as malformed,
+ * and the request gets `RACK_INVALID_CONFIG`, which the rack ignores, so that the boot that asked,
+ * or the consumer's calls on the link, fail only at their timeouts.
  *
  * A relay has no rule for a log notice's data: the Worker host writes it as JSON text, which
  * crosses a process, and the relay reads none of it. A log notice has no refusal, so one that
