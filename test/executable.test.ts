@@ -386,6 +386,26 @@ describe("an executable from rack compile", () => {
     expect(await greet(inside.url)).toEqual({ text: "Hello, world from inside", from: "outside" });
   }, 30_000);
 
+  // The line joins the error's message, cut to the bound of a log entry's message before it is
+  // joined, and holds 16,384 characters, as the text log writes them.
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
+  test("runs the packaged device when the file throws at its top level with a message of 1 MiB, and logs 16,384 characters of it", async () => {
+    const dir = await baseDir({
+      "devices/hello.ts": helloSource("outside", {
+        imports: 'throw new Error("m".repeat(1024 * 1024));',
+      }),
+    });
+    const { cli, url } = await run(dir);
+    expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
+    const line = await cli.waitFor(
+      /\[rack\] warn (hello runs its packaged firmware: [^\n]*?) \{"file":/,
+    );
+    const message = line[1] ?? "";
+    expect(message.length).toBe(16_384);
+    expect(message.endsWith(`${"m".repeat(32)}…`)).toBe(true);
+  }, 30_000);
+
   test("falls back to the packaged device when the file's device crashes on probation", async () => {
     const dir = await baseDir({
       "devices/hello.ts": helloSource("outside", {

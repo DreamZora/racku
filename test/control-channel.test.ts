@@ -38,9 +38,20 @@ const RACK = { slots: { 1: slot("./devices/forger.ts") } };
 const call = (running: RackHandle, member: string, input?: unknown) =>
   running.call("forger.forger", member, input);
 
-/** What the forger's instance saw: the listeners its powerOn inherited, and its answers. */
+/** What one refusal of the forger's asks held: the lengths and the ends of its texts. */
+interface Refusal {
+  message: number;
+  messageEnd: string;
+  listener: number;
+  listenerEnd: string;
+}
+
+/**
+ * What the forger's instance saw: the listeners its powerOn inherited, its answers, and what each
+ * refusal held.
+ */
 const seen = async (running: RackHandle) =>
-  (await call(running, "seen")) as { inherited: unknown; answers: string[] };
+  (await call(running, "seen")) as { inherited: unknown; answers: string[]; refusals: Refusal[] };
 
 function forger(running: RackHandle): SlotStatus {
   const status = running.status().find((s) => s.name === "forger");
@@ -226,6 +237,62 @@ describe("asks", () => {
     const after = await seen(running);
     expect(after.inherited).toEqual([{ ...address, port: 40_000, held: false }]);
     expect(after.answers).toEqual(answers);
+    expect(dropped(rec)).toEqual([]);
+  });
+
+  // The rack and the instance cut the host name before they join it into a refusal, which goes
+  // back to the device's thread.
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
+  test("refusals of an ask whose host name has 20,000 characters, asked twice or past the 16 listeners, hold 16,384 of them", async () => {
+    // The forger makes the host name, so that the environment doesn't carry it.
+    const address = { kind: "reserve", hostname: "<hostname:20000>", declared: 0, ordinal: 0 };
+    const others = Array.from({ length: 14 }, (_, index) => {
+      const port = 40_002 + index;
+      return {
+        kind: "reserve",
+        hostname: `forged-${index}.test`,
+        declared: port,
+        ordinal: 0,
+        port,
+      };
+    });
+    steer({
+      asks: [
+        { ...address, port: 40_000 },
+        // The same address again, which the Worker host never asks for.
+        { ...address, port: 40_001 },
+        ...others,
+        // The 17th ask of the instance, past its 16 listeners.
+        { ...address, declared: 40_016, port: 40_016 },
+      ],
+    });
+    const { running, rec } = await startRack(RACK);
+    const { answers, refusals } = await seen(running);
+    expect(answers).toEqual([
+      "ok",
+      "RACK_HOOK_FAILED",
+      ...Array(14).fill("ok"),
+      "RACK_HOOK_FAILED",
+    ]);
+    const host = `${"h".repeat(16_383)}…`;
+    const twice = `forger: ctx.serve: the instance asked twice for listener 0 of ${host}:0`;
+    const limit = "forger: ctx.serve: an instance has at most 16 listeners";
+    expect(refusals).toEqual([
+      {
+        message: twice.length,
+        messageEnd: twice.slice(-16),
+        listener: `${host}:40001`.length,
+        listenerEnd: `${host}:40001`.slice(-16),
+      },
+      {
+        message: limit.length,
+        messageEnd: limit.slice(-16),
+        listener: `${host}:40016`.length,
+        listenerEnd: `${host}:40016`.slice(-16),
+      },
+    ]);
     expect(dropped(rec)).toEqual([]);
   });
 

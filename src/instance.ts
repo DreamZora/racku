@@ -13,9 +13,10 @@
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
  * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
  */
 import type { HookName } from "./device.ts";
-import { fromWireError, RackError, toWireError } from "./errors.ts";
+import { cutMessage, fromWireError, RackError, toWireError } from "./errors.ts";
 import type { Firmware } from "./firmware.ts";
 import type { InstanceMetrics } from "./metrics.ts";
 import { packaged } from "./packaged.ts";
@@ -310,7 +311,10 @@ export class Instance {
     });
     this.#control.start();
     this.#worker.addEventListener("error", (event: ErrorEvent) => {
-      const message = event.message;
+      // Cut where it arrives: the crash's line, its error, and the errors of the requests and calls
+      // that it fails each join it, and the crash's reported form reads it.
+      // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+      const message = cutMessage(event.message);
       relay.run(() => {
         this.#lastError = message;
       });
@@ -476,7 +480,11 @@ export class Instance {
       const cause =
         error instanceof RackError ? error : new RackError("RACK_HOOK_FAILED", String(error));
       if (cause.code === "RACK_HOOK_FAILED") throw cause;
-      throw new RackError("RACK_HOOK_FAILED", `${this.slot}: ${hook} failed: ${cause.message}`, {
+      // The wrap's message holds the device's message cut to 16,384 characters, and its cause the
+      // whole message.
+      // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+      const message = `${this.slot}: ${hook} failed: ${cutMessage(cause.message)}`;
+      throw new RackError("RACK_HOOK_FAILED", message, {
         hook,
         cause: { code: cause.code, message: cause.message },
       });
@@ -722,8 +730,10 @@ export class Instance {
     if (this.#asks >= LISTENER_LIMIT) {
       const { hostname, declared } = notice.ask;
       const message = `${this.slot}: ctx.serve: an instance has at most ${LISTENER_LIMIT} listeners`;
+      // The refusal goes back to the device's thread, which has the whole host name.
+      // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
       const error = new RackError("RACK_HOOK_FAILED", message, {
-        listener: `${hostname}:${declared}`,
+        listener: `${cutMessage(hostname)}:${declared}`,
       });
       this.#answer({ op: "answer", id: notice.id, ok: false, error: toWireError(error) });
       return;

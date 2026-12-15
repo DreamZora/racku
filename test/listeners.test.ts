@@ -568,6 +568,32 @@ describe("listener conflicts", () => {
     expect(error.data).toMatchObject({ listener: `127.0.0.1:${port}`, holder: "listener" });
   });
 
+  // The rack cuts the host name before it joins it into its refusal, which goes back to the
+  // device's thread, as the rejection of start() holds it.
+  // @doc docs/reference/reports.md#errors-in-reports
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
+  test("a refusal of a host name of 20,000 characters holds 16,384 of them, in its message and in data.listener", async () => {
+    const port = await freePort();
+    const hostname = "h".repeat(20_000);
+    const error = await errorOf(
+      startRack({
+        slots: {
+          1: slot("./devices/listener.ts", { config: { port } }),
+          3: slot("./devices/listener-state.ts", { config: { port, hostname } }),
+        },
+      }),
+    );
+    expect(error.code).toBe("RACK_HOOK_FAILED");
+    const host = `${"h".repeat(16_383)}…`;
+    // Compared as booleans: a failed toEqual() of texts of 16,384 characters prints them whole.
+    expect(
+      error.message === `listener-state: ctx.serve: ${host}:${port} is taken by listener`,
+    ).toBe(true);
+    const { listener, holder } = error.data as { listener: string; holder: string };
+    expect([listener === `${host}:${port}`, holder]).toEqual([true, "listener"]);
+  });
+
   test("one port on two hostnames conflicts in one rack", async () => {
     const port = await freePort();
     const error = await errorOf(

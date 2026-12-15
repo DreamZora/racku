@@ -17,12 +17,14 @@
  *   device posts for each later such request, with its id;
  * - `serve`, how many listeners the device opens in powerOn, all at once;
  * - `asks`, the asks for listeners' addresses that the device posts in powerOn, before it waits
- *   for their answers: a number of them, each for a host name of its own, or a list of the asks;
+ *   for their answers: a number of them, each for a host name of its own, or a list of the asks,
+ *   in which `<hostname:N>` stands for a host name of N characters, `h` repeated;
  * - `fail: "activate"`, to throw from `activate` an error whose message isn't text;
  * - `library: true`, to post on its Worker's own channel through `parentPort` as it loads, as a
  *   library may.
  *
  * @decision .agents/decisions/261210_222556-worker-channels.md#tests
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
  */
 import { parentPort } from "node:worker_threads";
 import { connector, device, type Listener, RackError, rpc } from "racku";
@@ -38,10 +40,26 @@ const Forger = connector("test.forger/v1", {
   /** The URL of its first listener, or null without one. */
   url: rpc(v.undefined(), v.nullable(v.string())),
   /**
-   * What the instance saw on its control port: the listeners that its powerOn inherited, and the
-   * answers to its asks, in their order, `ok` or the code of the refusal.
+   * What the instance saw on its control port: the listeners that its powerOn inherited, the
+   * answers to its asks, in their order, `ok` or the code of the refusal, and of each refusal, in
+   * its order, the lengths of its message and of its `data.listener`, with the last 16 characters
+   * of each, so that a long host name in a refusal doesn't come back whole.
    */
-  seen: rpc(v.undefined(), v.object({ inherited: v.unknown(), answers: v.array(v.string()) })),
+  seen: rpc(
+    v.undefined(),
+    v.object({
+      inherited: v.unknown(),
+      answers: v.array(v.string()),
+      refusals: v.array(
+        v.object({
+          message: v.number(),
+          messageEnd: v.string(),
+          listener: v.number(),
+          listenerEnd: v.string(),
+        }),
+      ),
+    }),
+  ),
 });
 
 const steer = JSON.parse(process.env.RACKU_TEST_FORGER ?? "{}", (_key, value: unknown) => {
@@ -50,6 +68,11 @@ const steer = JSON.parse(process.env.RACKU_TEST_FORGER ?? "{}", (_key, value: un
   // @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
   if (typeof value === "string" && /^<bigint:-?\d+>$/.test(value))
     return BigInt(value.slice(8, -1));
+  // An ask's host name may be longer than the environment should carry.
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
+  if (typeof value === "string" && /^<hostname:\d+>$/.test(value)) {
+    return "h".repeat(Number(value.slice(10, -1)));
+  }
   return value;
 }) as {
   boot?: Record<string, unknown>;
@@ -81,6 +104,11 @@ if (steer.library === true) parentPort?.postMessage({ library: "loaded" });
 const FIRST_ASK = 1_000_000;
 /** The answers to the device's asks, by id. */
 const answers = new Map<number, string>();
+/** What each refusal of an ask held, by the ask's id. */
+const refusals = new Map<
+  number,
+  { message: number; messageEnd: string; listener: number; listenerEnd: string }
+>();
 /** Settles once every ask has its answer. */
 const allAnswered = Promise.withResolvers<void>();
 let inherited: unknown;
@@ -124,11 +152,21 @@ function onRequest(event: Event): void {
     hook?: unknown;
     listeners?: unknown;
     ok?: unknown;
-    error?: { code?: unknown };
+    error?: { code?: unknown; message?: unknown; data?: { listener?: unknown } };
   };
   if (message.op === "answer") {
     if (typeof message.id !== "number" || message.id < FIRST_ASK) return;
     answers.set(message.id, message.ok === true ? "ok" : String(message.error?.code));
+    if (message.ok !== true) {
+      const text = String(message.error?.message);
+      const listener = String(message.error?.data?.listener);
+      refusals.set(message.id, {
+        message: text.length,
+        messageEnd: text.slice(-16),
+        listener: listener.length,
+        listenerEnd: listener.slice(-16),
+      });
+    }
     if (answers.size === asks.length) allAnswered.resolve();
     return;
   }
@@ -186,6 +224,7 @@ export default device({
         seen: () => ({
           inherited,
           answers: [...answers].sort(([a], [b]) => a - b).map(([, answer]) => answer),
+          refusals: [...refusals].sort(([a], [b]) => a - b).map(([, refusal]) => refusal),
         }),
       },
     };

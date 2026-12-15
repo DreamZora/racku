@@ -218,14 +218,18 @@ test("the bound of a device's log data in the reference is the one the code has"
 
 // @doc docs/reference/limits.md#supervision-and-history
 // @decision .agents/decisions/261212_044259-log-entry-bounds.md#bounds
-test("the bound of a log entry's message in the reference is the one the code has", async () => {
+test("the bound of a log entry's message, and of a device's text in the rack's own messages, in the reference is the one the code has", async () => {
   const { LOG_MESSAGE_MAX } = await import("../src/errors.ts");
   const limits = await read("docs/reference/limits.md");
   const values = rows(limits, "| Bound | Value | Beyond it |")
-    .filter(([bound = ""]) => bound.startsWith("A log entry's message"))
+    .filter(
+      ([bound = ""]) =>
+        bound.startsWith("A log entry's message") ||
+        bound.startsWith("A device's text that the rack joins"),
+    )
     .map(([, value = ""]) => value);
   const bound = `${String(LOG_MESSAGE_MAX).replace(/\B(?=(\d{3})+$)/g, " ")} characters`;
-  expect(values).toEqual([bound]);
+  expect(values).toEqual([bound, bound]);
 });
 
 // @doc docs/reference/api.md#the-rack-handle

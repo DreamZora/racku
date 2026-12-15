@@ -69,7 +69,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 
 | Export | Kind | What it is |
 |---|---|---|
-| `RackError` | class | An error with a stable code and optional data that can be cloned, which keeps both across the backplane, and in what calls and operations throw: its whole message too. See [Error codes](errors.md). |
+| `RackError` | class | An error with a stable code and optional data that can be cloned, which keeps both across the backplane, and in what calls and operations throw: its whole message too, while an error that the rack builds around a device's text holds at most 16 384 characters of it. See [Error codes](errors.md). |
 | `isRackError(value)` | function | Whether a value is a `RackError`. |
 | `RackErrorCode` | type | The rack's own codes, which start with `RACK_`. |
 | `WireError` | type | An error as it travels between threads: its code, message, and data. |
@@ -131,7 +131,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 
 ### The rack handle
 
-`start()` resolves with a `RackHandle`, whose methods are these. `status()`, `history()`, `events()`, and `subscribe()` answer at once, and the others return promises. Each read, each result, and each event that each listener gets is an object of the reader's own, with its errors in their reported form, `ReportedError`, while an operation that fails rejects with its error as it came, the device's data and the whole message included, as [Errors in reports](reports.md#errors-in-reports) describes:
+`start()` resolves with a `RackHandle`, whose methods are these. `status()`, `history()`, `events()`, and `subscribe()` answer at once, and the others return promises. Each read, each result, and each event that each listener gets is an object of the reader's own, with its errors in their reported form, `ReportedError`, while an operation that fails rejects with its error as it came, the device's data and the whole message of the device's own error included. An error that the rack builds around a device's text, such as the wrap of a hook's error of another code, holds at most 16 384 characters of that text, as [Errors in reports](reports.md#errors-in-reports) describes:
 
 | Method | Returns | Purpose |
 |---|---|---|

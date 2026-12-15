@@ -220,7 +220,7 @@ A file that is left out runs no instance, and the log says why, while the rest o
 ## Watching hot-plug devices
 
 - **At start,** the log says how many device files each hot-plug directory holds, such as `hot-plug directory plugins/ holds 2 device files`, or that a directory doesn't exist, so that a mistyped path shows. Under `rack start`, it says `watching the hot-plug directories plugins/ for changes`.
-- **Files left out:** the log warns `<path> left out: <reason>`, with the code, at start, and at a reload when the file or the reason changed. Plugging, swapping, and unplugging a hot-plug device log as for any device.
+- **Files left out:** the log warns `<path> left out: <reason>`, with the code, at start, and at a reload when the file or the reason changed. The rack keeps at most 16 384 characters of a reason, which it compares, logs, and prints, as [The log](../reference/reports.md#the-log) describes. Plugging, swapping, and unplugging a hot-plug device log as for any device.
 - **`status()`** gives `hotplug: true` for hot-plug devices and their copies.
 - **`rack plan`** prints, after the plan, each hot-plug device with the slots that it would take, such as `# hot-plug U1 exclaim exclaim -`, and each file that is left out, such as `# left out plugins/broken.ts: <reason>`.
 

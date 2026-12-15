@@ -50,7 +50,7 @@ The options are the ones of `Bun.serve` that a device needs: `fetch`, `routes`, 
 
 ## Conflicts
 
-Two listeners on one port fail with `RACK_HOOK_FAILED`, whatever their hostnames, whether two devices open them or one: a device can't listen on both `127.0.0.1` and `::1` on one port. So does a port that another process holds, a second rack included. `data` names the `listener`, `<hostname>:<port>`, and its `holder`: the device, or `another process`, with the system's code in `cause`. Only the old and the new instance of a device share a port, during a hot swap. On macOS, the check doesn't see another process that holds the port on another hostname, such as `0.0.0.0` against `127.0.0.1`. IPv6 was not measured.
+Two listeners on one port fail with `RACK_HOOK_FAILED`, whatever their hostnames, whether two devices open them or one: a device can't listen on both `127.0.0.1` and `::1` on one port. So does a port that another process holds, a second rack included. `data` names the `listener`, `<hostname>:<port>`, and its `holder`: the device, or `another process`, with the system's code in `cause`. When the rack refuses the address, its message and `listener` hold at most 16 384 characters of the host name, the last `…` where the rack cut a longer one. Only the old and the new instance of a device share a port, during a hot swap. On macOS, the check doesn't see another process that holds the port on another hostname, such as `0.0.0.0` against `127.0.0.1`. IPv6 was not measured.
 
 ## Certificates
 

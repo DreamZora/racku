@@ -660,18 +660,24 @@ class Rack implements InstanceHost {
    * `serve()` call, each with an order of its own, so only code that took the instance's control
    * port, by replacing built-ins of its Worker, can ask for one again.
    *
+   * A refusal holds the host name cut to 16,384 characters, in its message and in its
+   * `data.listener`, since it goes back to the device's thread, which has the whole name; the
+   * table of listeners keeps the whole name, by which it matches the instance's later asks.
+   *
    * @decision .agents/decisions/261118_070617-panels-as-devices.md#conflicts
    * @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
    * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+   * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
    */
   onAsk(instance: Instance, ask: ReserveAsk): Promise<unknown> {
     const device = instance.slot;
     const { hostname, declared, ordinal, port } = ask;
-    const listener = `${hostname}:${port}`;
+    const host = cutMessage(hostname);
+    const listener = `${host}:${port}`;
     const same = (a: Omit<InheritedListener, "held">) =>
       a.hostname === hostname && a.declared === declared && a.ordinal === ordinal;
     if (this.#addresses.get(instance)?.some(same) === true) {
-      const message = `${device}: ctx.serve: the instance asked twice for listener ${ordinal} of ${hostname}:${declared}`;
+      const message = `${device}: ctx.serve: the instance asked twice for listener ${ordinal} of ${host}:${declared}`;
       return Promise.reject(new RackError("RACK_HOOK_FAILED", message, { listener }));
     }
     for (const [other, addresses] of this.#addresses) {
@@ -834,10 +840,15 @@ class Rack implements InstanceHost {
    * instances of the device never run at the same time. A thread blocked in native code that
    * doesn't stop within `hookTimeout` leaves the slot faulted.
    *
+   * The message, which the line, the error, and the calls in flight share, holds the watchdog's
+   * name cut to 16,384 characters, and the error's data the whole name, which nothing joins or
+   * posts.
+   *
    * @decision .agents/decisions/261117_062959-watchdog.md#biting
+   * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
    */
   onBite(instance: Instance, name: string, timeout: number): void {
-    const message = `${instance.slot}: watchdog "${name}" was not fed for ${timeout} ms`;
+    const message = `${instance.slot}: watchdog "${cutMessage(name)}" was not fed for ${timeout} ms`;
     const bite = new RackError("RACK_DEVICE_FAULT", message, { watchdog: name, timeout });
     this.#log("error", message, { firmware: instance.firmware.hash });
     // Fail the calls in flight with the code of a crash before the exit reports the rest.
@@ -1065,13 +1076,15 @@ class Rack implements InstanceHost {
         const error = reportedOf(fell.failure);
         slot.state = "degraded";
         slot.error = error;
-        // The log line holds the whole message, as it came; the slot and the record its
-        // reported form.
+        // The log line holds up to 16,384 characters of the message, cut before it is joined;
+        // the slot and the record its reported form.
         // @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
-        this.#log("warn", `${slot.name} runs its packaged firmware: ${fell.failure.message}`, {
-          file: slot.source,
-          code: fell.failure.code,
-        });
+        // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+        this.#log(
+          "warn",
+          `${slot.name} runs its packaged firmware: ${cutMessage(fell.failure.message)}`,
+          { file: slot.source, code: fell.failure.code },
+        );
         const context = { cause: "fallback" as const, started: Date.now(), crash: error };
         updates.run(context, () =>
           this.#emit({
@@ -1347,7 +1360,7 @@ class Rack implements InstanceHost {
     });
     for (const [model, reason] of placed.leftOut) {
       const { source } = hot.get(model) as ModelSource;
-      this.#leftOut.set(source, { reason, code: "RACK_MANIFEST" });
+      this.#leaveOutFile(source, reason, "RACK_MANIFEST");
     }
     this.#running = [...placed.instances];
     return { instances: [...placed.instances], models: new Map([...fixed, ...hot]) };
@@ -1392,7 +1405,7 @@ class Rack implements InstanceHost {
             (slot) => slot.hotplug && !slot.removed && slot.source === source,
           );
           if (running !== undefined) return { source, fru: running.fru };
-          this.#leftOut.set(source, { reason: messageOf(error), code: codeOf(error) });
+          this.#leaveOut(source, error);
           return undefined;
         }
       }),
@@ -1405,12 +1418,12 @@ class Rack implements InstanceHost {
       const other = models.get(name);
       if (fixed.has(name)) {
         const reason = `its model ${name} is the model of ${relative(this.#baseDir, (fixed.get(name) as ModelSource).source)} too`;
-        this.#leftOut.set(item.source, { reason, code: "RACK_MANIFEST" });
+        this.#leaveOutFile(item.source, reason, "RACK_MANIFEST");
       } else if (other !== undefined || clashes.has(name)) {
         clashes.add(name);
         const reason = `another hot-plug file declares model ${name} too`;
-        this.#leftOut.set(item.source, { reason, code: "RACK_MANIFEST" });
-        if (other !== undefined) this.#leftOut.set(other.source, { reason, code: "RACK_MANIFEST" });
+        this.#leaveOutFile(item.source, reason, "RACK_MANIFEST");
+        if (other !== undefined) this.#leaveOutFile(other.source, reason, "RACK_MANIFEST");
         models.delete(name);
       } else {
         const { fru } = item;
@@ -1489,9 +1502,22 @@ class Rack implements InstanceHost {
     await this.#logLeftOut();
   }
 
-  /** Leaves out a hot-plug file whose device failed while the rack started or plugged it. */
+  /**
+   * Leaves out a hot-plug file whose device failed: as the rack read what it declares, or as the
+   * rack started or plugged it.
+   */
   #leaveOut(source: string, error: unknown): void {
-    this.#leftOut.set(source, { reason: messageOf(error), code: codeOf(error) });
+    this.#leaveOutFile(source, messageOf(error), codeOf(error));
+  }
+
+  /**
+   * Keeps a hot-plug file that is left out, with its reason cut to 16,384 characters: a reason can
+   * be a device's own message, and the rack compares, logs, and prints the reason as it keeps it.
+   *
+   * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+   */
+  #leaveOutFile(source: string, reason: string, code: string): void {
+    this.#leftOut.set(source, { reason: cutMessage(reason), code });
   }
 
   /** Drops the groups of the hot-plug devices that crashed or bit while the rack started. */
@@ -1747,7 +1773,10 @@ class Rack implements InstanceHost {
       if (keep !== undefined) this.#described.set(keep, fru);
       return fru;
     } catch (error) {
-      const { message } = asRackError(error);
+      // The device's message is cut before it is searched and joined, so that a long one isn't
+      // copied whole into the error that wraps it, which keeps no other copy of it.
+      // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+      const message = cutMessage(asRackError(error).message);
       const why = explainMissingPackage(message, firmware, this.#baseDir);
       throw new RackError("RACK_MANIFEST", `${firmware.source}: ${message}${why}`);
     } finally {
@@ -3263,9 +3292,10 @@ class Rack implements InstanceHost {
         try {
           await this.#listen(old, true);
         } catch (relisten) {
+          // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
           lost = new RackError(
             "RACK_DEVICE_FAULT",
-            `${slot.name}: the old instance did not listen again: ${asRackError(relisten).message}`,
+            `${slot.name}: the old instance did not listen again: ${cutMessage(asRackError(relisten).message)}`,
           );
         }
       }
@@ -3289,9 +3319,12 @@ class Rack implements InstanceHost {
             await old.hook("activate", this.#hookTimeout);
             old.active = true;
           } catch (reactivation) {
+            // The line, the error with which the slot faults, and the calls in flight share this
+            // text, which holds at most 16,384 characters of the device's message.
+            // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
             lost = new RackError(
               "RACK_DEVICE_FAULT",
-              `${slot.name}: the old instance did not activate again: ${asRackError(reactivation).message}`,
+              `${slot.name}: the old instance did not activate again: ${cutMessage(asRackError(reactivation).message)}`,
             );
           }
         }
@@ -3821,11 +3854,15 @@ class Rack implements InstanceHost {
       await this.#end(instance, name);
       const failure = asRackError(error);
       if (failure.code === "RACK_INVALID_CONFIG") throw failure;
-      const why = explainMissingPackage(failure.message, firmware, this.#baseDir);
+      // The device's message is cut before it is searched and joined into the message of the
+      // error that wraps it, whose cause keeps the device's code, whole message, and data.
+      // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+      const message = cutMessage(failure.message);
+      const why = explainMissingPackage(message, firmware, this.#baseDir);
       // The error that the operation throws keeps the device's data whole; the reports hold the
       // reported form of this wrapping error.
       // @decision .agents/decisions/261210_222701-error-data-in-reports.md#errors-thrown-to-callers
-      throw new RackError(code, `${firmware.source}: ${failure.message}${why}`, {
+      throw new RackError(code, `${firmware.source}: ${message}${why}`, {
         cause: toWireError(failure),
       });
     }
@@ -4207,10 +4244,12 @@ class Rack implements InstanceHost {
 
   /**
    * Reports a failed operation on a device: the slot, the history, and the feed keep the reported
-   * form of its error, and the log line holds its whole message, as it came.
+   * form of its error, and the log line holds up to 16,384 characters of its message, cut before
+   * it is joined, so that a long message isn't copied whole into the line's.
    *
    * @returns The error, which the operation throws as it came.
    * @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
+   * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
    */
   #swapFailed(
     device: string,
@@ -4225,7 +4264,9 @@ class Rack implements InstanceHost {
     const reported = reportedOf(error);
     if (slot !== undefined) slot.error = reported;
     this.#emit({ type: "swap", device, action, mode, from, to, error: reported }, group);
-    this.#log("error", `${action} of ${device} failed: ${error.message}`, { code: error.code });
+    this.#log("error", `${action} of ${device} failed: ${cutMessage(error.message)}`, {
+      code: error.code,
+    });
     return error;
   }
 

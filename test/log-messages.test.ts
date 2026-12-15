@@ -3,8 +3,10 @@
  * Worker host cuts in the device's thread, and the host's own entries; the rack's own entries,
  * which `#entry()` cuts; the text log and `--log json`, which cut the entries that `rack start`
  * and `rack dev` log without the rack; the bench's `logs`; and the cut itself, which holds its own
- * characters, not the text that it was cut from. The device of `test/fixtures/devices/long-text.ts`
- * logs messages of the lengths and characters that a test names.
+ * characters, not the text that it was cut from. Beside them, the rack's own lines and errors
+ * that join a device's text, which the rack cuts to the same bound before it joins it. The device
+ * of `test/fixtures/devices/long-text.ts` gives the rack texts of the lengths and characters that
+ * a test names.
  *
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-bound
@@ -12,14 +14,30 @@
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#how-a-cut-message-shows
  */
 import { heapStats } from "bun:jsc";
-import { describe, expect, test } from "bun:test";
-import { type LogEntry, type RackHandle, slot } from "racku";
+import { afterEach, describe, expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import { type LogEntry, type RackHandle, type ReportedError, rack, slot } from "racku";
 import { bench } from "racku/bench";
 import { cutMessage, LOG_MESSAGE_MAX } from "../src/errors.ts";
 import { formatLogEntry, formatLogJson } from "../src/log.ts";
-import { FIXTURES, useRacks, waitFor } from "./fixtures/app.ts";
+import { planRack } from "../src/rack.ts";
+import { errorOf, FIXTURES, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
+import { CONNECTORS, HOST, tool } from "./fixtures/tools.ts";
 
 const startRack = useRacks();
+
+const apps: TempApp[] = [];
+afterEach(async () => {
+  await Promise.all(apps.splice(0).map((app) => app.remove()));
+});
+
+/** An app with the fixture devices, whose files a test may change. */
+async function app(): Promise<TempApp> {
+  const created = await tempApp(["connectors.ts", "devices"], FIXTURES);
+  apps.push(created);
+  return created;
+}
 
 const MiB = 1024 * 1024;
 const RACK = { slots: { 1: slot("./devices/long-text.ts", { name: "talker" }) } };
@@ -230,4 +248,229 @@ describe("the lines", () => {
     expect(formatLogEntry(entry) === `[rack] error ${start}`).toBe(true);
     expect(JSON.parse(formatLogJson(entry)).message === start).toBe(true);
   });
+});
+
+/** A device file whose top level throws an error whose message has 1 MiB of `fill`. */
+const loud = (fill: string) => `throw new Error(${JSON.stringify(fill)}.repeat(1024 * 1024));\n`;
+
+// @doc docs/reference/reports.md#errors-in-reports
+// @doc docs/reference/reports.md#the-log
+// @doc docs/reference/errors.md#rackerror
+// @doc docs/reference/api.md#errors
+// @doc docs/reference/api.md#the-rack-handle
+// @doc docs/reference/limits.md#supervision-and-history
+// @doc docs/guides/updates.md#history
+// @doc docs/guides/managing.md#rack-ctl
+describe("the rack's own lines and errors that join a device's text", () => {
+  /** What the error-data device's activate throws with `message: "1MiB"`. */
+  const thrown = `activate: ${"m".repeat(MiB)}`;
+
+  /**
+   * A rack of the error-data device, `data`, whose next activate throws a message of 1 MiB, with
+   * `code`, once the file that arms it is written, with the entries that its logger got.
+   */
+  async function armed(code?: string) {
+    const created = await app();
+    const config = {
+      failAt: "activate",
+      message: "1MiB",
+      armed: join(created.dir, "armed"),
+      ...(code === undefined ? {} : { code }),
+    };
+    const entries: LogEntry[] = [];
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/error-data.ts", { name: "data", config }) } },
+      { baseDir: created.dir, logger: (entry) => entries.push(entry) },
+    );
+    await created.write("armed", "armed");
+    return { running, entries, created };
+  }
+
+  /** The entry whose message starts with `start`, once the logger got it. */
+  const lineOf = (entries: readonly LogEntry[], start: string) =>
+    waitFor(() => entries.find((entry) => entry.message.startsWith(start)));
+
+  test("a swap whose activate throws RACK_HOOK_FAILED with 1 MiB logs its line cut, while its rejection holds the whole message", async () => {
+    const { running, entries } = await armed();
+    const failed = await errorOf(running.swap("data"));
+    expect(failed.code).toBe("RACK_HOOK_FAILED");
+    // Compared as booleans: a failed toBe() of texts of a mebibyte prints them whole.
+    expect(failed.message === thrown).toBe(true);
+    const line = await lineOf(entries, "swap of data failed: ");
+    expect(line.message.length).toBe(16_384);
+    expect(line.message === `swap of data failed: ${thrown.slice(0, 16_362)}…`).toBe(true);
+    const error = running.history()[0]?.error as ReportedError;
+    expect([error.code, error.cut]).toEqual(["RACK_HOOK_FAILED", true]);
+    expect(thrown.startsWith(error.message.slice(0, -1))).toBe(true);
+  });
+
+  // @doc docs/guides/devices.md#data-and-errors
+  test("a swap whose activate throws MY_CODE with 1 MiB rejects with RACK_HOOK_FAILED that holds 16,384 characters of it, and the whole message at data.cause.message", async () => {
+    const { running, entries } = await armed("MY_CODE");
+    const failed = await errorOf(running.swap("data"));
+    expect(failed.code).toBe("RACK_HOOK_FAILED");
+    expect(failed.message === `data: activate failed: ${thrown.slice(0, 16_383)}…`).toBe(true);
+    const { hook, cause } = failed.data as {
+      hook: string;
+      cause: { code: string; message: string };
+    };
+    expect([hook, cause.code, cause.message === thrown]).toEqual(["activate", "MY_CODE", true]);
+    const line = await lineOf(entries, "swap of data failed: ");
+    expect(line.message.length).toBe(16_384);
+    expect(line.message.endsWith("…")).toBe(true);
+  });
+
+  test("a swap to a file whose top level throws with 1 MiB rejects with 16,384 characters of it, and so does a plug, with the whole message at data.cause.message", async () => {
+    const created = await app();
+    await created.write("devices/loud.ts", loud("l"));
+    const entries: LogEntry[] = [];
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/error-data.ts", { name: "data" }) } },
+      { baseDir: created.dir, logger: (entry) => entries.push(entry) },
+    );
+    const cut = `${"l".repeat(16_383)}…`;
+    const swapped = await errorOf(running.swap("data", "./devices/loud.ts"));
+    expect(swapped.code).toBe("RACK_SWAP_REJECTED");
+    expect(swapped.message.endsWith(`loud.ts: ${cut}`)).toBe(true);
+    expect(swapped.message.length).toBeLessThan(16_384 + created.dir.length + 64);
+    const line = await lineOf(entries, "swap of data failed: ");
+    expect(line.message.length).toBe(16_384);
+    expect(line.message.endsWith("…")).toBe(true);
+
+    const plugged = await errorOf(running.plug(5, slot("./devices/loud.ts")));
+    expect(plugged.code).toBe("RACK_SWAP_REJECTED");
+    expect(plugged.message.endsWith(`loud.ts: ${cut}`)).toBe(true);
+    const cause = (plugged.data as { cause: { message: string } }).cause;
+    expect(cause.message === "l".repeat(MiB)).toBe(true);
+  });
+
+  test("an old instance that doesn't activate again after a failed hot swap logs 16,384 characters, and fails a call in flight with at most 16,384 characters of the device's message", async () => {
+    const created = await app();
+    const failing = join(created.dir, "failing");
+    const entries: LogEntry[] = [];
+    const config = { failActivate: failing };
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/long-text.ts", { name: "long", config }) } },
+      { baseDir: created.dir, logger: (entry) => entries.push(entry) },
+    );
+    const inFlight = errorOf(running.call("long.text", "wait", undefined));
+    // While the file exists, the new instance's activate throws, and so does the old one's.
+    await created.write("failing", "failing");
+    const failed = await errorOf(running.swap("long"));
+    await rm(failing);
+    expect(failed.code).toBe("RACK_HOOK_FAILED");
+    const lost = `long: the old instance did not activate again: long: activate failed: ${"a".repeat(16_360)}…`;
+    const call = await inFlight;
+    expect(call.code).toBe("RACK_DEVICE_FAULT");
+    expect(call.message === lost).toBe(true);
+    const line = await lineOf(entries, "long: the old instance did not activate again: ");
+    expect([line.level, line.message.length]).toEqual(["error", 16_384]);
+    expect(line.message === `${lost.slice(0, 16_383)}…`).toBe(true);
+  });
+
+  test("a crash whose uncaught error holds 1 MiB logs at most 16,384 characters, and fails a call in flight with at most 16,384 characters of its text", async () => {
+    const entries: LogEntry[] = [];
+    const { running } = await startRack(RACK, { logger: (entry) => entries.push(entry) });
+    const failed = await errorOf(running.call("talker.text", "crash", MiB));
+    expect(failed.code).toBe("RACK_DEVICE_FAULT");
+    const start = /^talker: instance exited with code \d+: /.exec(failed.message)?.[0];
+    expect(start).toBeDefined();
+    expect(failed.message.length - (start ?? "").length).toBeLessThanOrEqual(16_384);
+    expect(failed.message.endsWith("…")).toBe(true);
+    const line = await lineOf(entries, "talker crashed: ");
+    expect(line.message.length).toBeLessThanOrEqual(16_384);
+    expect(line.message.endsWith("…")).toBe(true);
+  });
+
+  test("a watchdog whose name has 20,000 characters is listed whole, and its bite holds the name cut in its line and in the error of a call in flight", async () => {
+    const name = "w".repeat(20_000);
+    const entries: LogEntry[] = [];
+    const { running } = await startRack(
+      {
+        slots: { 1: slot("./devices/long-text.ts", { name: "dog", config: { watchdog: 20_000 } }) },
+      },
+      { logger: (entry) => entries.push(entry) },
+    );
+    const watchdogs = running.status()[0]?.watchdogs ?? [];
+    expect(watchdogs.some((watchdog) => watchdog.name === name)).toBe(true);
+    const inFlight = errorOf(running.call("dog.text", "wait", undefined));
+    await running.call("dog.text", "starve", undefined);
+    const failed = await inFlight;
+    expect(failed.code).toBe("RACK_DEVICE_FAULT");
+    const message = `dog: watchdog "${"w".repeat(16_383)}…" was not fed for 1000 ms`;
+    expect(failed.message === message).toBe(true);
+    const line = await lineOf(entries, 'dog: watchdog "');
+    expect(line.message.length).toBe(16_384);
+    expect(line.message === `${message.slice(0, 16_383)}…`).toBe(true);
+  }, 15_000);
+
+  test("a watchdog that bites while the rack starts rejects start() with its name cut in its message, and whole in its data", async () => {
+    const failed = await errorOf(
+      startRack({
+        slots: {
+          1: slot("./devices/long-text.ts", {
+            name: "dog",
+            config: { watchdog: 20_000, starved: true },
+          }),
+          // Powers on for longer than the watchdog below it waits.
+          3: slot("./devices/long-text.ts", { name: "slow", config: { powerOnMs: 3_000 } }),
+        },
+      }),
+    );
+    expect(failed.code).toBe("RACK_DEVICE_FAULT");
+    const message = `dog: watchdog "${"w".repeat(16_383)}…" was not fed for 1000 ms`;
+    expect(failed.message === message).toBe(true);
+    const { watchdog, timeout } = failed.data as { watchdog: string; timeout: number };
+    expect([watchdog === "w".repeat(20_000), timeout]).toEqual([true, 1_000]);
+  }, 20_000);
+
+  // @doc docs/guides/hotplug.md#watching-hot-plug-devices
+  test("hot-plug files whose load or powerOn fails with 1 MiB are left out with reasons and lines of 16,384 characters, at the start and at a reload", async () => {
+    const created = await tempApp();
+    apps.push(created);
+    await created.write("connectors.ts", CONNECTORS);
+    await created.write("devices/host.ts", HOST);
+    await created.write("plugins/upper.ts", tool("upper", "text.toUpperCase()"));
+    const power = (fill: string) => `import { device, RackError } from "racku";
+import { Tool } from "../connectors.ts";
+
+export default device({
+  model: "power",
+  provides: { tool: Tool },
+  powerOn() {
+    throw new RackError("RACK_HOOK_FAILED", ${JSON.stringify(fill)}.repeat(1024 * 1024));
+  },
+});
+`;
+    await created.write("plugins/loud.ts", loud("l"));
+    await created.write("plugins/power.ts", power("p"));
+    const spec = { devices: ["./devices"], hotplug: ["./plugins"], roots: ["host"] };
+    // rack plan prints each reason as the rack keeps it; power.ts fails only as it runs.
+    const plan = await planRack(rack("test", spec), { baseDir: created.dir }, false);
+    expect(plan.leftOut.map(({ path, reason }) => [path, reason.length])).toEqual([
+      [join("plugins", "loud.ts"), 16_384],
+    ]);
+    expect(plan.leftOut[0]?.reason.endsWith(`${"l".repeat(32)}…`)).toBe(true);
+    const entries: LogEntry[] = [];
+    const { running } = await startRack(spec, {
+      baseDir: created.dir,
+      logger: (entry) => entries.push(entry),
+    });
+    const leftOut = (file: string) =>
+      entries.filter((entry) => entry.message.startsWith(`${join("plugins", file)} left out: `));
+    for (const file of ["loud.ts", "power.ts"]) {
+      expect(leftOut(file).map((entry) => entry.message.length)).toEqual([16_384]);
+      expect(leftOut(file)[0]?.message.endsWith("…")).toBe(true);
+    }
+    expect(leftOut("power.ts")[0]?.message.endsWith(`${"p".repeat(32)}…`)).toBe(true);
+    // Changed, and failing again, each is left out again with a new reason.
+    await created.write("plugins/loud.ts", loud("L"));
+    await created.write("plugins/power.ts", power("P"));
+    await running.reload();
+    for (const file of ["loud.ts", "power.ts"]) {
+      expect(leftOut(file).map((entry) => entry.message.length)).toEqual([16_384, 16_384]);
+    }
+    expect(leftOut("loud.ts")[1]?.message.endsWith(`${"L".repeat(32)}…`)).toBe(true);
+    expect(leftOut("power.ts")[1]?.message.endsWith(`${"P".repeat(32)}…`)).toBe(true);
+  }, 30_000);
 });
