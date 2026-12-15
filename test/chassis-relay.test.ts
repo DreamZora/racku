@@ -638,6 +638,51 @@ describe("strings too long to cross a process", () => {
     );
   });
 
+  // A refusal reads the error of a down or a drop request only to cut its message. Without an
+  // error whose code and message are text, which only a defect of racku's sends, such a request
+  // that can't cross stays as P1 has it, and the relay doesn't throw.
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+  test("gives a down or a drop request that can't cross, whose error isn't a code and a message of text, RACK_INVALID_CONFIG", () => {
+    const refused = (id: number, what: string): Outcome => ({
+      act: "back",
+      back: [{ id, ok: false, error: requestError("store", what) }],
+    });
+    /** The requests with `error`, or without one when it is `undefined`, that can't cross. */
+    const requests = (error: unknown): [Record<string, unknown>, string][] => {
+      const field = error === undefined ? {} : { error };
+      return [
+        [{ id: 2, op: "down", need: "kv", link: 9, ...field, extra: sab() }, "down"],
+        [{ id: 2, op: "down", need: long, link: 9, ...field }, "down"],
+        [{ id: 3, op: "drop", link: 9, ...field, extra: sab() }, "drop"],
+        [{ id: 3, op: "drop", link: 9, ...field, other: long }, "drop"],
+      ];
+    };
+    for (const error of [
+      undefined,
+      null,
+      "failed",
+      { code: 1, message: "m" },
+      { code: "E", message: 5 },
+    ]) {
+      for (const [request, what] of requests(error)) {
+        const id = request.id as number;
+        expect(out(request, toDevice)).toEqual(refused(id, what));
+        expect(refusal(request, toDevice, bounds)).toEqual(refused(id, what));
+      }
+    }
+    // So does a request whose only string too long to cross is its error's message, when the
+    // error's code isn't text: the relay doesn't cut such an error, nor send it.
+    for (const code of [1, null]) {
+      for (const [request, what] of [
+        [{ id: 2, op: "down", need: "kv", link: 9, error: { code, message: long } }, "down"],
+        [{ id: 3, op: "drop", link: 9, error: { code, message: long } }, "drop"],
+      ] as const) {
+        expect(out(request, toDevice)).toEqual(refused(request.id, what));
+        expect(refusal(request, toDevice, bounds)).toEqual(refused(request.id, what));
+      }
+    }
+  });
+
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
   test("gives an error whose code has the bound's length the refusal of its kind, at once", () => {
     for (const error of [
