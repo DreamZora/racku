@@ -344,6 +344,18 @@ describe("the rack's own lines and errors that join a device's text", () => {
     expect(cause.message === "l".repeat(MiB)).toBe(true);
   });
 
+  // The bench reads what its device declares as the rack does, so a failure to describe rejects
+  // with the rack's wrap, which keeps no data.
+  test("a bench of a file whose top level throws with 1 MiB rejects with 16,384 characters of it, and keeps no whole copy", async () => {
+    const created = await app();
+    await created.write("devices/loud.ts", loud("l"));
+    const failed = await errorOf(bench("./devices/loud.ts", { baseDir: created.dir }));
+    expect(failed.code).toBe("RACK_MANIFEST");
+    expect(failed.message.endsWith(`loud.ts: ${"l".repeat(16_383)}…`)).toBe(true);
+    expect(failed.message.length).toBeLessThan(16_384 + created.dir.length + 64);
+    expect(failed.data).toBeUndefined();
+  });
+
   test("an old instance that doesn't activate again after a failed hot swap logs 16,384 characters, and fails a call in flight with at most 16,384 characters of the device's message", async () => {
     const created = await app();
     const failing = join(created.dir, "failing");
