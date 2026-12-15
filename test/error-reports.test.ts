@@ -2,7 +2,8 @@
  * Tests for the errors that a rack's reports hold, in their reported form: `status()`,
  * `history()`, `events()`, the events of `subscribe()`, and the results of operations, whatever a
  * device's error holds, within the bound, as objects of each reader's own; while the errors that
- * operations throw keep the device's data, and the log line its whole message. The device of
+ * operations throw keep the device's data, and the log line up to 16,384 characters of their
+ * message, which holds a build failure of tens of errors whole. The device of
  * `test/fixtures/devices/error-data.ts` throws the data of the kind that its configuration names.
  *
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#tests
@@ -10,6 +11,7 @@
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#errors-thrown-to-callers
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#failure-modes
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";

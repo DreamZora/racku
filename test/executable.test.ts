@@ -386,8 +386,9 @@ describe("an executable from rack compile", () => {
     expect(await greet(inside.url)).toEqual({ text: "Hello, world from inside", from: "outside" });
   }, 30_000);
 
-  // The line joins the error's message, cut to the bound of a log entry's message before it is
-  // joined, and holds 16,384 characters, as the text log writes them.
+  // The line holds 16,384 characters, as the text log writes them: #entry() and the text log cut
+  // it. The cut of the error's message before the line joins it gives the same characters, and
+  // shows only in the main thread's time, which no test measures.
   // @doc docs/reference/limits.md#supervision-and-history
   // @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
   test("runs the packaged device when the file throws at its top level with a message of 1 MiB, and logs 16,384 characters of it", async () => {
