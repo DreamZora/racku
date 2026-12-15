@@ -283,6 +283,10 @@ export interface CrossingBounds {
 /**
  * The bounds with which the relays walk: {@link STRING_TOO_LONG}, {@link BOXED_TOO_LONG}, and
  * {@link COUNT_TOO_HIGH}.
+ *
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#the-bound
  */
 export const CROSSING_BOUNDS: CrossingBounds = Object.freeze({
   string: STRING_TOO_LONG,
@@ -295,12 +299,18 @@ export const CROSSING_BOUNDS: CrossingBounds = Object.freeze({
  * the bound on strings, and any other value does while the count of the message's objects and keys
  * stays below its bound. An object that the walk hasn't met counts one, an `ArrayBuffer` two, and
  * goes on its stack.
+ *
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#what-counts
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
  */
 type Visit = (child: unknown) => boolean;
 
 /**
  * The count of a message's objects and keys that a walk has reached, and the count from which it
  * refuses the message, which the walk compares it with each time that it adds to it.
+ *
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#what-counts
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
  */
 interface Tally {
   count: number;
