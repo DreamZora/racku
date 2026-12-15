@@ -1107,6 +1107,22 @@ describe("the serializer's cap, through Bun's IPC", () => {
     next: boolean;
   }
 
+  /**
+   * The answer that the process of the test wrote as its last line of output, or `undefined` when
+   * that line is empty or isn't a JSON object, such as when the process ended before writing it.
+   */
+  function answerOf(output: string): Record<string, unknown> | undefined {
+    try {
+      const answer: unknown = JSON.parse(output.trim().split("\n").at(-1) ?? "");
+      return typeof answer === "object" && answer !== null
+        ? (answer as Record<string, unknown>)
+        : undefined;
+    } catch {
+      // The line isn't JSON: the test says how the process ended instead.
+      return undefined;
+    }
+  }
+
   // Linux only: the error comes from Bun's serializer, before anything is written to the
   // channel, in code with no branch by system; the Linux jobs of check.yml run both the minimum
   // Bun and the latest release; and a macOS runner of GitHub has 7 GB, too little to spare the
@@ -1122,12 +1138,17 @@ describe("the serializer's cap, through Bun's IPC", () => {
         { stdin: "ignore", stdout: "pipe", stderr: "inherit" },
       );
       const output = await new Response(run.stdout).text();
-      await run.exited;
-      const answer = JSON.parse(output.trim().split("\n").at(-1) ?? "{}") as {
-        failed?: string;
-        up: CapAttempt;
-        down: CapAttempt;
-      };
+      const exitCode = await run.exited;
+      const written = answerOf(output);
+      // When the process ends before it answers, such as when the kernel kills it for its memory,
+      // the test says how it ended, and what it wrote last.
+      if (written === undefined) {
+        throw new Error(
+          `the process of the test ended with code ${exitCode} and signal ${run.signalCode} ` +
+            `without its answer, after writing ${JSON.stringify(output.slice(-200))}`,
+        );
+      }
+      const answer = written as { failed?: string; up: CapAttempt; down: CapAttempt };
       if (answer.failed !== undefined) throw new Error(answer.failed);
       for (const [direction, attempt] of [
         ["up, by the child's process.send(), as the host sends", answer.up],
