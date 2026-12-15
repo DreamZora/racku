@@ -4,8 +4,9 @@
  * what can't cross a process, strings too long for Bun's IPC among it, with the lengths from which
  * it refuses them, and a message whose objects and keys, which it counts, reach the count from
  * which it refuses them, the ports and counters that a control request hands over, the errors with
- * which a relay refuses what can't cross, and the most characters of a message cut because it is
- * too long to cross, an error's message that a refusal cuts, with the note that ends it.
+ * which a relay refuses what can't cross, the most characters of each name that a relay words into
+ * those errors and its own warnings, and the most characters of a message cut because it is too
+ * long to cross, an error's message that a refusal cuts, with the note that ends it.
  *
  * ```text
  * rack process                                     child process, one per instance
@@ -30,10 +31,11 @@
  * @decision .agents/decisions/261215_024251-keys-across-a-process.md#the-bound
  * @decision .agents/decisions/261215_024251-keys-across-a-process.md#what-counts
  * @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import racku from "../../package.json" with { type: "json" };
-import type { WireError } from "../errors.ts";
+import { cutText, type WireError } from "../errors.ts";
 import {
   type AnswerMessage,
   type AttachRequest,
@@ -646,52 +648,97 @@ export function restorePorts(message: CrossingRequest): {
 const CANT_CROSS = "can't cross a process";
 
 /**
- * The error of a call whose input holds a value that can't cross a process, which the relay that
- * would send the call over its channel posts back to the caller, as a failed result.
+ * The most characters of each name that a relay words into a text of its own, the last of them
+ * `…` where the relay cut it, by `cutText()`: a device's, a need's, a port's, or a member's in the
+ * errors of its refusals that name a place, and a device's or an event's in its own warnings. A
+ * device declares its names with no bound on their length, and a relay sends a refusal's error
+ * without walking it again, and the rack's main thread logs a relay's warning whole. So each
+ * relay cuts each name before it joins it into a text: a cut of the joined text would copy the
+ * whole of it first. A name of 1,024 characters or fewer stays whole.
  *
- * @param where The call's place, as the relay knows it, such as the need or the port.
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
  */
-export function inputError(where: string): WireError {
+export const NAME_MAX = 1_024;
+
+/**
+ * The place of a refused message as the errors of refusals word it: each of its names cut to
+ * {@link NAME_MAX} characters, and joined with `.`, as `<device>.<port>` is written.
+ */
+function placeOf(where: readonly string[]): string {
+  return where.map((name) => cutText(name, NAME_MAX)).join(".");
+}
+
+/**
+ * The error of a call whose input holds a value that can't cross a process, or whose objects and
+ * keys reach the count from which the walk refuses them, which the relay that would send the call
+ * over its channel posts back to the caller, as a failed result.
+ *
+ * Its message holds at most {@link NAME_MAX} characters of each name of the place, beside racku's
+ * own 52 characters and a dot between names: at most 2,101 characters for a place of two names,
+ * whatever names a device declares, so that it crosses.
+ *
+ * @param where The names of the call's place, in order, whole, as the relay knows them, such as a
+ *   device's and a port's, or a need's.
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
+ */
+export function inputError(where: readonly string[]): WireError {
   return {
     code: "RACK_INVALID_INPUT",
-    message: `${where}: the input holds a value that ${CANT_CROSS}`,
+    message: `${placeOf(where)}: the input holds a value that ${CANT_CROSS}`,
   };
 }
 
 /**
- * The error of a call whose result holds a value that can't cross a process, which the relay that
- * would send the result over its channel sends to the caller in its place.
+ * The error of a call whose result holds a value that can't cross a process, or whose objects and
+ * keys reach the count from which the walk refuses them, which the relay that would send the
+ * result over its channel sends to the caller in its place.
  *
- * @param where The call's place, as the relay knows it, such as the port.
+ * Its message holds at most {@link NAME_MAX} characters of each name of the place, beside racku's
+ * own 53 characters and a dot between names: at most 2,102 characters for a place of two names,
+ * whatever names a device declares, so that it crosses.
+ *
+ * @param where The names of the call's place, in order, whole, as the relay knows them, such as a
+ *   device's and a port's.
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
  */
-export function outputError(where: string): WireError {
+export function outputError(where: readonly string[]): WireError {
   return {
     code: "RACK_INVALID_OUTPUT",
-    message: `${where}: the output holds a value that ${CANT_CROSS}`,
+    message: `${placeOf(where)}: the output holds a value that ${CANT_CROSS}`,
   };
 }
 
 /**
- * The error of a request of the rack that holds a value that can't cross a process, such as a
- * boot whose configuration or a restore whose state holds one, which the bridge answers it with,
- * as the main thread fails a request that can't be cloned.
+ * The error of a request of the rack that holds a value that can't cross a process, or whose
+ * objects and keys reach the count from which the walk refuses them, such as a boot whose
+ * configuration or a restore whose state holds one, which the bridge answers it with, as the main
+ * thread fails a request that can't be cloned.
  *
- * @param where The device, as the bridge knows it.
+ * Its message holds at most {@link NAME_MAX} characters of each name of the place, the device's,
+ * beside the request's name and racku's own 55 characters: at most 1,089 characters with a name
+ * of a request of the rack's, of at most 10 characters, such as `deactivate`. The relay takes that
+ * name from the request, which only the rack's main thread sends, so it doesn't cut it.
+ *
+ * @param where The names of the request's place, whole, as the bridge knows them: the device's.
  * @param what The request: its op, or for a hook, the hook's name.
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
  */
-export function requestError(where: string, what: string): WireError {
+export function requestError(where: readonly string[], what: string): WireError {
   return {
     code: "RACK_INVALID_CONFIG",
-    message: `${where}: the ${what} request holds a value that ${CANT_CROSS}`,
+    message: `${placeOf(where)}: the ${what} request holds a value that ${CANT_CROSS}`,
   };
 }
 
 /**
  * The error of a reply of the device's Worker host whose value can't cross a process, such as a
  * snapshot that holds a `SharedArrayBuffer`, which the host sends the rack in its place, as the
- * Worker host fails a hook whose result can't be cloned.
+ * Worker host fails a hook whose result can't be cloned. It names no place: only the request that
+ * the reply answers, as the host forwarded it, a name of the rack's.
  *
  * @param what The request that the reply answers: its op, or for a hook, the hook's name.
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
  */
 export function replyError(what: string): WireError {
   return { code: "RACK_HOOK_FAILED", message: `${what} returned a value that ${CANT_CROSS}` };

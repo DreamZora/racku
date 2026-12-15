@@ -913,15 +913,15 @@ describe("the ports and counters of a control request", () => {
 
 describe("the errors of refusals", () => {
   test("name the place, and say that a value can't cross a process", () => {
-    expect(inputError("kv")).toEqual({
+    expect(inputError(["kv"])).toEqual({
       code: "RACK_INVALID_INPUT",
       message: "kv: the input holds a value that can't cross a process",
     });
-    expect(outputError("store.kv")).toEqual({
+    expect(outputError(["store", "kv"])).toEqual({
       code: "RACK_INVALID_OUTPUT",
       message: "store.kv: the output holds a value that can't cross a process",
     });
-    expect(requestError("store", "restore")).toEqual({
+    expect(requestError(["store"], "restore")).toEqual({
       code: "RACK_INVALID_CONFIG",
       message: "store: the restore request holds a value that can't cross a process",
     });

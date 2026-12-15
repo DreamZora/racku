@@ -57,6 +57,7 @@
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
  * @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
  * @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
  */
 import { cutMessage, cutText, LOG_MESSAGE_MAX, type WireError, writeLogData } from "../errors.ts";
 import type { LogNotice, Taken } from "../protocol.ts";
@@ -68,6 +69,7 @@ import {
   crossing,
   inputError,
   MESSAGE_CUT,
+  NAME_MAX,
   outputError,
   replyError,
   requestError,
@@ -78,7 +80,9 @@ export type RelaySide = "bridge" | "host";
 
 /**
  * The channel and the direction of a message that a relay sends over its channel, with what the
- * errors of its refusals name:
+ * errors of its refusals name: `where` holds the names of the place, in order and whole, such as
+ * a device's and a port's, or a need's, which the errors cut, each to `NAME_MAX` characters, as
+ * they word their messages, whatever names a device declares.
  * - `provider`: toward a provider, on the data channel from the rack or on a link from the
  *   consumer, which carry calls;
  * - `consumer`: toward a consumer, on the data channel to the rack or, with `link`, on a link from
@@ -88,11 +92,13 @@ export type RelaySide = "bridge" | "host";
  * - `rack`: the replies and notices of the device's Worker host on the control port, toward the
  *   rack. `requested` names the request that a reply answers: its op, or for a hook, the hook's
  *   name, as the host forwarded it.
+ *
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
  */
 export type Lane =
-  | { to: "provider"; where: string }
-  | { to: "consumer"; where: string; link: boolean }
-  | { to: "device"; where: string }
+  | { to: "provider"; where: readonly string[] }
+  | { to: "consumer"; where: readonly string[]; link: boolean }
+  | { to: "device"; where: readonly string[] }
   | { to: "rack"; requested: (id: number) => string | undefined };
 
 /**
@@ -178,6 +184,10 @@ function isTooLong(message: unknown): boolean {
  * deeper than Bun's serializer carries, or with the `TypeError` of a message whose serialized form
  * passes Bun's cap. Nothing of such a message reaches its receiver but what the outcome sends.
  *
+ * Each error that names a place, `RACK_INVALID_INPUT`, `RACK_INVALID_OUTPUT`, and
+ * `RACK_INVALID_CONFIG`, names the lane's place with each name cut to `NAME_MAX` characters, so
+ * that it crosses whatever names a device declares.
+ *
  * - A call fails with `RACK_INVALID_INPUT`, back to its caller, and so does its input stream.
  * - A result that succeeded fails with `RACK_INVALID_OUTPUT`, sent on in its place, and its output
  *   stream is cancelled at the provider.
@@ -217,6 +227,7 @@ function isTooLong(message: unknown): boolean {
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
  * @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
  */
 export function refusal(
   message: unknown,
@@ -238,7 +249,7 @@ export function refusal(
 
 function towardProvider(
   message: Record<string, unknown>,
-  where: string,
+  where: readonly string[],
   bounds: CrossingBounds,
 ): Outcome {
   switch (message.t) {
@@ -257,7 +268,7 @@ function towardProvider(
 
 function towardConsumer(
   message: Record<string, unknown>,
-  where: string,
+  where: readonly string[],
   link: boolean,
   bounds: CrossingBounds,
 ): Outcome {
@@ -286,7 +297,7 @@ function towardConsumer(
 
 function towardDevice(
   message: Record<string, unknown>,
-  where: string,
+  where: readonly string[],
   bounds: CrossingBounds,
 ): Outcome {
   if (!Number.isSafeInteger(message.id)) return MALFORMED;
@@ -547,8 +558,8 @@ export class LinkRelay {
  * does its own: the message to the bound of a log entry's message, 16,384 characters, its start
  * with `…` last when it was longer, and the data as JSON text within the bound of a device's log
  * data, by the same encoder. So the main thread's check of a log notice holds for the entry too.
- * The warnings join each name, a device's or an event's, cut to {@link ENTRY_NAME_MAX} characters
- * first, so that none meets the cut of the message, which stays as a guard.
+ * The warnings join each name, a device's or an event's, cut to {@link NAME_MAX} characters first,
+ * so that none meets the cut of the message, which stays as a guard.
  *
  * Exported for the test of its cut; racku's entry points don't export it.
  *
@@ -567,7 +578,7 @@ export function relayEntry(level: "warn" | "error", message: string, data: objec
  * The warning of a relay that dropped a malformed message from the device at a link's other end,
  * with the text of the receiver's warning for the same channel and direction, which the relay
  * logs once for the link. The main thread logs it for the relay's device. The device's name is
- * cut to {@link ENTRY_NAME_MAX} characters, in the message and in the data.
+ * cut to {@link NAME_MAX} characters, in the message and in the data.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
@@ -580,7 +591,7 @@ export function malformedFrom(device: string, side: RelaySide): LogNotice {
 /**
  * The warning of a relay that dropped a malformed message that its own device sent on a link,
  * which no receiver sees then. The relay logs it once for the link. The name of the device at the
- * link's other end is cut to {@link ENTRY_NAME_MAX} characters, in the message and in the data.
+ * link's other end is cut to {@link NAME_MAX} characters, in the message and in the data.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
@@ -671,7 +682,7 @@ export function malformedRackControl(): LogNotice {
  * The warning of a relay that dropped an event that can't cross a process, which it logs once for
  * the link: the bridge, an event from the provider at the link's other end, and the host, an event
  * of its device to the consumer there. The event's name and the device's are each cut to
- * {@link ENTRY_NAME_MAX} characters, in the message and in the data, so that the message has at
+ * {@link NAME_MAX} characters, in the message and in the data, so that the message has at
  * most 2,094 characters, however long the names: an event whose name is too long to cross is one
  * that a relay drops.
  *
@@ -695,23 +706,16 @@ export function droppedEvent(event: string, device: string, side: RelaySide): Lo
 }
 
 /**
- * The most characters of a name, an event's or a device's, that a relay's own entry holds, the
- * last of them `…` where the relay cut it, as the Worker host cuts a listener's URL in the data of
- * its own entries. A device declares its name and the events of its connectors with no bound on
- * their length, and the main thread logs a relay's entry whole. So each relay cuts each name
- * before it joins it into an entry's message and puts it into the entry's data: a cut of the
- * message once joined would copy the whole of it first.
+ * A name, an event's or a device's, as a relay's own entry holds it: cut to {@link NAME_MAX}
+ * characters, the last of them `…`, by `cutText()`, when it has more; whole otherwise, as the
+ * Worker host cuts a listener's URL in the data of its own entries, and as the errors of a relay's
+ * refusals cut the names of their place.
  *
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
- */
-const ENTRY_NAME_MAX = 1_024;
-
-/**
- * A name, an event's or a device's, as a relay's own entry holds it: cut to {@link ENTRY_NAME_MAX}
- * characters, the last of them `…`, by `cutText()`, when it has more; whole otherwise.
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
  */
 function entryName(name: string): string {
-  return cutText(name, ENTRY_NAME_MAX);
+  return cutText(name, NAME_MAX);
 }
 
 /** Whether `value` is an object, not an array, whose fields can be read. */

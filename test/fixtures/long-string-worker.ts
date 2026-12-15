@@ -49,7 +49,7 @@ interface Child {
   next(k: string): Promise<Arrival>;
 }
 
-const toProvider = { to: "provider", where: "kv" } as const;
+const toProvider = { to: "provider", where: ["kv"] } as const;
 
 /**
  * How long a round may take, in ms, from this Worker's start of it: less than the tests' timeout

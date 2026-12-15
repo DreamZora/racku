@@ -41,7 +41,9 @@ import {
 import {
   CROSSING_BOUNDS,
   type CrossingBounds,
+  crossing,
   inputError,
+  NAME_MAX,
   outputError,
   replyError,
   requestError,
@@ -54,10 +56,10 @@ const EMPTY_WASM = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
 
 const sab = () => new SharedArrayBuffer(8);
 
-const toProvider: Lane = { to: "provider", where: "kv" };
-const toConsumerOnLink: Lane = { to: "consumer", where: "memkv.kv", link: true };
-const toConsumerOnData: Lane = { to: "consumer", where: "memkv", link: false };
-const toDevice: Lane = { to: "device", where: "store" };
+const toProvider: Lane = { to: "provider", where: ["kv"] };
+const toConsumerOnLink: Lane = { to: "consumer", where: ["memkv", "kv"], link: true };
+const toConsumerOnData: Lane = { to: "consumer", where: ["memkv"], link: false };
+const toDevice: Lane = { to: "device", where: ["store"] };
 const toRack: Lane = {
   to: "rack",
   requested: (id) => (id === 4 ? "snapshot" : undefined),
@@ -83,7 +85,7 @@ describe("outbound()", () => {
       const call = { t: "call", id: 7, member: "put", input, deadline: 1, idle: 1, port: "kv" };
       expect(outbound(call, toProvider)).toEqual({
         act: "back",
-        back: [{ t: "result", id: 7, ok: false, error: inputError("kv") }],
+        back: [{ t: "result", id: 7, ok: false, error: inputError(["kv"]) }],
       });
     }
   });
@@ -93,8 +95,8 @@ describe("outbound()", () => {
     expect(outbound(call, toProvider)).toEqual({
       act: "back",
       back: [
-        { t: "result", id: 8, ok: false, error: inputError("kv") },
-        { t: "stream", k: "cancel", s: 3, error: inputError("kv") },
+        { t: "result", id: 8, ok: false, error: inputError(["kv"]) },
+        { t: "stream", k: "cancel", s: 3, error: inputError(["kv"]) },
       ],
     });
   });
@@ -102,16 +104,16 @@ describe("outbound()", () => {
   test("sends RACK_INVALID_OUTPUT in place of a result that can't cross, and cancels its stream", () => {
     expect(outbound({ t: "result", id: 2, ok: true, value: sab() }, toConsumerOnLink)).toEqual({
       act: "send",
-      message: { t: "result", id: 2, ok: false, error: outputError("memkv.kv") },
+      message: { t: "result", id: 2, ok: false, error: outputError(["memkv", "kv"]) },
       x: [],
       back: [],
     });
     const streamed = { t: "result", id: 3, ok: true, value: { file: sab() }, stream: [null, 5] };
     expect(outbound(streamed, toConsumerOnData)).toEqual({
       act: "send",
-      message: { t: "result", id: 3, ok: false, error: outputError("memkv") },
+      message: { t: "result", id: 3, ok: false, error: outputError(["memkv"]) },
       x: [],
-      back: [{ t: "stream", k: "cancel", s: 5, error: outputError("memkv") }],
+      back: [{ t: "stream", k: "cancel", s: 5, error: outputError(["memkv"]) }],
     });
   });
 
@@ -148,12 +150,12 @@ describe("outbound()", () => {
     const boot = { id: 1, op: "boot", config: { shared: sab() }, name: "store" };
     expect(outbound(boot, toDevice)).toEqual({
       act: "back",
-      back: [{ id: 1, ok: false, error: requestError("store", "boot") }],
+      back: [{ id: 1, ok: false, error: requestError(["store"], "boot") }],
     });
     const restore = { id: 2, op: "hook", hook: "restore", state: new Blob(["state"]) };
     expect(outbound(restore, toDevice)).toEqual({
       act: "back",
-      back: [{ id: 2, ok: false, error: requestError("store", "restore") }],
+      back: [{ id: 2, ok: false, error: requestError(["store"], "restore") }],
     });
   });
 
@@ -283,7 +285,7 @@ describe("refusal()", () => {
     expect(outbound(call, toProvider).act).toBe("send");
     expect(refusal(call, toProvider)).toEqual({
       act: "back",
-      back: [{ t: "result", id: 1, ok: false, error: inputError("kv") }],
+      back: [{ t: "result", id: 1, ok: false, error: inputError(["kv"]) }],
     });
     expect(refusal({ t: "event", event: "e", payload: module }, toConsumerOnLink)).toEqual({
       act: "event",
@@ -291,7 +293,7 @@ describe("refusal()", () => {
     });
     expect(refusal({ id: 3, op: "describe", config: module }, toDevice)).toEqual({
       act: "back",
-      back: [{ id: 3, ok: false, error: requestError("store", "describe") }],
+      back: [{ id: 3, ok: false, error: requestError(["store"], "describe") }],
     });
   });
 
@@ -419,7 +421,7 @@ describe("strings too long to cross a process", () => {
     ];
     const refused: Outcome = {
       act: "back",
-      back: [{ t: "result", id: 7, ok: false, error: inputError("kv") }],
+      back: [{ t: "result", id: 7, ok: false, error: inputError(["kv"]) }],
     };
     for (const value of tooLong()) {
       for (const call of calls(value)) expect(out(call, toProvider)).toEqual(refused);
@@ -432,8 +434,8 @@ describe("strings too long to cross a process", () => {
     expect(out(streamed, toProvider)).toEqual({
       act: "back",
       back: [
-        { t: "result", id: 8, ok: false, error: inputError("kv") },
-        { t: "stream", k: "cancel", s: 3, error: inputError("kv") },
+        { t: "result", id: 8, ok: false, error: inputError(["kv"]) },
+        { t: "stream", k: "cancel", s: 3, error: inputError(["kv"]) },
       ],
     });
   });
@@ -450,7 +452,7 @@ describe("strings too long to cross a process", () => {
     for (const where of ["message", "name"] as const) {
       expect(out(call(long, where), toProvider)).toEqual({
         act: "back",
-        back: [{ t: "result", id: 7, ok: false, error: inputError("kv") }],
+        back: [{ t: "result", id: 7, ok: false, error: inputError(["kv"]) }],
       });
       const fitting = call(shorter, where);
       expect(out(fitting, toProvider)).toEqual(send(fitting));
@@ -459,9 +461,9 @@ describe("strings too long to cross a process", () => {
 
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
   test("a result that succeeded and holds one gives RACK_INVALID_OUTPUT in its place, and its output stream is cancelled", () => {
-    const lanes: [Lane, string][] = [
-      [toConsumerOnLink, "memkv.kv"],
-      [toConsumerOnData, "memkv"],
+    const lanes: [Lane, string[]][] = [
+      [toConsumerOnLink, ["memkv", "kv"]],
+      [toConsumerOnData, ["memkv"]],
     ];
     for (const [lane, where] of lanes) {
       const failure = { t: "result", id: 2, ok: false, error: outputError(where) };
@@ -514,7 +516,7 @@ describe("strings too long to cross a process", () => {
       for (const [request, what] of requests(value)) {
         expect(out(request, toDevice)).toEqual({
           act: "back",
-          back: [{ id: request.id, ok: false, error: requestError("store", what) }],
+          back: [{ id: request.id, ok: false, error: requestError(["store"], what) }],
         });
       }
     }
@@ -558,7 +560,7 @@ describe("strings too long to cross a process", () => {
       const down = { id: 2, op: "down", need: "kv", link: 9, error };
       expect(out(down, toDevice)).toEqual({
         act: "back",
-        back: [{ id: 2, ok: false, error: requestError("store", "down") }],
+        back: [{ id: 2, ok: false, error: requestError(["store"], "down") }],
       });
     }
   });
@@ -591,7 +593,7 @@ describe("strings too long to cross a process", () => {
           refused
             ? {
                 act: "back",
-                back: [{ id: sent.id, ok: false, error: requestError("store", String(sent.op)) }],
+                back: [{ id: sent.id, ok: false, error: requestError(["store"], String(sent.op)) }],
               }
             : send({ ...sent, error: { code: "E", message } }),
         );
@@ -615,7 +617,7 @@ describe("strings too long to cross a process", () => {
     const error = { code: "RACK_DEVICE_FAULT", message: long };
     const refused = (id: number, what: string): Outcome => ({
       act: "back",
-      back: [{ id, ok: false, error: requestError("store", what) }],
+      back: [{ id, ok: false, error: requestError(["store"], what) }],
     });
     const down = { id: 2, op: "down", need: long, link: 9, error };
     expect(out(down, toDevice)).toEqual(refused(2, "down"));
@@ -637,7 +639,7 @@ describe("strings too long to cross a process", () => {
   test("gives a down or a drop request that can't cross, whose error isn't a code and a message of text, RACK_INVALID_CONFIG", () => {
     const refused = (id: number, what: string): Outcome => ({
       act: "back",
-      back: [{ id, ok: false, error: requestError("store", what) }],
+      back: [{ id, ok: false, error: requestError(["store"], what) }],
     });
     /** The requests with `error`, or without one when it is `undefined`, that can't cross. */
     const requests = (error: unknown): [Record<string, unknown>, string][] => {
@@ -683,8 +685,8 @@ describe("strings too long to cross a process", () => {
     ]) {
       // A failed result, a stream's error, and a stream's cancel: the error of their lane.
       for (const [lane, refused] of [
-        [toConsumerOnLink, outputError("memkv.kv")],
-        [toConsumerOnData, outputError("memkv")],
+        [toConsumerOnLink, outputError(["memkv", "kv"])],
+        [toConsumerOnData, outputError(["memkv"])],
       ] as const) {
         expect(out({ t: "result", id: 4, ok: false, error }, lane)).toEqual(
           send({ t: "result", id: 4, ok: false, error: refused }),
@@ -692,9 +694,9 @@ describe("strings too long to cross a process", () => {
       }
       for (const k of ["error", "cancel"]) {
         for (const [lane, refused] of [
-          [toProvider, inputError("kv")],
-          [toConsumerOnLink, outputError("memkv.kv")],
-          [toConsumerOnData, outputError("memkv")],
+          [toProvider, inputError(["kv"])],
+          [toConsumerOnLink, outputError(["memkv", "kv"])],
+          [toConsumerOnData, outputError(["memkv"])],
         ] as const) {
           expect(out({ t: "stream", k, s: 6, error }, lane)).toEqual(
             send({ t: "stream", k, s: 6, error: refused }),
@@ -719,7 +721,7 @@ describe("strings too long to cross a process", () => {
       ] as const) {
         expect(out(request, toDevice)).toEqual({
           act: "back",
-          back: [{ id: request.id, ok: false, error: requestError("store", what) }],
+          back: [{ id: request.id, ok: false, error: requestError(["store"], what) }],
         });
       }
     }
@@ -883,7 +885,7 @@ describe("messages whose objects and keys reach the bound", () => {
       const [at, below] = edge(make);
       expect(out(at, toProvider)).toEqual({
         act: "back",
-        back: [{ t: "result", id: 7, ok: false, error: inputError("kv") }],
+        back: [{ t: "result", id: 7, ok: false, error: inputError(["kv"]) }],
       });
       expect(out(below, toProvider)).toEqual(send(below));
     }
@@ -897,17 +899,17 @@ describe("messages whose objects and keys reach the bound", () => {
     expect(out(streamed, toProvider)).toEqual({
       act: "back",
       back: [
-        { t: "result", id: 8, ok: false, error: inputError("kv") },
-        { t: "stream", k: "cancel", s: 3, error: inputError("kv") },
+        { t: "result", id: 8, ok: false, error: inputError(["kv"]) },
+        { t: "stream", k: "cancel", s: 3, error: inputError(["kv"]) },
       ],
     });
   });
 
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
   test("a result that succeeded and reaches it gives RACK_INVALID_OUTPUT in its place, and its output stream is cancelled", () => {
-    const lanes: [Lane, string][] = [
-      [toConsumerOnLink, "memkv.kv"],
-      [toConsumerOnData, "memkv"],
+    const lanes: [Lane, string[]][] = [
+      [toConsumerOnLink, ["memkv", "kv"]],
+      [toConsumerOnData, ["memkv"]],
     ];
     for (const [lane, where] of lanes) {
       const failure = { t: "result", id: 2, ok: false, error: outputError(where) };
@@ -959,7 +961,7 @@ describe("messages whose objects and keys reach the bound", () => {
       const [at, below] = edge(make);
       expect(out(at, toDevice)).toEqual({
         act: "back",
-        back: [{ id: at.id, ok: false, error: requestError("store", what) }],
+        back: [{ id: at.id, ok: false, error: requestError(["store"], what) }],
       });
       expect(out(below, toDevice)).toEqual(send(below));
     }
@@ -1002,7 +1004,7 @@ describe("messages whose objects and keys reach the bound", () => {
       const [at, below] = edge(make);
       expect(out(at, toDevice)).toEqual({
         act: "back",
-        back: [{ id: at.id, ok: false, error: requestError("store", what) }],
+        back: [{ id: at.id, ok: false, error: requestError(["store"], what) }],
       });
       expect(out(below, toDevice)).toEqual(send(below));
     }
@@ -1068,12 +1070,108 @@ describe("messages whose objects and keys reach the bound", () => {
     });
     const refused: Outcome = {
       act: "back",
-      back: [{ t: "result", id: 7, ok: false, error: inputError("kv") }],
+      back: [{ t: "result", id: 7, ok: false, error: inputError(["kv"]) }],
     };
     expect(outbound(call(2 ** 22 - 8), toProvider)).toEqual(refused);
     const fits = call(2 ** 22 - 9);
     const outcome = outbound(fits, toProvider);
     expect(outcome.act === "send" && outcome.message === fits).toBe(true);
+  });
+});
+
+describe("a refusal's own error", () => {
+  /** A name of more than 1,024 characters of `fill`, as the errors hold it. */
+  const cut = (fill: string): string => `${fill.repeat(1_023)}…`;
+  const input = (place: string) => `${place}: the input holds a value that can't cross a process`;
+  const output = (place: string) => `${place}: the output holds a value that can't cross a process`;
+  const deactivate = (place: string) =>
+    `${place}: the deactivate request holds a value that can't cross a process`;
+
+  // A device declares its names with no bound on their length, and a relay sends a refusal's
+  // error without walking it again, so each error cuts each name of its place before it joins it.
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
+  test("names each name of its place cut to 1,024 characters, its first 1,023 and …, joined with a dot, in messages of 2,101, 2,102, and 1,089 characters, and a name of 1,024 whole", () => {
+    expect(NAME_MAX).toBe(1_024);
+    for (const length of [1_025, 1_000_000]) {
+      const device = "d".repeat(length);
+      const port = "p".repeat(length);
+      for (const [error, code, message] of [
+        [inputError([device, port]), "RACK_INVALID_INPUT", input(`${cut("d")}.${cut("p")}`)],
+        [outputError([device, port]), "RACK_INVALID_OUTPUT", output(`${cut("d")}.${cut("p")}`)],
+        [requestError([device], "deactivate"), "RACK_INVALID_CONFIG", deactivate(cut("d"))],
+      ] as const) {
+        // The lengths first, then the texts compared as a boolean: a failed toBe() of an error
+        // that held a whole name would print it.
+        expect({ code: error.code, length: error.message.length }).toEqual({
+          code,
+          length: message.length,
+        });
+        expect(error.message === message).toBe(true);
+      }
+    }
+    expect(inputError(["d".repeat(1_025), "p".repeat(1_025)]).message).toHaveLength(2_101);
+    expect(outputError(["d".repeat(1_025), "p".repeat(1_025)]).message).toHaveLength(2_102);
+    expect(requestError(["d".repeat(1_025)], "deactivate").message).toHaveLength(1_089);
+    // A name of 1,024 characters stays whole, and the messages are as long as they get.
+    const device = "d".repeat(1_024);
+    const port = "p".repeat(1_024);
+    expect(inputError([device, port])).toEqual({
+      code: "RACK_INVALID_INPUT",
+      message: input(`${device}.${port}`),
+    });
+    expect(outputError([device, port])).toEqual({
+      code: "RACK_INVALID_OUTPUT",
+      message: output(`${device}.${port}`),
+    });
+    expect(requestError([device], "deactivate")).toEqual({
+      code: "RACK_INVALID_CONFIG",
+      message: deactivate(device),
+    });
+    expect(outputError([device, port]).message).toHaveLength(2_102);
+    // A name whose 1,023rd and 1,024th characters are the two halves of a character outside the
+    // Basic Multilingual Plane keeps its first 1,022 and `…`, so that the cut doesn't split them.
+    const paired = `${"d".repeat(1_022)}😀${"d".repeat(10)}`;
+    expect(outputError([paired, "kv"]).message).toBe(output(`${"d".repeat(1_022)}….kv`));
+  });
+
+  // Without the cut, each error would hold a string of 2^28 characters or more, which the walk
+  // refuses, and which Bun's IPC can't carry past 2^30 - 1.
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
+  test("cuts names of 2^28 characters so, and outbound() sends a refusal so worded on a lane whose names are that long, which the walk passes", () => {
+    // One flat string of 2^28 one-byte characters, 256 MiB, which the cut reads the start of.
+    const name = "n".repeat(2 ** 28);
+    const both = `${cut("n")}.${cut("n")}`;
+    const result = outbound(
+      { t: "result", id: 2, ok: true, value: sab() },
+      { to: "consumer", where: [name, name], link: true },
+    );
+    if (result.act !== "send") throw new Error(`expected a send, not ${result.act}`);
+    const failure = result.message as { error: WireError };
+    expect(failure.error.code).toBe("RACK_INVALID_OUTPUT");
+    expect(failure.error.message.length).toBe(2_102);
+    expect(failure.error.message === output(both)).toBe(true);
+    expect(crossing(result.message)).toEqual([]);
+    // A refused call's failed result, and a refused request's failed reply, which go back.
+    const call = outbound(
+      { t: "call", id: 7, member: "put", input: sab(), deadline: 1, idle: 1 },
+      { to: "provider", where: [name, name] },
+    );
+    const request = outbound(
+      { id: 3, op: "hook", hook: "deactivate", extra: sab() },
+      { to: "device", where: [name] },
+    );
+    for (const [outcome, message] of [
+      [call, input(both)],
+      [request, deactivate(cut("n"))],
+    ] as const) {
+      if (outcome.act !== "back") throw new Error(`expected a back, not ${outcome.act}`);
+      const { error } = outcome.back[0] as { error: WireError };
+      expect(error.message.length).toBe(message.length);
+      expect(error.message === message).toBe(true);
+      expect(crossing(outcome.back)).toEqual([]);
+    }
   });
 });
 

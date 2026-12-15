@@ -26,7 +26,7 @@ process.on("disconnect", () => process.exit(0));
 const send = process.send?.bind(process);
 if (send === undefined) throw new Error("the child has no IPC channel");
 
-const toConsumer = { to: "consumer", where: "memkv.kv", link: true } as const;
+const toConsumer = { to: "consumer", where: ["memkv", "kv"], link: true } as const;
 
 process.on("message", (message: { k?: unknown }) => {
   if (message.k === "next") {

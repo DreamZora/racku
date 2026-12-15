@@ -32,7 +32,7 @@ interface Child {
   next(k: string): Promise<Record<string, unknown>>;
 }
 
-const toProvider = { to: "provider", where: "kv" } as const;
+const toProvider = { to: "provider", where: ["kv"] } as const;
 
 /** Starts a child, as the bridge starts the host's process, and waits until it is ready. */
 async function start(): Promise<Child> {
