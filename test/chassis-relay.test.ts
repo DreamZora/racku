@@ -892,7 +892,7 @@ describe("messages whose objects and keys reach the bound", () => {
       });
       expect(out(below, toProvider)).toEqual(send(below));
     }
-    const [streamed] = edge((input) => ({
+    const [streamed, streamedBelow] = edge((input) => ({
       t: "call",
       id: 8,
       member: "put",
@@ -906,6 +906,7 @@ describe("messages whose objects and keys reach the bound", () => {
         { t: "stream", k: "cancel", s: 3, error: inputError(["kv"]) },
       ],
     });
+    expect(out(streamedBelow, toProvider)).toEqual(send(streamedBelow));
   });
 
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
@@ -924,7 +925,7 @@ describe("messages whose objects and keys reach the bound", () => {
       }));
       expect(out(at, lane)).toEqual(send(failure));
       expect(out(below, lane)).toEqual(send(below));
-      const [streamed] = edge((value) => ({
+      const [streamed, streamedBelow] = edge((value) => ({
         t: "result",
         id: 2,
         ok: true,
@@ -937,6 +938,7 @@ describe("messages whose objects and keys reach the bound", () => {
         x: [],
         back: [{ t: "stream", k: "cancel", s: 5, error: outputError(where) }],
       });
+      expect(out(streamedBelow, lane)).toEqual(send(streamedBelow));
     }
   });
 
@@ -976,8 +978,13 @@ describe("messages whose objects and keys reach the bound", () => {
     expect(out(at, toRack)).toEqual(send({ id: 4, ok: false, error: replyError("snapshot") }));
     expect(out(below, toRack)).toEqual(send(below));
     // FRU data, or any other value.
-    const [fru] = edge((extra) => ({ id: 5, ok: true, value: { model: "m", height: 1, extra } }));
+    const [fru, fruBelow] = edge((extra) => ({
+      id: 5,
+      ok: true,
+      value: { model: "m", height: 1, extra },
+    }));
     expect(out(fru, toRack)).toEqual(send({ id: 5, ok: false, error: replyError("a request") }));
+    expect(out(fruBelow, toRack)).toEqual(send(fruBelow));
   });
 
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
@@ -986,13 +993,18 @@ describe("messages whose objects and keys reach the bound", () => {
     const errors: [Make, Lane][] = [
       [(data) => ({ t: "result", id: 4, ok: false, error: failed(data) }), toConsumerOnLink],
       [(data) => ({ t: "result", id: 4, ok: false, error: failed(data) }), toConsumerOnData],
-      [(data) => ({ t: "stream", k: "error", s: 6, error: failed(data) }), toProvider],
-      [(data) => ({ t: "stream", k: "error", s: 6, error: failed(data) }), toConsumerOnLink],
-      [(data) => ({ t: "stream", k: "cancel", s: 6, error: failed(data) }), toProvider],
-      [(data) => ({ t: "stream", k: "cancel", s: 6, error: failed(data) }), toConsumerOnData],
       [(data) => ({ id: 9, ok: false, error: failed(data) }), toRack],
       [(data) => ({ op: "answer", id: 1, ok: false, error: failed(data) }), toDevice],
     ];
+    // A stream's error, which its sending end sends, travels toward the provider for a call's input
+    // stream and toward the consumer for a result's output stream, and its cancel, which its
+    // receiving end sends, the other way round. Toward the consumer, each goes on a link or on the
+    // data channel.
+    for (const k of ["error", "cancel"]) {
+      for (const lane of [toProvider, toConsumerOnLink, toConsumerOnData]) {
+        errors.push([(data) => ({ t: "stream", k, s: 6, error: failed(data) }), lane]);
+      }
+    }
     for (const [make, lane] of errors) {
       const [at, below] = edge(make);
       expect(out(at, lane)).toEqual(send({ ...at, error: { code: "E_MINE", message: "failed" } }));
@@ -1042,21 +1054,33 @@ describe("messages whose objects and keys reach the bound", () => {
       [(value) => ({ t: "sub", event: "e", value }), toProvider],
       [(value) => ({ t: "unsub", event: "e", value }), toProvider],
       [(value) => ({ t: "cancel", id: 1, value }), toProvider],
-      [(data) => ({ t: "stream", k: "chunk", s: 1, data }), toProvider],
-      [(data) => ({ t: "stream", k: "chunk", s: 1, data }), toConsumerOnLink],
-      [(value) => ({ t: "stream", k: "end", s: 1, value }), toConsumerOnData],
-      [(value) => ({ t: "stream", k: "credit", s: 1, bytes: 1, value }), toProvider],
       [(value) => ({ op: "answer", id: 1, ok: true, value }), toDevice],
     ];
+    // A stream's chunk and end, which its sending end sends, and its credit, which its receiving
+    // end sends, travel toward the provider and toward the consumer, on a link or on the data
+    // channel, as its error and its cancel do.
+    const streamed: Make[] = [
+      (data) => ({ t: "stream", k: "chunk", s: 1, data }),
+      (value) => ({ t: "stream", k: "end", s: 1, value }),
+      (value) => ({ t: "stream", k: "credit", s: 1, bytes: 1, value }),
+    ];
+    for (const make of streamed) {
+      for (const lane of [toProvider, toConsumerOnLink, toConsumerOnData]) {
+        messages.push([make, lane]);
+      }
+    }
     for (const [make, lane] of messages) {
       const [at, below] = edge(make);
       expect({ at, outcome: out(at, lane) }).toEqual({ at, outcome: { act: "malformed" } });
       expect(out(below, lane)).toEqual(send(below));
     }
-    // A message that is itself an array, whose length brings its count to the bound.
+    // A message that is itself an array, whose length brings its count to the bound, and one an
+    // item shorter, which is sent as it came.
     const array = new Array(bounds.count - 1).fill(0);
+    const shorter = new Array(bounds.count - 2).fill(0);
     for (const lane of [toProvider, toConsumerOnLink, toConsumerOnData, toDevice, toRack]) {
       expect(out(array, lane)).toEqual({ act: "malformed" });
+      expect(out(shorter, lane)).toEqual(send(shorter));
     }
   });
 
