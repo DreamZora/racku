@@ -987,9 +987,11 @@ describe("a log notice just below the cut, through Bun's IPC", () => {
 });
 
 describe("strings at the edge of the bounds, through Bun's IPC", () => {
-  // Each test's crossings, its child's start, and the making of its strings take a few seconds on
-  // the workstation, longer on a slow runner, where bun:test ends a test after 5 s by default. More
-  // than the child's limit of 50 s, so that a child that hangs ends within its test.
+  // Each test's crossings, its children's starts, and the making of its strings take a few seconds
+  // on the workstation, longer on a slow runner, where bun:test ends a test after 5 s by default.
+  // More than the Worker's bound on its round, 50 s, past which it kills the child that it runs
+  // and answers with the failure, so that a child that hangs, in either direction, ends within
+  // its test.
   const TIMEOUT = 60_000;
 
   /** What `long-string-worker.ts`, which stands for the bridge, answers for one direction. */

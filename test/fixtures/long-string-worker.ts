@@ -24,6 +24,9 @@
  * A receiver that fails to take a message throws as it takes it, uncaught, which ends this Worker,
  * or the child, and not the test's process, as it would end the bridge's. It isn't a device.
  *
+ * It bounds its whole round, both children included, to {@link ROUND_MS}: past it, it kills the
+ * child that it runs, and answers with the failure, within the tests' timeout of 60 s.
+ *
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
  */
 import { join } from "node:path";
@@ -48,6 +51,17 @@ interface Child {
 
 const toProvider = { to: "provider", where: "kv" } as const;
 
+/**
+ * How long a round may take, in ms, from this Worker's start of it: less than the tests' timeout
+ * of 60 s, so that a child that hangs, in either direction, ends within its test, and the test
+ * fails with the round's failure. bun:test doesn't end a test's waits when it times out, so the
+ * test's `finally`, which ends this Worker, runs only once they end.
+ */
+const ROUND_MS = 50_000;
+
+/** The child that the round started last, which the round's bound kills. */
+let current: Bun.Subprocess | undefined;
+
 /** Starts a child, as the bridge starts the host's process, and waits until it is ready. */
 async function start(): Promise<Child> {
   const inbox: Arrival[] = [];
@@ -61,6 +75,7 @@ async function start(): Promise<Child> {
     serialization: "advanced",
     stdio: ["ignore", "inherit", "inherit"],
   });
+  current = child;
   void child.exited.then((code) => {
     exited = new Error(`the child exited with code ${code} before it answered`);
     wake?.();
@@ -143,8 +158,20 @@ async function up(child: Child, round: string) {
 
 self.onmessage = async (event: MessageEvent<string>) => {
   const round = event.data;
+  let answered = false;
+  const answer = (value: unknown): void => {
+    if (answered) return;
+    answered = true;
+    postMessage(value);
+  };
+  // Past the bound, the round kills the child that it runs, which fails the step that waits for
+  // it, and answers with its own failure in place of that step's.
+  const bound = setTimeout(() => {
+    current?.kill();
+    answer({ failed: `the round took more than ${ROUND_MS / 1_000} s` });
+  }, ROUND_MS);
   let child: Child | undefined;
-  let answer: unknown;
+  let result: unknown;
   try {
     child = await start();
     const sentDown = await down(child, round);
@@ -152,10 +179,11 @@ self.onmessage = async (event: MessageEvent<string>) => {
     Bun.gc(true);
     child = await start();
     const sentUp = await up(child, round);
-    answer = { down: sentDown, up: sentUp };
+    result = { down: sentDown, up: sentUp };
   } catch (error) {
-    answer = { failed: String(error) };
+    result = { failed: String(error) };
   }
   await end(child);
-  postMessage(answer);
+  clearTimeout(bound);
+  answer(result);
 };

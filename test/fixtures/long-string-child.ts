@@ -16,9 +16,10 @@
  * round `boxed`, boxed strings of 2^16 - 1 characters in all. It drops each string once it has
  * sent or noted it, so that it holds at most one at a time.
  *
- * It isn't a device. It exits when its channel closes, and lives 50 s at most, less than the
- * tests' timeout of 60 s: bun:test runs no `finally` of a test that times out, so a child that
- * hangs ends within its test, and its Worker answers with the child's exit.
+ * It isn't a device. It exits when its channel closes. Its Worker kills it once the round has
+ * taken 50 s, less than the tests' timeout of 60 s, so that a child that hangs ends within its
+ * test. On its own, it lives 50 s at most, in case its Worker can't, such as when a `send()` holds
+ * the Worker's thread.
  *
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
  */
