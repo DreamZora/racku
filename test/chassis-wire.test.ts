@@ -3,7 +3,8 @@
  * finds what can't cross a process, at any depth and in every container that a structured clone
  * carries, strings too long to cross among it; the child's first message and its token; the
  * envelopes that the bridge checks; the ports and counters that a control request hands over; the
- * errors of refusals; and the cut of a log message too long to cross, with its note.
+ * errors of refusals; and the note of a message cut because it was too long to cross, with the
+ * most characters of such a message.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261210_082430-chassis-form.md#the-channel
@@ -27,7 +28,6 @@ import {
   inputError,
   isHello,
   isToBridge,
-  LOG_MESSAGE_TOO_LONG,
   MESSAGE_CUT,
   newToken,
   outputError,
@@ -699,10 +699,12 @@ describe("the errors of refusals", () => {
   });
 });
 
-describe("the cut of a log message too long to cross a process", () => {
+describe("the cut of a message too long to cross a process", () => {
+  // No log message is cut so: the host drops a log notice whose message passes the bound of a
+  // log entry's message. The note stays for the cut of an error's message.
   // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
-  test("starts at 2^24 characters, keeps 1,024 at most, and ends with the note", () => {
-    expect(LOG_MESSAGE_TOO_LONG).toBe(16_777_216);
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#impact
+  test("keeps 1,024 characters at most, and ends with the note", () => {
     expect(CUT_LOG_MESSAGE_MAX).toBe(1_024);
     expect(MESSAGE_CUT).toBe(" (message cut: too long to cross a process)");
   });

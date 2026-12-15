@@ -3,9 +3,8 @@
  * the one IPC channel between them, the child's first message and its token, the walk that finds
  * what can't cross a process, strings too long for Bun's IPC among it, with the lengths from which
  * it refuses them, the ports and counters that a control request hands over, the errors with
- * which a relay refuses what can't cross, and the length from which the host cuts a log message
- * too long to cross, with the note of the cut, which also ends an error's message that a refusal
- * cuts.
+ * which a relay refuses what can't cross, and the most characters of a message cut because it is
+ * too long to cross, an error's message that a refusal cuts, with the note that ends it.
  *
  * ```text
  * rack process                                     child process, one per instance
@@ -608,30 +607,22 @@ export function replyError(what: string): WireError {
 }
 
 /**
- * The length, in characters, from which the message of a log notice that the host sends toward
- * the rack is too long to cross a process: 2^24. The host cuts such a message to at most
- * {@link CUT_LOG_MESSAGE_MAX} characters before it sends the notice, so that no log entry holds
- * the channel, and the counters that the watchdogs read behind it, for more than a small part of
- * the shortest watchdog timeout, 1,000 ms, and none comes near what Bun 1.4.4's IPC can't carry: a
- * string of 2^30 - 1 characters, which its receiver fails to take, and a message whose strings
- * pass about 2 GiB, for which `send()` throws. The length rests on how much Bun's IPC carries, and
- * how fast, on each system, so a minor or a patch version may lower it.
+ * The most characters of a message cut because it is too long to cross a process,
+ * {@link MESSAGE_CUT} included, as many as the feed of `events()` keeps of a message too long for
+ * its record. No log message is so cut: the host drops a log notice whose message passes the bound
+ * of a log entry's message, to which the Worker host cuts every message. The length and the note
+ * stay for the cut of an error's message that can't cross, which the decision on the strings that
+ * Bun's IPC can't carry has the relays make.
  *
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
- */
-export const LOG_MESSAGE_TOO_LONG = 2 ** 24;
-
-/**
- * The most characters of a log notice's message that the host cut, {@link MESSAGE_CUT} included,
- * as many as the feed of `events()` keeps of a message too long for its record.
- *
- * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
  */
 export const CUT_LOG_MESSAGE_MAX = 1_024;
 
 /**
- * The note that ends a log notice's message that the host cut, after the message's first
- * characters and `…`, so that the entry says why its message changed.
+ * The note that ends a message cut because it is too long to cross a process, after the message's
+ * first characters and `…`, so that the message says why it changed.
  *
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
  */

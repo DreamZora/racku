@@ -2,8 +2,8 @@
  * Tests of what the chassis relays do with the messages that they send over the channel between
  * them, `src/chassis/relay.ts`: the outcome of a message that can't cross a process by its kind
  * and channel, the drop of a malformed one, a log notice that crosses with its data as the Worker
- * host writes it, and is dropped as malformed when it can't cross, the cut of a log message too
- * long to cross, a notice at the bound of a log entry's message that crosses Bun's IPC whole, the
+ * host writes it, and is dropped as malformed when it can't cross, or when its message passes the
+ * bound of a log entry's message, a notice at that bound that crosses Bun's IPC whole, the
  * outcomes of strings too long to cross and the cut of an error's message, strings just below the
  * bounds that cross Bun's IPC whole, the errors of `send()` that Bun throws, the counts of a
  * link's events with which a relay reports a dropped event as taken, and the relays' warnings,
@@ -223,47 +223,35 @@ describe("outbound()", () => {
     }
   });
 
-  describe("the cut of a log message too long to cross a process", () => {
-    const note = "… (message cut: too long to cross a process)";
-
-    /** The notice that an outcome sends, its message's length checked before the whole notice. */
-    const sentNotice = (outcome: Outcome, length: number): unknown => {
-      if (outcome.act !== "send") throw new Error(`expected a send, not ${outcome.act}`);
-      expect((outcome.message as { message: string }).message).toHaveLength(length);
-      expect(outcome.x).toEqual([]);
-      expect(outcome.back).toEqual([]);
-      return outcome.message;
-    };
-
-    // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
-    test("cuts a message of 2^24 characters to 1,024, its first 980 and the note, and keeps the notice's other fields", () => {
-      const data = '{"order":42}';
+  describe("a log notice whose message passes the bound of a log entry's message", () => {
+    // Only code that took the device's control port, or a defect, posts one: the Worker host cuts
+    // every message to the bound.
+    // @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
+    test("is dropped as malformed from 16,385 characters, one-byte or two-byte, and one of 16,384 is sent as it is, the same object, which the check takes", () => {
       for (const fill of ["x", "Ā"]) {
-        const long = fill.repeat(2 ** 24);
-        const cut = `${fill.repeat(980)}${note}`;
-        const withData = { op: "log", level: "warn", message: long, data };
-        expect(sentNotice(outbound(withData, toRack), 1_024)).toEqual({
-          ...withData,
-          message: cut,
-        });
-        const withCut = { op: "log", level: "error", message: long, cut: true, other: [1] };
-        expect(sentNotice(outbound(withCut, toRack), 1_024)).toEqual({ ...withCut, message: cut });
-        // The notice that the host received doesn't change.
-        expect(withData.message).toBe(long);
+        const past = { op: "log", level: "warn", message: fill.repeat(16_385), data: "{}" };
+        expect(outbound(past, toRack)).toEqual({ act: "malformed" });
+        const at = { op: "log", level: "info", message: fill.repeat(16_384), data: '{"a":1}' };
+        const outcome = outbound(at, toRack);
+        // Identity is compared as a boolean: toBe() of objects that hold thousands of characters
+        // prints them whole when it fails.
+        expect(outcome.act === "send" && outcome.message === at).toBe(true);
+        expect(outcome.act === "send" && [outcome.x, outcome.back]).toEqual([[], []]);
+        expect(isControlNotice(at)).toBe(true);
       }
     });
 
-    // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
-    test("sends a message of 2^24 - 1 characters as it is, and leaves one that isn't text to the bridge's check", () => {
-      // Identity is compared as a boolean: toBe() of objects that hold millions of characters
-      // prints them whole when it fails.
-      const below = { op: "log", level: "info", message: "x".repeat(2 ** 24 - 1), data: "{}" };
-      expect(sentNotice(outbound(below, toRack), 2 ** 24 - 1) === below).toBe(true);
-      // A boxed string isn't text, which isControlNotice() refuses.
-      const boxed = { op: "log", level: "info", message: Object("x".repeat(2 ** 16 - 1)) };
-      const outcome = outbound(boxed, toRack);
-      expect(outcome.act === "send" && outcome.message === boxed).toBe(true);
-      expect(isControlNotice(boxed)).toBe(false);
+    // A boxed string isn't text, which isControlNotice() refuses, and the host's drop reads the
+    // length of text only: a boxed string past the bound of a log entry's message crosses, and so
+    // does one just below the boxed bound.
+    // @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
+    test("is sent as it is when its message is a boxed string, for the bridge's check, which drops it, and dropped as malformed when the boxed string can't cross", () => {
+      for (const length of [16_385, 2 ** 16 - 1]) {
+        const boxed = { op: "log", level: "info", message: Object("x".repeat(length)) };
+        const outcome = outbound(boxed, toRack);
+        expect(outcome.act === "send" && outcome.message === boxed).toBe(true);
+        expect(isControlNotice(boxed)).toBe(false);
+      }
       // Boxed strings of 2^16 characters or more in all can't cross, so the walk drops one of 2^24
       // as malformed, as it drops any log notice that can't cross.
       // @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
@@ -271,15 +259,14 @@ describe("outbound()", () => {
       expect(outbound(longer, toRack)).toEqual({ act: "malformed" });
     });
 
-    // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
-    test("keeps 979 characters where the 980th is the first half of a surrogate pair", () => {
-      const message = `${"x".repeat(979)}😀${"x".repeat(2 ** 24 - 981)}`;
-      expect(message).toHaveLength(2 ** 24);
-      const notice = { op: "log", level: "info", message };
-      expect(sentNotice(outbound(notice, toRack), 1_023)).toEqual({
-        ...notice,
-        message: `${"x".repeat(979)}${note}`,
-      });
+    // Toward the device or a link, a message of the kind isn't a log notice of the device's, and
+    // goes on to its receiver's check.
+    test("is a log notice only toward the rack", () => {
+      const message = { op: "log", level: "info", message: "x".repeat(16_385) };
+      for (const lane of [toProvider, toConsumerOnLink, toDevice]) {
+        const outcome = outbound(message, lane);
+        expect(outcome.act === "send" && outcome.message === message).toBe(true);
+      }
     });
   });
 });
