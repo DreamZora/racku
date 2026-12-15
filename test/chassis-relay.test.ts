@@ -39,11 +39,12 @@ import {
   sendFailure,
 } from "../src/chassis/relay.ts";
 import {
+  CROSSING_BOUNDS,
+  type CrossingBounds,
   inputError,
   outputError,
   replyError,
   requestError,
-  type StringBounds,
 } from "../src/chassis/wire.ts";
 import { LOG_DATA_MAX, type WireError, writeLogData } from "../src/errors.ts";
 import { isControlNotice, type Taken } from "../src/protocol.ts";
@@ -372,9 +373,10 @@ describe("refusal()", () => {
 });
 
 describe("strings too long to cross a process", () => {
-  // Smaller bounds, of a few thousand characters, passed through outbound() and refusal(), so
-  // that no test holds a long string. The cut of an error's message, 1,024 characters, crosses.
-  const bounds: StringBounds = { string: 4_096, boxed: 2_048 };
+  // Smaller bounds on strings, of a few thousand characters, passed through outbound() and
+  // refusal(), so that no test holds a long string, with the relays' count, which these messages
+  // stay far below. The cut of an error's message, 1,024 characters, crosses.
+  const bounds: CrossingBounds = { ...CROSSING_BOUNDS, string: 4_096, boxed: 2_048 };
   const long = "x".repeat(bounds.string);
   const shorter = "x".repeat(bounds.string - 1);
   const note = "… (message cut: too long to cross a process)";
@@ -817,6 +819,261 @@ describe("strings too long to cross a process", () => {
     expect(refusal(failed, toConsumerOnLink)).toEqual(
       send({ t: "result", id: 4, ok: false, error: { code: "E", message: long } }),
     );
+  });
+});
+
+describe("messages whose objects and keys reach the bound", () => {
+  // A smaller count, of a few thousand, passed through outbound() and refusal(), so that no test
+  // builds a large message, with the relays' bounds on strings.
+  const bounds: CrossingBounds = { ...CROSSING_BOUNDS, count: 4_096 };
+  const out = (message: unknown, lane: Lane): Outcome => outbound(message, lane, bounds);
+  const send = (message: unknown): Outcome => ({ act: "send", message, x: [], back: [] });
+
+  /**
+   * The count of plain data as the walk counts it, for objects and arrays that hold no other
+   * property and no value twice: each object and each array one, each key of an object one, and
+   * each index of an array one, holes included.
+   */
+  const counted = (value: unknown): number => {
+    if (typeof value !== "object" || value === null) return 0;
+    if (Array.isArray(value)) {
+      let count = 1 + value.length;
+      for (const item of value) count += counted(item);
+      return count;
+    }
+    let count = 1;
+    for (const child of Object.values(value)) count += 1 + counted(child);
+    return count;
+  };
+
+  /** A message that `make` builds around an array of zeros, the filler, by its count. */
+  type Make = (filler: number[]) => Record<string, unknown>;
+
+  /**
+   * `make`'s message with a filler whose length brings the message's count to the bound, and the
+   * same with a filler one shorter, whose count is one less. Each index of the filler counts one.
+   */
+  const edge = (make: Make): [Record<string, unknown>, Record<string, unknown>] => {
+    const length = bounds.count - counted(make([]));
+    return [make(new Array(length).fill(0)), make(new Array(length - 1).fill(0))];
+  };
+
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
+  test("a call that reaches it, in its input or in another field, fails with RACK_INVALID_INPUT, back to its caller, and its input stream is cancelled", () => {
+    const calls: Make[] = [
+      (filler) => ({
+        t: "call",
+        id: 7,
+        member: "put",
+        input: { key: filler },
+        deadline: 1,
+        idle: 1,
+      }),
+      (filler) => ({
+        t: "call",
+        id: 7,
+        member: "put",
+        input: 1,
+        deadline: 1,
+        idle: 1,
+        extra: filler,
+      }),
+    ];
+    for (const make of calls) {
+      const [at, below] = edge(make);
+      expect(out(at, toProvider)).toEqual({
+        act: "back",
+        back: [{ t: "result", id: 7, ok: false, error: inputError("kv") }],
+      });
+      expect(out(below, toProvider)).toEqual(send(below));
+    }
+    const [streamed] = edge((input) => ({
+      t: "call",
+      id: 8,
+      member: "put",
+      input,
+      stream: ["b", 3],
+    }));
+    expect(out(streamed, toProvider)).toEqual({
+      act: "back",
+      back: [
+        { t: "result", id: 8, ok: false, error: inputError("kv") },
+        { t: "stream", k: "cancel", s: 3, error: inputError("kv") },
+      ],
+    });
+  });
+
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
+  test("a result that succeeded and reaches it gives RACK_INVALID_OUTPUT in its place, and its output stream is cancelled", () => {
+    const lanes: [Lane, string][] = [
+      [toConsumerOnLink, "memkv.kv"],
+      [toConsumerOnData, "memkv"],
+    ];
+    for (const [lane, where] of lanes) {
+      const failure = { t: "result", id: 2, ok: false, error: outputError(where) };
+      const [at, below] = edge((filler) => ({
+        t: "result",
+        id: 2,
+        ok: true,
+        value: { v: filler },
+      }));
+      expect(out(at, lane)).toEqual(send(failure));
+      expect(out(below, lane)).toEqual(send(below));
+      const [streamed] = edge((value) => ({
+        t: "result",
+        id: 2,
+        ok: true,
+        value,
+        stream: [null, 5],
+      }));
+      expect(out(streamed, lane)).toEqual({
+        act: "send",
+        message: failure,
+        x: [],
+        back: [{ t: "stream", k: "cancel", s: 5, error: outputError(where) }],
+      });
+    }
+  });
+
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
+  test("an event that reaches it doesn't arrive, and is reported as taken", () => {
+    const [at, below] = edge((payload) => ({ t: "event", event: "changed", payload }));
+    expect(out(at, toConsumerOnLink)).toEqual({ act: "event", event: "changed" });
+    // A data channel carries no events.
+    expect(out(at, toConsumerOnData)).toEqual({ act: "malformed" });
+    expect(out(below, toConsumerOnLink)).toEqual(send(below));
+  });
+
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
+  test("a request of the rack that reaches it, in a configuration, a state, or another field, fails with RACK_INVALID_CONFIG, back to the rack", () => {
+    const requests: [Make, string][] = [
+      [(filler) => ({ id: 1, op: "boot", name: "store", config: { limit: filler } }), "boot"],
+      [(config) => ({ id: 2, op: "describe", config }), "describe"],
+      [(state) => ({ id: 3, op: "hook", hook: "restore", state, from: "abc" }), "restore"],
+      [
+        (extra) => ({ id: 4, op: "link", need: "kv", link: 9, provider: "memkv.kv", extra }),
+        "link",
+      ],
+    ];
+    for (const [make, what] of requests) {
+      const [at, below] = edge(make);
+      expect(out(at, toDevice)).toEqual({
+        act: "back",
+        back: [{ id: at.id, ok: false, error: requestError("store", what) }],
+      });
+      expect(out(below, toDevice)).toEqual(send(below));
+    }
+  });
+
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
+  test("a reply that succeeded and reaches it gives RACK_HOOK_FAILED in its place", () => {
+    const [at, below] = edge((counts) => ({ id: 4, ok: true, value: { counts } }));
+    expect(out(at, toRack)).toEqual(send({ id: 4, ok: false, error: replyError("snapshot") }));
+    expect(out(below, toRack)).toEqual(send(below));
+    // FRU data, or any other value.
+    const [fru] = edge((extra) => ({ id: 5, ok: true, value: { model: "m", height: 1, extra } }));
+    expect(out(fru, toRack)).toEqual(send({ id: 5, ok: false, error: replyError("a request") }));
+  });
+
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
+  test("an error whose data reaches it crosses with its code and its message, without its data", () => {
+    const failed = (data: unknown) => ({ code: "E_MINE", message: "failed", data });
+    const errors: [Make, Lane][] = [
+      [(data) => ({ t: "result", id: 4, ok: false, error: failed(data) }), toConsumerOnLink],
+      [(data) => ({ t: "result", id: 4, ok: false, error: failed(data) }), toConsumerOnData],
+      [(data) => ({ t: "stream", k: "error", s: 6, error: failed(data) }), toProvider],
+      [(data) => ({ t: "stream", k: "error", s: 6, error: failed(data) }), toConsumerOnLink],
+      [(data) => ({ t: "stream", k: "cancel", s: 6, error: failed(data) }), toProvider],
+      [(data) => ({ t: "stream", k: "cancel", s: 6, error: failed(data) }), toConsumerOnData],
+      [(data) => ({ id: 9, ok: false, error: failed(data) }), toRack],
+      [(data) => ({ op: "answer", id: 1, ok: false, error: failed(data) }), toDevice],
+    ];
+    for (const [make, lane] of errors) {
+      const [at, below] = edge(make);
+      expect(out(at, lane)).toEqual(send({ ...at, error: { code: "E_MINE", message: "failed" } }));
+      expect(out(below, lane)).toEqual(send(below));
+    }
+    // A down or a drop request whose error's message fits is a request of the rack, as any.
+    const requests: [Make, string][] = [
+      [(data) => ({ id: 2, op: "down", need: "kv", link: 9, error: failed(data) }), "down"],
+      [(data) => ({ id: 3, op: "drop", link: 9, error: failed(data) }), "drop"],
+    ];
+    for (const [make, what] of requests) {
+      const [at, below] = edge(make);
+      expect(out(at, toDevice)).toEqual({
+        act: "back",
+        back: [{ id: at.id, ok: false, error: requestError("store", what) }],
+      });
+      expect(out(below, toDevice)).toEqual(send(below));
+    }
+  });
+
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
+  test("drops as malformed a notice of the Worker host, or a message of another kind without a refusal, that reaches it", () => {
+    const messages: [Make, Lane][] = [
+      [(data) => ({ op: "log", level: "warn", message: "forged", data }), toRack],
+      [
+        (extra) => ({ op: "watchdog", index: 0, armed: { name: "loop", timeout: 1_000, extra } }),
+        toRack,
+      ],
+      [
+        (extra) => ({
+          op: "ask",
+          id: 1,
+          ask: { kind: "reserve", hostname: "h", declared: 8_080, ordinal: 0, port: 0, extra },
+        }),
+        toRack,
+      ],
+      [
+        (certificates) => ({
+          op: "listeners",
+          listeners: [{ index: 0, url: "u", listening: true, certificates }],
+        }),
+        toRack,
+      ],
+      [(value) => ({ t: "hold", token: 1, value }), toProvider],
+      [(value) => ({ t: "hold", token: 1, value }), toConsumerOnLink],
+      [(value) => ({ t: "taken", count: 1, value }), toProvider],
+      [(value) => ({ t: "sub", event: "e", value }), toProvider],
+      [(value) => ({ t: "unsub", event: "e", value }), toProvider],
+      [(value) => ({ t: "cancel", id: 1, value }), toProvider],
+      [(data) => ({ t: "stream", k: "chunk", s: 1, data }), toProvider],
+      [(data) => ({ t: "stream", k: "chunk", s: 1, data }), toConsumerOnLink],
+      [(value) => ({ t: "stream", k: "end", s: 1, value }), toConsumerOnData],
+      [(value) => ({ t: "stream", k: "credit", s: 1, bytes: 1, value }), toProvider],
+      [(value) => ({ op: "answer", id: 1, ok: true, value }), toDevice],
+    ];
+    for (const [make, lane] of messages) {
+      const [at, below] = edge(make);
+      expect({ at, outcome: out(at, lane) }).toEqual({ at, outcome: { act: "malformed" } });
+      expect(out(below, lane)).toEqual(send(below));
+    }
+    // A message that is itself an array, whose length brings its count to the bound.
+    const array = new Array(bounds.count - 1).fill(0);
+    for (const lane of [toProvider, toConsumerOnLink, toConsumerOnData, toDevice, toRack]) {
+      expect(out(array, lane)).toEqual({ act: "malformed" });
+    }
+  });
+
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#the-bound
+  test("outbound() counts to 2^22 when no bound is passed", () => {
+    // The call counts 8 beside its input's indices: itself, its six keys, and its input.
+    const call = (length: number) => ({
+      t: "call",
+      id: 7,
+      member: "put",
+      input: new Array(length),
+      deadline: 1,
+      idle: 1,
+    });
+    const refused: Outcome = {
+      act: "back",
+      back: [{ t: "result", id: 7, ok: false, error: inputError("kv") }],
+    };
+    expect(outbound(call(2 ** 22 - 8), toProvider)).toEqual(refused);
+    const fits = call(2 ** 22 - 9);
+    const outcome = outbound(fits, toProvider);
+    expect(outcome.act === "send" && outcome.message === fits).toBe(true);
   });
 });
 

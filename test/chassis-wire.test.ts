@@ -1,10 +1,11 @@
 /**
  * Tests of the wire between a chassis bridge and its host, `src/chassis/wire.ts`: the walk that
  * finds what can't cross a process, at any depth and in every container that a structured clone
- * carries, strings too long to cross among it; the child's first message and its token; the
- * envelopes that the bridge checks; the ports and counters that a control request hands over; the
- * errors of refusals; and the note of a message cut because it was too long to cross, with the
- * most characters of such a message.
+ * carries, strings too long to cross among it, and its count of a message's objects and keys,
+ * from which it refuses a message; the child's first message and its token; the envelopes that the
+ * bridge checks; the ports and counters that a control request hands over; the errors of
+ * refusals; and the note of a message cut because it was too long to cross, with the most
+ * characters of such a message.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261210_082430-chassis-form.md#the-channel
@@ -14,13 +15,17 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import {
   BOXED_TOO_LONG,
   bunBuild,
+  COUNT_TOO_HIGH,
   COUNTERS_MS,
+  CROSSING_BOUNDS,
+  type CrossingBounds,
   type CrossingRequest,
   CUT_LOG_MESSAGE_MAX,
   crossing,
@@ -35,9 +40,7 @@ import {
   replyError,
   requestError,
   restorePorts,
-  STRING_BOUNDS,
   STRING_TOO_LONG,
-  type StringBounds,
   sameToken,
   stripPorts,
   TOKEN_VAR,
@@ -125,8 +128,11 @@ describe("crossing()", () => {
   });
 
   // The boxed string of 10,000,000 characters is past the bound on boxed strings, so the walk
-  // refuses it now, where it passed it before that bound.
+  // refuses it now, where it passed it before that bound. Its characters count among the
+  // message's keys too, 10,000,000, so the bounds below which it passes take a count that the
+  // message doesn't reach.
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#impact
   test("refuses a boxed string past the boxed bound by its length, so its time doesn't grow with the string's length", () => {
     // Bun's clone keeps a String object, whose indices are its characters, and none of its
     // properties.
@@ -134,10 +140,12 @@ describe("crossing()", () => {
     let started = performance.now();
     expect(crossing(message)).toBeUndefined();
     expect(performance.now() - started).toBeLessThan(1000);
-    // Below a bound that it doesn't reach, the walk passes it as quickly: it reads the string's
+    // Below bounds that it doesn't reach, the walk passes it as quickly: it reads the string's
     // length, and lists none of its characters.
     started = performance.now();
-    expect(crossing(message, { string: STRING_TOO_LONG, boxed: 2 ** 24 })).toEqual([]);
+    expect(crossing(message, { string: STRING_TOO_LONG, boxed: 2 ** 24, count: 2 ** 24 })).toEqual(
+      [],
+    );
     expect(performance.now() - started).toBeLessThan(1000);
   });
 
@@ -219,24 +227,40 @@ describe("crossing()", () => {
     expect(crossing(structuredClone(chain(40_001, sab())))).toBeUndefined();
   });
 
-  test("walks only the items that a sparse array holds, whatever its length", () => {
-    // Bun's serializer takes seconds for such an array, but the walk takes none.
-    const sparse: unknown[] = [];
-    sparse[2 ** 32 - 2] = sab();
-    const started = performance.now();
-    expect(crossing(sparse)).toBeUndefined();
-    sparse[2 ** 32 - 2] = "text";
-    expect(crossing(sparse)).toEqual([]);
+  // This test held that the walk passes an array of length 2^32 - 1 whose only item is text,
+  // reading only the items that it holds. Each index of an array counts now, holes included, by
+  // the array's length, which the walk compares with what the count has left before it reads the
+  // array: such an array is refused at once, unread, and one that fits is read by index.
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#what-counts
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
+  test("refuses an array of length 2^32 - 1 by its length at once, whatever it holds, and reads one of length 2^22 - 2 by index, each within 1,000 ms", () => {
+    const longest: unknown[] = [];
+    longest[2 ** 32 - 2] = "text";
+    let started = performance.now();
+    expect(crossing(longest)).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(1000);
+    // Its count is 2^22 - 1: the array and its 2^22 - 2 indices. The walk reads each index, so it
+    // finds a value that can't cross at the last.
+    const fits: unknown[] = [];
+    fits[2 ** 22 - 3] = "text";
+    started = performance.now();
+    expect(crossing(fits)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(1000);
+    fits[2 ** 22 - 3] = sab();
+    started = performance.now();
+    expect(crossing(fits)).toBeUndefined();
     expect(performance.now() - started).toBeLessThan(1000);
   });
 });
 
 describe("crossing() and strings too long to cross a process", () => {
-  // Smaller bounds, of a few thousand characters, so that no test holds a long string. The bound
-  // on strings stays above the 1,024 characters of an error's message that a refusal cuts.
-  const bounds: StringBounds = { string: 4_096, boxed: 2_048 };
+  // Smaller bounds on strings, of a few thousand characters, so that no test holds a long string,
+  // with the relays' count, which these messages stay far below. The bound on strings stays above
+  // the 1,024 characters of an error's message that a refusal cuts.
+  const bounds: CrossingBounds = { ...CROSSING_BOUNDS, string: 4_096, boxed: 2_048 };
 
-  /** A sparse array, which the walk lists by its keys, with `item` far past its first item. */
+  /** A sparse array, which the walk reads by index, with `item` far past its first item. */
   const sparse = (item: unknown): unknown[] => {
     const array: unknown[] = [1];
     array[10_000] = item;
@@ -406,10 +430,16 @@ describe("crossing() and strings too long to cross a process", () => {
 
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
-  test("the two lengths are 2^28 and 2^16, which the walk takes when no bound is passed", () => {
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#the-bound
+  test("the two lengths and the count are 2^28, 2^16, and 2^22, which the walk takes when no bound is passed", () => {
     expect(STRING_TOO_LONG).toBe(268_435_456);
     expect(BOXED_TOO_LONG).toBe(65_536);
-    expect(STRING_BOUNDS).toEqual({ string: STRING_TOO_LONG, boxed: BOXED_TOO_LONG });
+    expect(COUNT_TOO_HIGH).toBe(4_194_304);
+    expect(CROSSING_BOUNDS).toEqual({
+      string: STRING_TOO_LONG,
+      boxed: BOXED_TOO_LONG,
+      count: COUNT_TOO_HIGH,
+    });
     // Strings of 2^28 and 2^28 - 1 characters that concatenation makes of one of 2^20 without
     // copying it, so that the test holds 1 MiB of characters. The walk reads only their length.
     // Their checks compare booleans, which a failure prints, and not the strings.
@@ -429,6 +459,210 @@ describe("crossing() and strings too long to cross a process", () => {
     expect(crossing(below)?.length).toBe(0);
     expect(crossing([Object("x".repeat(2 ** 16))])).toBeUndefined();
     expect(crossing([Object("x".repeat(2 ** 16 - 1))])).toEqual([]);
+    // An array of holes counts one, and each index one: 2^22 with 2^22 - 1 indices.
+    expect(crossing(new Array(2 ** 22 - 1))).toBeUndefined();
+    expect(crossing(new Array(2 ** 22 - 2))).toEqual([]);
+  });
+});
+
+describe("crossing() and the count of a message's objects and keys", () => {
+  // A smaller count, of a few thousand, so that no test builds a large message, with the relays'
+  // bounds on strings.
+  const bounds: CrossingBounds = { ...CROSSING_BOUNDS, count: 4_096 };
+
+  /**
+   * A message of `value` and an array of holes whose length brings the message's count to
+   * `count`: the message, an array of two, counts 3, the array of holes 1 and each of its indices
+   * 1, and `value` what it counts, `counted`.
+   */
+  const padded = (value: unknown, counted: number, count: number): unknown[] => [
+    value,
+    new Array(count - 4 - counted),
+  ];
+
+  /** A count that doesn't depend on the value: the same as built and as cloned. */
+  const fixed =
+    (count: number) =>
+    (_value: unknown): number =>
+      count;
+
+  /**
+   * Values of each way of counting that the decision lists, each with its count as that decision
+   * has it, of the value as built or as cloned.
+   */
+  const ways = (): [string, unknown, (value: unknown) => number][] => {
+    const sparse: unknown[] = [];
+    sparse[99] = 1;
+    const shared = { k: 1 };
+    const before = new ArrayBuffer(8);
+    const after = new ArrayBuffer(8);
+    const twice = new ArrayBuffer(8);
+    return [
+      // An array counts one, and each index one, holes included, whatever it holds.
+      ["an array of holes", new Array(10), fixed(11)],
+      ["an array of primitives", [1, "two", null, undefined, true, 6n], fixed(7)],
+      ["a sparse array, by its length", sparse, fixed(101)],
+      // Its other own enumerable properties count one each.
+      ["an array's other properties", Object.assign([1, 2], { x: 1, y: "y" }), fixed(5)],
+      ["an object's keys", { a: 1, b: "b", c: null }, fixed(4)],
+      // Nested objects count one each, with their keys; a value held twice counts once.
+      ["nested objects", { a: {}, b: { c: [] } }, fixed(7)],
+      ["a value held twice", { a: shared, b: [shared, shared] }, fixed(8)],
+      // A map's entries and a set's items count only as the objects among them.
+      [
+        "a map's entries",
+        new Map<unknown, unknown>([
+          [1, 2],
+          ["k", "v"],
+          [{}, [1]],
+        ]),
+        fixed(4),
+      ],
+      ["a map's own property", Object.assign(new Map([[1, 2]]), { extra: 1 }), fixed(2)],
+      ["a set's items", new Set<unknown>([1, "two", { a: 1 }]), fixed(3)],
+      ["a set's own property", Object.assign(new Set([1]), { extra: 1 }), fixed(2)],
+      // A view counts one, and the buffer behind it two.
+      ["a typed array", new Uint8Array(16), fixed(3)],
+      ["a DataView", new DataView(new ArrayBuffer(8), 2), fixed(3)],
+      // A buffer counts two, once, whether the walk meets it before or after a view on it.
+      ["a buffer", new ArrayBuffer(8), fixed(2)],
+      ["a buffer before a view on it", { buffer: before, view: new Uint8Array(before) }, fixed(6)],
+      [
+        "a buffer after a view on it",
+        { deep: { buffer: after }, view: new Uint8Array(after) },
+        fixed(8),
+      ],
+      ["two views on one buffer", [new Uint8Array(twice), new DataView(twice, 2)], fixed(7)],
+      // A boxed string counts one, and each of its characters one.
+      ["a boxed string", Object("abcde"), fixed(6)],
+      // An error counts one, and each of its own properties one, enumerable or not, which its
+      // clone in Bun 1.4.4 has fewer of.
+      [
+        "an error",
+        Object.assign(new Error("m", { cause: 1 }), { extra: 2 }),
+        (error) => 1 + Object.getOwnPropertyNames(error).length,
+      ],
+      ["a DOMException", new DOMException("m", "AbortError"), fixed(1)],
+      [
+        "a date, a regular expression, and boxed primitives",
+        [new Date(0), /a/g, Object(1), Object(true), Object(10n)],
+        fixed(11),
+      ],
+    ];
+  };
+
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#what-counts
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
+  test("refuses a message whose count is the bound, and passes one whose count is one less, in each way of counting, as built and as cloned", () => {
+    for (const [way, value, counted] of ways()) {
+      for (const [form, walked] of [
+        ["as built", value],
+        ["as cloned", structuredClone(value)],
+      ] as const) {
+        const count = counted(walked);
+        const refused = crossing(padded(walked, count, bounds.count), bounds) === undefined;
+        const passed = crossing(padded(walked, count, bounds.count - 1), bounds) !== undefined;
+        expect({ way, form, refused, passed }).toEqual({ way, form, refused: true, passed: true });
+      }
+    }
+    // An error's own properties that aren't enumerable count too.
+    const error = Object.assign(new Error("m", { cause: 1 }), { extra: 2 });
+    expect(Object.keys(error)).toEqual(["extra"]);
+    expect(Object.getOwnPropertyNames(error)).toContain("cause");
+  });
+
+  // The message itself is an object, which counts one, so a bound of one refuses any object.
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#what-counts
+  test("counts the message itself, and nothing for a message that is a primitive", () => {
+    const one: CrossingBounds = { ...CROSSING_BOUNDS, count: 1 };
+    expect(crossing({}, one)).toBeUndefined();
+    expect(crossing([], one)).toBeUndefined();
+    expect(crossing({}, { ...CROSSING_BOUNDS, count: 2 })).toEqual([]);
+    for (const value of [1, "text", null, undefined, true, 10n]) {
+      expect(crossing(value, one)).toEqual([]);
+    }
+  });
+
+  // walkArray() read an array whose holes passed its items by more than 1,024 by `for...in`
+  // alone before this decision, which lists every key of an array with a hole before it gives the
+  // first, so that no count could stop it.
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
+  test("counts an array of more than 1,024 holes before its items by its length, and each object among its items, their keys, and its other properties once", () => {
+    /**
+     * `holes` holes, then two objects, one held twice, text, and a number, and another property
+     * that holds an object: the array 1, its length `holes` + 5, the objects 3 and 2, and its other
+     * property 1 with its object 2, so `holes` + 14 in all.
+     */
+    const array = (holes: number): unknown[] => {
+      const shared = { d: 4 };
+      const made: unknown[] = new Array(holes);
+      made.push({ a: 1, b: 2 }, shared, shared, "text", 5);
+      return Object.assign(made, { extra: { c: 3 } });
+    };
+    const holes = bounds.count - 14;
+    expect(holes).toBeGreaterThan(1_024);
+    for (const made of [array(holes), structuredClone(array(holes))]) {
+      expect(crossing(made, bounds)).toBeUndefined();
+    }
+    for (const made of [array(holes - 1), structuredClone(array(holes - 1))]) {
+      expect(crossing(made, bounds)).toEqual([]);
+    }
+  });
+
+  // The iterator of a map's entries makes a pair for each entry, which the collector frees at
+  // times of its own, so a test of the walk's memory would measure the collector as much as the
+  // walk: this one holds the walk away from that iterator instead.
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
+  test("reads a map by its keys and then its values, without the iterator of its entries", () => {
+    const strings: CrossingBounds = { ...CROSSING_BOUNDS, string: 4_096 };
+    const numbers = new Map<number, number>();
+    for (let index = 0; index < 1_000; index++) numbers.set(index, index * 2);
+    const messages: [string, unknown][] = [
+      ["a map of whole numbers", { input: numbers }],
+      ["a key that can't cross", { input: new Map([[new SharedArrayBuffer(8), 1]]) }],
+      ["a value that can't cross", { input: new Map([[1, new Blob(["x"])]]) }],
+      ["a key too long to cross", { input: new Map([["x".repeat(4_096), 1]]) }],
+      ["a value too long to cross", { input: new Map([[1, "x".repeat(4_096)]]) }],
+    ];
+    const entries = Map.prototype.entries;
+    const iterator = Map.prototype[Symbol.iterator];
+    const taken = (): never => {
+      throw new Error("the walk took a map's entries");
+    };
+    const outcomes: [string, ArrayBuffer[] | undefined][] = [];
+    try {
+      Map.prototype.entries = taken;
+      Map.prototype[Symbol.iterator] = taken;
+      for (const [what, message] of messages) outcomes.push([what, crossing(message, strings)]);
+    } finally {
+      Map.prototype.entries = entries;
+      Map.prototype[Symbol.iterator] = iterator;
+    }
+    expect(outcomes).toEqual([
+      ["a map of whole numbers", []],
+      ["a key that can't cross", undefined],
+      ["a value that can't cross", undefined],
+      ["a key too long to cross", undefined],
+      ["a value too long to cross", undefined],
+    ]);
+  });
+
+  // Before this decision, the walk read each item of such arrays: crossing() at bd1c8b7 passed
+  // the numbers after holes after about 4 s on the workstation.
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
+  test("with the real bound, refuses an array of 2^24 numbers, and one of 2^23 numbers after 1,025 holes, each within 1,000 ms", () => {
+    const numbers = new Array(2 ** 24).fill(0);
+    let started = performance.now();
+    expect(crossing({ input: numbers })).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(1000);
+    const afterHoles: unknown[] = new Array(1_025);
+    for (let index = 0; index < 2 ** 23; index++) afterHoles.push(index);
+    started = performance.now();
+    expect(crossing({ input: afterHoles })).toBeUndefined();
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 });
 

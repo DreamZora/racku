@@ -1,13 +1,15 @@
 /**
  * What the chassis relays, the bridge and the host, do with each message that they send over the
- * channel between them: they walk it, and refuse one that holds a value that can't cross a
- * process by its kind, a string too long for Bun's IPC among them, once the host has dropped a log
- * notice whose message passes the bound of a log entry's message; they take an error of `send()`
- * for a refusal, Bun's error for a message too large to serialize among them, a closed channel, or
- * a failure of their own; at the relay that sends a link's events over the channel, they count the
- * events that it sends and drops, and report each dropped one as taken; and they word their own
- * warnings, whose messages they cut and whose data they write as the Worker host does its own,
- * with each name that a warning holds, an event's or a device's, cut to 1,024 characters.
+ * channel between them: they walk it, and refuse by its kind one that holds a value that can't
+ * cross a process, a string too long for Bun's IPC among them, or whose objects and keys reach
+ * 2^22, which Bun's IPC lists one by one before it serializes the message, once the host has
+ * dropped a log notice whose message passes the bound of a log entry's message; they take an
+ * error of `send()` for a refusal, Bun's error for a message too large to serialize among them, a
+ * closed channel, or a failure of their own; at the relay that sends a link's events over the
+ * channel, they count the events that it sends and drops, and report each dropped one as taken;
+ * and they word their own warnings, whose messages they cut and whose data they write as the
+ * Worker host does its own, with each name that a warning holds, an event's or a device's, cut to
+ * 1,024 characters.
  *
  * A relay reads the fields of a message that it passes on only to act on it: to refuse it, or to
  * drop the data of its error, it reads the message's kind, id, and stream, an event's name, a
@@ -53,11 +55,15 @@
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-too-large-to-serialize
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
  */
 import { cutMessage, cutText, LOG_MESSAGE_MAX, type WireError, writeLogData } from "../errors.ts";
 import type { LogNotice, Taken } from "../protocol.ts";
 import type { StreamSlot } from "../streams.ts";
 import {
+  CROSSING_BOUNDS,
+  type CrossingBounds,
   CUT_LOG_MESSAGE_MAX,
   crossing,
   inputError,
@@ -65,8 +71,6 @@ import {
   outputError,
   replyError,
   requestError,
-  STRING_BOUNDS,
-  type StringBounds,
 } from "./wire.ts";
 
 /** A relay: the bridge, in a Worker of the rack's process, or the host, on the child's main thread. */
@@ -123,22 +127,27 @@ const MALFORMED: Outcome = { act: "malformed" };
 /**
  * What a relay does with a message that it would send over its channel: it walks the message,
  * sends one that can cross with the buffers to move, and refuses one that can't by its kind, as
- * {@link refusal} does, such as one that holds a string too long to cross a process. Toward the
+ * {@link refusal} does, such as one that holds a string too long to cross a process, or whose
+ * objects and keys reach the count from which the walk refuses them, `COUNT_TOO_HIGH`. The walk
+ * refuses such a message at once for an array whose length reaches what the count has left, and
+ * after the listing of an object's own keys, which comes before it can count them. Toward the
  * rack, at the host, it first drops as malformed a log notice whose message passes the bound, as
  * {@link isTooLong} tells it, so that nothing of it crosses.
  *
  * @param message The message as the relay received it, a structured clone.
  * @param lane The channel and the direction of the message.
- * @param bounds The lengths from which the walk refuses strings, `STRING_BOUNDS` unless a test
+ * @param bounds The bounds from which the walk refuses a message, `CROSSING_BOUNDS` unless a test
  *   passes others.
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
  */
 export function outbound(
   message: unknown,
   lane: Lane,
-  bounds: StringBounds = STRING_BOUNDS,
+  bounds: CrossingBounds = CROSSING_BOUNDS,
 ): Outcome {
   if (lane.to === "rack" && isTooLong(message)) return MALFORMED;
   const buffers = crossing(message, bounds);
@@ -163,10 +172,11 @@ function isTooLong(message: unknown): boolean {
 
 /**
  * The outcome of a message that can't cross a process, by its kind: one in which the walk found a
- * value that can't cross, a string too long to cross among them, or one that `send()` refused, as
- * {@link sendFailure} tells: with a `DataCloneError` or a `RangeError`, such as one that holds a
- * `WebAssembly.Module`, or nests deeper than Bun's serializer carries, or with the `TypeError` of
- * a message whose serialized form passes Bun's cap.
+ * value that can't cross, a string too long to cross among them, or objects and keys whose count
+ * reaches its bound, or one that `send()` refused, as {@link sendFailure} tells: with a
+ * `DataCloneError` or a `RangeError`, such as one that holds a `WebAssembly.Module`, or nests
+ * deeper than Bun's serializer carries, or with the `TypeError` of a message whose serialized form
+ * passes Bun's cap. Nothing of such a message reaches its receiver but what the outcome sends.
  *
  * - A call fails with `RACK_INVALID_INPUT`, back to its caller, and so does its input stream.
  * - A result that succeeded fails with `RACK_INVALID_OUTPUT`, sent on in its place, and its output
@@ -191,24 +201,27 @@ function isTooLong(message: unknown): boolean {
  *   dropped it: the host drops one that can't cross, with its warning for the control port,
  *   {@link forgedControl}. It holds for a watchdog, an ask, and a listeners notice, though the
  *   Worker host itself sends a watchdog's name or an ask's host name as long as the device gives
- *   it. So is a message whose fields that the outcome reads fail: a kind, an id, or a stream slot
- *   of the wrong type, an event's name or an error's code or message that isn't text.
+ *   it; its own notices hold a few objects and keys, so only code that took a port, or a defect,
+ *   sends one whose count reaches the bound. So is a message whose fields that the outcome reads
+ *   fail: a kind, an id, or a stream slot of the wrong type, an event's name or an error's code or
+ *   message that isn't text.
  *
  * @param message The message that can't cross, as the relay received it.
  * @param lane The channel and the direction of the message.
- * @param bounds The lengths from which the walk refuses strings, `STRING_BOUNDS` unless a test
+ * @param bounds The bounds from which the walk refuses a message, `CROSSING_BOUNDS` unless a test
  *   passes others: the cut of an error's message and the refusal of its code start at
- *   `bounds.string`.
+ *   `bounds.string`, and a `down` or a `drop` request so cut is walked again with them.
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-log-notice-that-cant-cross
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
  */
 export function refusal(
   message: unknown,
   lane: Lane,
-  bounds: StringBounds = STRING_BOUNDS,
+  bounds: CrossingBounds = CROSSING_BOUNDS,
 ): Outcome {
   if (!isRecord(message)) return MALFORMED;
   switch (lane.to) {
@@ -226,7 +239,7 @@ export function refusal(
 function towardProvider(
   message: Record<string, unknown>,
   where: string,
-  bounds: StringBounds,
+  bounds: CrossingBounds,
 ): Outcome {
   switch (message.t) {
     case "call": {
@@ -246,7 +259,7 @@ function towardConsumer(
   message: Record<string, unknown>,
   where: string,
   link: boolean,
-  bounds: StringBounds,
+  bounds: CrossingBounds,
 ): Outcome {
   switch (message.t) {
     case "result": {
@@ -274,7 +287,7 @@ function towardConsumer(
 function towardDevice(
   message: Record<string, unknown>,
   where: string,
-  bounds: StringBounds,
+  bounds: CrossingBounds,
 ): Outcome {
   if (!Number.isSafeInteger(message.id)) return MALFORMED;
   if (message.op === "answer") {
@@ -309,7 +322,7 @@ function towardDevice(
  */
 function cutDownOrDrop(
   message: Record<string, unknown>,
-  bounds: StringBounds,
+  bounds: CrossingBounds,
 ): Outcome | undefined {
   if (message.op !== "down" && message.op !== "drop") return undefined;
   if (!isWireError(message.error) || message.error.message.length < bounds.string) return undefined;
@@ -323,7 +336,7 @@ function cutDownOrDrop(
 function towardRack(
   message: Record<string, unknown>,
   requested: (id: number) => string | undefined,
-  bounds: StringBounds,
+  bounds: CrossingBounds,
 ): Outcome {
   // A reply carries no `op`, as `isControlNotice()` reads it. A notice has no refusal, a log
   // notice included, whose data the Worker host writes as text that crosses.
@@ -350,7 +363,7 @@ function towardRack(
 function streamWithoutData(
   message: Record<string, unknown>,
   refused: WireError,
-  bounds: StringBounds,
+  bounds: CrossingBounds,
 ): Outcome {
   if (!isWhole(message.s) || (message.k !== "error" && message.k !== "cancel")) return MALFORMED;
   if (!isWireError(message.error)) return MALFORMED;
@@ -372,7 +385,7 @@ function sendOnly(message: unknown): Outcome {
  *
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
  */
-function bare(error: WireError, bounds: StringBounds): WireError | undefined {
+function bare(error: WireError, bounds: CrossingBounds): WireError | undefined {
   if (error.code.length >= bounds.string) return undefined;
   if (error.message.length < bounds.string) return { code: error.code, message: error.message };
   const kept = cutText(error.message, CUT_LOG_MESSAGE_MAX - MESSAGE_CUT.length);
