@@ -584,9 +584,26 @@ describe("strings too long to cross a process", () => {
         expect((outcome.message as { error: WireError }).error.message).toHaveLength(1_024);
       }
     }
-    // A message a character shorter crosses whole, with the error's data.
-    for (const [sent, lane] of withError({ code: "E", message: shorter, data: 1 })) {
-      expect(out(sent, lane)).toEqual(send(sent));
+    // A message a character shorter, of one-byte or two-byte characters, isn't cut: the bound
+    // counts characters as `length` counts them. It crosses whole with the error's data, and
+    // without data that can't cross, which a refusal drops. A down or a drop request whose
+    // error's message fits is a request of the rack, as any.
+    for (const fill of ["x", "Ā"]) {
+      const message = fill.repeat(bounds.string - 1);
+      for (const [sent, lane] of withError({ code: "E", message, data: 1 })) {
+        expect(out(sent, lane)).toEqual(send(sent));
+      }
+      for (const [sent, lane] of withError({ code: "E", message, data: sab() })) {
+        const refused = sent.op === "down" || sent.op === "drop";
+        expect(out(sent, lane)).toEqual(
+          refused
+            ? {
+                act: "back",
+                back: [{ id: sent.id, ok: false, error: requestError("store", String(sent.op)) }],
+              }
+            : send({ ...sent, error: { code: "E", message } }),
+        );
+      }
     }
   });
 
@@ -669,9 +686,12 @@ describe("strings too long to cross a process", () => {
         });
       }
     }
-    // An error whose code is a character shorter keeps it.
-    for (const [sent, lane] of withError({ code: shorter, message: long, data: sab() })) {
-      expect(out(sent, lane)).toEqual(send({ ...sent, error: { code: shorter, message: cut } }));
+    // An error whose code is a character shorter, of one-byte or two-byte characters, keeps it.
+    for (const fill of ["x", "Ā"]) {
+      const code = fill.repeat(bounds.string - 1);
+      for (const [sent, lane] of withError({ code, message: long, data: sab() })) {
+        expect(out(sent, lane)).toEqual(send({ ...sent, error: { code, message: cut } }));
+      }
     }
   });
 

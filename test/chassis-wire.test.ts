@@ -288,75 +288,105 @@ describe("crossing() and strings too long to cross a process", () => {
       [`${place}, in a map's value in a set`, new Set([new Map([["key", { value }]])])],
     ]);
 
+  /**
+   * A one-byte and a two-byte character: the bound counts characters as `length` counts them,
+   * whatever their width.
+   */
+  const fills = ["x", "Ā"];
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
-  test("refuses a string of the bound's length in each place that it reads, at any depth, and in the clone", () => {
-    const long = "x".repeat(bounds.string);
-    for (const [place, value] of nested(long)) {
-      expect({ place, crosses: crossing(value, bounds) !== undefined }).toEqual({
-        place,
-        crosses: false,
-      });
-      const clone = structuredClone(value);
-      expect({ place, clone: crossing(clone, bounds) !== undefined }).toEqual({
-        place,
-        clone: false,
-      });
+  test("refuses a string of the bound's length, of one-byte or two-byte characters, in each place that it reads, at any depth, and in the clone", () => {
+    for (const fill of fills) {
+      const long = fill.repeat(bounds.string);
+      for (const [place, value] of nested(long)) {
+        expect({ fill, place, crosses: crossing(value, bounds) !== undefined }).toEqual({
+          fill,
+          place,
+          crosses: false,
+        });
+        const clone = structuredClone(value);
+        expect({ fill, place, clone: crossing(clone, bounds) !== undefined }).toEqual({
+          fill,
+          place,
+          clone: false,
+        });
+      }
     }
   });
 
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
-  test("passes a string a character shorter in each place that it reads, at any depth, and in the clone", () => {
-    const shorter = "x".repeat(bounds.string - 1);
-    for (const [place, value] of nested(shorter)) {
-      expect({ place, buffers: crossing(value, bounds) }).toEqual({ place, buffers: [] });
-      expect({ place, clone: crossing(structuredClone(value), bounds) }).toEqual({
-        place,
-        clone: [],
-      });
+  test("passes a string a character shorter, of one-byte or two-byte characters, in each place that it reads, at any depth, and in the clone", () => {
+    for (const fill of fills) {
+      const shorter = fill.repeat(bounds.string - 1);
+      for (const [place, value] of nested(shorter)) {
+        expect({ fill, place, buffers: crossing(value, bounds) }).toEqual({
+          fill,
+          place,
+          buffers: [],
+        });
+        expect({ fill, place, clone: crossing(structuredClone(value), bounds) }).toEqual({
+          fill,
+          place,
+          clone: [],
+        });
+      }
     }
   });
 
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
   test("reads the names and values of an error's own properties, which Bun 1.4.4's clone drops, in case a later Bun carries them", () => {
-    const long = "x".repeat(bounds.string);
-    const named = Object.assign(new Error("short"), { [long]: 1 });
-    const valued = Object.assign(new Error("short"), { extra: long });
-    const caused = new Error("short", { cause: long });
-    for (const error of [named, valued, caused]) {
-      expect(crossing(error, bounds)).toBeUndefined();
-      // The walk refuses the clone exactly when the clone kept the string.
-      const clone = structuredClone(error);
-      const kept = Object.getOwnPropertyNames(clone).some(
-        (key) => key === long || (clone as unknown as Record<string, unknown>)[key] === long,
-      );
-      expect(crossing(clone, bounds) === undefined).toBe(kept);
+    /** Errors that hold `text` as an own property's name, as its value, and as their cause. */
+    const errors = (text: string): Error[] => [
+      Object.assign(new Error("short"), { [text]: 1 }),
+      Object.assign(new Error("short"), { extra: text }),
+      new Error("short", { cause: text }),
+    ];
+    for (const fill of fills) {
+      const long = fill.repeat(bounds.string);
+      for (const error of errors(long)) {
+        expect(crossing(error, bounds)).toBeUndefined();
+        // The walk refuses the clone exactly when the clone kept the string.
+        const clone = structuredClone(error);
+        const kept = Object.getOwnPropertyNames(clone).some(
+          (key) => key === long || (clone as unknown as Record<string, unknown>)[key] === long,
+        );
+        expect(crossing(clone, bounds) === undefined).toBe(kept);
+      }
+      // A character shorter, it passes.
+      for (const error of errors(fill.repeat(bounds.string - 1))) {
+        expect(crossing(error, bounds)).toEqual([]);
+      }
     }
   });
 
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
-  test("refuses boxed strings of the boxed bound's length in all, one alone or several together", () => {
-    const boxed = (length: number): unknown => Object("x".repeat(length));
-    const refused: unknown[] = [
-      boxed(bounds.boxed),
-      { input: boxed(bounds.boxed) },
-      [boxed(1_024), boxed(1_024)],
-      { a: boxed(1_000), b: new Map([["key", boxed(1_000)]]), c: new Set([boxed(48)]) },
-      chain(5, [boxed(2_000), { deeper: [boxed(48)] }]),
-    ];
-    for (const value of refused) {
-      expect(crossing(value, bounds)).toBeUndefined();
-      expect(crossing(structuredClone(value), bounds)).toBeUndefined();
-    }
-    const passed: unknown[] = [
-      boxed(bounds.boxed - 1),
-      { input: boxed(bounds.boxed - 1) },
-      [boxed(1_024), boxed(1_023)],
-      { a: boxed(1_000), b: new Map([["key", boxed(1_000)]]), c: new Set([boxed(47)]) },
-      chain(5, [boxed(2_000), { deeper: [boxed(47)] }]),
-    ];
-    for (const value of passed) {
-      expect(crossing(value, bounds)).toEqual([]);
-      expect(crossing(structuredClone(value), bounds)).toEqual([]);
+  test("refuses boxed strings of the boxed bound's length in all, one alone or several together, of one-byte or two-byte characters", () => {
+    for (const fill of fills) {
+      const boxed = (length: number): unknown => Object(fill.repeat(length));
+      const refused: unknown[] = [
+        boxed(bounds.boxed),
+        { input: boxed(bounds.boxed) },
+        [boxed(1_024), boxed(1_024)],
+        { a: boxed(1_000), b: new Map([["key", boxed(1_000)]]), c: new Set([boxed(48)]) },
+        chain(5, [boxed(2_000), { deeper: [boxed(48)] }]),
+      ];
+      for (const value of refused) {
+        expect(crossing(value, bounds)).toBeUndefined();
+        expect(crossing(structuredClone(value), bounds)).toBeUndefined();
+      }
+      const passed: unknown[] = [
+        boxed(bounds.boxed - 1),
+        { input: boxed(bounds.boxed - 1) },
+        [boxed(1_024), boxed(1_023)],
+        { a: boxed(1_000), b: new Map([["key", boxed(1_000)]]), c: new Set([boxed(47)]) },
+        chain(5, [boxed(2_000), { deeper: [boxed(47)] }]),
+      ];
+      for (const value of passed) {
+        expect(crossing(value, bounds)).toEqual([]);
+        expect(crossing(structuredClone(value), bounds)).toEqual([]);
+      }
     }
   });
 
