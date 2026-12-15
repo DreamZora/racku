@@ -3,11 +3,11 @@
  * them, `src/chassis/relay.ts`: the outcome of a message that can't cross a process by its kind
  * and channel, the drop of a malformed one, a log notice that crosses with its data as the Worker
  * host writes it, and is dropped as malformed when it can't cross, the cut of a log message too
- * long to cross, and how long a message just below the cut takes to cross Bun's IPC, the outcomes
- * of strings too long to cross and the cut of an error's message, strings just below the bounds
- * that cross Bun's IPC whole, the errors of `send()` that Bun throws, the counts of a link's events
- * with which a relay reports a dropped event as taken, and the relays' warnings, whose data the
- * main thread's check of a log notice takes.
+ * long to cross, a notice at the bound of a log entry's message that crosses Bun's IPC whole, the
+ * outcomes of strings too long to cross and the cut of an error's message, strings just below the
+ * bounds that cross Bun's IPC whole, the errors of `send()` that Bun throws, the counts of a
+ * link's events with which a relay reports a dropped event as taken, and the relays' warnings,
+ * whose data the main thread's check of a log notice takes.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
@@ -16,6 +16,7 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#tests
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#tests
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
  */
 import { describe, expect, test } from "bun:test";
@@ -919,24 +920,19 @@ describe("sendFailure()", () => {
   });
 });
 
-describe("a log notice just below the cut, through Bun's IPC", () => {
+describe("a log notice at the bound of a log entry's message, through Bun's IPC", () => {
   /** What the Worker of `long-log-worker.ts`, which stands for the bridge, answers. */
   interface Arrival {
     failed?: string;
-    /** From the start of `send()` in the child until the Worker had the notice, by both clocks. */
-    crossing: number;
-    /** From the Worker's word to send until it had the notice, by the Worker's clock alone. */
-    span: number;
-    held: number;
     [field: string]: unknown;
   }
 
-  // @decision .agents/decisions/261212_043208-chassis-log-data.md#tests
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
   test.each([
     ["one-byte", "x"],
     ["two-byte", "Ā"],
   ])(
-    "a message of 2^24 - 1 %s characters crosses whole from a child into a Worker, within 1,000 ms",
+    "a message of 16,384 %s characters crosses whole from a child into a Worker, which the check takes",
     async (width, fill) => {
       // A receiver that fails to take the notice ends the Worker, as it would end the bridge's,
       // and not the test's process.
@@ -954,16 +950,9 @@ describe("a log notice just below the cut, through Bun's IPC", () => {
           worker.postMessage(width);
         });
         if (arrival.failed !== undefined) throw new Error(arrival.failed);
-        const { crossing, span, held, ...arrived } = arrival;
-        console.log(
-          `chassis: a log notice of 2^24 - 1 ${width} characters crossed Bun's IPC in ` +
-            `${crossing.toFixed(1)} ms, from the start of send() in the child until the Worker ` +
-            `had it, by the two processes' clocks; ${span.toFixed(1)} ms from the Worker's word ` +
-            `to send, by its clock alone; send() held the child for ${held.toFixed(1)} ms`,
-        );
-        expect(arrived).toEqual({
+        expect(arrival).toEqual({
           kind: "control",
-          length: 2 ** 24 - 1,
+          length: 16_384,
           head: `<${fill}${fill}`,
           tail: `${fill}${fill}>`,
           level: "info",
@@ -971,10 +960,6 @@ describe("a log notice just below the cut, through Bun's IPC", () => {
           taken: true,
           next: "sent",
         });
-        // The shortest watchdog timeout, past which the cut fails its purpose. The span contains
-        // the crossing, so it holds the crossing under the timeout without trusting the clocks of
-        // two processes.
-        expect(span).toBeLessThan(1_000);
       } finally {
         worker.terminate();
         await closed;

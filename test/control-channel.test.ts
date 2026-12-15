@@ -17,6 +17,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { type RackHandle, rack, type SlotStatus, slot, start } from "racku";
+import { writeLogData } from "../src/errors.ts";
+import { isControlNotice } from "../src/protocol.ts";
 import { errorOf, FIXTURES, Recorder, useRacks, waitFor } from "./fixtures/app.ts";
 
 const startRack = useRacks();
@@ -397,11 +399,15 @@ describe("replies", () => {
 });
 
 // The main thread takes a log notice's data only as JSON text within the bound of a device's log
-// data, as the Worker host writes it in the device's thread.
+// data, as the Worker host writes it in the device's thread, of which JSON writes no more, and its
+// message within the bound of a log entry's message, as the Worker host cuts it.
 // @doc docs/reference/reports.md#the-log
 // @doc docs/reference/limits.md#dropped-messages
+// @doc docs/reference/limits.md#supervision-and-history
 // @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
 // @decision .agents/decisions/261211_073412-device-log-data.md#tests
+// @decision .agents/decisions/261212_044259-log-entry-bounds.md#what-the-main-thread-takes
+// @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
 describe("log notices", () => {
   const notice = { op: "log", level: "info", message: "forged" };
   const forged = (rec: Recorder) => rec.logs.filter((entry) => entry.message === "forged");
@@ -415,6 +421,15 @@ describe("log notices", () => {
     ],
     ["a notice whose data is a text that JSON doesn't take", { ...notice, data: '{"a":' }],
     ['a notice whose cut is "yes"', { ...notice, cut: "yes" }],
+    // Texts of 4,096 characters, which JSON writes again in 18,019 and in 24,566.
+    [
+      "a notice whose data is 819 numbers written 1e20",
+      { ...notice, data: `[${Array(819).fill("1e20").join(",")}]` },
+    ],
+    [
+      "a notice whose data is 4,094 lone surrogates written raw",
+      { ...notice, data: `"${"\ud800".repeat(4_094)}"` },
+    ],
   ])("%s is dropped, with the one warning", async (_, message) => {
     const { running, rec } = await startRack(RACK);
     await call(running, "post", message);
@@ -431,6 +446,36 @@ describe("log notices", () => {
     expect(entry).toMatchObject({ level: "info", device: "forger", data: "x".repeat(4_094) });
     expect("cut" in entry).toBe(false);
     expect(dropped(rec)).toEqual([]);
+  });
+
+  test("a notice whose message takes 16,385 characters is dropped, with the one warning, and one of 16,384 passes", async () => {
+    const { running, rec } = await startRack(RACK);
+    await call(running, "post", { ...notice, message: "x".repeat(16_384) });
+    const passed = await waitFor(() => rec.logs.find((entry) => entry.message.startsWith("x")));
+    expect([passed.device, passed.message.length]).toEqual(["forger", 16_384]);
+    expect(dropped(rec)).toEqual([]);
+    await call(running, "post", { ...notice, message: "y".repeat(16_385) });
+    await droppedOnce(running, rec);
+    expect(rec.logs.filter((entry) => entry.message.startsWith("y"))).toEqual([]);
+  });
+
+  test("a notice whose data JSON writes again with its keys in another order passes, and the logger gets them in the order of JSON.parse", async () => {
+    const { running, rec } = await startRack(RACK);
+    await call(running, "post", { ...notice, data: '{"b":1,"1":2}' });
+    const entry = await waitFor(() => forged(rec)[0]);
+    expect(entry.data).toEqual({ 1: 2, b: 1 });
+    expect(Object.keys(entry.data as object)).toEqual(["1", "b"]);
+    expect(dropped(rec)).toEqual([]);
+  });
+
+  test("the Worker host's texts pass: what writeLogData() writes of a proxy whose ownKeys lists b before 1, and of a module namespace with exports named 10 and 9", async () => {
+    const proxy = new Proxy({ b: 1, 1: 2 }, { ownKeys: () => ["b", "1"] });
+    const namespace = await import("./fixtures/index-exports.ts");
+    const written = [writeLogData(proxy), writeLogData(namespace)];
+    expect(written).toEqual([{ data: '{"b":1,"1":2}' }, { data: '{"10":10,"9":9}' }]);
+    for (const data of written) {
+      expect(isControlNotice({ op: "log", level: "info", message: "m", ...data })).toBe(true);
+    }
   });
 });
 

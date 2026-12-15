@@ -23,7 +23,7 @@
  */
 import type { ConnectorInfo } from "./connector.ts";
 import type { HookName, LogLevel } from "./device.ts";
-import { LOG_DATA_MAX, type WireError } from "./errors.ts";
+import { LOG_DATA_MAX, LOG_MESSAGE_MAX, type WireError } from "./errors.ts";
 import type { InstanceMetrics } from "./metrics.ts";
 import type { CertificateInfo } from "./reports.ts";
 import { STREAM_PIECE, type StreamMessage, type StreamSlot } from "./streams.ts";
@@ -452,14 +452,16 @@ export interface ControlFailure {
  * Worker to main thread: a log entry for the management bus.
  *
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#what-the-main-thread-takes
  */
 export interface LogNotice {
   op: "log";
   level: LogLevel;
+  /** The entry's message, of at most {@link LOG_MESSAGE_MAX} characters, which the Worker host cut. */
   message: string;
   /**
    * The entry's data as JSON text, of at most {@link LOG_DATA_MAX} characters, which the Worker
-   * host wrote in the device's thread.
+   * host wrote in the device's thread, and of whose parsed value JSON writes no more.
    */
   data?: string;
   /** The Worker host cut the entry's data, which didn't fit the bound, and posts none. */
@@ -514,6 +516,7 @@ const PORT_MAX = 65_535;
  * @decision .agents/decisions/261210_082430-chassis-form.md#evidence
  * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#what-the-main-thread-takes
  */
 export function isControlNotice(value: unknown): value is ControlNotice {
   if (!isRecord(value)) return false;
@@ -529,6 +532,7 @@ export function isControlNotice(value: unknown): value is ControlNotice {
       return (
         LOG_LEVELS.has(value.level) &&
         typeof value.message === "string" &&
+        value.message.length <= LOG_MESSAGE_MAX &&
         (value.data === undefined || isLogData(value.data)) &&
         (value.cut === undefined || value.cut === true)
       );
@@ -604,16 +608,21 @@ const FRU_FIELDS: readonly (readonly [string, (fru: Record<string, unknown>) => 
 
 /**
  * Whether `value` is a log notice's data as the Worker host writes it: JSON text of at most
- * {@link LOG_DATA_MAX} characters, which `JSON.parse` takes. So the main thread takes no more of a
- * device's log data than the bound, whoever posts the notice.
+ * {@link LOG_DATA_MAX} characters, which `JSON.parse` takes, and of whose parsed value JSON writes
+ * at most as many. So the main thread takes no more of a device's log data than the bound, whoever
+ * posts the notice, and `--log json` and the feed's record write no more of it either: JSON writes
+ * some parsed values longer than their text, such as a lone surrogate written raw, which it
+ * escapes in six characters, or a number written with an exponent. The Worker host's text is
+ * JSON's own writing, which JSON writes again in as many characters, the keys of an object perhaps
+ * in another order.
  *
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#what-the-main-thread-takes
  */
 function isLogData(value: unknown): boolean {
   if (typeof value !== "string" || value.length > LOG_DATA_MAX) return false;
   try {
-    JSON.parse(value);
-    return true;
+    return JSON.stringify(JSON.parse(value)).length <= LOG_DATA_MAX;
   } catch {
     // Text that JSON doesn't take isn't data that the Worker host wrote.
     return false;
