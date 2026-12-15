@@ -7,7 +7,8 @@
  * outcomes of strings too long to cross and the cut of an error's message, strings just below the
  * bounds that cross Bun's IPC whole, the errors of `send()` that Bun throws, the counts of a
  * link's events with which a relay reports a dropped event as taken, and the relays' warnings,
- * whose data the main thread's check of a log notice takes.
+ * whose names and messages they cut, and whose data the main thread's check of a log notice
+ * takes.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
@@ -34,6 +35,7 @@ import {
   type Outcome,
   outbound,
   refusal,
+  relayEntry,
   sendFailure,
 } from "../src/chassis/relay.ts";
 import {
@@ -1499,5 +1501,33 @@ describe("the relays' warnings", () => {
       expect(to.message).toBe(`dropped a malformed message that the device sent to ${halved("d")}`);
       expect(data(to)).toEqual({ to: halved("d"), relay: side });
     }
+  });
+
+  // A device declares its name and the events of its connectors with no bound on their length.
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
+  test("that name a device or an event of 20,000 characters pass the main thread's check", () => {
+    const name = "n".repeat(20_000);
+    for (const side of ["bridge", "host"] as const) {
+      for (const warning of [
+        malformedFrom(name, side),
+        malformedTo(name, side),
+        droppedEvent(name, "memkv", side),
+        droppedEvent("changed", name, side),
+      ]) {
+        expect(isControlNotice(warning)).toBe(true);
+      }
+    }
+  });
+
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
+  test("cut a message of 20,000 characters to 16,384, the last …, as the Worker host cuts its own", () => {
+    const entry = relayEntry("warn", "m".repeat(20_000), { relay: "host" });
+    expect(entry.message.length).toBe(16_384);
+    // Compared as a boolean: a failed toBe() of a text of 16,384 characters prints it whole.
+    expect(entry.message === `${"m".repeat(16_383)}…`).toBe(true);
+    expect(entry.data).toBe('{"relay":"host"}');
+    expect(isControlNotice(entry)).toBe(true);
+    const whole = relayEntry("error", "m".repeat(16_384), { relay: "bridge" });
+    expect(whole.message === "m".repeat(16_384)).toBe(true);
   });
 });

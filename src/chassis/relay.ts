@@ -6,8 +6,8 @@
  * for a refusal, Bun's error for a message too large to serialize among them, a closed channel, or
  * a failure of their own; at the relay that sends a link's events over the channel, they count the
  * events that it sends and drops, and report each dropped one as taken; and they word their own
- * warnings, whose data they write as the Worker host writes its own, with each name that a warning
- * holds, an event's or a device's, cut to 1,024 characters.
+ * warnings, whose messages they cut and whose data they write as the Worker host does its own,
+ * with each name that a warning holds, an event's or a device's, cut to 1,024 characters.
  *
  * A relay reads the fields of a message that it passes on only to act on it: to refuse it, or to
  * drop the data of its error, it reads the message's kind, id, and stream, an event's name, a
@@ -54,7 +54,7 @@
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-too-large-to-serialize
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
  */
-import { cutText, LOG_MESSAGE_MAX, type WireError, writeLogData } from "../errors.ts";
+import { cutMessage, cutText, LOG_MESSAGE_MAX, type WireError, writeLogData } from "../errors.ts";
 import type { LogNotice, Taken } from "../protocol.ts";
 import type { StreamSlot } from "../streams.ts";
 import {
@@ -530,14 +530,24 @@ export class LinkRelay {
 }
 
 /**
- * A relay's own log entry, whose data it writes as the Worker host writes its own: JSON text
- * within the bound of a device's log data, by the same encoder, so that the main thread's check of
- * a log notice holds for the entry too.
+ * A relay's own log entry, whose message it cuts, and whose data it writes, as the Worker host
+ * does its own: the message to the bound of a log entry's message, 16,384 characters, its start
+ * with `…` last when it was longer, and the data as JSON text within the bound of a device's log
+ * data, by the same encoder. So the main thread's check of a log notice holds for the entry too.
+ * The warnings join each name, a device's or an event's, cut to {@link ENTRY_NAME_MAX} characters
+ * first, so that none meets the cut of the message, which stays as a guard.
  *
+ * Exported for the test of its cut; racku's entry points don't export it.
+ *
+ * @param level The entry's level.
+ * @param message The entry's message.
+ * @param data The entry's data, which it writes as JSON text.
+ * @returns The log notice of the entry.
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-the-main-thread-takes
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
  */
-function relayEntry(level: "warn" | "error", message: string, data: object): LogNotice {
-  return { op: "log", level, message, ...writeLogData(data) };
+export function relayEntry(level: "warn" | "error", message: string, data: object): LogNotice {
+  return { op: "log", level, message: cutMessage(message), ...writeLogData(data) };
 }
 
 /**
