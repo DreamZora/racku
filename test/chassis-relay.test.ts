@@ -446,6 +446,25 @@ describe("strings too long to cross a process", () => {
     });
   });
 
+  // A DOMException's message and name are getters of its prototype, which its clone keeps, and it
+  // has no own property.
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
+  test("a call whose input holds a DOMException whose message or name has the bound's length fails with RACK_INVALID_INPUT, as the relay receives it", () => {
+    const call = (text: string, where: "message" | "name") => {
+      const reason =
+        where === "message" ? new DOMException(text, "AbortError") : new DOMException("m", text);
+      return structuredClone({ t: "call", id: 7, member: "put", input: { reason } });
+    };
+    for (const where of ["message", "name"] as const) {
+      expect(out(call(long, where), toProvider)).toEqual({
+        act: "back",
+        back: [{ t: "result", id: 7, ok: false, error: inputError("kv") }],
+      });
+      const fitting = call(shorter, where);
+      expect(out(fitting, toProvider)).toEqual(send(fitting));
+    }
+  });
+
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
   test("a result that succeeded and holds one gives RACK_INVALID_OUTPUT in its place, and its output stream is cancelled", () => {
     const lanes: [Lane, string][] = [

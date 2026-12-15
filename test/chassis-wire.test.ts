@@ -246,6 +246,8 @@ describe("crossing() and strings too long to cross a process", () => {
   /**
    * Messages that hold `text` in each place that the walk reads a string, which Bun 1.4.4's clone
    * keeps. An error's stack is set short, since the stack that Bun writes begins with the message.
+   * A `DOMException` has no own property, and no stack: its message and name are getters of its
+   * prototype, which the clone keeps.
    */
   const places = (text: string): [string, unknown][] => [
     ["the message itself", text],
@@ -266,6 +268,11 @@ describe("crossing() and strings too long to cross a process", () => {
     ["an error's message", Object.assign(new Error(text), { stack: "Error: short" })],
     ["an error's stack", Object.assign(new Error("short"), { stack: text })],
     ["an error's source", Object.assign(new Error("short"), { stack: "s", sourceURL: text })],
+    // Places that the decision's list misses, which its bound covers: a message that holds such a
+    // string anywhere can't cross.
+    // @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
+    ["a DOMException's message", new DOMException(text, "AbortError")],
+    ["a DOMException's name", new DOMException("short", text)],
     ["a regular expression's source", new RegExp(text)],
   ];
 

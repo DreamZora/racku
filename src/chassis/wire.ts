@@ -197,7 +197,8 @@ function isBuffers(value: unknown): value is ArrayBuffer[] | undefined {
 /**
  * The length, in characters as `length` counts them, from which a string is too long to cross a
  * process: 2^28, 268,435,456. A message that holds one anywhere, as a value, a key of an object or
- * of a map, an item of an array or of a set, or an error's message, stack, or source, can't cross.
+ * of a map, an item of an array or of a set, an error's message, stack, or source, or a
+ * `DOMException`'s name, can't cross.
  * Bun 1.4.4's `send()` passes a string of 2^30 - 1 characters or more, at both widths, as a value
  * and as a key, and its receiver throws as it takes it, uncaught, which ends a relay. The bound
  * lies four times below that. It rests on what Bun's IPC carries on each system and in each
@@ -267,12 +268,13 @@ type Visit = (child: unknown) => boolean;
  *
  * It reads what Bun 1.4.4's structured clone carries, as probed: the items of arrays, sparse ones
  * included, and their other own enumerable properties; the own enumerable properties of objects;
- * the keys and values of maps, the values of sets, and the own enumerable properties of both; and
- * the buffer behind each view. The clone keeps none of the properties added to an error, a boxed
- * primitive, a date, a regular expression, a buffer, or a view, nor an error's `cause`: of an
- * error, only its message and stack, and the line, column, and source of the place where it was
- * thrown, or a stack and a source that code set. The walk reads an error's own properties all the
- * same, its `cause` included, in case a later Bun carries them.
+ * the keys and values of maps, the values of sets, and the own enumerable properties of both; the
+ * buffer behind each view; and a `DOMException`'s message and name, which getters of its
+ * prototype read, since neither it nor its clone has an own property. The clone keeps none of the
+ * properties added to an error, a boxed primitive, a date, a regular expression, a buffer, or a
+ * view, nor an error's `cause`: of an error, only its message and stack, and the line, column, and
+ * source of the place where it was thrown, or a stack and a source that code set. The walk reads
+ * an error's own properties all the same, its `cause` included, in case a later Bun carries them.
  *
  * It checks the length of each string that it reads, in each of those places, before `send()`:
  * - the message itself, when it is a string;
@@ -281,6 +283,7 @@ type Visit = (child: unknown) => boolean;
  * - a map's keys and values, a set's items, and the names and values of the own enumerable
  *   properties of both;
  * - the names and values of an error's own properties, its message, stack, and source among them;
+ * - a `DOMException`'s message and name, which its prototype's getters read;
  * - a boxed string's characters, which it adds to the message's sum of them, without listing
  *   them. It visits each object once, so a boxed string that the message holds twice counts once;
  * - a regular expression's source, which Bun 1.4.4 keeps under 2^20 characters, in case a later
@@ -373,6 +376,20 @@ export function crossing(
       continue;
     }
     if (item instanceof Number || item instanceof Boolean || item instanceof BigInt) continue;
+    // A `DOMException` has no own property, in Bun 1.4.4 as in its clone, which carries its
+    // message and its name as text that getters of its prototype read, so the loop over an
+    // error's own properties below reads neither. The decision's list of where the relays check
+    // misses them, and its bound holds wherever a message holds such a string. The getters are
+    // built-ins of the relay's realm, and a clone is a `DOMException` only when it was made of
+    // one, so they don't throw.
+    // @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
+    // @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
+    if (
+      item instanceof DOMException &&
+      (item.message.length >= longest || item.name.length >= longest)
+    ) {
+      return undefined;
+    }
     // An error's own properties include those that aren't enumerable, such as `cause`, which
     // Bun 1.4.4's clone drops, as it drops every property of an error but its message, its stack,
     // and where it was thrown. Any other object, such as a `Date`, has its own enumerable
