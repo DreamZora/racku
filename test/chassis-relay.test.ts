@@ -1504,16 +1504,44 @@ describe("the relays' warnings", () => {
   });
 
   // A device declares its name and the events of its connectors with no bound on their length.
+  // Each relay cuts each name to 1,024 characters, its first 1,023 and `…`, before it joins the
+  // name into the warning's message and puts it into the warning's data, so that the message stays
+  // far within the bound of a log entry's message, and the data keeps the name, cut.
   // @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
-  test("that name a device or an event of 20,000 characters pass the main thread's check", () => {
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
+  test("that name a device or an event of 20,000 characters hold each name cut to 1,024 characters, and pass the main thread's check", () => {
     const name = "n".repeat(20_000);
+    const cut = `${"n".repeat(1_023)}…`;
     for (const side of ["bridge", "host"] as const) {
-      for (const warning of [
-        malformedFrom(name, side),
-        malformedTo(name, side),
-        droppedEvent(name, "memkv", side),
-        droppedEvent("changed", name, side),
-      ]) {
+      const other = side === "bridge" ? "from" : "to";
+      for (const [warning, message, data] of [
+        [
+          malformedFrom(name, side),
+          `dropped a malformed message from ${cut}`,
+          { from: cut, relay: side },
+        ],
+        [
+          malformedTo(name, side),
+          `dropped a malformed message that the device sent to ${cut}`,
+          { to: cut, relay: side },
+        ],
+        [
+          droppedEvent(name, "memkv", side),
+          `dropped event ${cut} ${other} memkv: it can't cross a process`,
+          { event: cut, [other]: "memkv" },
+        ],
+        [
+          droppedEvent("changed", name, side),
+          `dropped event changed ${other} ${cut}: it can't cross a process`,
+          { event: "changed", [other]: cut },
+        ],
+      ] as const) {
+        // The lengths first, then the texts compared as a boolean: a failed toBe() of a warning
+        // that held a whole name would print its 20,000 characters.
+        expect(warning.message.length).toBe(message.length);
+        expect(warning.message === message).toBe(true);
+        expect(JSON.parse(warning.data ?? "null")).toEqual(data);
+        expect(warning.cut).toBeUndefined();
         expect(isControlNotice(warning)).toBe(true);
       }
     }
