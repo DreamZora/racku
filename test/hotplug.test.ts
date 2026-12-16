@@ -12,6 +12,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, rm, stat, symlink } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { type RackHandle, type RackManifest, rack, slot, start } from "racku";
+import { memkv } from "racku/std";
 import { compileRack } from "../src/compile.ts";
 import { planRack, reloadHotplug } from "../src/rack.ts";
 import {
@@ -479,6 +480,18 @@ describe("hot-plug directories that a chassis path covers", () => {
     await running.reload();
     expect(forms(running)).toEqual({ upper: "chassis", host: "sled" });
     expect(warnings()).toEqual([{ path: "plugin" }]);
+    // `.` holds every hot-plug directory, so it doesn't warn either while it covers no file, here
+    // with no file of the app but in an empty hot-plug directory: memkv's lies in racku.
+    const empty = await tempApp();
+    apps.push(empty);
+    const dot = await startRack(
+      { devices: [memkv()], roots: ["memkv"], hotplug: ["./plugins"], chassis: ["."] },
+      { baseDir: empty.dir },
+    );
+    expect(forms(dot.running)).toEqual({ memkv: "sled" });
+    expect(
+      dot.rec.logs.filter((entry) => entry.message.startsWith("chassis path ")).map((e) => e.data),
+    ).toEqual([]);
   });
 });
 
