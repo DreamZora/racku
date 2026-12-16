@@ -9,9 +9,9 @@
  * @decision .agents/decisions/261121_065823-hot-plug-directories.md#failures
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { rm, stat } from "node:fs/promises";
+import { mkdir, rm, stat, symlink } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { type RackHandle, type RackManifest, rack, start } from "racku";
+import { type RackHandle, type RackManifest, rack, slot, start } from "racku";
 import { compileRack } from "../src/compile.ts";
 import { planRack, reloadHotplug } from "../src/rack.ts";
 import {
@@ -422,6 +422,31 @@ describe("hot-plug directories that a chassis path covers", () => {
     expect(await host(running).run("twice", "ab")).toBe("abab");
     expect(readings()).toEqual(["aborting.ts", "lower.ts", "twice.ts", "upper.ts"]);
   }, 120_000);
+
+  // Every model of a file has the file's form, and a file is the one that its real path names, so
+  // a spec in devices that reaches a hot-plug file through a symbolic link gives it its form too.
+  // @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
+  test("a hot-plug file that a spec in devices gives chassis, by its path or through a symbolic link, runs chassis, as the spec's model does", async () => {
+    const app = await hotplugApp();
+    await mkdir(join(app.dir, "links"));
+    await symlink(join(app.dir, "plugins", "upper.ts"), join(app.dir, "links", "upper.ts"));
+    for (const source of ["./plugins/upper.ts", "./links/upper.ts"]) {
+      const { running } = await startRack(
+        {
+          ...SPEC,
+          devices: ["./devices", slot(source, { name: "big", form: "chassis" })],
+          roots: ["host", "big"],
+        },
+        { baseDir: app.dir, plan: false },
+      );
+      expect([source, forms(running)]).toEqual([
+        source,
+        { lower: "sled", upper: "chassis", big: "chassis", host: "sled" },
+      ]);
+      expect(await host(running).run("upper", "Hi")).toBe("HI");
+      await running.stop();
+    }
+  });
 
   test(". runs the fixed devices and the hot-plug devices chassis", async () => {
     const app = await hotplugApp();
