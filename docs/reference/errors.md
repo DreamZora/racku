@@ -20,7 +20,7 @@ An error that racku throws to a caller, a failed call or the rejection of an ope
 | `RACK_INVALID_CONFIG` | A device's configuration failed its schema, or a request of the rack to a `chassis` device, such as its boot with its configuration, holds a value that can't cross a process. |
 | `RACK_DEVICE_FAULT` | The device threw a non-`RackError` exception, crashed, hung until a watchdog bit, stopped answering its hooks while it stopped, or has a stuck thread. For a `chassis` device, also when its process ended, as by `abort()` in native code, or the rack ended it for a cause of its own, such as a message of its process that the rack doesn't take, as [The log](reports.md#the-log) lists the details; or when its process, or a process of its group, is stuck. |
 | `RACK_OVERLOADED` | The call would exceed `queueLimit`, or the device refused it for a limit of its own. |
-| `RACK_MANIFEST` | The manifest or the assembly is invalid, such as a `form` other than `"sled"` and `"chassis"`, or a device that fails to load or boot, a `chassis` device whose process fails to start included. |
+| `RACK_MANIFEST` | The manifest or the assembly is invalid, such as a `form` other than `"sled"` and `"chassis"`, specs of one device file of a scanned rack that give it both forms, or a device that fails to load or boot, a `chassis` device whose process fails to start included. |
 | `RACK_SWAP_REJECTED` | A swap, plug, unplug, or reload was refused, for example while a thread of the device is stuck, or a fault injection, in a rack started without `faultInjection` or for a hang while watchdogs are off. |
 | `RACK_HOOK_FAILED` | A lifecycle hook failed or timed out, such as the `snapshot` of a `chassis` device whose value can't cross a process. |
 

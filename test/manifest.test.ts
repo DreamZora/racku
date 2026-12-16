@@ -5,8 +5,10 @@
  * @decision .agents/decisions/261115_222025-p0-api-details.md#names
  */
 import { describe, expect, test } from "bun:test";
+import { join, resolve } from "node:path";
 import { RackError, rack, slot } from "racku";
 import { isRackManifest, parseAddress } from "../src/manifest.ts";
+import { formsOf } from "../src/rack.ts";
 
 function rejectionCode(define: () => unknown): string | undefined {
   try {
@@ -174,6 +176,164 @@ describe("scanned manifests", () => {
     ],
   ])("rejects %s with RACK_MANIFEST", (_label, define) => {
     expect(rejectionCode(define)).toBe("RACK_MANIFEST");
+  });
+});
+
+// @doc docs/reference/api.md#manifests
+// @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+// @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+describe("chassis paths in a scanned manifest", () => {
+  test("keeps them as relative paths with / separators, once each, . included, and none by default", () => {
+    const manifest = rack("r", {
+      devices: ["./devices"],
+      chassis: ["./devices/", "plugins\\native.ts", "devices", ".", "./a/../b"],
+    });
+    expect(manifest.scan?.chassis).toEqual(["devices", "plugins/native.ts", ".", "b"]);
+    expect(rack("r", { devices: ["./devices"] }).scan?.chassis).toEqual([]);
+  });
+
+  test.each([
+    ["chassis that isn't an array", "rack r: chassis must be an array of paths", "devices"],
+    ["an entry that isn't a string", "rack r: each entry of chassis is a path", [3]],
+    ["an empty entry", "rack r: each entry of chassis is a path", [""]],
+    [
+      "a path outside the base directory",
+      "rack r: chassis path ../shared must be a relative path inside the base directory",
+      ["../shared"],
+    ],
+    [
+      "an absolute path",
+      "rack r: chassis path /srv/app/devices must be a relative path inside the base directory",
+      ["/srv/app/devices"],
+    ],
+    [
+      "a path with a drive letter",
+      "rack r: chassis path C:/app/devices must be a relative path inside the base directory",
+      ["C:/app/devices"],
+    ],
+  ])("rejects %s with RACK_MANIFEST", (_label, message, chassis) => {
+    expect(() => rack("r", { devices: ["./devices"], chassis: chassis as never })).toThrow(
+      new RackError("RACK_MANIFEST", message),
+    );
+  });
+
+  // Any object can carry the brand of a spec, which is Symbol.for("racku.slot").
+  test("checks the form of each spec in devices again, as a spec that carries the brand can be forged", () => {
+    const forged = {
+      [Symbol.for("racku.slot")]: true,
+      source: "./a.ts",
+      name: undefined,
+      config: undefined,
+      form: "process",
+    } as never;
+    expect(() => rack("r", { devices: ["./devices", forged] })).toThrow(
+      new RackError(
+        "RACK_MANIFEST",
+        'rack r: devices[1]: form must be "sled" or "chassis", not "process"',
+      ),
+    );
+  });
+});
+
+// @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
+// @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+describe("the forms of a scanned rack's files", () => {
+  const base = resolve("/", "srv", "app");
+  /** A file of the app, by its path from the base directory with `/`, as a native path. */
+  const file = (path: string, form?: "sled" | "chassis") => {
+    const native = join(base, ...path.split("/"));
+    return { source: native, path: native, form };
+  };
+  const forms = (chassis: string[], ...files: ReturnType<typeof file>[]) =>
+    formsOf(files, chassis, base);
+
+  test("a chassis path covers the file that it names, and those under it, by whole names", () => {
+    expect(
+      forms(
+        ["devices"],
+        file("devices/a.ts"),
+        file("devices/deep/b.ts"),
+        file("devices-old/c.ts"),
+        file("devicesx.ts"),
+        file("dev/d.ts"),
+      ),
+    ).toEqual(["chassis", "chassis", "sled", "sled", "sled"]);
+    expect(
+      forms(
+        ["devices/a.ts", "dev"],
+        file("devices/a.ts"),
+        file("devices/a.tsx"),
+        file("devices/b.ts"),
+      ),
+    ).toEqual(["chassis", "sled", "sled"]);
+    expect(forms(["devices/a"], file("devices/a.ts"), file("devices/a/b.ts"))).toEqual([
+      "sled",
+      "chassis",
+    ]);
+    expect(forms([], file("devices/a.ts"))).toEqual(["sled"]);
+  });
+
+  test(". covers every file of the app, and no file in node_modules or outside the base directory", () => {
+    const outside = (path: string) => {
+      const native = resolve(base, ...path.split("/"));
+      return { source: native, path: native, form: undefined };
+    };
+    expect(
+      forms(
+        ["."],
+        file("a.ts"),
+        file("devices/deep/b.ts"),
+        file("node_modules/racku/src/std/memkv.ts"),
+        file("devices/node_modules/pkg/c.ts"),
+        outside("../shared/d.ts"),
+        outside("../app2/e.ts"),
+        outside("../ap/f.ts"),
+      ),
+    ).toEqual(["chassis", "chassis", "sled", "sled", "sled", "sled", "sled"]);
+  });
+
+  test("a spec's form makes its file's form, for every item of the file, and specs of one file must agree", () => {
+    expect(
+      forms(
+        [],
+        file("devices/a.ts"),
+        file("devices/a.ts", "chassis"),
+        file("devices/a.ts"),
+        file("devices/b.ts", "sled"),
+      ),
+    ).toEqual(["chassis", "chassis", "chassis", "sled"]);
+    const source = join(base, "devices", "a.ts");
+    for (const chassis of [[], ["devices"]]) {
+      expect(() =>
+        forms(
+          chassis,
+          file("devices/a.ts", "chassis"),
+          file("devices/a.ts"),
+          file("devices/a.ts", "sled"),
+        ),
+      ).toThrow(
+        new RackError(
+          "RACK_MANIFEST",
+          `${source}: its specs in devices give it both forms, sled and chassis, and every model of a file runs in the file's form`,
+        ),
+      );
+    }
+    expect(() => forms(["devices"], file("devices/a.ts"), file("devices/a.ts", "sled"))).toThrow(
+      new RackError(
+        "RACK_MANIFEST",
+        `${source}: a spec in devices gives it form "sled", but the chassis path devices covers it`,
+      ),
+    );
+  });
+
+  test("a file is the one that its key path names, whatever path reached it", () => {
+    const real = join(base, "devices", "a.ts");
+    const link = { source: join(base, "links", "a.ts"), path: real, form: "chassis" as const };
+    expect(forms([], file("devices/a.ts"), link)).toEqual(["chassis", "chassis"]);
+    expect(() => forms([], file("devices/a.ts", "sled"), link)).toThrow(
+      "its specs in devices give it both forms",
+    );
+    expect(forms(["links"], { ...link, form: undefined })).toEqual(["sled"]);
   });
 });
 

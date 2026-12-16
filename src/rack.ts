@@ -31,11 +31,14 @@
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
  * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
  * @decision .agents/decisions/261210_082430-chassis-form.md#observation
+ * @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
+ * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+ * @decision .agents/decisions/261211_025602-chassis-details.md#a-chassis-path-that-covers-nothing
  * @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Dirent } from "node:fs";
-import { readdir, rename, stat, unlink } from "node:fs/promises";
+import { readdir, realpath, rename, stat, unlink } from "node:fs/promises";
 import { basename, join, relative, resolve as resolvePath, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Backplane, type Slot as BaseSlot, type EveryWiring } from "./backplane.ts";
@@ -75,7 +78,14 @@ import {
   type SlotSpec,
 } from "./manifest.ts";
 import type { DeviceMetrics, RackMetrics } from "./metrics.ts";
-import { hasOutsideFile, keyOfSource, type Packaged, packaged, sourceOfKey } from "./packaged.ts";
+import {
+  fileKey,
+  hasOutsideFile,
+  keyOfSource,
+  type Packaged,
+  packaged,
+  sourceOfKey,
+} from "./packaged.ts";
 import {
   fitPlan,
   formatInstance,
@@ -544,8 +554,14 @@ class Rack implements InstanceHost {
    * start from their packaged firmware.
    */
   readonly #fellBack = new Map<string, Fallen>();
-  /** While the rack starts: what the firmware of each outside file declared, and with what. */
-  readonly #outsideFrus = new Map<string, { fru: Fru; config: unknown; hash: string }>();
+  /**
+   * While the rack starts: what the firmware of each outside file declared, with what
+   * configuration, and in which form, in which its packaged firmware is read too.
+   */
+  readonly #outsideFrus = new Map<
+    string,
+    { fru: Fru; config: unknown; hash: string; form: Form }
+  >();
   /** Keys of the warnings that #warnOnce gave. */
   readonly #warned = new Set<string>();
   /** The warning that the rack runs as process 1 was given, at its first chassis child. */
@@ -560,6 +576,8 @@ class Rack implements InstanceHost {
   readonly #leftOutLogged = new Map<string, string>();
   /** The device files of each hot-plug directory at the last scan, or `undefined` when missing. */
   readonly #hotplugFiles = new Map<string, number | undefined>();
+  /** Whether each chassis path of the manifest covered a device file at the last scan. */
+  readonly #chassisCover = new Map<string, boolean>();
 
   constructor(manifest: RackManifest, options: StartOptions) {
     this.#manifest = manifest;
@@ -1061,7 +1079,9 @@ class Rack implements InstanceHost {
       if (firmware === undefined) continue;
       let fru: Fru;
       try {
-        fru = await this.#describe(firmware, outside.config);
+        // In the device's form, as everything that loads its code.
+        // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+        fru = await this.#describe(firmware, outside.config, outside.form);
       } catch {
         // The packaged firmware can't be read either, so it can't take the file's place.
         continue;
@@ -1274,7 +1294,13 @@ class Rack implements InstanceHost {
         ).catch((error: unknown) => {
           throw this.#outsideFailure(firmware, error);
         });
-        this.#noteOutside(entry.source, firmware, instance.fru as Fru, entry.spec.config);
+        this.#noteOutside(
+          entry.source,
+          firmware,
+          instance.fru as Fru,
+          entry.spec.config,
+          instance.form,
+        );
         return {
           u: entry.u,
           config: entry.spec.config,
@@ -1330,11 +1356,13 @@ class Rack implements InstanceHost {
     this.#patch = patchesOf({ instances: layout.instances, unused: [] });
     const groups = groupsOf(layout.instances);
     const entries: Entry[] = layout.instances.map((instance) => {
-      const { source } = layout.models.get(instance.model) as ModelSource;
+      // Every instance of a model, a copy included, starts in the form of the model's file.
+      // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+      const { source, form } = layout.models.get(instance.model) as ModelSource;
       const config = this.#configFor(instance, layout.models);
       return {
         u: instance.u,
-        spec: mountSpec(source, { name: instance.name, config }),
+        spec: mountSpec(source, { name: instance.name, config, form }),
         source,
         hotplug: instance.hotplug,
         group: groups.get(instance.name),
@@ -1347,10 +1375,12 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Places the hot-plug devices around the plan of the fixed instances, which it leaves as it is.
+   * Places the hot-plug devices around the plan of the fixed instances, which it leaves as it is,
+   * and warns of the chassis paths that cover none of the device files that the scan found.
    *
    * @returns The instances to run, fixed ones at their new slots, and the models of all of them.
    * @decision .agents/decisions/261121_065823-hot-plug-directories.md#where-hot-plug-devices-go
+   * @decision .agents/decisions/261211_025602-chassis-details.md#a-chassis-path-that-covers-nothing
    */
   async #withHotplug(
     plan: Plan,
@@ -1358,13 +1388,16 @@ class Rack implements InstanceHost {
     builds: Map<string, Promise<Firmware>>,
   ): Promise<{ instances: RunningInstance[]; models: Map<string, ModelSource> }> {
     const scan = this.#manifest.scan as ScanSpec;
+    const fixedKeys = [...fixed.values()].map((model) => model.key);
     if (scan.hotplug.length === 0) {
+      this.#noteChassisCover(fixedKeys);
       return {
         instances: plan.instances.map((instance) => ({ ...instance, hotplug: false })),
         models: new Map(fixed),
       };
     }
-    const hot = await this.#scanHotplug(builds, fixed);
+    const { models: hot, keys } = await this.#scanHotplug(builds, fixed);
+    this.#noteChassisCover([...fixedKeys, ...keys]);
     // The manifest names no hot-plug model, so that hot-plug devices leave the fixed plan as it
     // is; roots, patched() addresses, and routes fail in the fixed plan already.
     // @decision .agents/decisions/261121_065823-hot-plug-directories.md#hot-plug-directories
@@ -1399,17 +1432,18 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Builds and describes the files of the hot-plug directories, under their model names. A file
-   * that doesn't build or load as a device, or whose model a model of `devices` or another file
-   * has, is left out. A running hot-plug device whose file doesn't build or load now keeps the
-   * model it runs, so that the reload leaves it on its firmware, `degraded`.
+   * Builds and describes the files of the hot-plug directories, under their model names, each in
+   * its form. A file that doesn't build or load as a device, or whose model a model of `devices` or
+   * another file has, is left out. A running hot-plug device whose file doesn't build or load now
+   * keeps the model it runs, so that the reload leaves it on its firmware, `degraded`.
    *
    * @decision .agents/decisions/261121_065823-hot-plug-directories.md#failures
+   * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
    */
   async #scanHotplug(
     builds: Map<string, Promise<Firmware>>,
     fixed: ReadonlyMap<string, ModelSource>,
-  ): Promise<Map<string, ModelSource>> {
+  ): Promise<{ models: Map<string, ModelSource>; keys: string[] }> {
     const scan = this.#manifest.scan as ScanSpec;
     this.#leftOut = new Map();
     const found: string[] = [];
@@ -1420,23 +1454,37 @@ class Rack implements InstanceHost {
       this.#hotplugFiles.set(dir, files?.length);
       found.push(...(files ?? []));
     }
+    // Each file's form, before any of its code loads: a chassis path's, or the form of the file of
+    // a fixed model, which a spec in devices can give.
+    // @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
+    const { base, paths } = await this.#keyPaths(found);
+    const keys = paths.map((path) => fileKey(path, base));
+    const covered = formsOf(
+      found.map((source, i) => ({ source, path: paths[i] as string, form: undefined })),
+      scan.chassis,
+      base,
+    );
+    const fixedForms = new Map([...fixed.values()].map((model) => [model.source, model.form]));
+    const forms = found.map((source, i) => fixedForms.get(source) ?? (covered[i] as Form));
     for (const source of found) {
       if (!builds.has(source)) builds.set(source, this.#build(source));
     }
     const described = await Promise.all(
-      found.map(async (source) => {
+      found.map(async (source, i) => {
+        const form = forms[i] as Form;
         try {
           const firmware = await (builds.get(source) as Promise<Firmware>);
-          let fru = await this.#describe(firmware, undefined);
+          let fru = await this.#describe(firmware, undefined, form);
           if (fru.computedNeeds && Object.hasOwn(scan.config, fru.model)) {
-            fru = await this.#describe(firmware, scan.config[fru.model]);
+            fru = await this.#describe(firmware, scan.config[fru.model], form);
           }
-          return { source, fru };
+          return { source, fru, form, key: keys[i] as string };
         } catch (error) {
           const running = [...this.#slots.values()].find(
             (slot) => slot.hotplug && !slot.removed && slot.source === source,
           );
-          if (running !== undefined) return { source, fru: running.fru };
+          if (running !== undefined)
+            return { source, fru: running.fru, form, key: keys[i] as string };
           this.#leaveOut(source, error);
           return undefined;
         }
@@ -1470,10 +1518,12 @@ class Rack implements InstanceHost {
           source: item.source,
           config: undefined,
           explicit: false,
+          form: item.form,
+          key: item.key,
         });
       }
     }
-    return models;
+    return { models, keys };
   }
 
   /**
@@ -1598,25 +1648,48 @@ class Rack implements InstanceHost {
     return models.get(instance.model)?.config;
   }
 
-  /** Builds and describes every device file the manifest names, keyed by model name. */
+  /**
+   * Builds and describes every device file the manifest names, keyed by model name. Each file is
+   * described in its form, which its specs and the chassis paths give it before any of its code
+   * loads, and every description ends before the scan fails, so that a failed start leaves no
+   * instance that reads a file running.
+   *
+   * @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
+   * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+   */
   async #scanModels(builds: Map<string, Promise<Firmware>>): Promise<Map<string, ModelSource>> {
     const scan = this.#manifest.scan as ScanSpec;
-    const found: { source: string; config: unknown; variant: string | undefined }[] = [];
+    const found: {
+      source: string;
+      config: unknown;
+      variant: string | undefined;
+      given: Form | undefined;
+    }[] = [];
     for (const entry of scan.devices) {
       if (typeof entry === "string") {
         for (const source of await this.#deviceFiles(resolvePath(this.#baseDir, entry))) {
-          found.push({ source, config: undefined, variant: undefined });
+          found.push({ source, config: undefined, variant: undefined, given: undefined });
         }
       } else {
         const source = resolveSource(entry.source, this.#baseDir);
-        found.push({ source, config: entry.config, variant: entry.name });
+        found.push({ source, config: entry.config, variant: entry.name, given: entry.form });
       }
     }
+    // Each file's form, before any of its code loads, so that specs at odds fail the scan here.
+    const { base, paths } = await this.#keyPaths(found.map((item) => item.source));
+    const files = found.map((item, i) => ({
+      source: item.source,
+      path: paths[i] as string,
+      form: item.given,
+    }));
+    const forms = formsOf(files, scan.chassis, base);
+    const keys = paths.map((path) => fileKey(path, base));
     for (const { source } of found) {
       if (!builds.has(source)) builds.set(source, this.#build(source));
     }
-    const described = await Promise.all(
-      found.map(async (item) => {
+    const settled = await Promise.allSettled(
+      found.map(async (item, i) => {
+        const form = forms[i] as Form;
         const firmware = await (builds.get(item.source) as Promise<Firmware>).catch(
           (error: unknown) => {
             throw this.#buildFailure(item.source, error);
@@ -1625,22 +1698,26 @@ class Rack implements InstanceHost {
         let fru: Fru;
         let config = item.config;
         try {
-          fru = await this.#describe(firmware, config);
+          fru = await this.#describe(firmware, config, form);
           // Needs that come from the configuration come from the configuration of the model's
           // shared instance, which the model's entry in `config` gives before the spec does.
           // @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
           const name = item.variant ?? fru.model;
           if (fru.computedNeeds && Object.hasOwn(scan.config, name)) {
             config = scan.config[name];
-            fru = await this.#describe(firmware, config);
+            fru = await this.#describe(firmware, config, form);
           }
         } catch (error) {
           throw this.#outsideFailure(firmware, error);
         }
-        this.#noteOutside(item.source, firmware, fru, config);
-        return { ...item, firmware, fru };
+        this.#noteOutside(item.source, firmware, fru, config, form);
+        return { ...item, form, key: keys[i] as string, firmware, fru };
       }),
     );
+    const described = settled.map((result) => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    });
     const models = new Map<string, ModelSource>();
     for (const item of described) {
       const name = item.variant ?? item.fru.model;
@@ -1670,9 +1747,58 @@ class Rack implements InstanceHost {
         source: item.source,
         config: item.config,
         explicit,
+        form: item.form,
+        key: item.key,
       });
     }
     return models;
+  }
+
+  /**
+   * The paths by which the rack keys device files for the chassis paths, and the base directory's,
+   * from which the keys are taken: under `bun`, real paths, so that a symbolic link counts where it
+   * leads, as `rack compile` keys a file; in an executable, the paths that it gives the files it
+   * packaged, whose keys are the ones that it packaged them under. A path whose real path can't be
+   * read, such as a missing file's, stays as it is: its build fails, and the scan with it.
+   *
+   * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+   */
+  async #keyPaths(sources: readonly string[]): Promise<{ base: string; paths: string[] }> {
+    if (this.#packaged !== undefined) return { base: this.#baseDir, paths: [...sources] };
+    const real = (path: string) => realpath(path).catch(() => path);
+    const [base, ...paths] = await Promise.all([this.#baseDir, ...sources].map(real));
+    return { base: base as string, paths };
+  }
+
+  /**
+   * Warns of each chassis path that covers no device file that the scan found, and that is no
+   * hot-plug directory, lies in none, and holds none, whose files can come later: at the rack's
+   * start, and at a reload for a path that covered a file at the scan before, or that the manifest
+   * didn't have. The files that such a path was meant for run `sled`.
+   *
+   * @param keys The keys of the device files that the scan found: those that `devices` gives, and
+   *   those of the hot-plug directories.
+   * @decision .agents/decisions/261211_025602-chassis-details.md#a-chassis-path-that-covers-nothing
+   */
+  #noteChassisCover(keys: readonly string[]): void {
+    const scan = this.#manifest.scan as ScanSpec;
+    const before = new Map(this.#chassisCover);
+    this.#chassisCover.clear();
+    for (const path of scan.chassis) {
+      const covers = keys.some((key) => coveringPath(key, [path]) !== undefined);
+      this.#chassisCover.set(path, covers);
+      if (covers || before.get(path) === false) continue;
+      const spared = scan.hotplug.some(
+        (dir) =>
+          path === "." || path === dir || path.startsWith(`${dir}/`) || dir.startsWith(`${path}/`),
+      );
+      if (spared) continue;
+      this.#log(
+        "warn",
+        `chassis path ${path} covers no device file that the rack found, so the devices meant for it run sled`,
+        { path },
+      );
+    }
   }
 
   /**
@@ -1759,10 +1885,15 @@ class Rack implements InstanceHost {
     return new OutsideFailure(firmware.source, asRackError(error), firmware.hash);
   }
 
-  /** Keeps what an outside file's firmware declared, for a start that fails to fit it. */
-  #noteOutside(source: string, firmware: Firmware, fru: Fru, config: unknown): void {
+  /**
+   * Keeps what an outside file's firmware declared, and the form in which it was read, for a start
+   * that fails to fit it.
+   *
+   * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+   */
+  #noteOutside(source: string, firmware: Firmware, fru: Fru, config: unknown, form: Form): void {
     if (this.#isOutside(firmware))
-      this.#outsideFrus.set(source, { fru, config, hash: firmware.hash });
+      this.#outsideFrus.set(source, { fru, config, hash: firmware.hash, form });
   }
 
   /** The device files in a directory that a scanned rack names: in an executable, those it packaged. */
@@ -2434,11 +2565,12 @@ class Rack implements InstanceHost {
     const groups = groupsOf(layout.instances);
     const devices = new Map<string, TargetDevice>();
     for (const instance of layout.instances) {
-      const { source } = layout.models.get(instance.model) as ModelSource;
+      const { source, form } = layout.models.get(instance.model) as ModelSource;
       const device: TargetDevice = {
         u: instance.u,
         source,
         config: this.#configFor(instance, layout.models),
+        form,
       };
       const group = groups.get(instance.name);
       if (group !== undefined) {
@@ -4936,8 +5068,8 @@ interface TargetDevice {
   source: string;
   config: unknown;
   /**
-   * The form that a placed rack's spec gives the device, in which it starts when it arrives;
-   * `undefined` for `sled`, and for every device of a scanned rack, which runs `sled` for now.
+   * The form in which the device starts when it arrives: the one that a placed rack's spec gives
+   * it, or a scanned rack's model's; `undefined` for `sled`.
    */
   form?: Form | undefined;
   /** A hot-plug device, or a copy that one owns. */
@@ -4977,13 +5109,19 @@ interface Entry {
   group?: string;
 }
 
-/** A model of a scanned rack: what it declares, its file, and its default configuration. */
+/**
+ * A model of a scanned rack: what it declares, its file, its default configuration, and the form
+ * of its file, in which every instance of the model starts.
+ */
 interface ModelSource {
   type: PlanType;
   source: string;
   config: unknown;
   /** A `slot()` spec named it, rather than a directory scan alone. */
   explicit: boolean;
+  form: Form;
+  /** The key of its file, the one that `rack compile` gives it, which chassis paths cover. */
+  key: string;
 }
 
 /** How a plan file compares with the plan the devices give now. */
@@ -5080,6 +5218,84 @@ export async function deviceFiles(dir: string): Promise<string[]> {
     }
   }
   return files;
+}
+
+/** A device file of a scanned rack, as {@link formsOf} takes it. */
+export interface FoundFile {
+  /** The path of the file as the rack reached it, by which an error names the file. */
+  readonly source: string;
+  /**
+   * The path by which the rack keys the file, the same by whatever path the rack reached it: its
+   * real path under `bun`, and in an executable the path that the executable gives it.
+   */
+  readonly path: string;
+  /**
+   * The form that a spec of the file in `devices` gives it; `undefined` for a file that a
+   * directory gives, and for a spec that gives none.
+   */
+  readonly form: Form | undefined;
+}
+
+/**
+ * The form of each device file of a scanned rack: `chassis` when a chassis path covers the file, or
+ * when a spec of it gives `form: "chassis"`, and `sled` otherwise. The specs of a file and the
+ * chassis paths give the file one form, which every model of the file, and every instance of a
+ * model, has. A chassis path covers a file whose key, the one that `rack compile` gives it, is the
+ * path or lies under it, by whole names, and `.` covers every file whose key places it in the app:
+ * a file that the key places in `node_modules` or outside the base directory, such as one of
+ * racku's standard devices, lies in no chassis path, and only its spec gives its form.
+ *
+ * @param found The files, by the paths by which the rack keys them, with the forms of their specs.
+ * @param chassis The chassis paths, relative to the base directory, with `/` separators.
+ * @param baseDir The base directory, by the same kind of path as the files': real under `bun`.
+ * @returns The form of each file, in the order of `found`.
+ * @throws RackError `RACK_MANIFEST`, naming the file, when the specs of one file give it different
+ *   forms, whether a chassis path covers it or not, and when a spec gives `form: "sled"` to a file
+ *   that a chassis path covers.
+ * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+ * @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
+ * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+ */
+export function formsOf(
+  found: readonly FoundFile[],
+  chassis: readonly string[],
+  baseDir: string,
+): Form[] {
+  const specs = new Map<string, FoundFile>();
+  for (const file of found) {
+    if (file.form === undefined) continue;
+    const other = specs.get(file.path);
+    if (other === undefined) specs.set(file.path, file);
+    else if (other.form !== file.form) {
+      throw new RackError(
+        "RACK_MANIFEST",
+        `${file.source}: its specs in devices give it both forms, sled and chassis, and every model of a file runs in the file's form`,
+      );
+    }
+  }
+  return found.map((file) => {
+    const covering = coveringPath(fileKey(file.path, baseDir), chassis);
+    const spec = specs.get(file.path);
+    if (covering !== undefined && spec?.form === "sled") {
+      throw new RackError(
+        "RACK_MANIFEST",
+        `${spec.source}: a spec in devices gives it form "sled", but the chassis path ${covering} covers it`,
+      );
+    }
+    return covering !== undefined || spec?.form === "chassis" ? "chassis" : "sled";
+  });
+}
+
+/**
+ * The first chassis path that covers the device file of key `key`, if any: one that is the key or
+ * holds it, by whole names, or `.`. A key with `~/`, which places a file in `node_modules` or
+ * outside the app, lies in none.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+ */
+function coveringPath(key: string, chassis: readonly string[]): string | undefined {
+  if (key.startsWith("~/")) return undefined;
+  return chassis.find((path) => path === "." || key === path || key.startsWith(`${path}/`));
 }
 
 /**

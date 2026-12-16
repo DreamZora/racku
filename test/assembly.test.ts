@@ -7,19 +7,22 @@
  * @decision .agents/decisions/261116_233919-automatic-assembly.md#plan-file
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { readdir, stat } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { readdir, rm, stat, symlink } from "node:fs/promises";
 import { join } from "node:path";
-import { rack, slot } from "racku";
+import { type LogEntry, type RackHandle, rack, slot } from "racku";
 import { memkv } from "racku/std";
 import { planRack } from "../src/rack.ts";
 import {
   Cli,
   codeOf,
   errorOf,
+  ROOT,
   type TempApp,
   tempApp,
   useControlDir,
   useRacks,
+  WINDOWS,
   waitFor,
 } from "./fixtures/app.ts";
 
@@ -630,5 +633,300 @@ describe("own needs in a manifest that places devices by hand", () => {
       ["d", "x"],
       ["x", null],
     ]);
+  });
+});
+
+/** Each device's form, by name, as `status()` reports it: `chassis` only with its process's id. */
+function forms(running: RackHandle): Record<string, string> {
+  return Object.fromEntries(
+    running
+      .status()
+      .map((s) => [
+        s.name,
+        s.form === undefined ? "sled" : (s.pid ?? 0) > 0 ? s.form : `${s.form} without a pid`,
+      ]),
+  );
+}
+
+/**
+ * The files that the rack read in a child process of their own, by the log of the children that
+ * it started for them, at `debug`, which name the file.
+ */
+function inspected(logs: readonly LogEntry[]): string[] {
+  return logs
+    .filter((entry) => entry.level === "debug" && /^process \d+ started$/.test(entry.message))
+    .map((entry) => entry.device ?? "")
+    .sort();
+}
+
+/** The fixture that aborts its process as it loads, with what it imports, for an app's copy. */
+const ABORTING = ["chassis/aborts-at-load.ts", "chassis/guard.ts", "connectors.ts"];
+
+/** A device that only answers, in an app of its own, outside the example's directories. */
+function plain(model: string): string {
+  return `import { connector, device, rpc } from "racku";
+import * as v from "valibot";
+
+const Ping = connector("demo.${model}/v1", { ping: rpc(v.undefined(), v.string()) });
+
+export default device({
+  model: "${model}",
+  provides: { ping: Ping },
+  powerOn: () => ({ ping: { ping: () => "${model}" } }),
+});
+`;
+}
+
+// @doc docs/reference/api.md#manifests
+// @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+// @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
+// @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+// @decision .agents/decisions/261211_025602-chassis-details.md#tests
+describe("chassis files in scanned racks", () => {
+  const ALL = ["a", "b", "c", "a-d", "a-f", "c-f", "e"];
+  const each = (form: string) => Object.fromEntries(ALL.map((name) => [name, form]));
+
+  // @doc docs/reference/limits.md#chassis-devices
+  test("a chassis directory runs every instance of its files chassis, own copies included, reads each file in a child of its own, and the plan file is the one of the rack without it", async () => {
+    const app = await exampleApp();
+    const logs: LogEntry[] = [];
+    const { running } = await startRack(
+      { ...SPEC, chassis: ["devices"] },
+      { baseDir: app.dir, logger: (entry) => logs.push(entry) },
+    );
+    expect(forms(running)).toEqual(each("chassis"));
+    expect(inspected(logs)).toEqual(
+      ["a", "b", "c", "d", "e", "f"].map((model) => join(app.dir, "devices", `${model}.ts`)).sort(),
+    );
+    const inc = (device: string, need: string) => running.call(`${device}.poke`, "inc", need);
+    expect([await inc("a", "f"), await inc("a", "f"), await inc("c", "f")]).toEqual([1, 2, 1]);
+    expect([await inc("b", "e"), await inc("c", "e")]).toEqual([1, 2]);
+    // The plan file records no form: this is the text of the first test of "the plan file".
+    expect(await app.read("test.plan")).toBe(PLAN);
+    expect(logs.filter((entry) => entry.message.startsWith("chassis path"))).toEqual([]);
+  });
+
+  test("a chassis file runs every model of it chassis, variants and own copies included, and the other files sled", async () => {
+    const app = await exampleApp();
+    const { running } = await startRack(
+      {
+        devices: ["./devices", slot("./devices/f.ts", { name: "g" })],
+        roots: ["a", "b", "c", "g"],
+        use: { "demo.f/v1": "f" },
+        chassis: ["devices/f.ts"],
+      },
+      { baseDir: app.dir, plan: false },
+    );
+    expect(forms(running)).toEqual({
+      ...each("sled"),
+      "a-f": "chassis",
+      "c-f": "chassis",
+      g: "chassis",
+    });
+    expect(await running.call("g.f", "inc", undefined)).toBe(1);
+  });
+
+  test("a chassis spec runs its file chassis: the model that a directory finds of it too, and the variants of its other specs", async () => {
+    const app = await exampleApp();
+    const { running } = await startRack(
+      {
+        devices: [
+          "./devices",
+          slot("./devices/e.ts", { form: "chassis" }),
+          slot("./devices/f.ts", { name: "g", form: "chassis" }),
+          slot("./devices/f.ts", { name: "h" }),
+        ],
+        roots: ["a", "b", "c", "g", "h"],
+        use: { "demo.f/v1": "f" },
+      },
+      { baseDir: app.dir, plan: false },
+    );
+    expect(forms(running)).toEqual({
+      ...each("sled"),
+      e: "chassis",
+      "a-f": "chassis",
+      "c-f": "chassis",
+      g: "chassis",
+      h: "chassis",
+    });
+  });
+
+  // @doc docs/reference/errors.md#codes
+  test("specs of one file that give it both forms fail with RACK_MANIFEST, with a chassis path over it and without, and so does a sled spec of a covered file, before any file loads", async () => {
+    const app = await exampleApp();
+    const f = join(app.dir, "devices", "f.ts");
+    const both = [
+      slot("./devices/f.ts", { name: "g", form: "chassis" }),
+      slot("./devices/f.ts", { name: "h", form: "sled" }),
+    ];
+    const failure = async (chassis: string[], specs: ReturnType<typeof slot>[]) => {
+      const logs: LogEntry[] = [];
+      const error = await errorOf(
+        startRack(
+          { devices: ["./devices", ...specs], roots: ["a"], chassis },
+          { baseDir: app.dir, plan: false, logger: (entry) => logs.push(entry) },
+        ),
+      );
+      expect(logs.filter((entry) => /^process \d+ started$/.test(entry.message))).toEqual([]);
+      return [error.code, error.message];
+    };
+    const twoForms = `${f}: its specs in devices give it both forms, sled and chassis, and every model of a file runs in the file's form`;
+    expect(await failure([], both)).toEqual(["RACK_MANIFEST", twoForms]);
+    expect(await failure(["devices"], both)).toEqual(["RACK_MANIFEST", twoForms]);
+    expect(
+      await failure(["devices"], [slot("./devices/f.ts", { name: "g", form: "sled" })]),
+    ).toEqual([
+      "RACK_MANIFEST",
+      `${f}: a spec in devices gives it form "sled", but the chassis path devices covers it`,
+    ]);
+  });
+
+  // . covers every file of the app, and none in node_modules: racku's own devices, reached
+  // through the import of the test or through the app's node_modules, and a package's. Every spec
+  // of memkv() names one file, so one with form: "chassis" runs every memkv model chassis.
+  test(". runs every device of the app chassis, copies included, and the devices of racku and of packages sled, unless a spec of their file gives chassis", async () => {
+    const app = await exampleApp();
+    await app.write("node_modules/vendor/ping.ts", plain("vendor"));
+    const devices = [
+      "./devices",
+      slot("./node_modules/vendor/ping.ts"),
+      slot("./node_modules/racku/src/std/memkv.ts", { name: "local" }),
+      memkv({ name: "cache" }),
+    ];
+    const roots = [...SPEC.roots, "vendor", "local", "cache"];
+    const first = await startRack(
+      { devices, roots, chassis: ["."] },
+      { baseDir: app.dir, plan: false },
+    );
+    expect(forms(first.running)).toEqual({
+      ...each("chassis"),
+      vendor: "sled",
+      local: "sled",
+      cache: "sled",
+    });
+    expect(await first.running.call("vendor.ping", "ping", undefined)).toBe("vendor");
+    await first.running.stop();
+    const second = await startRack(
+      {
+        devices: [...devices, memkv({ name: "store", form: "chassis" })],
+        roots: [...roots, "store"],
+        chassis: ["."],
+      },
+      { baseDir: app.dir, plan: false },
+    );
+    expect(forms(second.running)).toEqual({
+      ...each("chassis"),
+      vendor: "sled",
+      local: "chassis",
+      cache: "chassis",
+      store: "chassis",
+    });
+    await second.running.call("store.kv", "set", { key: "k", value: "v" });
+    expect(await second.running.call("store.kv", "get", "k")).toBe("v");
+  });
+
+  // A symbolic link counts where it leads, as rack compile keys a file by its real path.
+  test("a spec whose source is a link counts where the link leads: in a chassis path to a file outside every one runs sled, and outside every one to a file in one runs chassis", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write("boxed/x.ts", plain("x"));
+    await app.write("plain/y.ts", plain("y"));
+    await symlink(join(app.dir, "boxed", "x.ts"), join(app.dir, "plain", "x-link.ts"));
+    await symlink(join(app.dir, "plain", "y.ts"), join(app.dir, "boxed", "y-link.ts"));
+    const { running } = await startRack(
+      {
+        devices: [
+          slot("./plain/x-link.ts", { name: "xl" }),
+          slot("./boxed/y-link.ts", { name: "yl" }),
+        ],
+        roots: ["xl", "yl"],
+        chassis: ["boxed"],
+      },
+      { baseDir: app.dir, plan: false },
+    );
+    expect(forms(running)).toEqual({ xl: "chassis", yl: "sled" });
+    expect(await running.call("xl.ping", "ping", undefined)).toBe("x");
+  });
+
+  // The fixture refuses to abort the test runner's process, where a file read sled would run; in
+  // a child of its own, it aborts the child. A system that holds the exit back, as GitHub's Ubuntu
+  // runners do, fails the reading at its timeout, the default hookTimeout.
+  // @doc docs/reference/limits.md#chassis-devices
+  test("a covered file that aborts while the rack reads it fails the start with RACK_MANIFEST, naming the file once, and the test runner, and rack plan, run on", async () => {
+    const app = await tempApp(ABORTING, join(ROOT, "test", "fixtures"));
+    apps.push(app);
+    // The file, by the base directory as the test gives it, or as rack plan finds it from its
+    // working directory, which can be the real path, as on macOS.
+    const file = [app.dir, realpathSync(app.dir)]
+      .map((dir) => RegExp.escape(join(dir, "chassis", "aborts-at-load.ts")))
+      .join("|");
+    const aborted = WINDOWS ? "exited with code 134" : "ended by SIGABRT";
+    const own = `(?:${file}): (?:instance process \\d+ ${aborted}|describe timed out after 30000 ms)`;
+    const spec = { devices: [slot("./chassis/aborts-at-load.ts")], chassis: ["chassis"] };
+    const error = await errorOf(startRack(spec, { baseDir: app.dir }));
+    expect(error.code).toBe("RACK_MANIFEST");
+    expect(error.message).toMatch(new RegExp(`^${own}$`));
+    await app.write(
+      "rack.ts",
+      `import { rack, slot } from "racku";\n\nexport default rack("demo", { devices: [slot("./chassis/aborts-at-load.ts")], chassis: ["chassis"] });\n`,
+    );
+    const plan = new Cli(["plan"], app.dir);
+    expect(await plan.exited()).toBe(1);
+    expect(plan.output).toMatch(new RegExp(`^rack: RACK_MANIFEST: ${own}\\r?$`, "m"));
+  }, 120_000);
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-chassis-path-that-covers-nothing
+  test("a chassis path that covers no file warns at start, and at a reload once it comes to cover none or is new, and not again while it covers none", async () => {
+    const app = await exampleApp();
+    // A model that nothing needs, which the scan finds, and which runs no instance.
+    await app.write("devices/x.ts", plain("x"));
+    const { running, rec } = await startRack(
+      { ...SPEC, chassis: ["devices/x.ts", "devicez", "devices/d.ts"] },
+      { baseDir: app.dir, plan: false },
+    );
+    const warned = (path: string) => ({
+      time: expect.any(Number),
+      level: "warn" as const,
+      message: `chassis path ${path} covers no device file that the rack found, so the devices meant for it run sled`,
+      data: { path },
+    });
+    const warnings = () => rec.logs.filter((entry) => entry.message.startsWith("chassis path "));
+    expect(warnings()).toEqual([warned("devicez")]);
+    expect(forms(running)["a-d"]).toBe("chassis");
+    await rm(join(app.dir, "devices", "x.ts"));
+    await running.reload();
+    expect(warnings()).toEqual([warned("devicez"), warned("devices/x.ts")]);
+    await running.reload();
+    expect(warnings()).toEqual([warned("devicez"), warned("devices/x.ts")]);
+    await running.reload(
+      rack("test", { ...SPEC, chassis: ["devices/x.ts", "devicez", "devices/d.ts", "extra"] }),
+    );
+    expect(warnings()).toEqual([warned("devicez"), warned("devices/x.ts"), warned("extra")]);
+    expect(running.status().map((s) => s.state)).toEqual(ALL.map(() => "online"));
+  });
+
+  // @doc docs/reference/limits.md#chassis-devices
+  test("a start whose reading of a file fails ends the reading of every other file before it fails", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write("devices/fast.ts", `${plain("fast")}process.exit(3);\n`);
+    await app.write("devices/slow.ts", `${plain("slow")}await Bun.sleep(3_000);\n`);
+    const logs: LogEntry[] = [];
+    const error = await errorOf(
+      startRack(
+        { devices: ["./devices"], roots: ["fast", "slow"], chassis: ["devices"] },
+        { baseDir: app.dir, plan: false, logger: (entry) => logs.push(entry) },
+      ),
+    );
+    expect([error.code, error.message]).toEqual([
+      "RACK_MANIFEST",
+      `${join(app.dir, "devices", "fast.ts")}: instance exited with code 3`,
+    ]);
+    const pids = (pattern: RegExp) =>
+      logs.flatMap((entry) => pattern.exec(entry.message)?.slice(1, 2) ?? []).sort();
+    const started = pids(/^process (\d+) started$/);
+    expect(started).toHaveLength(2);
+    expect(pids(/^process (\d+) (?:ended by|exited with code) /)).toEqual(started);
   });
 });

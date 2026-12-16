@@ -11,6 +11,7 @@
  * @decision .agents/decisions/261121_065823-hot-plug-directories.md#hot-plug-directories
  * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
  * @decision .agents/decisions/261211_025602-chassis-details.md#placed-racks
+ * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
  */
 import { posix } from "node:path";
 import { isConnectorId, isIdentifierName } from "./connector.ts";
@@ -79,6 +80,19 @@ export interface ScannedRackSpec {
    * starts and reloads.
    */
   hotplug?: readonly string[];
+  /**
+   * Chassis paths: directories and device files, relative to the base directory and inside it,
+   * whose device files run `chassis`, each instance in a child process of its own, those of
+   * hot-plug directories included; `.` covers every one. They cover the app's own files only, by
+   * their real paths: not a standard device, a device of a package, or a file in `node_modules`,
+   * whose spec takes `form` instead. A spec of a covered file that gives `form: "sled"` fails the
+   * start with `RACK_MANIFEST`, as do specs of one file that give it different forms. A path that
+   * covers no device file warns in the log.
+   *
+   * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+   * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+   */
+  chassis?: readonly string[];
   /** Models that start of their own accord, an HTTP panel among them. */
   roots?: readonly string[];
   /** Provider choices: a connector id, or `<model>.<need>`, mapped to a model name. */
@@ -97,6 +111,8 @@ export interface ScanSpec {
   readonly devices: ReadonlyArray<string | SlotSpec>;
   /** Hot-plug directories, as relative paths with `/` separators. */
   readonly hotplug: readonly string[];
+  /** Chassis paths, as relative paths with `/` separators, `.` for the base directory. */
+  readonly chassis: readonly string[];
   readonly roots: readonly string[];
   readonly use: Readonly<Record<string, string>>;
   readonly config: Readonly<Record<string, unknown>>;
@@ -285,9 +301,18 @@ function checkScan(name: string, spec: ScannedRackSpec): ScanSpec {
   if (!Array.isArray(devices) || devices.length === 0) {
     fail("devices must be a non-empty array of directories and slot() specs");
   }
-  for (const entry of devices) {
+  for (const [index, entry] of devices.entries()) {
     if (!(typeof entry === "string" && entry !== "") && !isSlotSpec(entry)) {
       fail("each entry of devices is a directory path or a spec created by slot()");
+    }
+    // Any object can carry the brand, which is `Symbol.for`, so a spec's form is checked again.
+    // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+    if (typeof entry !== "string") {
+      try {
+        checkForm(entry.form);
+      } catch (error) {
+        fail(`devices[${index}]: ${(error as Error).message}`);
+      }
     }
   }
   const roots = spec.roots ?? [];
@@ -323,9 +348,24 @@ function checkScan(name: string, spec: ScannedRackSpec): ScanSpec {
     }
     dirs.push(dir as string);
   }
+  const chassis = spec.chassis ?? [];
+  if (!Array.isArray(chassis)) fail("chassis must be an array of paths");
+  const paths = new Set<string>();
+  for (const entry of chassis) {
+    if (typeof entry !== "string" || entry === "") fail("each entry of chassis is a path");
+    // Inside the base directory, from which the rack keys device files to compare them with it;
+    // `.`, which a hot-plug directory may not be, covers every device file of the app.
+    // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+    const path = relativeDir(entry);
+    if (path === undefined) {
+      fail(`chassis path ${entry} must be a relative path inside the base directory`);
+    }
+    paths.add(path as string);
+  }
   return Object.freeze({
     devices: Object.freeze([...devices]),
     hotplug: Object.freeze(dirs),
+    chassis: Object.freeze([...paths]),
     roots: Object.freeze([...roots]),
     use: Object.freeze({ ...use }),
     config: Object.freeze({ ...config }),

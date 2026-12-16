@@ -10,8 +10,8 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { rm, stat } from "node:fs/promises";
-import { join } from "node:path";
-import { type RackManifest, rack, start } from "racku";
+import { join, relative } from "node:path";
+import { type RackHandle, type RackManifest, rack, start } from "racku";
 import { compileRack } from "../src/compile.ts";
 import { planRack, reloadHotplug } from "../src/rack.ts";
 import {
@@ -23,6 +23,7 @@ import {
   tempApp,
   useControlDir,
   useRacks,
+  WINDOWS,
   waitFor,
 } from "./fixtures/app.ts";
 import { CONNECTORS, HOST, host, tool } from "./fixtures/tools.ts";
@@ -345,6 +346,112 @@ export default device({ model: "extra", provides: { extra: Extra }, powerOn: () 
     expect(report.text.split("\n").slice(2)).toEqual(["U1 host host -", ""]);
     expect(report.hotplug).toEqual(["U1 lower lower -", "U2 upper upper -"]);
     expect(report.leftOut.map((entry) => entry.path)).toEqual([join("plugins", "broken.ts")]);
+  });
+});
+
+/** Each device's form, by name, as `status()` reports it: `chassis` only with its process's id. */
+function forms(running: RackHandle): Record<string, string> {
+  return Object.fromEntries(
+    running
+      .status()
+      .map((s) => [
+        s.name,
+        s.form === undefined ? "sled" : (s.pid ?? 0) > 0 ? s.form : `${s.form} without a pid`,
+      ]),
+  );
+}
+
+// @doc docs/reference/api.md#manifests
+// @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+// @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+// @decision .agents/decisions/261211_025602-chassis-details.md#tests
+describe("hot-plug directories that a chassis path covers", () => {
+  // The guard of the fixtures that abort refuses to abort the test runner's process, where a file
+  // read sled would run; in a child of its own, the file aborts the child. A system that holds the
+  // exit back, as GitHub's Ubuntu runners do, fails the reading at the default hookTimeout.
+  // @doc docs/reference/limits.md#chassis-devices
+  test("their files run chassis, each read in a child of its own, a reload plugs a new one chassis, reading only it, and one that aborts while the rack reads it is left out", async () => {
+    const app = await hotplugApp();
+    await app.write(
+      "chassis/guard.ts",
+      await Bun.file(join(ROOT, "test", "fixtures", "chassis", "guard.ts")).text(),
+    );
+    await app.write(
+      "plugins/aborting.ts",
+      tool("aborting", "text").replace(
+        'import { Tool } from "../connectors.ts";',
+        'import { abortProcess } from "../chassis/guard.ts";\nimport { Tool } from "../connectors.ts";\n\nabortProcess();',
+      ),
+    );
+    const { running, rec } = await startRack(
+      { ...SPEC, chassis: ["plugins"] },
+      { baseDir: app.dir },
+    );
+    expect(forms(running)).toEqual({ lower: "chassis", upper: "chassis", host: "sled" });
+    expect(await host(running).run("upper", "Hi")).toBe("HI");
+    // The children that read the files, at debug, name each file.
+    const readings = () =>
+      rec.logs
+        .filter((entry) => entry.level === "debug" && /^process \d+ started$/.test(entry.message))
+        .map((entry) => relative(join(app.dir, "plugins"), entry.device ?? ""))
+        .sort();
+    expect(readings()).toEqual(["aborting.ts", "lower.ts", "upper.ts"]);
+    const aborted = WINDOWS ? "exited with code 134" : "ended by SIGABRT";
+    const file = join(app.dir, "plugins", "aborting.ts");
+    expect(rec.logs.filter((entry) => entry.level === "warn").map((e) => e.message)).toContainEqual(
+      expect.stringMatching(
+        new RegExp(
+          `^${RegExp.escape(join("plugins", "aborting.ts"))} left out: ${RegExp.escape(file)}: (instance process \\d+ ${aborted}|describe timed out after 30000 ms)$`,
+        ),
+      ),
+    );
+    await rm(file);
+    await app.write("plugins/twice.ts", tool("twice", "text + text"));
+    const plugged = await running.reload();
+    expect(plugged.map((result) => [result.device, result.mode, result.error ?? null])).toEqual([
+      ["twice", "plug", null],
+    ]);
+    expect(forms(running)).toEqual({
+      lower: "chassis",
+      twice: "chassis",
+      upper: "chassis",
+      host: "sled",
+    });
+    expect(await host(running).run("twice", "ab")).toBe("abab");
+    expect(readings()).toEqual(["aborting.ts", "lower.ts", "twice.ts", "upper.ts"]);
+  }, 120_000);
+
+  test(". runs the fixed devices and the hot-plug devices chassis", async () => {
+    const app = await hotplugApp();
+    const { running } = await startRack({ ...SPEC, chassis: ["."] }, { baseDir: app.dir });
+    expect(forms(running)).toEqual({ lower: "chassis", upper: "chassis", host: "chassis" });
+    expect(await host(running).names()).toEqual(["lower", "upper"]);
+    expect(await host(running).run("lower", "Hi")).toBe("hi");
+  });
+
+  // Their files can come later.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-chassis-path-that-covers-nothing
+  test("a chassis path that is a hot-plug directory, lies in one, or holds one doesn't warn while it covers nothing, and a mistyped one warns once", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write("connectors.ts", CONNECTORS);
+    await app.write("devices/host.ts", HOST);
+    const { running, rec } = await startRack(
+      {
+        ...SPEC,
+        hotplug: ["./plugins", "./extra/more"],
+        chassis: ["plugins", "plugins/sub", "extra", "plugin"],
+      },
+      { baseDir: app.dir },
+    );
+    const warnings = () =>
+      rec.logs.filter((entry) => entry.message.startsWith("chassis path ")).map((e) => e.data);
+    expect(warnings()).toEqual([{ path: "plugin" }]);
+    await app.write("plugins/upper.ts", tool("upper", "text.toUpperCase()"));
+    await running.reload();
+    expect(forms(running)).toEqual({ upper: "chassis", host: "sled" });
+    expect(warnings()).toEqual([{ path: "plugin" }]);
   });
 });
 
