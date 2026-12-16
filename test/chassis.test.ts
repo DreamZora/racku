@@ -528,6 +528,7 @@ describe("crashes", () => {
   // A system that holds a crash's exit back, as GitHub's Ubuntu runners do, gives a bite of the
   // event-loop watchdog first; Windows gives exit code 134.
   // @doc docs/reference/reports.md#the-log
+  // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#crashes-whose-exit-comes-late
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   test("abort() in a chassis device while it serves resets its slot, and the other devices serve on", async () => {
@@ -633,6 +634,7 @@ describe("crashes", () => {
   // A system that holds the exit back, such as for 14 to 22 s on GitHub's Ubuntu runners, fails
   // the boot at the exit, within the default hookTimeout, or at its timeout past it. The default
   // lets the child end before the test does.
+  // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   test("abort() while a chassis device loads fails the start with RACK_MANIFEST, and the test runner runs on", async () => {
     const error = await errorOf(
