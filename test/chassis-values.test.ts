@@ -555,7 +555,13 @@ describe("values nested as deep as postMessage carries them between two threads"
       await waitFor(async () => (await receivedBy(running, consumer)).length === 1);
       expect(await receivedBy(running, consumer)).toEqual([{ type: "number", value: 7 }]);
     }
-    expect(entries(rec, /^dropped event /).map((entry) => entry.message)).toEqual([
+    // Two relays drop the two events, cc's bridge in the rack's process and cp's host in cp's, and
+    // their warnings reach the rack's log in either order.
+    expect(
+      entries(rec, /^dropped event /)
+        .map((entry) => entry.message)
+        .sort(),
+    ).toEqual([
       "dropped event value from sp: it can't cross a process",
       "dropped event value to sc: it can't cross a process",
     ]);
