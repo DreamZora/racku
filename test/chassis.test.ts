@@ -41,6 +41,7 @@ import {
   waitFor,
 } from "./fixtures/app.ts";
 import { type BlockingPipe, blockingPipe } from "./fixtures/pipe.ts";
+import { endOwned, NON_BUN, type Owned } from "./fixtures/processes.ts";
 
 const startRack = useRacks();
 useControlDir();
@@ -126,20 +127,10 @@ async function stateOf(pid: number): Promise<string | undefined> {
 }
 
 /**
- * Kills each process of `left` that is still there, so that none that a failed test left behind
- * outlives it. A test removes from `left` each process that it saw end, whose id the system may
- * have given to another process since; a zombie keeps its id, and takes the signal as done.
+ * The command of the chassis children that the rack starts now, by which {@link endOwned} knows
+ * them: racku's host's, or a test host's while the seam names one.
  */
-function endLeft(left: Set<number>): void {
-  for (const pid of left) {
-    if (!exists(pid)) continue;
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // It ended in between.
-    }
-  }
-}
+const childCommand = () => chassisStart().argv;
 
 /**
  * Calls `member` of the port at `address` without waiting for the calls before, as many as 2 000 at
@@ -1577,7 +1568,10 @@ describe("a bridge that ends too soon", () => {
         const { running, rec } = await startRack(NAT, { hookTimeout: 5_000, watchdog: 0 });
         const pid = running.status()[0]?.pid as number;
         const started = (await running.call("nat.native", "spawn", undefined)) as number;
-        const left = new Set([pid, started]);
+        const left: Owned = new Map([
+          [pid, childCommand()],
+          [started, NON_BUN],
+        ]);
         try {
           if (host === "stopped") process.kill(pid, "SIGSTOP");
           await Bun.write(trigger, "");
@@ -1602,7 +1596,7 @@ describe("a bridge that ends too soon", () => {
           left.delete(started);
           expect(await running.call("nat.native", "echo", "again")).toBe("again");
         } finally {
-          endLeft(left);
+          endOwned(left);
         }
       });
     },
@@ -1620,7 +1614,7 @@ describe("a bridge that ends too soon", () => {
         const { running, rec } = await startRack(NAT, { hookTimeout: 10_000, watchdog: 0 });
         const pid = running.status()[0]?.pid as number;
         const started = (await running.call("nat.native", "spawn", undefined)) as number;
-        const left = new Set([started]);
+        const left: Owned = new Map([[started, NON_BUN]]);
         try {
           await Bun.write(trigger, "");
           await waitFor(() => entries(rec, TOO_SOON).length === 1, 10_000);
@@ -1650,7 +1644,7 @@ describe("a bridge that ends too soon", () => {
           expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
           expect(await running.call("nat.native", "echo", "again")).toBe("again");
         } finally {
-          endLeft(left);
+          endOwned(left);
         }
       });
     },
@@ -1668,7 +1662,7 @@ describe("a bridge that ends too soon", () => {
         setSeams({ command: testHost("ignore-close") });
         const { running, rec } = await startRack(NAT, { hookTimeout: 5_000, watchdog: 0 });
         const pid = running.status()[0]?.pid as number;
-        const left = new Set([pid]);
+        const left: Owned = new Map([[pid, childCommand()]]);
         try {
           setSeams({ processId: pid });
           await Bun.write(trigger, "");
@@ -1686,7 +1680,7 @@ describe("a bridge that ends too soon", () => {
           expect([undefined, "Z"]).not.toContain(await stateOf(pid));
           expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1 });
         } finally {
-          endLeft(left);
+          endOwned(left);
         }
       });
     },
@@ -1707,7 +1701,8 @@ describe("a bridge that ends too soon", () => {
         if (host === "ignore-close") setSeams({ command: testHost("ignore-close") });
         const { running, rec } = await startRack(NAT, { hookTimeout: 5_000, watchdog: 0 });
         const pid = running.status()[0]?.pid as number;
-        const left = new Set([pid]);
+        // Only by its command line: Windows can give the id of an ended child to another process.
+        const left: Owned = new Map([[pid, childCommand()]]);
         try {
           await Bun.write(trigger, "");
           await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
@@ -1726,6 +1721,7 @@ describe("a bridge that ends too soon", () => {
           expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
           expect(running.status()[0]?.pid).not.toBe(pid);
           if (host === "ignore-close") {
+            // Its host ignores its channel's close, so it still runs, and its id is its own.
             expect(exists(pid)).toBe(true);
             process.kill(pid);
           }
@@ -1733,7 +1729,7 @@ describe("a bridge that ends too soon", () => {
           left.delete(pid);
           expect(await running.call("nat.native", "echo", "again")).toBe("again");
         } finally {
-          endLeft(left);
+          endOwned(left);
         }
       });
     },
@@ -2301,7 +2297,7 @@ export default device({
         { watchdog: 1_000 },
       );
       const pid = running.status()[0]?.pid as number;
-      const left = new Set([pid]);
+      const left: Owned = new Map([[pid, childCommand()]]);
       try {
         process.kill(pid, "SIGSTOP");
         await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
@@ -2320,7 +2316,7 @@ export default device({
         expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
         expect(await running.call("nat.native", "echo", "again")).toBe("again");
       } finally {
-        endLeft(left);
+        endOwned(left);
       }
     },
     15_000,
