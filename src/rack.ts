@@ -2473,7 +2473,7 @@ class Rack implements InstanceHost {
           `two devices are named ${name}; set name in slot()`,
         );
       }
-      devices.set(name, { u, source, config: spec.config });
+      devices.set(name, { u, source, config: spec.config, form: spec.form });
     }
     return { devices, patch: manifest.patch, plan: undefined };
   }
@@ -2532,9 +2532,11 @@ class Rack implements InstanceHost {
         if (next.hotplugSource !== undefined && failedGroups.has(next.hotplugSource)) {
           throw new RackError("RACK_SWAP_REJECTED", `a device of its group failed to plug`);
         }
+        // A device that arrives starts in the form that its spec gives, as at the rack's start.
+        // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
         await this.#plugSlot(
           next.u,
-          mountSpec(next.source, { name, config: next.config }),
+          mountSpec(next.source, { name, config: next.config, form: next.form }),
           firmware,
           name,
           next.hotplug === true,
@@ -4921,6 +4923,11 @@ interface TargetDevice {
   /** Absolute path of the device file. */
   source: string;
   config: unknown;
+  /**
+   * The form that a placed rack's spec gives the device, in which it starts when it arrives;
+   * `undefined` for `sled`, and for every device of a scanned rack, which runs `sled` for now.
+   */
+  form?: Form | undefined;
   /** A hot-plug device, or a copy that one owns. */
   hotplug?: boolean;
   /** For a hot-plug instance, the file of the hot-plug device of its group. */

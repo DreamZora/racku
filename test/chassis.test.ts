@@ -19,7 +19,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { type LogEntry, type RackEvent, type RackHandle, slot } from "racku";
+import { type LogEntry, type RackEvent, type RackHandle, rack, slot } from "racku";
 import { bridgeUrl, chassisStart, resetSeams, setSeams } from "../src/chassis/entries.ts";
 import { bunBuild } from "../src/chassis/wire.ts";
 import { buildFirmware } from "../src/firmware.ts";
@@ -277,6 +277,41 @@ describe("status", () => {
     const status = running.status()[0];
     expect(status).toMatchObject({ form: "chassis", firmware: null, crashes: 4 });
     expect(status !== undefined && "pid" in status).toBe(false);
+  });
+});
+
+describe("the form at each load of a device", () => {
+  /** Expects `name` to run chassis, in a child process whose start the log tells. */
+  async function expectChassis(running: RackHandle, rec: Recorder, name: string): Promise<void> {
+    const status = running.status().find((entry) => entry.name === name);
+    expect(status).toMatchObject({ state: "online", form: "chassis" });
+    const pid = status?.pid as number;
+    expect(pid).toBeGreaterThan(0);
+    expect(pid).not.toBe(process.pid);
+    expect((await whoami(running, name)).pid).toBe(pid);
+    expect(entries(rec, new RegExp(`^process ${pid} started$`))).toEqual([
+      expect.objectContaining({ level: "info", device: name, data: { pid } }),
+    ]);
+  }
+
+  // A reload with a manifest, as rack dev runs one, plugs the devices that the manifest adds.
+  // @doc docs/reference/api.md#manifests
+  // @doc docs/reference/api.md#the-rack-handle
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  test("a reload with a manifest that adds a chassis device starts it in a child process", async () => {
+    const { running, rec } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });
+    const results = await running.reload(
+      rack("test", {
+        slots: {
+          1: slot("./devices/probe.ts"),
+          3: slot(NATIVE, { name: "nat", form: "chassis" }),
+        },
+      }),
+    );
+    expect(results).toEqual([expect.objectContaining({ device: "nat", from: null, mode: "plug" })]);
+    expect(results[0]?.error).toBeUndefined();
+    await expectChassis(running, rec, "nat");
+    expect(running.status()[0]?.form).toBeUndefined();
   });
 });
 
