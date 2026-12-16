@@ -64,6 +64,7 @@ import { type Form, Instance, type InstanceHost, timedOut, type Wire } from "./i
 import { consoleLogger, type LogEntry, type Logger } from "./log.ts";
 import {
   checkDeviceName,
+  checkForm,
   isRackManifest,
   isSlotSpec,
   slot as mountSpec,
@@ -3497,6 +3498,13 @@ class Rack implements InstanceHost {
     }
     if (!isSlotSpec(spec)) {
       throw new RackError("RACK_MANIFEST", "plug() requires a spec created by slot()");
+    }
+    // Any object can carry the brand, so the form is checked again, as rack() checks it.
+    // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+    try {
+      checkForm(spec.form);
+    } catch (error) {
+      throw new RackError("RACK_MANIFEST", `plug(): ${asRackError(error).message}`);
     }
     if (!Number.isInteger(u) || u < 1 || u > this.#manifest.size) {
       throw new RackError("RACK_MANIFEST", `slot ${u} is outside 1..${this.#manifest.size}`);

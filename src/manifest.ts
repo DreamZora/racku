@@ -151,12 +151,15 @@ export function slot(source: string | URL, options: SlotOptions = {}): SlotSpec 
 }
 
 /**
- * Checks the form of a spec: absent, `"sled"`, or `"chassis"`.
+ * Checks the form of a spec: absent, `"sled"`, or `"chassis"`. `slot()` checks the form that it
+ * takes, and `rack()` and the rack's `plug()` check a spec's again, since any object can carry the
+ * brand of a spec, which is `Symbol.for`.
  *
+ * @param form The form that a spec gives.
  * @throws RackError `RACK_MANIFEST` for any other value.
  * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
  */
-function checkForm(form: unknown): asserts form is "sled" | "chassis" | undefined {
+export function checkForm(form: unknown): asserts form is "sled" | "chassis" | undefined {
   if (form === undefined || form === "sled" || form === "chassis") return;
   const given = typeof form === "string" ? JSON.stringify(form) : `a ${typeof form}`;
   throw new RackError("RACK_MANIFEST", `form must be "sled" or "chassis", not ${given}`);

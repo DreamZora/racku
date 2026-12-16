@@ -313,6 +313,26 @@ describe("the form at each load of a device", () => {
     await expectChassis(running, rec, "nat");
     expect(running.status()[0]?.form).toBeUndefined();
   });
+
+  // Any object can carry the brand of a spec, which is Symbol.for("racku.slot"), as rack() knows.
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  test("plug() refuses a spec that carries the brand with a form other than sled and chassis with RACK_MANIFEST, and starts nothing", async () => {
+    const { running, rec } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });
+    const forged = {
+      [Symbol.for("racku.slot")]: true,
+      source: NATIVE,
+      name: "nat",
+      config: undefined,
+      form: "process",
+    } as never;
+    const error = await errorOf(running.plug(3, forged));
+    expect([error.code, error.message]).toEqual([
+      "RACK_MANIFEST",
+      'plug(): form must be "sled" or "chassis", not "process"',
+    ]);
+    expect(running.status().map((status) => status.name)).toEqual(["probe"]);
+    expect(entries(rec, /^process \d+ started$|plugged in at/)).toEqual([]);
+  });
 });
 
 describe("process groups", () => {
