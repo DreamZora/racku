@@ -348,6 +348,7 @@ export default device({
   // The instance of a slot without a name has the file for its name until its boot names the
   // device, and its own errors, such as its end, name it; the rack named the file a second time
   // before.
+  // @doc docs/reference/reports.md#errors-in-reports
   // @decision .agents/decisions/261115_222025-p0-api-details.md#error-codes
   // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
   test("a slot without a name whose instance ends at its load fails the start in either form, naming the file once", async () => {
