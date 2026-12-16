@@ -626,9 +626,15 @@ describe("standard devices", () => {
 });
 
 describe("crashes", () => {
+  // The device's Worker runs under bun in its own process, not under bun test, even in a test's
+  // own process: it exits with code 1 after an uncaught exception, where a sled device's Worker
+  // there exits with code 0, as the test runner of Bun 1.4.4 and 1.4.5 ends it, the fifth Bun bug
+  // under watch. In Bun's default mode, a late rejection that nothing handles ends a Worker with
+  // code 0, and process.exit(3) with code 3, in a bun test process and outside it.
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
-  test.each(["throw", "exit"] as const)(
+  // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
+  test.each(["throw", "reject", "exit"] as const)(
     "a crash by %s resets a chassis device, with the detail of a sled crash",
     async (kind) => {
       const { running, rec } = await startRack({
@@ -642,6 +648,10 @@ describe("crashes", () => {
       if (kind === "throw") {
         expect(crashed[0]?.message).toMatch(/^probe crashed: exited with code 1: /);
         expect(crashed[0]?.message).toContain("thrown on purpose");
+      } else if (kind === "reject") {
+        expect(crashed[0]?.message).toMatch(/^probe crashed: exited with code 0: /);
+        // Bun's report of the error quotes the lines around it, so its own line names it.
+        expect(crashed[0]?.message).toContain("error: rejected on purpose");
       } else {
         expect(crashed[0]?.message).toBe("probe crashed: exited with code 3");
       }
@@ -1239,14 +1249,17 @@ describe("what the bridge checks of its host", () => {
 });
 
 describe("a frame that the bridge can't take", () => {
-  // Under rack start: Bun 1.4.4's test runner doesn't hand an uncaught error of a Worker of its own
-  // process to that Worker's process.on("uncaughtException"), so a rack that a test starts in its
-  // process can't show the bridge's catch. Device code can write to its child's channel on Linux
-  // and macOS; on Windows, such a write blocks, as the probes of the processes decision found.
+  // Under rack start: the test runner of Bun 1.4.4 and 1.4.5 calls no
+  // process.on("uncaughtException") of a Worker of its own process, the fifth Bun bug under watch,
+  // so a rack that a test starts in its process can't show the bridge's catch, as the bench's test
+  // of such a frame holds; this test holds the side of rack start, and stays there once a release
+  // of Bun fixes the bug. Device code can write to its child's channel on Linux and macOS; on
+  // Windows, such a write blocks, as the probes of the processes decision found.
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-that-its-receiver-cant-take
+  // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
   test.skipIf(WINDOWS).each([
     ["a corrupt frame", "corrupt"],
     ["a frame that declares a string of 2^30 - 1 characters", "string"],

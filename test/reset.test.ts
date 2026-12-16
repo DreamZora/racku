@@ -9,9 +9,19 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type RackEvent, type RackHandle, slot } from "racku";
-import { codeOf, type Recorder, useRacks, waitFor } from "./fixtures/app.ts";
+import {
+  Cli,
+  codeOf,
+  FIXTURES,
+  type Recorder,
+  tempApp,
+  useControlDir,
+  useRacks,
+  waitFor,
+} from "./fixtures/app.ts";
 
 const startRack = useRacks();
+useControlDir();
 
 function count(rec: Recorder, match: (event: RackEvent) => boolean): number {
   return rec.events.filter(match).length;
@@ -98,6 +108,104 @@ describe("crash resets", () => {
     expect(running.status()[0]).toMatchObject({ state: "online", crashes: 0 });
     expect(await running.call("probe.probe", "echo", 1)).toBe(1);
   });
+
+  // A sled device's Worker runs in the rack's process, here the test runner's, which ends one that
+  // an uncaught exception ends with code 0, as the test runner of Bun 1.4.4 and 1.4.5 does, the
+  // fifth Bun bug under watch; outside bun test, the code is 1, as the test under rack start below
+  // holds. In Bun's default mode, a late rejection that nothing handles ends a Worker with code 0,
+  // in a bun test process and outside it, and process.exit(3) with code 3. Bun's report of an error
+  // quotes the lines around it, which can hold another error's text, so its own line names it.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
+  test.each([
+    ["an uncaught exception", 0, "throw", "error: thrown on purpose"],
+    ["a rejection that nothing handles", 0, "reject", "error: rejected on purpose"],
+    ["process.exit(3)", 3, "exit", undefined],
+  ] as const)(
+    "in a test's own process, a sled device's crash by %s names exit code %d",
+    async (_label, code, kind, text) => {
+      const { running, rec } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });
+      await crash(running, kind);
+      await waitFor(() => count(rec, poweredOn) === 1);
+      const crashed = rec.logs.filter((entry) => entry.message.startsWith("probe crashed: "));
+      const error = running.status()[0]?.error;
+      expect(crashed).toHaveLength(1);
+      expect(error?.code).toBe("RACK_DEVICE_FAULT");
+      if (text === undefined) {
+        expect(crashed[0]?.message).toBe(`probe crashed: exited with code ${code}`);
+        expect(error?.message).toBe(`probe: instance exited with code ${code}`);
+      } else {
+        expect(crashed[0]?.message).toStartWith(`probe crashed: exited with code ${code}: `);
+        expect(crashed[0]?.message).toContain(text);
+        expect(error?.message).toStartWith(`probe: instance exited with code ${code}: `);
+        expect(error?.message).toContain(text);
+      }
+    },
+  );
+
+  // The rack's process under rack start isn't a bun test process: a sled device's Worker that an
+  // uncaught exception ends exits with code 1 there, and a device's own process listeners take its
+  // errors, where in a test's own process the test runner of Bun 1.4.4 and 1.4.5 gives code 0 and
+  // calls neither listener, as the test above and the bench's test of the same device hold.
+  // @doc docs/reference/reports.md#the-log
+  // @doc docs/guides/testing.md#crashes-and-hangs
+  // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
+  test("under rack start, a sled device's crash by an uncaught exception names exit code 1, and a device whose own process listeners take such an error and a rejection that nothing else handles serves on with no crash", async () => {
+    const app = await tempApp(["connectors.ts", "devices/own-listeners.ts"], FIXTURES);
+    try {
+      const handled = {
+        throwOnce: join(app.dir, "handled-thrown"),
+        rejectOnce: join(app.dir, "handled-rejected"),
+      };
+      const bare = { listeners: false, throwOnce: join(app.dir, "bare-thrown") };
+      await app.write(
+        "rack.ts",
+        `import { rack, slot } from "racku";
+
+export default rack("errors", {
+  slots: {
+    1: slot("./devices/own-listeners.ts", { name: "handled", config: ${JSON.stringify(handled)} }),
+    2: slot("./devices/own-listeners.ts", { name: "bare", config: ${JSON.stringify(bare)} }),
+  },
+});
+`,
+      );
+      const cli = new Cli(["start"], app.dir);
+      try {
+        await cli.waitFor(/bare crashed: /);
+        await cli.waitFor(/bare powered on[^\n]*\n[\s\S]*bare powered on/);
+        await cli.waitFor(/took an unhandled rejection/);
+        // The crash's line holds Bun's report of the error, its line breaks escaped, then the
+        // crash's data, the firmware's hash.
+        const crashes = cli.output.match(/^.* crashed: .*$/gm) ?? [];
+        expect(crashes).toHaveLength(1);
+        expect(crashes[0]).toStartWith("[rack] error bare crashed: exited with code 1: ");
+        expect(crashes[0]).toContain("error: thrown on purpose");
+        expect(cli.output.match(/\[handled\] info took [^\n]*/g)).toEqual([
+          "[handled] info took an uncaught exception: thrown on purpose",
+          "[handled] info took an unhandled rejection: rejected on purpose",
+        ]);
+        const status = new Cli(["ctl", "status"], app.dir);
+        expect(await status.exited()).toBe(0);
+        expect(
+          (JSON.parse(status.output) as { name: string; state: string; crashes: number }[]).map(
+            (slot) => [slot.name, slot.state, slot.crashes],
+          ),
+        ).toEqual([
+          ["handled", "online", 0],
+          ["bare", "online", 1],
+        ]);
+        const stop = new Cli(["ctl", "stop"], app.dir);
+        expect(await stop.exited()).toBe(0);
+        expect(await cli.exited()).toBe(0);
+        expect(cli.output).toContain("rack errors stopped");
+      } finally {
+        await cli.stop();
+      }
+    } finally {
+      await app.remove();
+    }
+  }, 30_000);
 
   test("the crash log points into the device source through the inline source map", async () => {
     const { running, rec } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });

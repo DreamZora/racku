@@ -529,6 +529,45 @@ describe("injected faults", () => {
   });
 });
 
+// A sled device's Worker runs in the rack's process, which a bench shares with the test runner:
+// the test runner of Bun 1.4.4 and 1.4.5 calls no process.on("uncaughtException") or
+// process.on("unhandledRejection") of such a Worker, the fifth Bun bug under watch, so a device
+// whose own code takes its errors with them crashes on each. Under rack start, the same device
+// takes both and serves on, as test/reset.test.ts holds.
+// @doc docs/guides/testing.md#crashes-and-hangs
+// @doc docs/reference/reports.md#the-log
+// @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
+describe("a device's own process listeners", () => {
+  test('in a test\'s own process, a sled device whose own code takes its errors with process.on("uncaughtException") and process.on("unhandledRejection") crashes on an error that it throws in a task, and on a rejection that it leaves, each once, with exit code 0, and serves again', async () => {
+    const dir = await mkdtemp(join(tmpdir(), "racku-once-"));
+    try {
+      await using own = await bench("./devices/own-listeners.ts", {
+        baseDir: FIXTURES,
+        config: { throwOnce: join(dir, "thrown"), rejectOnce: join(dir, "rejected") },
+      });
+      const slot = () => own.rack.status().find((each) => each.name === "own-listeners");
+      await waitFor(() => own.faults.length === 2 && slot()?.state === "online", 10_000);
+      expect(own.faults.map(({ reset, error }) => [reset, error.code])).toEqual([
+        [true, "RACK_DEVICE_FAULT"],
+        [true, "RACK_DEVICE_FAULT"],
+      ]);
+      // Bun's report of an error quotes the lines around it, which can hold the other error's
+      // text, so its own line names it.
+      const [thrown, rejected] = own.faults.map(({ error }) => error.message);
+      expect(thrown).toStartWith("own-listeners: instance exited with code 0: ");
+      expect(thrown).toContain("error: thrown on purpose");
+      expect(rejected).toStartWith("own-listeners: instance exited with code 0: ");
+      expect(rejected).toContain("error: rejected on purpose");
+      // Neither listener ran: the device logs each error that one takes.
+      expect(own.logs.filter((entry) => entry.message.startsWith("took "))).toEqual([]);
+      expect(slot()?.crashes).toBe(2);
+      expect(await own.call("echo", "echo", "again")).toBe("again");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
+
 // The bench runs the device under test in the form that the test gives it, and its stubs and its
 // probe sled, whose channel to the test's thread doesn't cross a process.
 // @doc docs/guides/testing.md#the-bench
@@ -687,16 +726,18 @@ describe("a chassis device on the bench", () => {
     expect(existsSync(BENCHES)).toBe(false);
   }, 120_000);
 
-  // Bun 1.4.4's test runner doesn't hand an uncaught error of a Worker of its process to that
-  // Worker's process.on("uncaughtException"), so a frame that the bridge can't take ends the
-  // bridge's Worker in a rack that a test starts, where under rack start the bridge catches it,
-  // as test/chassis.test.ts holds. Device code can write to its child's channel on Linux and
-  // macOS; on Windows, such a write blocks, as the probes of the processes decision found.
+  // The test runner of Bun 1.4.4 and 1.4.5 calls no process.on("uncaughtException") of a Worker of
+  // its process, and such a Worker that an uncaught exception ends exits with code 0, the fifth Bun
+  // bug under watch: so a frame that the bridge can't take ends the bridge's Worker in a rack that
+  // a test starts, where under rack start the bridge catches it, as test/chassis.test.ts holds.
+  // Device code can write to its child's channel on Linux and macOS; on Windows, such a write
+  // blocks, as the probes of the processes decision found.
   // @doc docs/reference/reports.md#the-log
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#when-a-bridge-ends-without-ending-its-child
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
   test.skipIf(WINDOWS)(
     "on Linux and macOS, in a test's process, a frame that a chassis device's process writes to its channel ends the bridge's Worker: the crash names the bridge's exit, the rack kills the process's group in the bridge's place and warns, the process stays a zombie, and the device starts again",
     async () => {

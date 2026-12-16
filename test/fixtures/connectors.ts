@@ -448,6 +448,16 @@ export const Located = connector("test.located/v1", {
 });
 
 /**
+ * The device of `devices/own-listeners.ts`, whose own code takes its errors with `process`
+ * listeners: it answers with its input while it serves.
+ *
+ * @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
+ */
+export const OwnListeners = connector("test.own-listeners/v1", {
+  echo: rpc(v.unknown(), v.unknown()),
+});
+
+/**
  * A device of the tests of the `chassis` form, in `test/fixtures/chassis/`: it ends its process
  * with `abort()`, writes a frame that no receiver can take to its process's channel, tells where
  * it runs, starts a process of its own, and logs.
