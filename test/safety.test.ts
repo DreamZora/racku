@@ -51,11 +51,12 @@ export const Client = connector("demo.client/v1", { seen: rpc(v.undefined(), v.s
 
 /**
  * A counter whose version shows in its answers; it can crash on demand or on every inc. With
- * `labelled`, its answers add the `label` of its configuration after the version.
+ * `labelled`, its answers add the `label` of its configuration after the version, and with `cold`,
+ * it declares `swap: "cold"`.
  */
 function counter(
   version: string,
-  options: { crashOnInc?: boolean; needsBase?: boolean; labelled?: boolean } = {},
+  options: { crashOnInc?: boolean; needsBase?: boolean; labelled?: boolean; cold?: boolean } = {},
 ) {
   return `import { device } from "racku";
 import { Base, Count } from "../connectors.ts";
@@ -63,7 +64,7 @@ import { Base, Count } from "../connectors.ts";
 let n = 0;
 
 export default device({
-  model: "counter",${options.needsBase ? "\n  needs: { base: Base }," : ""}
+  model: "counter",${options.cold ? '\n  swap: "cold",' : ""}${options.needsBase ? "\n  needs: { base: Base }," : ""}
   provides: { count: Count },
   powerOn: (${options.labelled ? "ctx" : ""}) => ({
     count: {
@@ -655,6 +656,70 @@ describe("changes of form", () => {
       return record?.cause === "fallback" && record;
     });
     expect([newest.mode, newest.from, newest.to, newest.ok]).toEqual(["restart", v2, v1, true]);
+  });
+
+  // A cold replacement starts each device of its group in the slot's form too: a rollback of a
+  // device that declares swap: "cold", a fallback of a group, and the restart of a cold consumer
+  // that a restart of its provider takes along.
+  test('a rollback of a chassis device that declares swap: "cold" starts the earlier firmware chassis', async () => {
+    const created = await app({
+      "devices/base.ts": BASE,
+      "devices/counter.ts": counter("v1", { cold: true }),
+    });
+    const { running } = await startRack(formRack("chassis"), { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware ?? null;
+    await created.write("devices/counter.ts", counter("v2", { cold: true }));
+    await running.reload();
+    const v2 = counterStatus(running)?.firmware ?? null;
+    expectChassis(running);
+    const updated = counterStatus(running)?.pid;
+    expect(rows(await running.rollback("counter"))).toEqual([["counter", v2, v1, "cold"]]);
+    expectChassis(running, updated);
+    expect(await inc(running)).toEqual({ n: 1, version: "v1" });
+  });
+
+  test("a group of chassis devices replaced together falls back together, each chassis", async () => {
+    const created = await app({ "devices/store.ts": STORE, "devices/client.ts": CLIENT });
+    const { running } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/store.ts", { form: "chassis" }),
+          2: slot("./devices/client.ts", { form: "chassis" }),
+        },
+      },
+      { baseDir: created.dir },
+    );
+    const before = Object.fromEntries(running.status().map((s) => [s.name, s.firmware]));
+    await created.write("connectors.ts", CONNECTORS.replace("demo.store/v1", "demo.store/v2"));
+    expect((await running.reload()).map((result) => result.mode)).toEqual(["cold", "cold"]);
+    const updated = running.status().map((s) => s.pid);
+    await running.call("store.count", "crash", undefined);
+    await waitFor(() =>
+      running.status().every((s) => s.firmware === before[s.name] && s.state !== "resetting"),
+    );
+    for (const status of running.status()) {
+      expect([status.name, status.form]).toEqual([status.name, "chassis"]);
+      expect(status.pid).toBeGreaterThan(0);
+      expect([process.pid, ...updated]).not.toContain(status.pid);
+    }
+    expect(await running.call("client.client", "seen", undefined)).toBe(
+      await running.call("store.store", "id", undefined),
+    );
+  });
+
+  test('a restart of a device restarts its chassis consumer that declares swap: "cold" chassis', async () => {
+    const created = await app({
+      "devices/base.ts": BASE,
+      "devices/counter.ts": counter("v1", { needsBase: true, cold: true }),
+    });
+    const { running } = await startRack(formRack("chassis"), { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware ?? null;
+    const before = counterStatus(running)?.pid;
+    expect(await inc(running)).toEqual({ n: 1, version: "v1" });
+    const results = await running.restart("base");
+    expect(rows(results).slice(1)).toEqual([["counter", v1, v1, "cold"]]);
+    expectChassis(running, before);
+    expect(await inc(running)).toEqual({ n: 2, version: "v1" });
   });
 });
 
