@@ -345,6 +345,60 @@ export default device({
     ]);
   });
 
+  // The instance of a slot without a name has the file for its name until its boot names the
+  // device, and its own errors, such as its end, name it; the rack named the file a second time
+  // before.
+  // @decision .agents/decisions/261115_222025-p0-api-details.md#error-codes
+  // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
+  test("a slot without a name whose instance ends at its load fails the start in either form, naming the file once", async () => {
+    const app = await exampleApp();
+    const gone = join(app.dir, "devices", "gone.ts");
+    await app.write("devices/gone.ts", `${counter("gone", "D")}process.exit(3);\n`);
+    for (const form of ["sled", "chassis"] as const) {
+      const failed = await errorOf(
+        startRack({ slots: { 1: slot("./devices/gone.ts", { form }) } }, { baseDir: app.dir }),
+      );
+      expect([form, failed.code, failed.message]).toEqual([
+        form,
+        "RACK_MANIFEST",
+        `${gone}: instance exited with code 3`,
+      ]);
+    }
+  });
+
+  // The Worker host refuses such a file in a message that names the file, which the rack named a
+  // second time before, where it read what the file declares and where it booted it.
+  // @decision .agents/decisions/261115_222025-p0-api-details.md#error-codes
+  // @decision .agents/decisions/261116_233919-automatic-assembly.md#scanned-manifests
+  test("a file that isn't a device fails a start, with a name or without, or a swap, in either form, naming the file once", async () => {
+    const app = await exampleApp();
+    await app.write("devices/plain.ts", "export const plain = 1;\n");
+    const refusal = `${join(app.dir, "devices", "plain.ts")} does not default-export a device()`;
+    const scanned = await errorOf(startRack(SPEC, { baseDir: app.dir, plan: false }));
+    expect([scanned.code, scanned.message]).toEqual(["RACK_MANIFEST", refusal]);
+    for (const form of ["sled", "chassis"] as const) {
+      for (const options of [{ form }, { name: "p", form }]) {
+        const failed = await errorOf(
+          startRack({ slots: { 1: slot("./devices/plain.ts", options) } }, { baseDir: app.dir }),
+        );
+        expect([options, failed.code, failed.message]).toEqual([options, "RACK_MANIFEST", refusal]);
+      }
+    }
+    const { running } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/d.ts", { name: "s" }),
+          3: slot("./devices/d.ts", { name: "c", form: "chassis" }),
+        },
+      },
+      { baseDir: app.dir },
+    );
+    for (const name of ["s", "c"]) {
+      const swap = await errorOf(running.swap(name, "./devices/plain.ts"));
+      expect([name, swap.code, swap.message]).toEqual([name, "RACK_SWAP_REJECTED", refusal]);
+    }
+  });
+
   // @doc docs/guides/racks.md#shared-instances-and-own-copies
   // @doc docs/reference/api.md#the-rack-handle
   // @doc docs/guides/testing.md#swaps

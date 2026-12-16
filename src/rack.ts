@@ -1957,11 +1957,7 @@ class Rack implements InstanceHost {
       // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
       const message = cutMessage(asRackError(error).message);
       const why = explainMissingPackage(message, firmware, this.#baseDir);
-      // The instance's own errors, such as its end or a timeout, name its slot, which is the file
-      // here, so the file is named once.
-      const named = message.startsWith(`${firmware.source}: `);
-      const file = named ? "" : `${firmware.source}: `;
-      throw new RackError("RACK_MANIFEST", `${file}${message}${why}`);
+      throw new RackError("RACK_MANIFEST", `${namingFile(firmware.source, message)}${why}`);
     } finally {
       await this.#end(instance, undefined);
     }
@@ -4154,7 +4150,7 @@ class Rack implements InstanceHost {
       // The error that the operation throws keeps the device's data whole; the reports hold the
       // reported form of this wrapping error.
       // @decision .agents/decisions/261210_222701-error-data-in-reports.md#errors-thrown-to-callers
-      throw new RackError(code, `${firmware.source}: ${message}${why}`, {
+      throw new RackError(code, `${namingFile(firmware.source, message)}${why}`, {
         cause: toWireError(failure),
       });
     }
@@ -5447,6 +5443,20 @@ function asRackError(error: unknown): RackError {
 
 function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The message of an error that a device file's instance failed with, naming the file once: the
+ * instance's own errors, such as its end or a timeout, name its slot, which is the file while the
+ * device has no name, as when the rack reads what the file declares, and the Worker host's refusal
+ * of a file that isn't a device names the file.
+ *
+ * @param source The device file, as the instance's firmware names it.
+ * @param message The error's message.
+ */
+function namingFile(source: string, message: string): string {
+  if (message.startsWith(`${source}: `) || message.startsWith(`${source} `)) return message;
+  return `${source}: ${message}`;
 }
 
 function codeOf(error: unknown): string {
