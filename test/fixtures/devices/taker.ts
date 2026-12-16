@@ -9,7 +9,12 @@
  * - `need: true`: it needs a `test.taker/v1` port below it, its peer, which another taker provides;
  * - `afterActivate`: messages that it posts on its data channel 300 ms after its `activate`.
  *
+ * In the messages that it posts, each text `<shared>`, in their fields and their items, stands for
+ * a `SharedArrayBuffer` of 8 bytes, which a call's input can't bring to a `chassis` taker, since it
+ * can't cross a process.
+ *
  * @decision .agents/decisions/261210_222556-worker-channels.md#tests
+ * @decision .agents/decisions/261211_025602-chassis-details.md#tests
  */
 import { connector, device, type Needs, rpc } from "racku";
 import * as v from "valibot";
@@ -58,6 +63,20 @@ EventTarget.prototype.addEventListener = function (
   );
 };
 
+/** A message with each text `<shared>` in it replaced by a `SharedArrayBuffer` of 8 bytes. */
+function revive(value: unknown): unknown {
+  if (value === "<shared>") return new SharedArrayBuffer(8);
+  if (Array.isArray(value)) return value.map(revive);
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    Object.getPrototypeOf(value) !== Object.prototype
+  ) {
+    return value;
+  }
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, revive(item)]));
+}
+
 /** The end that `on` names. */
 function end(on: "data" | "link"): MessagePort {
   const port = on === "data" ? taken[0] : taken.length > 1 ? taken.at(-1) : undefined;
@@ -84,7 +103,7 @@ export default device({
         echo: (input) => input,
         post({ on, messages }) {
           const port = end(on);
-          for (const message of messages) port.postMessage(message);
+          for (const message of messages) port.postMessage(revive(message));
           return null;
         },
         peer(input) {

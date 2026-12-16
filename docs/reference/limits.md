@@ -112,7 +112,7 @@ A `chassis` device's process gets the instance's environment without the variabl
 
 ## Dropped messages
 
-The main thread drops everything that a device's code posts on its Worker's own channel. Where a message from a device's thread arrives on another channel, at the main thread or at another device's Worker host, the receiver checks it, and drops one that its sender's host doesn't send. [The log](reports.md#the-log) lists the warnings of these drops.
+The main thread drops everything that a device's code posts on its Worker's own channel. Where a message from a device's thread arrives on another channel, at the main thread or at another device's Worker host, the receiver checks it, and drops one that its sender's host doesn't send. A `chassis` device's bridge and host pass such a message on unread to its receiver, but drop one that holds a value that can't cross a process and whose fields that they read to refuse it aren't those of a message of racku's, each with a warning of its own. [The log](reports.md#the-log) lists the warnings of these drops.
 
 | Bound | Value | Beyond it |
 |---|---|---|
@@ -120,6 +120,7 @@ The main thread drops everything that a device's code posts on its Worker's own 
 | Warnings of messages on a device's control port that its Worker host doesn't send | One per instance, apart from those of the Worker's own channel | Later ones are dropped without a warning. |
 | Warnings of malformed messages on a device's data channel, at the main thread and at the device's Worker host | One per instance at each end | Later ones are dropped without a warning. |
 | Warnings of malformed messages on a link | One per link | Later ones are dropped without a warning. Each new link warns again, such as the one that a reset of either device makes. |
+| Warnings of a `chassis` device's bridge and host, of the messages that each drops | One per link, or per instance for the data channel and the control port, at each of them, apart from the receivers' | Later ones are dropped without a warning. |
 
 A call whose result was dropped fails at its timeout, with `RACK_TIMEOUT`.
 

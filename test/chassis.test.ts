@@ -19,8 +19,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type LogEntry, type RackEvent, type RackHandle, slot } from "racku";
-import { resetSeams, setSeams } from "../src/chassis/entries.ts";
+import { bridgeUrl, chassisStart, resetSeams, setSeams } from "../src/chassis/entries.ts";
 import { bunBuild } from "../src/chassis/wire.ts";
+import { buildFirmware } from "../src/firmware.ts";
+import { Instance, type InstanceHost } from "../src/instance.ts";
+import type { DataToWorker, LogNotice } from "../src/protocol.ts";
 import {
   codeOf,
   errorOf,
@@ -88,6 +91,41 @@ function exists(pid: number): boolean {
   } catch (error) {
     return (error as { code?: unknown }).code !== "ESRCH";
   }
+}
+
+/**
+ * A `chassis` instance of `devices/taker.ts`, booted and powered on outside a rack, so that a test
+ * can post on its data channel what only a defect of racku's would, with the log notices that
+ * reach the main thread.
+ */
+async function chassisTaker(): Promise<{ instance: Instance; logs: LogNotice[] }> {
+  const firmware = await buildFirmware(join(FIXTURES, "devices", "taker.ts"), FIXTURES);
+  const logs: LogNotice[] = [];
+  const host: InstanceHost = {
+    onData: () => {},
+    onLog: (_instance, notice) => logs.push(notice),
+    onExit: () => {},
+    onBite: () => {},
+    onAsk: () => Promise.resolve(undefined),
+  };
+  const instance = new Instance(firmware, "taker", host, "chassis");
+  try {
+    await instance.boot({
+      name: "taker",
+      u: 1,
+      config: undefined,
+      baseDir: FIXTURES,
+      callTimeout: 5_000,
+      watchdog: 0,
+      queueLimit: 100,
+      timeout: 10_000,
+    });
+    await instance.hook("powerOn", 10_000, { listeners: [] });
+  } catch (error) {
+    await instance.end(5_000);
+    throw error;
+  }
+  return { instance, logs };
 }
 
 describe("status", () => {
@@ -594,6 +632,282 @@ describe("what the bridge checks of its host", () => {
     expect(await running.call("nat.native", "echo", "again")).toBe("again");
     expect(await running.call("probe.probe", "echo", "on")).toBe("on");
   });
+});
+
+describe("what the relays check", () => {
+  /** A rack of two takers, `low` the provider of `high`, each in the form that a test names. */
+  const takers = (low: "sled" | "chassis", high: "sled" | "chassis") => ({
+    slots: {
+      1: slot("./devices/taker.ts", { name: "low", form: low }),
+      2: slot("./devices/taker.ts", { name: "high", form: high, config: { need: true } }),
+    },
+  });
+
+  /** Posts messages on the end of `device` that `on` names, as its code that took the end. */
+  const post = (running: RackHandle, device: string, on: "data" | "link", messages: unknown[]) =>
+    running.call(`${device}.taker`, "post", { on, messages });
+
+  /** The rack's warnings and errors that a message was dropped, as the logger got them. */
+  const drops = (rec: Recorder) =>
+    rec.logs
+      .filter((entry) => entry.message.startsWith("dropped"))
+      .map(({ level, device, message, data }) => ({ level, device, message, data }));
+
+  /** Waits for `count` drops, then for a moment, in which no other may come. */
+  async function settled(rec: Recorder, count: number): Promise<void> {
+    await waitFor(() => drops(rec).length >= count);
+    await Bun.sleep(100);
+  }
+
+  const health = (running: RackHandle) => running.status().map((s) => [s.name, s.state, s.crashes]);
+  const SERVING = [
+    ["low", "online", 0],
+    ["high", "online", 0],
+  ];
+
+  // Messages that no consumer's host sends its provider, and no provider's its consumer. Each
+  // can cross a process, so the relays pass them unread, and their receivers check them.
+  const TO_PROVIDER = [null, "call", [{ t: "call" }], { t: "call", id: -1, member: "echo" }];
+  const TO_CONSUMER = [null, "result", { t: "result", id: 1, ok: false, error: null }];
+
+  // @doc docs/reference/limits.md#dropped-messages
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+  test.each([
+    ["a chassis provider", "chassis", "sled"],
+    ["a chassis consumer", "sled", "chassis"],
+  ] as const)(
+    "malformed messages on a link through %s's bridge and host, each way, are dropped by their receivers with their warnings, as for sled, and both devices serve on",
+    async (_label, low, high) => {
+      const { running, rec } = await startRack(takers(low, high));
+      expect(await running.call("high.taker", "peer", "before")).toBe("before");
+      await post(running, "high", "link", TO_PROVIDER);
+      await post(running, "low", "link", TO_CONSUMER);
+      await settled(rec, 2);
+      expect(await running.call("high.taker", "peer", "after")).toBe("after");
+      expect(drops(rec)).toEqual([
+        {
+          level: "warn",
+          device: "low",
+          message: "dropped a malformed message from high",
+          data: { from: "high" },
+        },
+        {
+          level: "warn",
+          device: "high",
+          message: "dropped a malformed message from low",
+          data: { from: "low" },
+        },
+      ]);
+      expect(health(running)).toEqual(SERVING);
+    },
+  );
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+  test("malformed messages that a chassis device sends on its data channel are dropped by the rack's main thread with its warning, as for sled, and the device serves on", async () => {
+    const { running, rec } = await startRack({
+      slots: { 1: slot("./devices/taker.ts", { form: "chassis" }) },
+    });
+    await post(running, "taker", "data", [null, "result", { t: "result", id: "1", ok: true }]);
+    await settled(rec, 1);
+    expect(await running.call("taker.taker", "echo", "served")).toBe("served");
+    expect(drops(rec)).toEqual([
+      {
+        level: "warn",
+        device: "taker",
+        message: "dropped a malformed message that the device sent on its data channel",
+        data: undefined,
+      },
+    ]);
+    expect(running.status()[0]).toMatchObject({ state: "online", crashes: 0 });
+  });
+
+  // Only a defect of racku's makes the rack send one; the test sends it through the instance.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+  test("a malformed message that the rack sends on a chassis device's data channel passes its bridge, and the device's Worker host drops it with its error, as for sled", async () => {
+    const { instance, logs } = await chassisTaker();
+    try {
+      instance.post(null as unknown as DataToWorker);
+      instance.post({ t: "result", id: 1, ok: true } as unknown as DataToWorker);
+      await waitFor(() => logs.some((notice) => notice.message.startsWith("dropped")));
+      await Bun.sleep(100);
+      expect(logs.filter((notice) => notice.message.startsWith("dropped"))).toEqual([
+        {
+          op: "log",
+          level: "error",
+          message: "dropped a malformed message that the rack sent on the device's data channel",
+        },
+      ]);
+      expect(instance.dead).toBe(false);
+    } finally {
+      await instance.end(5_000);
+    }
+  });
+
+  // A message that holds a value that can't cross, and whose fields that a relay reads to refuse
+  // it fail, is dropped by the relay that would send it, with a warning of its own.
+  // @doc docs/reference/limits.md#dropped-messages
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+  test("a chassis provider's bridge drops such a message from its consumer, and its host one that its device sends, each with the relay's warning, once for the link", async () => {
+    const { running, rec } = await startRack(takers("chassis", "sled"));
+    // The consumer's call: a SharedArrayBuffer crosses into the sled taker's thread as it is.
+    const call = { t: "call", id: -1, member: "echo", input: new SharedArrayBuffer(8) };
+    await post(running, "high", "link", [call, call]);
+    const result = { t: "result", id: -1, ok: true, value: "<shared>" };
+    await post(running, "low", "link", [result, result]);
+    await settled(rec, 2);
+    expect(drops(rec)).toEqual([
+      {
+        level: "warn",
+        device: "low",
+        message: "dropped a malformed message from high",
+        data: { from: "high", relay: "bridge" },
+      },
+      {
+        level: "warn",
+        device: "low",
+        message: "dropped a malformed message that the device sent to high",
+        data: { to: "high", relay: "host" },
+      },
+    ]);
+    expect(await running.call("high.taker", "peer", "after")).toBe("after");
+    expect(health(running)).toEqual(SERVING);
+  });
+
+  // @doc docs/reference/limits.md#dropped-messages
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+  test("a chassis consumer's bridge drops such a message from its provider, and its host one that its device sends on a link or on its data channel, each with the relay's warning, once", async () => {
+    const { running, rec } = await startRack(takers("sled", "chassis"));
+    const result = { t: "result", id: -1, ok: true, value: new SharedArrayBuffer(8) };
+    await post(running, "low", "link", [result, result]);
+    const call = { t: "call", id: -1, member: "echo", input: "<shared>" };
+    await post(running, "high", "link", [call, call]);
+    const data = { t: "result", id: -1, ok: true, value: "<shared>" };
+    await post(running, "high", "data", [data, data]);
+    await settled(rec, 3);
+    expect(drops(rec)).toEqual([
+      {
+        level: "warn",
+        device: "high",
+        message: "dropped a malformed message from low",
+        data: { from: "low", relay: "bridge" },
+      },
+      {
+        level: "warn",
+        device: "high",
+        message: "dropped a malformed message that the device sent to low",
+        data: { to: "low", relay: "host" },
+      },
+      {
+        level: "warn",
+        device: "high",
+        message: "dropped a malformed message that the device sent on its data channel",
+        data: { relay: "host" },
+      },
+    ]);
+    expect(await running.call("high.taker", "peer", "after")).toBe("after");
+    expect(health(running)).toEqual(SERVING);
+  });
+
+  // Only a defect of racku's makes the rack send one; the test sends it through the instance.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+  test("a chassis device's bridge drops such a message that the rack sends on its data channel, with its error, once", async () => {
+    const { instance, logs } = await chassisTaker();
+    try {
+      const call = {
+        t: "call",
+        id: -1,
+        port: "taker",
+        member: "echo",
+        input: new SharedArrayBuffer(8),
+        deadline: Date.now() + 5_000,
+        idle: 5_000,
+        caller: "rack",
+      };
+      instance.post(call as unknown as DataToWorker);
+      instance.post(call as unknown as DataToWorker);
+      await waitFor(() => logs.some((notice) => notice.message.startsWith("dropped")));
+      await Bun.sleep(100);
+      expect(logs.filter((notice) => notice.message.startsWith("dropped"))).toEqual([
+        {
+          op: "log",
+          level: "error",
+          message: "dropped a malformed message that the rack sent on the device's data channel",
+          data: JSON.stringify({ relay: "bridge" }),
+        },
+      ]);
+      expect(instance.dead).toBe(false);
+    } finally {
+      await instance.end(5_000);
+    }
+  });
+
+  // No Instance sends one; the test hands the bridge a control port of its own, as the main
+  // thread does, to send what only a defect of racku's would.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+  test("a chassis device's bridge drops a message on the control port that it can't act on, which only a defect of racku's sends, with its error, once", async () => {
+    const worker = new Worker(bridgeUrl());
+    const control = new MessageChannel();
+    const notices: Record<string, unknown>[] = [];
+    control.port1.addEventListener("message", (event) => {
+      notices.push((event as MessageEvent<Record<string, unknown>>).data);
+    });
+    control.port1.start();
+    worker.postMessage({ op: "control", port: control.port2, chassis: chassisStart() }, [
+      control.port2,
+    ]);
+    try {
+      await waitFor(() => notices.some((notice) => notice.kind === "spawned"));
+      control.port1.postMessage(null);
+      control.port1.postMessage({ op: "answer", id: 1, ok: true, value: new SharedArrayBuffer(8) });
+      await waitFor(() => notices.some((notice) => notice.op === "log"));
+      await Bun.sleep(100);
+      expect(notices.filter((notice) => notice.op === "log")).toEqual([
+        {
+          op: "log",
+          level: "error",
+          message: "dropped a malformed message that the rack sent on the device's control port",
+          data: JSON.stringify({ relay: "bridge" }),
+        },
+      ]);
+    } finally {
+      control.port1.postMessage({ op: "end" });
+      await waitFor(() => notices.some((notice) => notice.kind === "ended"));
+      worker.terminate();
+      control.port1.close();
+    }
+  });
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  test.each([
+    ["a consumer's bridge", "sled", "chassis"],
+    ["a provider's host", "chassis", "sled"],
+  ] as const)(
+    "a taken whose count isn't valid, through %s that dropped an event, reaches the provider's host, which drops it with its warning",
+    async (_label, low, high) => {
+      const { running, rec } = await startRack(takers(low, high));
+      // The provider's own code posts the event; a sled taker takes the buffer as it is.
+      const payload = low === "sled" ? new SharedArrayBuffer(8) : "<shared>";
+      await post(running, "low", "link", [{ t: "event", event: "e", payload }]);
+      await waitFor(() => drops(rec).length === 1);
+      await post(running, "high", "link", [{ t: "taken", count: low === "sled" ? "many" : -1 }]);
+      await settled(rec, 2);
+      const relay = low === "sled" ? "dropped event e from low" : "dropped event e to high";
+      expect(drops(rec).map(({ device, message }) => [device, message])).toEqual([
+        [low === "sled" ? "high" : "low", `${relay}: it can't cross a process`],
+        ["low", "dropped a malformed message from high"],
+      ]);
+      expect(drops(rec)[1]?.data).toEqual({ from: "high" });
+      expect(health(running)).toEqual(SERVING);
+    },
+  );
 });
 
 describe("stuck instances", () => {
