@@ -3017,8 +3017,7 @@ class Rack implements InstanceHost {
     builds: Map<string, Promise<Firmware>>,
     forms: ReadonlyMap<string, Form> = new Map(),
   ): Promise<Member[]> {
-    const formOf = (member: Slot) => forms.get(member.name) ?? member.form;
-    const members: Member[] = [{ slot, firmware, source, form: formOf(slot) }];
+    const members: Member[] = [{ slot, firmware, source, form: forms.get(slot.name) }];
     const frus = new Map<string, Fru>([[slot.name, fru]]);
     for (let index = 0; index < members.length; index++) {
       const provider = (members[index] as Member).slot;
@@ -3058,9 +3057,12 @@ class Rack implements InstanceHost {
             `${why}; ${consumer.name} has no new firmware to replace with it`,
           );
         }
-        const form = formOf(consumer);
+        const form = forms.get(consumer.name);
         members.push({ slot: consumer, firmware: next, source: consumer.source, form });
-        frus.set(consumer.name, await this.#describeForSwap(next, consumer.config, form));
+        frus.set(
+          consumer.name,
+          await this.#describeForSwap(next, consumer.config, form ?? consumer.form),
+        );
       }
     }
     return members;
@@ -3124,6 +3126,9 @@ class Rack implements InstanceHost {
     }
     const neos = new Map<Slot, Instance>();
     try {
+      // Each new instance starts in the slot's form, as at a rollback, a fallback, or a restart,
+      // unless an edited manifest changes the device's form, which its member then gives.
+      // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
       for (const m of ordered) {
         neos.set(
           m.slot,
@@ -3133,7 +3138,7 @@ class Rack implements InstanceHost {
             m.slot.u,
             m.slot.config,
             "RACK_SWAP_REJECTED",
-            m.form,
+            m.form ?? m.slot.form,
           ),
         );
       }
@@ -3405,12 +3410,7 @@ class Rack implements InstanceHost {
       if (![...consumer.wiring.values()].some((wire) => wire.provider === name)) continue;
       const current = consumer.firmware;
       if (consumer.fru.swap === "cold") {
-        const member = {
-          slot: consumer,
-          firmware: current,
-          source: consumer.source,
-          form: consumer.form,
-        };
+        const member = { slot: consumer, firmware: current, source: consumer.source };
         results.push(...(await this.#replaceAll([member], new Set())).results);
         continue;
       }
@@ -3895,9 +3895,7 @@ class Rack implements InstanceHost {
           `firmware ${firmware.hash} of ${record.device} has other needs than the running plan`,
         );
       }
-      // A rollback restores code only: the earlier firmware starts in the slot's form.
-      // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
-      members.push({ slot: member, firmware, source: firmware.source, form: member.form });
+      members.push({ slot: member, firmware, source: firmware.source });
     }
     const only = members[0] as Member;
     if (members.length === 1 && only.slot.fru.swap !== "cold") {
@@ -3960,9 +3958,7 @@ class Rack implements InstanceHost {
       const slot = this.#slots.get(name);
       const good = this.#knownGood.get(name);
       if (slot === undefined || slot.removed || good === undefined) continue;
-      // A fallback restores code only: the known-good firmware starts in the slot's form.
-      // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
-      members.push({ slot, firmware: good, source: good.source, form: slot.form });
+      members.push({ slot, firmware: good, source: good.source });
     }
     try {
       const context = { cause: "fallback" as const, started: Date.now(), crash };
@@ -5081,10 +5077,11 @@ interface Member {
   /** Absolute path of the device file the firmware was built from. */
   source: string;
   /**
-   * The form in which its new instance starts: the slot's, or the one that an edited manifest
-   * changes the device to, which the slot takes only once that instance is installed.
+   * The form that an edited manifest changes the device to, in which its new instance starts, and
+   * which the slot takes only once that instance is installed; without it, the instance starts in
+   * the slot's form.
    */
-  form: Form;
+  form?: Form;
 }
 
 /** What a slot had before a cold replacement, to restore it when the replacement fails. */
