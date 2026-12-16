@@ -1,11 +1,13 @@
 /**
  * What keeps the fixtures of the `chassis` tests from ending the test runner's own process: a
- * fixture that aborts refuses to, by throwing, when it runs in the process whose id `app.ts` puts
- * in `RACKU_TEST_RUNNER_PID`, as it would if a test mounted it as `sled`. In a `chassis` child, the
- * process is the child's own.
+ * fixture that aborts, or writes to the channel's descriptor, refuses to, by throwing, when it
+ * runs in the process whose id `app.ts` puts in `RACKU_TEST_RUNNER_PID`, as it would if a test
+ * mounted it as `sled`. In a `chassis` child, the process is the child's own.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#tests
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
  */
+import { writeSync } from "node:fs";
 
 /** Whether the code runs in the test runner's own process, where it must not abort. */
 export function inTestRunner(): boolean {
@@ -21,4 +23,30 @@ export function inTestRunner(): boolean {
 export function abortProcess(): void {
   if (inTestRunner()) throw new Error("a chassis fixture refuses to abort the test runner");
   process.abort();
+}
+
+/**
+ * Writes a frame of Bun's IPC with advanced serialization to descriptor 3, the channel of a
+ * `chassis` child, as code in the child that writes to the channel would: the frame's type, 2 for
+ * a message, its payload's length as a 32-bit little-endian number, and the payload, which here no
+ * receiver can take. `corrupt` is the version of the serialization, 14, and twelve bytes of no tag
+ * that it knows, as the probes of the chassis form wrote it; `string` declares a one-byte string of
+ * 2^30 - 1 characters, which Bun 1.4.4's receiver refuses before it reads the string, in a frame of
+ * 14 bytes.
+ *
+ * @throws Error in the test runner's own process, whose descriptor 3 is no channel of a child.
+ */
+export function writeFrame(kind: "corrupt" | "string"): void {
+  if (inTestRunner()) {
+    throw new Error("a chassis fixture refuses to write to the test runner's fd 3");
+  }
+  const payload =
+    kind === "corrupt"
+      ? Uint8Array.from([0x0e, 0, 0, 0, ...new Array<number>(12).fill(0xfe)])
+      : Uint8Array.from([0x0e, 0, 0, 0, 0x10, 0xff, 0xff, 0xff, 0xbf]);
+  const frame = new Uint8Array(5 + payload.length);
+  frame[0] = 2;
+  new DataView(frame.buffer).setUint32(1, payload.length, true);
+  frame.set(payload, 5);
+  writeSync(3, frame);
 }

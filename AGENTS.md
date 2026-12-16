@@ -330,8 +330,9 @@ src/                 framework source
 test/                bun:test tests, named *.test.ts
   fixtures/          test devices, connectors, and helpers, such as browser.ts, which drives
                      headless Chrome for the page's tests; no tests
-    chassis/         the devices, test host, and test bridge of the chassis tests, which no test
-                     scans; those that abort refuse to in the test runner's own process
+    chassis/         the devices, their helpers, the test host, and the test bridge of the chassis
+                     tests, which no test scans; those that abort, or write to a child's channel,
+                     refuse to in the test runner's own process
 examples/shop-api/   the example app
 examples/net-tool/   a TCP and UDP tool: its rack, devices, and connector, which the suite checks
   app/               the window, Vue 3 and Quasar with its own package.json, src-tauri/, the

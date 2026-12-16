@@ -25,17 +25,21 @@ import { buildFirmware } from "../src/firmware.ts";
 import { Instance, type InstanceHost } from "../src/instance.ts";
 import type { DataToWorker, LogNotice } from "../src/protocol.ts";
 import {
+  Cli,
   codeOf,
   errorOf,
   FIXTURES,
   type Recorder,
   ROOT,
+  tempApp,
+  useControlDir,
   useRacks,
   WINDOWS,
   waitFor,
 } from "./fixtures/app.ts";
 
 const startRack = useRacks();
+useControlDir();
 
 afterEach(() => {
   resetSeams();
@@ -632,6 +636,76 @@ describe("what the bridge checks of its host", () => {
     expect(await running.call("nat.native", "echo", "again")).toBe("again");
     expect(await running.call("probe.probe", "echo", "on")).toBe("on");
   });
+});
+
+describe("a frame that the bridge can't take", () => {
+  // Under rack start: Bun 1.4.4's test runner doesn't hand an uncaught error of a Worker of its own
+  // process to that Worker's process.on("uncaughtException"), so a rack that a test starts in its
+  // process can't show the bridge's catch. Device code can write to its child's channel on Linux
+  // and macOS; on Windows, such a write blocks, as the probes of the processes decision found.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
+  // @decision .agents/decisions/261210_082430-chassis-form.md#tests
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-that-its-receiver-cant-take
+  test.skipIf(WINDOWS).each([
+    ["a corrupt frame", "corrupt"],
+    ["a frame that declares a string of 2^30 - 1 characters", "string"],
+  ] as const)(
+    "under rack start, %s that code in a chassis device's process writes to its channel crashes only its instance, whose detail names the bridge's failure, and the rack, which serves on, stops in order with exit code 0",
+    async (_label, kind) => {
+      const app = await tempApp(
+        ["connectors.ts", "chassis/native.ts", "chassis/guard.ts", "devices/probe.ts"],
+        FIXTURES,
+      );
+      try {
+        const frameOnce = { path: join(app.dir, "framed"), kind };
+        await app.write(
+          "rack.ts",
+          `import { rack, slot } from "racku";
+
+export default rack("frames", {
+  slots: {
+    1: slot("./devices/probe.ts"),
+    3: slot("./chassis/native.ts", {
+      name: "nat",
+      form: "chassis",
+      config: { frameOnce: ${JSON.stringify(frameOnce)} },
+    }),
+  },
+});
+`,
+        );
+        const cli = new Cli(["start"], app.dir);
+        try {
+          await cli.waitFor(/nat crashed: /);
+          await cli.waitFor(/nat powered on[^\n]*\n[\s\S]*nat powered on/);
+          // The log's line ends with the crash's data, the firmware's hash.
+          expect(cli.output.match(/ crashed: [^{\n]*/g)).toEqual([
+            " crashed: bridge failed: TypeError: Unable to deserialize data. ",
+          ]);
+          const status = new Cli(["ctl", "status"], app.dir);
+          expect(await status.exited()).toBe(0);
+          expect(
+            (JSON.parse(status.output) as { name: string; state: string; crashes: number }[]).map(
+              (slot) => [slot.name, slot.state, slot.crashes],
+            ),
+          ).toEqual([
+            ["probe", "online", 0],
+            ["nat", "online", 1],
+          ]);
+          const stop = new Cli(["ctl", "stop"], app.dir);
+          expect(await stop.exited()).toBe(0);
+          expect(await cli.exited()).toBe(0);
+          expect(cli.output).toContain("rack frames stopped");
+        } finally {
+          await cli.stop();
+        }
+      } finally {
+        await app.remove();
+      }
+    },
+    30_000,
+  );
 });
 
 describe("what the relays check", () => {
