@@ -403,36 +403,33 @@ describe("crashes", () => {
     expect(await running.call("probe.probe", "echo", "on")).toBe("on");
   }, 60_000);
 
-  // A system that holds the exit back fails the boot at its timeout instead.
+  // A system that holds the exit back, such as for 14 to 22 s on GitHub's Ubuntu runners, fails
+  // the boot at the exit, within the default hookTimeout, or at its timeout past it. The default
+  // lets the child end before the test does.
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   test("abort() while a chassis device loads fails the start with RACK_MANIFEST, and the test runner runs on", async () => {
     const error = await errorOf(
-      startRack(
-        { slots: { 1: slot("./chassis/aborts-at-load.ts", { form: "chassis" }) } },
-        { hookTimeout: 5_000 },
-      ),
+      startRack({ slots: { 1: slot("./chassis/aborts-at-load.ts", { form: "chassis" }) } }),
     );
     expect(error.code).toBe("RACK_MANIFEST");
     const own = WINDOWS ? / exited with code 134$/ : / ended by SIGABRT$/;
-    expect(own.test(error.message) || /boot timed out after 5000 ms$/.test(error.message)).toBe(
+    expect(own.test(error.message) || /boot timed out after 30000 ms$/.test(error.message)).toBe(
       true,
     );
-  }, 30_000);
+  }, 60_000);
 
+  // As above, the default hookTimeout lets a late exit end the child before the test ends.
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   test("abort() in a chassis device's powerOn fails the start with RACK_HOOK_FAILED", async () => {
     const error = await errorOf(
-      startRack(
-        {
-          slots: {
-            1: slot(NATIVE, { name: "nat", form: "chassis", config: { abortIn: "powerOn" } }),
-          },
+      startRack({
+        slots: {
+          1: slot(NATIVE, { name: "nat", form: "chassis", config: { abortIn: "powerOn" } }),
         },
-        { hookTimeout: 5_000 },
-      ),
+      }),
     );
     expect(error.code).toBe("RACK_HOOK_FAILED");
-  }, 30_000);
+  }, 60_000);
 
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
