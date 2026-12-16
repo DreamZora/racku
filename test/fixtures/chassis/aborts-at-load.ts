@@ -21,7 +21,6 @@ export default device({
       log() {},
       logKinds() {},
       shared: () => null,
-      throwLong() {},
       ping() {},
     },
   }),

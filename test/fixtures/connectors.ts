@@ -477,8 +477,6 @@ export const Native = connector("test.native/v1", {
   logKinds: rpc(v.undefined(), v.undefined()),
   /** Returns `{ buffer }`, a `SharedArrayBuffer` of 8 bytes. */
   shared: rpc(v.undefined(), v.unknown()),
-  /** Throws, from a task, an uncaught error whose message has `length` characters. */
-  throwLong: rpc(v.object({ length: v.number() }), v.undefined()),
   ping: rpc(v.object({ n: v.number() }), v.undefined()),
   pinged: event(v.object({ n: v.number() })),
 });

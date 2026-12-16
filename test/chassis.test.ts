@@ -22,6 +22,7 @@ import { pathToFileURL } from "node:url";
 import { type LogEntry, type RackEvent, type RackHandle, rack, slot } from "racku";
 import { bridgeUrl, chassisStart, resetSeams, setSeams } from "../src/chassis/entries.ts";
 import { bunBuild } from "../src/chassis/wire.ts";
+import { LOG_MESSAGE_MAX } from "../src/errors.ts";
 import { buildFirmware } from "../src/firmware.ts";
 import { Instance, type InstanceHost } from "../src/instance.ts";
 import type { DataToWorker, LogNotice } from "../src/protocol.ts";
@@ -2014,24 +2015,41 @@ describe("log entries across a process", () => {
     ]);
   });
 
-  // The host cuts its Worker's error before it reports the Worker's end, so the report crosses.
+  // The host cuts its Worker's uncaught error before it reports the Worker's end, and the bridge
+  // each cause that it names, so that the crash's text reaches the main thread within the bound of
+  // a log entry's message, and the main thread passes it on as it came to the calls in flight.
+  // Bun's IPC carries a report of 2^28 characters, so either cut holds that bound: this holds the
+  // two together. A report that only the host's cut lets cross holds 2^30 characters, 1 GiB.
   // @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
-  test("a chassis device whose Worker ends with an uncaught error of 2^28 characters crashes with the detail of its Worker's end, cut", async () => {
+  test("a chassis device whose Worker ends with an uncaught error of 2^28 characters fails its calls in flight with the detail of its Worker's end, cut to 16,384 characters, and crashes with it", async () => {
     const { running, rec } = await startRack({
-      slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) },
+      slots: { 1: slot("./chassis/values.ts", { name: "cp", form: "chassis" }) },
     });
-    await running.call("nat.native", "throwLong", { length: 2 ** 28 });
+    const inFlight = errorOf(running.call("cp.values", "slow", 60_000));
+    await waitFor(() => running.status()[0]?.inFlight === 1);
+    await running.call("cp.values", "throwLong", 2 ** 28);
+    const error = await inFlight;
+    // Small facts of the long message, so that a failure doesn't print it.
+    const prefix = "cp: instance exited with code 1: ";
+    expect([error.code, error.message.startsWith(prefix)]).toEqual(["RACK_DEVICE_FAULT", true]);
+    expect([error.message.length - prefix.length, error.message.at(-1)]).toEqual([
+      LOG_MESSAGE_MAX,
+      "…",
+    ]);
     await waitFor(() => rec.events.filter(poweredOn).length === 1, 25_000);
-    const crashed = entries(rec, /^nat crashed: /);
-    expect(crashed).toHaveLength(1);
-    expect(crashed[0]?.message).toStartWith("nat crashed: exited with code 1: ");
-    expect(crashed[0]?.message).toEndWith("…");
+    const crashed = entries(rec, /^cp crashed: /).map((entry) => entry.message);
+    expect(
+      crashed.map((message) => [
+        message.startsWith("cp crashed: exited with code 1: "),
+        message.at(-1),
+      ]),
+    ).toEqual([[true, "…"]]);
     expect(running.status()[0]?.error).toMatchObject({
       code: "RACK_DEVICE_FAULT",
-      message: expect.stringMatching(/^nat: instance exited with code 1: /),
+      message: expect.stringMatching(/^cp: instance exited with code 1: /),
     });
-    expect(await running.call("nat.native", "echo", "again")).toBe("again");
+    expect(await running.call("cp.values", "take", 1)).toEqual({ type: "number", value: 1 });
   }, 30_000);
 });
 

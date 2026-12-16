@@ -79,11 +79,6 @@ export default device({
           }
         },
         shared: () => ({ buffer: new SharedArrayBuffer(8) }),
-        throwLong({ length }) {
-          setTimeout(() => {
-            throw new Error("e".repeat(length));
-          }, 0);
-        },
         async ping({ n }) {
           await ctx.emit.native.pinged({ n });
         },
