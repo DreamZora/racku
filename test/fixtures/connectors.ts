@@ -449,7 +449,8 @@ export const Located = connector("test.located/v1", {
 
 /**
  * A device of the tests of the `chassis` form, in `test/fixtures/chassis/`: it ends its process
- * with `abort()`, tells where it runs, starts a process of its own, and logs.
+ * with `abort()`, writes a frame that no receiver can take to its process's channel, tells where
+ * it runs, starts a process of its own, and logs.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#tests
  */
@@ -457,6 +458,12 @@ export const Native = connector("test.native/v1", {
   echo: rpc(v.unknown(), v.unknown()),
   /** Ends the device's process with `process.abort()`, from a task once the call has answered. */
   abort: rpc(v.undefined(), v.undefined()),
+  /**
+   * Writes a frame of this kind, which no receiver can take, to the channel of the device's
+   * process, from a task once the call has answered: the frame can reach the rack before the
+   * answer does.
+   */
+  frame: rpc(v.picklist(["corrupt", "string"]), v.undefined()),
   /**
    * On Windows, ends the device's process with `TerminateProcess` and this exit code, from a task
    * once the call has answered.

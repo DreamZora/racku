@@ -686,6 +686,57 @@ describe("a chassis device on the bench", () => {
     expect(existsSync(BENCHES)).toBe(false);
   }, 120_000);
 
+  // Bun 1.4.4's test runner doesn't hand an uncaught error of a Worker of its process to that
+  // Worker's process.on("uncaughtException"), so a frame that the bridge can't take ends the
+  // bridge's Worker in a rack that a test starts, where under rack start the bridge catches it,
+  // as test/chassis.test.ts holds. Device code can write to its child's channel on Linux and
+  // macOS; on Windows, such a write blocks, as the probes of the processes decision found.
+  // @doc docs/reference/reports.md#the-log
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#when-a-bridge-ends-without-ending-its-child
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test.skipIf(WINDOWS)(
+    "on Linux and macOS, in a test's process, a frame that a chassis device's process writes to its channel ends the bridge's Worker: the crash names the bridge's exit, the rack kills the process's group in the bridge's place and warns, the process stays a zombie, and the device starts again",
+    async () => {
+      await using native = await bench("./chassis/native.ts", {
+        baseDir: FIXTURES,
+        name: "nat",
+        form: "chassis",
+      });
+      const pid = slotOf(native.rack, "nat").pid as number;
+      // The frame can end the bridge before the call's answer crosses.
+      await native.call("native", "frame", "corrupt").catch(() => undefined);
+      await waitFor(() => {
+        const now = slotOf(native.rack, "nat");
+        return native.faults.length === 1 && now.state === "online" && now.pid !== pid;
+      }, 10_000);
+      expect(native.faults[0]).toMatchObject({ reset: true, error: { code: "RACK_DEVICE_FAULT" } });
+      // Bun ends the error's text with a line break.
+      expect(native.faults[0]?.error.message.trimEnd()).toBe(
+        "nat: instance bridge exited with code 0: TypeError: Unable to deserialize data.",
+      );
+      expect(native.logs.filter((entry) => / bridge /.test(entry.message))).toEqual([
+        {
+          time: expect.any(Number),
+          level: "warn",
+          device: "nat",
+          message: `process ${pid}: its bridge ended before it reported the process's exit, so the rack killed the process's group, and waits for the group to end`,
+          data: { pid },
+        },
+        expect.objectContaining({
+          level: "error",
+          message: expect.stringMatching(/^nat crashed: bridge exited with code 0: TypeError: /),
+        }),
+      ]);
+      // No thread of the rack reaps a process whose bridge's Worker has ended.
+      expect(processState(pid)).toBe("zombie");
+      expect(slotOf(native.rack, "nat")).toMatchObject({ form: "chassis", crashes: 1 });
+      expect(await native.call("native", "echo", "again")).toBe("again");
+    },
+    20_000,
+  );
+
   test("await using ends the device's child process, and leaves no child of the bench's", async () => {
     let pid = 0;
     let read = 0;

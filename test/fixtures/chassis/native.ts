@@ -1,9 +1,9 @@
 /**
  * A device for the tests of the `chassis` form: it aborts its process when asked, in `powerOn`
- * when its configuration says so, ends it on Windows with an exit code that it names, writes a frame that no receiver can take to its child's channel
- * when its configuration says so, tells its process id, working directory, and environment,
- * starts a program of its own, logs, and emits. It refuses to abort the test runner's process, or
- * to write to its descriptor 3.
+ * when its configuration says so, ends it on Windows with an exit code that it names, writes a
+ * frame that no receiver can take to its child's channel when asked, or when its configuration
+ * says so, tells its process id, working directory, and environment, starts a program of its own,
+ * logs, and emits. It refuses to abort the test runner's process, or to write to its descriptor 3.
  *
  * With `frameOnce` in its configuration, the first instance that finds no file at its `path` makes
  * it, and writes a frame of its `kind` 200 ms after its `powerOn`.
@@ -42,6 +42,9 @@ export default device({
         echo: (input) => input,
         abort() {
           setTimeout(abortProcess, 0);
+        },
+        frame(kind) {
+          setTimeout(() => writeFrame(kind), 0);
         },
         terminate(code) {
           setTimeout(() => terminateProcess(code), 0);
