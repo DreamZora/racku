@@ -38,6 +38,7 @@ import {
   WINDOWS,
   waitFor,
 } from "./fixtures/app.ts";
+import { type BlockingPipe, blockingPipe } from "./fixtures/pipe.ts";
 
 const startRack = useRacks();
 useControlDir();
@@ -1817,4 +1818,238 @@ describe("the counters", () => {
     expect(running.status()[0]?.watchdogs[0]?.lastFed).toBeGreaterThan(fed);
     expect(await running.call("nat.native", "echo", "awake")).toBe("awake");
   });
+});
+
+describe("hangs and crashes in native code", () => {
+  const apps: TempApp[] = [];
+  const pipes: BlockingPipe[] = [];
+
+  afterEach(async () => {
+    for (const pipe of pipes.splice(0)) await pipe.close();
+    await Promise.all(apps.splice(0).map((app) => app.remove()));
+  });
+
+  const CONNECTORS = `import { connector, rpc } from "racku";
+import * as v from "valibot";
+
+export const Jam = connector("test.chassis-jam/v1", {
+  inc: rpc(v.undefined(), v.number()),
+  read: rpc(v.string(), v.string()),
+  version: rpc(v.undefined(), v.string()),
+});
+`;
+
+  /**
+   * A device that blocks in native code by reading a pipe that nothing writes to, whose `activate`
+   * runs `activate`, with `scope` and the fixtures' `abortProcess()` in scope.
+   */
+  function jam(options: { version?: string; activate?: string } = {}): string {
+    return `import { readFileSync } from "node:fs";
+import { device } from "racku";
+import { abortProcess } from "../chassis/guard.ts";
+import { Jam } from "../connectors.ts";
+
+const VERSION = ${JSON.stringify(options.version ?? "v1")};
+let n = 0;
+
+export default device({
+  model: "jam",
+  provides: { jam: Jam },
+  powerOn: () => ({
+    jam: {
+      inc: () => ++n,
+      // Reading a pipe that nothing writes to blocks the device's thread inside a system call.
+      read: (path) => readFileSync(path, "utf8"),
+      version: () => VERSION,
+    },
+  }),
+  activate(_ctx, scope) {
+    void abortProcess;
+    void scope;
+    ${options.activate ?? ""}
+  },
+});
+`;
+  }
+
+  /** A temporary app with the jam device, which the tests change, and the fixtures' guard. */
+  async function jamApp(): Promise<TempApp> {
+    const app = await tempApp(["chassis/guard.ts"], FIXTURES);
+    apps.push(app);
+    await app.write("connectors.ts", CONNECTORS);
+    await app.write("devices/jam.ts", jam());
+    return app;
+  }
+
+  /** A pipe in the app, which the test releases, or which the test's end releases. */
+  async function pipeIn(app: TempApp): Promise<BlockingPipe> {
+    const pipe = await blockingPipe(app.dir);
+    pipes.push(pipe);
+    return pipe;
+  }
+
+  const JAM = { slots: { 1: slot("./devices/jam.ts", { form: "chassis" }) } };
+  const BITE = { code: "RACK_DEVICE_FAULT", data: { watchdog: "event loop", timeout: 1000 } };
+
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
+  // @decision .agents/decisions/261210_082430-chassis-form.md#tests
+  test("a chassis device blocked in native code is bitten, its process is killed, and its slot serves again, with no stuck instance", async () => {
+    const app = await jamApp();
+    const pipe = await pipeIn(app);
+    const { running, rec } = await startRack(JAM, {
+      baseDir: app.dir,
+      watchdog: 1_000,
+      hookTimeout: 1_000,
+    });
+    const pid = running.status()[0]?.pid as number;
+    const read = await errorOf(running.call("jam.jam", "read", pipe.path));
+    expect(read.code).toBe("RACK_DEVICE_FAULT");
+    await waitFor(() => rec.events.filter(poweredOn).length === 1, 5_000);
+    expect(running.status()[0]).toMatchObject({
+      state: "online",
+      form: "chassis",
+      crashes: 1,
+      stuck: [],
+      error: BITE,
+    });
+    expect(running.status()[0]?.pid).not.toBe(pid);
+    expect(exists(pid)).toBe(false);
+    // Nothing reads the pipe any more: the process that blocked on it ended.
+    expect(await pipe.release()).toBe(false);
+    expect(await running.call("jam.jam", "inc", undefined)).toBe(1);
+  }, 15_000);
+
+  // @decision .agents/decisions/261210_082430-chassis-form.md#tests
+  // @decision .agents/decisions/261117_185131-ending-instances.md#failed-hot-swaps
+  test("a hot swap whose new chassis instance blocks in native code in activate fails, the old instance serves on, and the next swap isn't refused", async () => {
+    const app = await jamApp();
+    const pipe = await pipeIn(app);
+    const { running } = await startRack(JAM, { baseDir: app.dir, hookTimeout: 1_000 });
+    const pid = running.status()[0]?.pid as number;
+    await app.write(
+      "devices/jam.ts",
+      jam({ version: "v2", activate: `readFileSync(${JSON.stringify(pipe.path)});` }),
+    );
+    const error = await errorOf(running.swap("jam"));
+    expect([error.code, error.message]).toEqual([
+      "RACK_HOOK_FAILED",
+      "jam: activate timed out after 1000 ms",
+    ]);
+    expect(await running.call("jam.jam", "version", undefined)).toBe("v1");
+    expect(running.status()[0]).toMatchObject({ state: "degraded", pid, stuck: [] });
+    expect(await pipe.release()).toBe(false);
+    await app.write("devices/jam.ts", jam({ version: "v3" }));
+    await running.swap("jam");
+    expect(await running.call("jam.jam", "version", undefined)).toBe("v3");
+    expect(running.status()[0]).toMatchObject({ state: "online", stuck: [] });
+  }, 15_000);
+
+  // A system that holds a crash's exit back, as GitHub's Ubuntu runners do, gives a bite of the
+  // event-loop watchdog first, which falls back as well; the default hookTimeout lets the late
+  // exit end the child within the instance's end. Windows gives exit code 134.
+  // @doc docs/guides/updates.md#fallback
+  // @decision .agents/decisions/261210_082430-chassis-form.md#tests
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#crashes-whose-exit-comes-late
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+  test("new firmware on probation whose chassis process aborts in native code falls back to the firmware before it, in the device's form", async () => {
+    const app = await jamApp();
+    const { running } = await startRack(JAM, { baseDir: app.dir, watchdog: 1_000 });
+    const good = running.status()[0]?.firmware as string;
+    await app.write(
+      "devices/jam.ts",
+      jam({ version: "v2", activate: "scope.after(50, abortProcess);" }),
+    );
+    const [result] = await running.reload();
+    expect(result?.error).toBeUndefined();
+    await waitFor(() => running.history("jam")[0]?.cause === "fallback", 55_000);
+    expect(running.status()[0]).toMatchObject({
+      state: "degraded",
+      form: "chassis",
+      firmware: good,
+      knownGood: good,
+    });
+    const own = WINDOWS
+      ? /^jam: instance process \d+ exited with code 134$/
+      : /^jam: instance process \d+ ended by SIGABRT$/;
+    const message = running.status()[0]?.error?.message ?? "";
+    expect(
+      own.test(message) || message === 'jam: watchdog "event loop" was not fed for 1000 ms',
+    ).toBe(true);
+    expect(await running.call("jam.jam", "version", undefined)).toBe("v1");
+  }, 60_000);
+
+  // @decision .agents/decisions/261210_082430-chassis-form.md#tests
+  // @decision .agents/decisions/261119_205416-injected-faults.md#injectfault
+  test("an injected hang of a chassis device is bitten, and its slot resets, as a sled one's", async () => {
+    const { running, rec } = await startRack(
+      { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+      { faultInjection: true, watchdog: 1_000 },
+    );
+    const pid = running.status()[0]?.pid as number;
+    await running.injectFault("nat", "hang");
+    await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+    expect(rec.events.filter((event) => event.type === "fault")).toEqual([
+      expect.objectContaining({ device: "nat", reset: true, error: expect.objectContaining(BITE) }),
+    ]);
+    expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
+    expect(running.status()[0]?.pid).not.toBe(pid);
+    expect(await running.call("nat.native", "echo", "again")).toBe("again");
+  }, 15_000);
+
+  // @decision .agents/decisions/261210_082430-chassis-form.md#the-racks-life
+  // @decision .agents/decisions/261210_082430-chassis-form.md#tests
+  test.skipIf(WINDOWS)(
+    "on Linux and macOS, a chassis device whose process is stopped is bitten, the stopped process is killed, and the slot resets",
+    async () => {
+      const { running, rec } = await startRack(
+        { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+        { watchdog: 1_000 },
+      );
+      const pid = running.status()[0]?.pid as number;
+      const left = new Set([pid]);
+      try {
+        process.kill(pid, "SIGSTOP");
+        await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+        expect(rec.events.filter((event) => event.type === "fault")).toEqual([
+          expect.objectContaining({
+            device: "nat",
+            reset: true,
+            error: expect.objectContaining(BITE),
+          }),
+        ]);
+        expect(
+          entries(rec, new RegExp(`^process ${pid} ended`)).map((entry) => entry.message),
+        ).toEqual([`process ${pid} ended by SIGKILL; its process group was killed`]);
+        expect(exists(pid)).toBe(false);
+        left.delete(pid);
+        expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
+        expect(await running.call("nat.native", "echo", "again")).toBe("again");
+      } finally {
+        endLeft(left);
+      }
+    },
+    15_000,
+  );
+
+  // The counters that the host sends supervise the host, on every system.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#the-racks-life
+  // @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
+  test("a chassis device whose host stops sending its counters is bitten, and its slot resets", async () => {
+    setSeams({ command: testHost("stop-counters") });
+    const { running, rec } = await startRack(
+      { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+      { watchdog: 1_000 },
+    );
+    const pid = running.status()[0]?.pid as number;
+    expect(await running.call("nat.native", "echo", "stop-counters")).toBe("stop-counters");
+    await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+    expect(rec.events.filter((event) => event.type === "fault")).toEqual([
+      expect.objectContaining({ device: "nat", reset: true, error: expect.objectContaining(BITE) }),
+    ]);
+    expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
+    expect(running.status()[0]?.pid).not.toBe(pid);
+    expect(await running.call("nat.native", "echo", "again")).toBe("again");
+  }, 15_000);
 });

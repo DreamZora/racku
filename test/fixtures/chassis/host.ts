@@ -14,7 +14,9 @@
  * - `malformed`: an envelope that fails the bridge's check, in place of a call to `echo` whose
  *   input is `"malformed"`;
  * - `ignore-close`: nothing when its channel closes, so that it runs on until something ends it,
- *   as a host that can't run then, such as a stopped one, would.
+ *   as a host that can't run then, such as a stopped one, would;
+ * - `stop-counters`: no more counters once a call to `echo` whose input is `"stop-counters"` came,
+ *   as a host whose main thread stops would send none.
  *
  * It runs only as a bridge's child, as racku's host does, and ends when its channel closes, but
  * with `ignore-close`.
@@ -97,6 +99,20 @@ function quietAfterClose(): void {
   }) as typeof process.send;
 }
 
+/** Sends no counters once a call to `echo` whose input is `"stop-counters"` came. */
+function stopCountersOnEcho(): void {
+  const send = process.send?.bind(process) as Send | undefined;
+  if (send === undefined) return;
+  let stopped = false;
+  process.send = ((message: unknown) => {
+    if (stopped && (message as { k?: unknown } | null)?.k === "counters") return true;
+    return send(message);
+  }) as typeof process.send;
+  onEcho("stop-counters", () => {
+    stopped = true;
+  });
+}
+
 switch (fault) {
   case "silent":
     // Its channel's close ends it, as it ends racku's host.
@@ -144,6 +160,10 @@ switch (fault) {
   case "ignore-close":
     ignore("disconnect");
     quietAfterClose();
+    runChassisHost({ workerUrl, build: bunBuild() });
+    break;
+  case "stop-counters":
+    stopCountersOnEcho();
     runChassisHost({ workerUrl, build: bunBuild() });
     break;
   default:
