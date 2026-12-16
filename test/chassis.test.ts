@@ -784,7 +784,7 @@ describe("crashes", () => {
 
   // As above, the default hookTimeout lets a late exit end the child before the test ends.
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
-  test("abort() in a chassis device's powerOn fails the start with RACK_HOOK_FAILED", async () => {
+  test("abort() in a chassis device's powerOn fails the start with RACK_HOOK_FAILED, naming the signal", async () => {
     const error = await errorOf(
       startRack({
         slots: {
@@ -793,7 +793,53 @@ describe("crashes", () => {
       }),
     );
     expect(error.code).toBe("RACK_HOOK_FAILED");
+    const own = WINDOWS
+      ? /^nat: powerOn failed: nat: instance process \d+ exited with code 134$/
+      : /^nat: powerOn failed: nat: instance process \d+ ended by SIGABRT$/;
+    expect(own.test(error.message) || /powerOn timed out after 30000 ms$/.test(error.message)).toBe(
+      true,
+    );
   }, 60_000);
+
+  // A system that holds the exit back, as GitHub's Ubuntu runners do, fails the inspection, or
+  // the hook, at its timeout; the default hookTimeout lets the late exit end the child before the
+  // test does.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#tests
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test("abort() while a swap's new file loads in a chassis child, or in the new instance's powerOn, fails the swap, naming the signal, and the old instance and the other devices serve on", async () => {
+    const { running } = await startRack({
+      slots: {
+        1: slot("./devices/probe.ts"),
+        3: slot("./devices/probe.ts", {
+          name: "dev",
+          form: "chassis",
+          config: { abortIn: "powerOn" },
+        }),
+      },
+    });
+    const pid = running.status()[1]?.pid as number;
+    const own = WINDOWS
+      ? /: instance process \d+ exited with code 134$/
+      : /: instance process \d+ ended by SIGABRT$/;
+    // The swap reads the new file's FRU data in a child of its own first, which aborts.
+    const load = await errorOf(running.swap("dev", "./chassis/aborts-at-load.ts"));
+    expect(load.code).toBe("RACK_SWAP_REJECTED");
+    expect(own.test(load.message) || /describe timed out after 30000 ms$/.test(load.message)).toBe(
+      true,
+    );
+    expect(await running.call("dev.probe", "echo", "on")).toBe("on");
+    // The swap's new instance aborts in its powerOn, with the slot's configuration.
+    const hook = await errorOf(running.swap("dev", NATIVE));
+    expect(hook.code).toBe("RACK_HOOK_FAILED");
+    expect(hook.message).toStartWith("dev: powerOn ");
+    expect(own.test(hook.message) || /powerOn timed out after 30000 ms$/.test(hook.message)).toBe(
+      true,
+    );
+    expect(running.status()[1]).toMatchObject({ state: "degraded", pid, form: "chassis" });
+    expect(await running.call("dev.probe", "echo", "on")).toBe("on");
+    expect(await running.call("probe.probe", "echo", "on")).toBe("on");
+  }, 120_000);
 
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
