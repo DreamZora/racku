@@ -140,6 +140,42 @@ function endLeft(left: Set<number>): void {
 }
 
 /**
+ * Calls `member` of the port at `address` without waiting for the calls before, as many as 2 000 at
+ * once, until `stop()`, which waits for every call to settle. A call that fails, as every call
+ * does while its device resets, fails nothing else.
+ */
+function flowCalls(
+  running: RackHandle,
+  address: string,
+  member: string,
+): { sent: () => number; stop: () => Promise<void> } {
+  let flowing = true;
+  let sent = 0;
+  let pending = 0;
+  const flow = (async () => {
+    while (flowing) {
+      for (let n = 0; n < 4 && pending < 2_000; n++) {
+        sent++;
+        pending++;
+        void running
+          .call(address, member, sent)
+          .catch(() => undefined)
+          .finally(() => pending--);
+      }
+      await Bun.sleep(0);
+    }
+  })();
+  return {
+    sent: () => sent,
+    async stop() {
+      flowing = false;
+      await flow;
+      await waitFor(() => pending === 0, 35_000);
+    },
+  };
+}
+
+/**
  * Runs `body` with racku's bridge in the fixture bridge of `test/fixtures/chassis/bridge.ts`, with
  * the fault that the variable `variable` names, through a file in a directory of its own, which
  * it makes first when `made` says so, and removes when `body` ends. Every instance that starts
@@ -516,6 +552,81 @@ describe("crashes", () => {
     expect(running.status()[1]).toMatchObject({ state: "online", crashes: 1 });
     expect(await running.call("nat.native", "echo", "again")).toBe("again");
     expect(await running.call("probe.probe", "echo", "on")).toBe("on");
+  }, 60_000);
+
+  // The bridge's sends to the child can fail on its closed channel before the bridge learns of
+  // the child's exit; such a failure is no cause of the bridge's, so the detail still names the
+  // child's own end, or a bite where the exit comes late.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test("abort() in a chassis device while calls to it flow gives the detail of its process's end, and no failure of its bridge", async () => {
+    const { running, rec } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/probe.ts"),
+          3: slot(NATIVE, { name: "nat", form: "chassis" }),
+        },
+      },
+      { watchdog: 1_000 },
+    );
+    const flow = flowCalls(running, "nat.native", "echo");
+    // Three crashes, the most that the crash limit resets, each a chance for a send of the bridge's
+    // on the closed channel, which comes when Bun reports the close before the exit.
+    const details: [string, number][] = [];
+    try {
+      for (let crash = 1; crash <= 3; crash++) {
+        const pid = running.status()[1]?.pid as number;
+        const before = flow.sent();
+        await waitFor(() => flow.sent() > before + 500);
+        // Behind the calls that wait in the child, the abort's own answer may not cross before
+        // the process ends, and then fails as they do.
+        await running.call("nat.native", "abort", undefined).catch(() => undefined);
+        await waitFor(() => rec.events.filter(poweredOn).length === crash, 55_000);
+        details.push([running.status()[1]?.error?.message ?? "", pid]);
+      }
+    } finally {
+      await flow.stop();
+    }
+    for (const [detail, pid] of details) {
+      const own = WINDOWS
+        ? `nat: instance process ${pid} exited with code 134`
+        : `nat: instance process ${pid} ended by SIGABRT`;
+      expect([own, 'nat: watchdog "event loop" was not fed for 1000 ms']).toContain(detail);
+    }
+    expect(entries(rec, /bridge/)).toEqual([]);
+    // Where exits come late, the crashes can lie farther apart than the window that counts them.
+    expect(running.status()[1]?.state).toBe("online");
+    expect(await running.call("nat.native", "echo", "again")).toBe("again");
+    expect(await running.call("probe.probe", "echo", "on")).toBe("on");
+  }, 180_000);
+
+  // The same send, made certain: a child whose channel closes 100 ms before its exit, while calls
+  // flow, has the bridge send on the closed channel through those 100 ms.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  // @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
+  test("a chassis child whose channel closes before it exits, while calls to it flow, crashes with the detail of its own end, and the bridge's sends on the closed channel fail nothing", async () => {
+    setSeams({ command: testHost("close-then-exit") });
+    const { running, rec } = await startRack({
+      slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) },
+    });
+    const pid = running.status()[0]?.pid as number;
+    const flow = flowCalls(running, "nat.native", "echo");
+    try {
+      await waitFor(() => flow.sent() > 500);
+      await running.call("nat.native", "echo", "close").catch(() => undefined);
+      await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+    } finally {
+      await flow.stop();
+    }
+    expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
+      `nat crashed: process ${pid} exited with code 3`,
+    ]);
+    expect(entries(rec, /bridge/)).toEqual([]);
+    expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1 });
+    expect(await running.call("nat.native", "echo", "again")).toBe("again");
   }, 60_000);
 
   // A system that holds the exit back, such as for 14 to 22 s on GitHub's Ubuntu runners, fails

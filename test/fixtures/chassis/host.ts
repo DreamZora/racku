@@ -16,7 +16,10 @@
  * - `ignore-close`: nothing when its channel closes, so that it runs on until something ends it,
  *   as a host that can't run then, such as a stopped one, would;
  * - `stop-counters`: no more counters once a call to `echo` whose input is `"stop-counters"` came,
- *   as a host whose main thread stops would send none.
+ *   as a host whose main thread stops would send none;
+ * - `close-then-exit`: once a call to `echo` whose input is `"close"` came, it closes its channel,
+ *   and exits with code 3 100 ms later, without its own end on the close, as a child whose channel
+ *   closes before its exit, which a crash can bring when Bun reports the close first.
  *
  * It runs only as a bridge's child, as racku's host does, and ends when its channel closes, but
  * with `ignore-close`.
@@ -113,6 +116,19 @@ function stopCountersOnEcho(): void {
   });
 }
 
+/**
+ * Closes the channel on a call to `echo` whose input is `"close"`, and exits with code 3 100 ms
+ * later; its own end on the close, which would kill the child at once, is left out.
+ */
+function closeOnEcho(): void {
+  ignore("disconnect");
+  quietAfterClose();
+  onEcho("close", () => {
+    setTimeout(() => process.disconnect?.(), 0);
+    setTimeout(() => process.exit(3), 100);
+  });
+}
+
 switch (fault) {
   case "silent":
     // Its channel's close ends it, as it ends racku's host.
@@ -164,6 +180,10 @@ switch (fault) {
     break;
   case "stop-counters":
     stopCountersOnEcho();
+    runChassisHost({ workerUrl, build: bunBuild() });
+    break;
+  case "close-then-exit":
+    closeOnEcho();
     runChassisHost({ workerUrl, build: bunBuild() });
     break;
   default:
