@@ -219,7 +219,19 @@ function spawnChild(start: ChassisStart): void {
       // the rack.
       detached: !WINDOWS,
       windowsHide: true,
-      onExit: (_child, code, signal) => childExited(code, signal),
+      onExit: (_child, code, signal) => {
+        if (child !== undefined) {
+          childExited(code, signal);
+          return;
+        }
+        // Bun may call this before Bun.spawn() returns, as its documentation warns: the exit then
+        // waits until the bridge has kept the child and reported its process id, so that it kills
+        // and waits for the child's group, and reports the exit after the start. A spawn that threw
+        // reported its failure instead.
+        queueMicrotask(() => {
+          if (child !== undefined) childExited(code, signal);
+        });
+      },
     });
   } catch (error) {
     cause = `process failed to start: ${textOf(error)}`;
