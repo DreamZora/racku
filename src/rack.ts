@@ -1461,12 +1461,10 @@ class Rack implements InstanceHost {
     // spec that reaches it through a symbolic link gives it its form too.
     // @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
     // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
-    const { base, paths } = await this.#keyPaths(found);
-    const keys = paths.map((path) => fileKey(path, base));
+    const keys = await this.#fileKeys(found);
     const covered = formsOf(
-      found.map((source, i) => ({ source, path: paths[i] as string, form: undefined })),
+      found.map((source, i) => ({ source, key: keys[i] as string, form: undefined })),
       scan.chassis,
-      base,
     );
     const fixedForms = new Map([...fixed.values()].map((model) => [model.key, model.form]));
     const forms = found.map((_, i) => fixedForms.get(keys[i] as string) ?? (covered[i] as Form));
@@ -1681,14 +1679,13 @@ class Rack implements InstanceHost {
       }
     }
     // Each file's form, before any of its code loads, so that specs at odds fail the scan here.
-    const { base, paths } = await this.#keyPaths(found.map((item) => item.source));
+    const keys = await this.#fileKeys(found.map((item) => item.source));
     const files = found.map((item, i) => ({
       source: item.source,
-      path: paths[i] as string,
+      key: keys[i] as string,
       form: item.given,
     }));
-    const forms = formsOf(files, scan.chassis, base);
-    const keys = paths.map((path) => fileKey(path, base));
+    const forms = formsOf(files, scan.chassis);
     for (const { source } of found) {
       if (!builds.has(source)) builds.set(source, this.#build(source));
     }
@@ -1765,19 +1762,21 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * The paths by which the rack keys device files for the chassis paths, and the base directory's,
-   * from which the keys are taken: under `bun`, real paths, so that a symbolic link counts where it
-   * leads, as `rack compile` keys a file; in an executable, the paths that it gives the files it
-   * packaged, whose keys are the ones that it packaged them under. A path whose real path can't be
-   * read, such as a missing file's, stays as it is: its build fails, and the scan with it.
+   * The key of each device file, the one that `rack compile` gives it, which the chassis paths
+   * cover: under `bun`, from the real paths of the file and of the base directory, so that a
+   * symbolic link counts where it leads, as `rack compile` keys a file; in an executable, the key
+   * that it packaged the file under, by which it finds the file's firmware. A path whose real path
+   * can't be read, such as a missing file's, is keyed as it is: its build fails, and the scan with
+   * it.
    *
    * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
    */
-  async #keyPaths(sources: readonly string[]): Promise<{ base: string; paths: string[] }> {
-    if (this.#packaged !== undefined) return { base: this.#baseDir, paths: [...sources] };
+  async #fileKeys(sources: readonly string[]): Promise<string[]> {
+    const exe = this.#packaged;
+    if (exe !== undefined) return sources.map((source) => keyOfSource(source, exe));
     const real = (path: string) => realpath(path).catch(() => path);
     const [base, ...paths] = await Promise.all([this.#baseDir, ...sources].map(real));
-    return { base: base as string, paths };
+    return paths.map((path) => fileKey(path, base as string));
   }
 
   /**
@@ -5297,10 +5296,11 @@ export interface FoundFile {
   /** The path of the file as the rack reached it, by which an error names the file. */
   readonly source: string;
   /**
-   * The path by which the rack keys the file, the same by whatever path the rack reached it: its
-   * real path under `bun`, and in an executable the path that the executable gives it.
+   * The key of the file, the one that `rack compile` gives it, the same by whatever path the rack
+   * reached it: under `bun`, its real path from the base directory's, and in an executable the key
+   * that the executable packaged it under.
    */
-  readonly path: string;
+  readonly key: string;
   /**
    * The form that a spec of the file in `devices` gives it; `undefined` for a file that a
    * directory gives, and for a spec that gives none.
@@ -5317,9 +5317,8 @@ export interface FoundFile {
  * a file that the key places in `node_modules` or outside the base directory, such as one of
  * racku's standard devices, lies in no chassis path, and only its spec gives its form.
  *
- * @param found The files, by the paths by which the rack keys them, with the forms of their specs.
+ * @param found The files, by their keys, with the forms of their specs.
  * @param chassis The chassis paths, relative to the base directory, with `/` separators.
- * @param baseDir The base directory, by the same kind of path as the files': real under `bun`.
  * @returns The form of each file, in the order of `found`.
  * @throws RackError `RACK_MANIFEST`, naming the file, when the specs of one file give it different
  *   forms, whether a chassis path covers it or not, and when a spec gives `form: "sled"` to a file
@@ -5328,16 +5327,12 @@ export interface FoundFile {
  * @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
  */
-export function formsOf(
-  found: readonly FoundFile[],
-  chassis: readonly string[],
-  baseDir: string,
-): Form[] {
+export function formsOf(found: readonly FoundFile[], chassis: readonly string[]): Form[] {
   const specs = new Map<string, FoundFile>();
   for (const file of found) {
     if (file.form === undefined) continue;
-    const other = specs.get(file.path);
-    if (other === undefined) specs.set(file.path, file);
+    const other = specs.get(file.key);
+    if (other === undefined) specs.set(file.key, file);
     else if (other.form !== file.form) {
       throw new RackError(
         "RACK_MANIFEST",
@@ -5346,8 +5341,8 @@ export function formsOf(
     }
   }
   return found.map((file) => {
-    const covering = coveringPath(fileKey(file.path, baseDir), chassis);
-    const spec = specs.get(file.path);
+    const covering = coveringPath(file.key, chassis);
+    const spec = specs.get(file.key);
     if (covering !== undefined && spec?.form === "sled") {
       throw new RackError(
         "RACK_MANIFEST",

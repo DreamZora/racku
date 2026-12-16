@@ -8,6 +8,7 @@ import { describe, expect, test } from "bun:test";
 import { join, resolve } from "node:path";
 import { RackError, rack, slot } from "racku";
 import { isRackManifest, parseAddress } from "../src/manifest.ts";
+import { fileKey } from "../src/packaged.ts";
 import { formsOf } from "../src/rack.ts";
 
 function rejectionCode(define: () => unknown): string | undefined {
@@ -242,13 +243,15 @@ describe("chassis paths in a scanned manifest", () => {
 // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
 describe("the forms of a scanned rack's files", () => {
   const base = resolve("/", "srv", "app");
-  /** A file of the app, by its path from the base directory with `/`, as a native path. */
+  /**
+   * A file of the app, by its path from the base directory with `/`, as a native path, with the
+   * key that the rack gives it under `bun`, where the path is its real path.
+   */
   const file = (path: string, form?: "sled" | "chassis") => {
     const native = join(base, ...path.split("/"));
-    return { source: native, path: native, form };
+    return { source: native, key: fileKey(native, base), form };
   };
-  const forms = (chassis: string[], ...files: ReturnType<typeof file>[]) =>
-    formsOf(files, chassis, base);
+  const forms = (chassis: string[], ...files: ReturnType<typeof file>[]) => formsOf(files, chassis);
 
   test("a chassis path covers the file that it names, and those under it, by whole names", () => {
     expect(
@@ -279,7 +282,7 @@ describe("the forms of a scanned rack's files", () => {
   test(". covers every file of the app, and no file in node_modules or outside the base directory", () => {
     const outside = (path: string) => {
       const native = resolve(base, ...path.split("/"));
-      return { source: native, path: native, form: undefined };
+      return { source: native, key: fileKey(native, base), form: undefined };
     };
     expect(
       forms(
@@ -329,9 +332,13 @@ describe("the forms of a scanned rack's files", () => {
     );
   });
 
-  test("a file is the one that its key path names, whatever path reached it", () => {
+  test("a file is the one that its key names, whatever path reached it", () => {
     const real = join(base, "devices", "a.ts");
-    const link = { source: join(base, "links", "a.ts"), path: real, form: "chassis" as const };
+    const link = {
+      source: join(base, "links", "a.ts"),
+      key: fileKey(real, base),
+      form: "chassis" as const,
+    };
     expect(forms([], file("devices/a.ts"), link)).toEqual(["chassis", "chassis"]);
     expect(() => forms([], file("devices/a.ts", "sled"), link)).toThrow(
       "its specs in devices give it both forms",
