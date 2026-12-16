@@ -262,6 +262,7 @@ describe("passive fallback", () => {
     const v1 = counterStatus(running)?.firmware;
     await created.write("devices/counter.ts", counter("v2", { crashOnInc: true }));
     await running.reload();
+    const v2 = counterStatus(running)?.firmware;
     await Bun.sleep(100);
     const status = counterStatus(running);
     expect(status?.knownGood).toBe(v1);
@@ -270,7 +271,13 @@ describe("passive fallback", () => {
     await waitFor(
       () => counterStatus(running)?.firmware === v1 && counterStatus(running)?.state === "degraded",
     );
-    expect(running.history("counter")[0]?.cause).toBe("fallback");
+    // The slot reports the fallback once the known-good instance is installed, and the history
+    // records it once the fallback has finished.
+    const newest = await waitFor(() => {
+      const [record] = running.history("counter");
+      return record?.cause === "fallback" && record;
+    });
+    expect(newest).toMatchObject({ cause: "fallback", from: v2, to: v1 });
     expect(await timerWarnings()).toEqual([]);
   });
 
