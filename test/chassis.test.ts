@@ -193,6 +193,12 @@ describe("the log", () => {
         data: { pid: first, signal: "SIGKILL" },
       },
     ]);
+    // The inspection's child ends before the swap starts the new instance's, and the old instance's
+    // child ends after: never more than two at once.
+    const order = (pattern: string) =>
+      rec.logs.findIndex((entry) => entry.message.startsWith(pattern));
+    expect(order(`process ${inspection} ended`)).toBeLessThan(order(`process ${second} started`));
+    expect(order(`process ${second} started`)).toBeLessThan(order(`process ${first} ended`));
     const kept = running.events().map((record) => (record.type === "log" ? record.message : ""));
     expect(kept).toContain(`process ${second} started`);
     expect(kept.filter((message) => message.includes(`process ${inspection} `))).toEqual([]);

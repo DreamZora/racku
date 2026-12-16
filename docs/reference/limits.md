@@ -100,7 +100,7 @@ A `chassis` device runs each of its instances in a child process of its own, whi
 
 | Bound | Value | Beyond it |
 |---|---|---|
-| Child processes of a `chassis` device | One for each instance, so two while a replacement runs, and one more for a moment for each inspection of a firmware, as before a swap; besides those that are stuck | |
+| Child processes of a `chassis` device | One for each instance, and one for each inspection of a firmware, as before a swap, which ends before the swap starts its new instance: at most two at once, while a replacement runs, besides those that are stuck | |
 | The start of a child, its first message included | `hookTimeout`, as for the boot or the inspection that starts it | The start fails with `RACK_MANIFEST`, as a boot that times out. |
 | The counters of an instance, which the watchdogs and `status()` read | Sent by its child every 100 ms | They lag by up to 100 ms, and by the time that the messages ahead of them take to cross; a watchdog's timeout, of 1 000 ms at least, covers that while the device idles. |
 | The end of a child and of the processes of its group, after the rack ends its instance | `hookTimeout` | The instance is stuck: `status()` lists it with the child's `pid`, and no other instance of the device starts until they end. |
