@@ -977,7 +977,7 @@ describe("Bun's options in the child", () => {
 
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261211_025602-chassis-details.md#buns-options-in-the-child
-  test("under rack start, with a bunfig.toml that names a preload and a .env in the rack's working directory, and BUN_OPTIONS with --preload, --env-file, and --inspect and BUN_INSPECT_PRELOAD in its environment, a chassis device starts, no preload runs in its child, neither the child nor a Bun process that its device starts gets those options, and a variable added to the .env later reaches no instance that starts later", async () => {
+  test("under rack start, with a bunfig.toml that names a preload and a .env in the rack's working directory, BUN_OPTIONS with --preload, --env-file, and --inspect and BUN_INSPECT_PRELOAD in its environment, and --preload on its command line, a chassis device starts, no preload runs in its child, neither the child nor a Bun process that its device starts gets those options, and a variable added to the .env later reaches no instance that starts later", async () => {
     const app = await tempApp(["chassis/options.ts"], FIXTURES);
     apps.push(app);
     await app.write(
@@ -994,15 +994,18 @@ export default rack("options", {
     );
     await app.write("bunfig.toml", 'preload = ["./bunfig-preload.ts"]\n');
     await app.write(".env", "FROM_ENV_FILE=1\n");
-    for (const label of ["bunfig", "options", "inspect"]) {
+    for (const label of ["bunfig", "options", "inspect", "command"]) {
       await app.write(`${label}-preload.ts`, preload(label));
     }
     const options = `--preload=./options-preload.ts --env-file=.env --inspect=127.0.0.1:${freePort()}`;
     const inspect = join(app.dir, "inspect-preload.ts");
-    const cli = new Cli(["start"], app.dir, {
-      BUN_OPTIONS: options,
-      BUN_INSPECT_PRELOAD: inspect,
-    });
+    // A Bun option of the rack's command line too.
+    const cli = new Cli([], app.dir, { BUN_OPTIONS: options, BUN_INSPECT_PRELOAD: inspect }, [
+      process.execPath,
+      "--preload=./command-preload.ts",
+      join(ROOT, "src", "cli.ts"),
+      "start",
+    ]);
     processes.push(cli);
     await cli.waitFor(/rack options started/, 30_000);
     const status = JSON.parse(await ctl(app, "status")) as { name: string; pid?: number }[];
@@ -1024,9 +1027,10 @@ export default rack("options", {
     });
     const preloads = (await app.read("preloads.txt")).split("\n").filter((line) => line !== "");
     // The rack's own process, whose id the sled device reports, ran the preload of its working
-    // directory's bunfig.toml and the one of its options.
+    // directory's bunfig.toml, the one of its options, and the one of its command line.
     expect(preloads).toContain(`bunfig ${sled?.pid}`);
     expect(preloads).toContain(`options ${sled?.pid}`);
+    expect(preloads).toContain(`command ${sled?.pid}`);
     expect(preloads.filter((line) => line.endsWith(` ${child}`))).toEqual([]);
 
     // A variable added to the .env later reaches no instance that starts later, of either form.
@@ -1090,7 +1094,7 @@ describe("the child's first message", () => {
 
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_082430-chassis-form.md#bounds
-  test("a child that sends no first message fails the start at hookTimeout", async () => {
+  test("a child that sends no first message fails the rack's start at hookTimeout with RACK_MANIFEST, and a restart with RACK_SWAP_REJECTED", async () => {
     setSeams({ command: testHost("silent") });
     const error = await errorOf(
       startRack(
@@ -1100,7 +1104,49 @@ describe("the child's first message", () => {
     );
     expect(error.code).toBe("RACK_MANIFEST");
     expect(error.message).toEndWith("nat: boot timed out after 1000 ms");
+    resetSeams();
+    const { running } = await startRack(
+      { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+      { hookTimeout: 1_000 },
+    );
+    setSeams({ command: testHost("silent") });
+    // The restart reads the firmware's FRU data in a child of its own first.
+    const restart = await errorOf(running.restart("nat"));
+    expect(restart.code).toBe("RACK_SWAP_REJECTED");
+    expect(restart.message).toEndWith(": describe timed out after 1000 ms");
+    expect(await running.call("nat.native", "echo", "on")).toBe("on");
   });
+
+  // The test host stands for a Bun or a racku replaced under the running rack, whose children
+  // are of another build than the rack's from then on.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+  test("once a running rack's children are of another build, a restart of a chassis device fails naming both builds, a crash leaves its slot faulted at the crash limit, and the instances that run, and sled devices, serve on", async () => {
+    const { running } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/probe.ts"),
+          3: slot(NATIVE, { name: "nat", form: "chassis" }),
+          5: slot(NATIVE, { name: "other", form: "chassis" }),
+        },
+      },
+      { faultInjection: true },
+    );
+    setSeams({ command: testHost("other-build") });
+    const other = `is of build racku@0.0.0/protocol@0/bun@other, not the rack's ${bunBuild()}`;
+    // The restart reads the firmware's FRU data in a child of its own first.
+    const restart = await errorOf(running.restart("nat"));
+    expect(restart.code).toBe("RACK_SWAP_REJECTED");
+    expect(restart.message).toMatch(new RegExp(`: instance process \\d+ ${RegExp.escape(other)}$`));
+    expect(await running.call("nat.native", "echo", "on")).toBe("on");
+    await running.injectFault("nat", "crash");
+    await waitFor(() => running.status()[1]?.state === "faulted", 15_000);
+    expect(running.status()[1]).toMatchObject({ crashes: 4, form: "chassis" });
+    expect(running.status()[1]?.error?.message).toEndWith(other);
+    expect(await running.call("other.native", "echo", "on")).toBe("on");
+    await running.restart("probe");
+    expect(await running.call("probe.probe", "echo", "on")).toBe("on");
+  }, 30_000);
 });
 
 describe("what the bridge checks of its host", () => {
