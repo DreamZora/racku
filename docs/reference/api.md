@@ -103,7 +103,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 | `ScannedRackSpec` | type | A rack whose devices are scanned from directories, and placed by its plan. |
 | `ScanSpec` | type | How a scanned rack finds and plans its devices: `devices`, `roots`, `use`, and `config`. |
 | `SlotSpec` | type | A device to mount, as `slot()` and the factories of `racku/std` return it. |
-| `SlotOptions` | type | The options of `slot()`: `name`, `config`, and `form`, how the device's instances run: `"sled"`, the default, each in a Worker of the rack's process, or `"chassis"`, each in a child process of its own, so that a crash or a hang in native code ends only its instance. Another `form` fails with `RACK_MANIFEST`. See [status()](reports.md#status) for what a `chassis` device reports. |
+| `SlotOptions` | type | The options of `slot()`: `name`, `config`, and `form`, how the device's instances run: `"sled"`, the default, each in a Worker of the rack's process, or `"chassis"`, each in a child process of its own, so that a crash or a hang in native code ends only its instance. Another `form` fails with `RACK_MANIFEST`. The form applies to a device placed in a slot: a scanned rack runs every device `sled`, whatever the `form` of its spec. See [status()](reports.md#status) for what a `chassis` device reports. |
 
 ### start()
 
@@ -156,7 +156,7 @@ The types of what the methods take and return:
 | `RackHandle` | type | A running rack, with the methods above. |
 | `SlotStatus` | type | One device, as `status()` reports it. See [Reports](reports.md#status). |
 | `SlotState` | type | The state of a slot: `"online"`, `"swapping"`, `"degraded"`, `"resetting"`, or `"faulted"`. |
-| `StuckThread` | type | A thread of an ended instance that is still stuck in native code, with its firmware and since when. |
+| `StuckThread` | type | A thread of an ended instance that is still stuck in native code, with its firmware and since when; for a `chassis` device, an ended instance whose child, or a process of the child's group, still runs, with the child's `pid`. |
 | `WatchdogStatus` | type | A watchdog of an instance, as `status()` reports it: its name, timeout, and last feed. |
 | `ListenerStatus` | type | A listener of an instance, as `status()` reports it: its URL, certificates, requests in flight, and open WebSockets. |
 | `ListenerState` | type | Deprecated: a `ListenerStatus` with the listener's `index` and whether it is `listening`, which `status()` doesn't report. It goes in the next major version. |

@@ -1553,6 +1553,7 @@ describe("stuck instances", () => {
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/errors.md#codes
   // @doc docs/reference/reports.md#status
+  // @doc docs/reference/api.md#the-rack-handle
   // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
   test("a crashed chassis instance whose end outlasts hookTimeout is stuck, with its process id, and its device starts again only once it ends", async () => {
