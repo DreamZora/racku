@@ -16,6 +16,7 @@ export default device({
     native: {
       echo: (input) => input,
       abort() {},
+      terminate() {},
       whoami: () => ({ pid: process.pid, cwd: process.cwd(), env: {} }),
       spawn: () => 0,
       log() {},

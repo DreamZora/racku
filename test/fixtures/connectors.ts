@@ -457,6 +457,11 @@ export const Native = connector("test.native/v1", {
   echo: rpc(v.unknown(), v.unknown()),
   /** Ends the device's process with `process.abort()`, from a task once the call has answered. */
   abort: rpc(v.undefined(), v.undefined()),
+  /**
+   * On Windows, ends the device's process with `TerminateProcess` and this exit code, from a task
+   * once the call has answered.
+   */
+  terminate: rpc(v.number(), v.undefined()),
   /** The device's process id, working directory, and environment. */
   whoami: rpc(
     v.undefined(),

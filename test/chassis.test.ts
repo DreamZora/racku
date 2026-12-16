@@ -806,6 +806,32 @@ describe("crashes", () => {
     );
   }, 60_000);
 
+  // Windows ends a process with a 32-bit exit code, such as an access violation's, 0xC0000005,
+  // which the detail writes in hexadecimal; the child ends so through TerminateProcess, which no
+  // handler of Bun's sees. It runs only in the Windows job of check.yml, which shows whether Bun
+  // gives such a code whole.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test.skipIf(!WINDOWS)(
+    "on Windows, a chassis child that ends with the exit code 0xC0000005 crashes with that code in hexadecimal",
+    async () => {
+      const { running, rec } = await startRack(
+        { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+        { watchdog: 0 },
+      );
+      const pid = running.status()[0]?.pid as number;
+      await running.call("nat.native", "terminate", 0xc0000005);
+      await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+      expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
+        `nat crashed: process ${pid} exited with code 0xC0000005`,
+      ]);
+      expect(
+        entries(rec, new RegExp(`^process ${pid} exited`)).map((entry) => entry.message),
+      ).toEqual([`process ${pid} exited with code 0xC0000005; its job object ends the rest`]);
+    },
+    20_000,
+  );
+
   // A system that holds the exit back, as GitHub's Ubuntu runners do, fails the inspection, or
   // the hook, at its timeout; the default hookTimeout lets the late exit end the child before the
   // test does.

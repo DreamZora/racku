@@ -1,6 +1,6 @@
 /**
  * A device for the tests of the `chassis` form: it aborts its process when asked, in `powerOn`
- * when its configuration says so, writes a frame that no receiver can take to its child's channel
+ * when its configuration says so, ends it on Windows with an exit code that it names, writes a frame that no receiver can take to its child's channel
  * when its configuration says so, tells its process id, working directory, and environment,
  * starts a program of its own, logs, and emits. It refuses to abort the test runner's process, or
  * to write to its descriptor 3.
@@ -12,7 +12,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { device } from "racku";
 import * as v from "valibot";
 import { Native } from "../connectors.ts";
-import { abortProcess, writeFrame } from "./guard.ts";
+import { abortProcess, terminateProcess, writeFrame } from "./guard.ts";
 
 const WINDOWS = process.platform === "win32";
 
@@ -42,6 +42,9 @@ export default device({
         echo: (input) => input,
         abort() {
           setTimeout(abortProcess, 0);
+        },
+        terminate(code) {
+          setTimeout(() => terminateProcess(code), 0);
         },
         whoami: () => ({
           pid: process.pid,

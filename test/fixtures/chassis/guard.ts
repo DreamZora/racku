@@ -8,6 +8,7 @@
  * @decision .agents/decisions/261210_082430-chassis-form.md#tests
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
  */
+import { dlopen, FFIType } from "bun:ffi";
 import { writeSync } from "node:fs";
 
 /** Whether the code runs in the test runner's own process, where it must not abort. */
@@ -36,6 +37,24 @@ export function abortProcess(): void {
 export function killProcess(): void {
   if (inTestRunner()) throw new Error("a chassis fixture refuses to kill the test runner");
   process.kill(process.pid, "SIGKILL");
+}
+
+/**
+ * Ends the process on Windows with `TerminateProcess` of `kernel32.dll`, through `bun:ffi`, and
+ * the exit code `code`, a 32-bit value, such as `0xC0000005`, which Windows gives a process that
+ * an access violation ends.
+ *
+ * @throws Error in the test runner's own process, which it leaves running, and on Linux and
+ *   macOS, which end processes otherwise.
+ */
+export function terminateProcess(code: number): void {
+  if (inTestRunner()) throw new Error("a chassis fixture refuses to end the test runner");
+  if (process.platform !== "win32") throw new Error("TerminateProcess is Windows' own");
+  const { symbols } = dlopen("kernel32.dll", {
+    GetCurrentProcess: { args: [], returns: FFIType.u64 },
+    TerminateProcess: { args: [FFIType.u64, FFIType.u32], returns: FFIType.i32 },
+  });
+  symbols.TerminateProcess(symbols.GetCurrentProcess(), code);
 }
 
 /**
