@@ -59,7 +59,7 @@ The rack prints its log on the console, one line per entry, unless the `logger` 
 
 ### A layout that follows data
 
-`reload(manifest)` moves a running rack to another manifest, as [Changed plans and edited manifests](updates.md#changed-plans-and-edited-manifests) describes, so a program can change which devices run as its data changes, such as one device for each entry of a file. The rack tells devices apart by name: a device whose name stays keeps running, even in another slot, unless its firmware or configuration changed. A new name is plugged, and a name that left is unplugged. This program runs one greeter of the guides' app for each language:
+`reload(manifest)` moves a running rack to another manifest, as [Changed plans and edited manifests](updates.md#changed-plans-and-edited-manifests) describes, so a program can change which devices run as its data changes, such as one device for each entry of a file. The rack tells devices apart by name: a device whose name stays keeps running, even in another slot, unless its firmware, configuration, or form changed. A new name is plugged, and a name that left is unplugged. This program runs one greeter of the guides' app for each language:
 
 ```ts
 import { rack, slot, start } from "racku";

@@ -298,6 +298,7 @@ describe("edited manifests", () => {
 // @doc docs/reference/reports.md#status
 // @doc docs/reference/api.md#the-rack-handle
 // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
+// @doc docs/guides/running.md#a-layout-that-follows-data
 // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#tests
