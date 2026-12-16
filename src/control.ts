@@ -17,7 +17,7 @@ import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import { RackError, reportedError } from "./errors.ts";
 import type { LogEntry } from "./log.ts";
-import { slot } from "./manifest.ts";
+import { type SlotOptions, slot } from "./manifest.ts";
 import type { RackHandle } from "./rack.ts";
 
 /** How {@link openControl} listens. */
@@ -495,14 +495,19 @@ function run(handle: RackHandle, op: string, args: unknown[]): unknown {
       // An `after` that isn't a whole number of 0 or more fails with RACK_INVALID_INPUT.
       return handle.events(first as number | undefined);
     case "plug": {
-      const spec = (second ?? {}) as { source?: unknown; name?: string; config?: unknown };
+      const spec = (second ?? {}) as {
+        source?: unknown;
+        name?: string;
+        config?: unknown;
+        form?: SlotOptions["form"];
+      };
       if (typeof spec.source !== "string") {
-        throw new RackError("RACK_MANIFEST", "plug takes { source, name?, config? }");
+        throw new RackError("RACK_MANIFEST", "plug takes { source, name?, config?, form? }");
       }
-      return handle.plug(
-        first as number,
-        slot(spec.source, { name: spec.name, config: spec.config }),
-      );
+      // slot() checks the form, as for any spec: another value fails with RACK_MANIFEST.
+      // @decision .agents/decisions/261211_025602-chassis-details.md#the-management-endpoint
+      const { name, config, form } = spec;
+      return handle.plug(first as number, slot(spec.source, { name, config, form }));
     }
     case "unplug":
       return handle.unplug(first as string);

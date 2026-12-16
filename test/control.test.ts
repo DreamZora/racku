@@ -542,6 +542,47 @@ describe("the protocol", () => {
     expect(running.status().map((s) => s.name)).toEqual(["counter", "second"]);
   });
 
+  // An agent changes a running rack through the endpoint, which so plugs chassis devices too.
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-management-endpoint
+  // @decision .agents/decisions/261211_025602-chassis-details.md#tests
+  test("plug takes form in its slot spec: chassis plugs a device in a child process of its own, and another form fails with RACK_MANIFEST, as slot() checks it", async () => {
+    const created = await app();
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/counter.ts") } },
+      { baseDir: created.dir, control: true },
+    );
+    const post = await endpointOf(created.dir);
+    const answer = async (spec: Record<string, unknown>) =>
+      (await post("plug", [5, spec])).json() as Promise<Record<string, unknown>>;
+    const source = "./devices/counter.ts";
+    expect(await answer({ source, name: "second", form: "chassis" })).toEqual({
+      ok: true,
+      value: null,
+    });
+    const second = running.status().find((s) => s.name === "second");
+    expect([second?.u, second?.form, second?.state]).toEqual([5, "chassis", "online"]);
+    expect(second?.pid).toBeGreaterThan(0);
+    expect(second?.pid).not.toBe(process.pid);
+    expect(await running.call("second.counter", "inc", undefined)).toBe(1);
+    const refused = (message: string) => ({
+      ok: false,
+      error: { code: "RACK_MANIFEST", message },
+    });
+    expect(await answer({ source, name: "third", form: "process" })).toEqual(
+      refused('form must be "sled" or "chassis", not "process"'),
+    );
+    expect(await answer({ source, name: "third", form: 1 })).toEqual(
+      refused('form must be "sled" or "chassis", not a number'),
+    );
+    expect(await answer({ name: "third", form: "chassis" })).toEqual(
+      refused("plug takes { source, name?, config?, form? }"),
+    );
+    expect(running.status().map((s) => [s.name, s.form ?? "sled"])).toEqual([
+      ["counter", "sled"],
+      ["second", "chassis"],
+    ]);
+  });
+
   // @doc docs/guides/managing.md#rack-ctl
   test("rack ctl reports when no rack runs for the directory", async () => {
     const created = await app();
