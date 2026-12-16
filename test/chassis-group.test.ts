@@ -155,6 +155,45 @@ describe.skipIf(WINDOWS)("on Linux and macOS", () => {
     await proc.exited;
   });
 
+  // The wait's pauses are recorded and cut short, and its clock moves by each of them, so that the
+  // wait runs through 22 s of pauses in a moment; a pause of 10 s or more is the run of ps that
+  // looks at a group on macOS, which keeps its own timer.
+  test("the wait takes its pauses from nextPause(), by the time that it has waited", async () => {
+    const { proc, line } = await child("sleep", true);
+    started.push(Number(line));
+    const controller = new AbortController();
+    const pauses: number[] = [];
+    let clock = 0;
+    const realSetTimeout = globalThis.setTimeout;
+    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+      run: () => void,
+      ms?: number,
+    ) => {
+      if (ms === undefined || ms >= 10_000) return realSetTimeout(run, ms);
+      pauses.push(ms);
+      clock += ms;
+      if (clock >= 22_000) controller.abort();
+      return realSetTimeout(run, 0);
+    }) as typeof setTimeout);
+    const now = spyOn(performance, "now").mockImplementation(() => clock);
+    try {
+      expect(await waitGroup(proc.pid, controller.signal)).toBe(false);
+    } finally {
+      timers.mockRestore();
+      now.mockRestore();
+    }
+    const expected = [2];
+    for (let waited = 2; waited < 22_000; ) {
+      const next = nextPause(expected.at(-1) as number, waited);
+      expected.push(next);
+      waited += next;
+    }
+    expect(pauses).toEqual(expected);
+    expect(pauses.at(-1)).toBe(2_000);
+    expect(killGroup(proc.pid)).toBe("killed");
+    await proc.exited;
+  });
+
   test("the calling process's group is the one that ps names", () => {
     const ps = Bun.spawnSync(["ps", "-o", "pgid=", "-p", String(process.pid)]);
     expect(ownGroup()).toBe(Number(ps.stdout.toString().trim()));
