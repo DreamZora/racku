@@ -174,7 +174,14 @@ describe("values that can't cross a process", () => {
       await waitFor(async () => (await receivedBy(running, "sc")).length === 1);
       expect(await receivedBy(running, "cc")).toEqual([number]);
       expect(await receivedBy(running, "sc")).toEqual([number]);
-      expect(entries(rec, /^dropped event /)).toEqual([
+      // cc's bridge warns in the rack's process, and cp's host in cp's, so their warnings reach
+      // the rack's log in either order, and after or before the events that cross.
+      await waitFor(() => entries(rec, /^dropped event /).length === 2);
+      await Bun.sleep(100);
+      const warnings = entries(rec, /^dropped event /).sort((a, b) =>
+        a.message < b.message ? -1 : a.message > b.message ? 1 : 0,
+      );
+      expect(warnings).toEqual([
         {
           level: "warn",
           device: "cc",
@@ -556,7 +563,10 @@ describe("values nested as deep as postMessage carries them between two threads"
       expect(await receivedBy(running, consumer)).toEqual([{ type: "number", value: 7 }]);
     }
     // Two relays drop the two events, cc's bridge in the rack's process and cp's host in cp's, and
-    // their warnings reach the rack's log in either order.
+    // their warnings reach the rack's log in either order, and after or before the events that
+    // cross.
+    await waitFor(() => entries(rec, /^dropped event /).length === 2);
+    await Bun.sleep(100);
     expect(
       entries(rec, /^dropped event /)
         .map((entry) => entry.message)
