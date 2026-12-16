@@ -5,8 +5,10 @@
  * with the codes of their refusals, the buffers that a call or a result moved, the streams that a
  * refusal cancels, and the counters at both ends; values nested as deep as `postMessage` carries
  * them between two threads; the counts of events that a relay drops, with a `queueLimit` of 1 and
- * of 4; and strings too long to cross, with an error's message that a refusal cuts and a crash's
- * text that the main thread cuts first.
+ * of 4; strings too long to cross, with an error's message that a refusal cuts and a crash's text
+ * that the main thread cuts first; and messages whose objects and keys reach the count from which
+ * the relays refuse them, or come near it, which the relays carry for seconds, while the
+ * instance's watchdogs see no feed.
  *
  * The devices `test/fixtures/chassis/values.ts` and `values-client.ts` make each value that can't
  * cross in their own thread, since a call's input can't bring one to a `chassis` device.
@@ -17,12 +19,14 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#tests
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
+ * @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { type RackHandle, rack, type SlotStatus, slot } from "racku";
 import {
   BOXED_TOO_LONG,
+  COUNT_TOO_HIGH,
   CUT_LOG_MESSAGE_MAX,
   MESSAGE_CUT,
   NAME_MAX,
@@ -858,4 +862,148 @@ describe("strings too long to cross a process", () => {
       value: { type: "number", value: 1 },
     });
   }, 30_000);
+});
+
+describe("messages whose objects and keys reach the count from which the relays refuse them", () => {
+  // A call from outside the rack counts 9 beside its input: the message, and its keys t, id,
+  // port, member, input, deadline, idle, and caller. A result counts 5 beside its value: the
+  // message, and its keys t, id, ok, and value. An array counts 1, and its length.
+  const CALL = 9;
+  const RESULT = 5;
+  const array = (count: number, beside: number): Spec => ({
+    kind: "array",
+    n: count - beside - 1,
+  });
+
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
+  test("an array that brings a call's count to the bound fails it with RACK_INVALID_INPUT, one that brings a result's fails it with RACK_INVALID_OUTPUT and counts ok at its provider, and a map of 2^20 numbers to numbers crosses", async () => {
+    const { running } = await startRack({
+      slots: { 1: slot(VALUES, { name: "cp", form: "chassis" }) },
+    });
+    const input = await errorOf(
+      running.call("cp.values", "take", build(array(COUNT_TOO_HIGH, CALL))),
+    );
+    expect([input.code, input.message]).toEqual([
+      "RACK_INVALID_INPUT",
+      "cp: the input holds a value that can't cross a process",
+    ]);
+    const output = await errorOf(
+      running.call("cp.values", "make", { spec: array(COUNT_TOO_HIGH, RESULT) }),
+    );
+    expect([output.code, output.message]).toEqual([
+      "RACK_INVALID_OUTPUT",
+      "cp: the output holds a value that can't cross a process",
+    ]);
+    // A map's entries count only as the objects among them.
+    const size = 2 ** 20;
+    expect(await running.call("cp.values", "take", build({ kind: "map", n: size }))).toEqual({
+      type: "Map",
+      size,
+    });
+    const metrics = await running.metrics();
+    expect(metrics.devices[0]?.provides.values?.make).toMatchObject({
+      calls: 1,
+      ok: 1,
+      errors: {},
+    });
+    expect(metrics.outside.ports["cp.values"]).toMatchObject({
+      take: { calls: 2, ok: 1, errors: { RACK_INVALID_INPUT: 1 } },
+      make: { calls: 1, ok: 0, errors: { RACK_INVALID_OUTPUT: 1 } },
+    });
+    expect(running.status()[0]).toMatchObject({ state: "online", crashes: 0 });
+  }, 60_000);
+
+  /** Calls the sled device `sp` every 50 ms until `work` settles, and gives what it answered. */
+  async function throughout<T>(running: RackHandle, work: Promise<T>) {
+    const answers: unknown[] = [];
+    let settled = false;
+    const polling = (async () => {
+      while (!settled) {
+        answers.push(await running.call("sp.values", "take", answers.length));
+        await Bun.sleep(50);
+      }
+    })();
+    const outcome = await work.then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    settled = true;
+    await polling;
+    return { outcome, answers };
+  }
+
+  // The array makes the bite show the relays' hold alone: a device's own post of such an array
+  // holds its event loop about 0.1 s, as the decision measured.
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-crossing-and-the-watchdog
+  test("with a watchdog of 1,000 ms, a call to a chassis device whose input, and one whose result, brings the count to 2^22 - 1 makes its event-loop watchdog bite while the relays carry it, and the device resets, while a sled device answers throughout and takes the same calls without a bite", async () => {
+    const { running, rec } = await startRack(
+      {
+        slots: {
+          1: slot(VALUES, { name: "sp" }),
+          2: slot(VALUES, { name: "cp", form: "chassis" }),
+        },
+      },
+      { watchdog: 1_000 },
+    );
+    const bite = 'cp: watchdog "event loop" was not fed for 1000 ms';
+    const near = COUNT_TOO_HIGH - 1;
+    const calls = [
+      () => running.call("cp.values", "take", build(array(near, CALL))),
+      () => running.call("cp.values", "make", { spec: array(near, RESULT) }),
+    ];
+    for (const [index, call] of calls.entries()) {
+      const { outcome, answers } = await throughout(running, call());
+      expect(outcome.ok).toBe(false);
+      const error = (outcome as { error: { code?: string; message?: string } }).error;
+      expect([error.code, error.message]).toEqual(["RACK_DEVICE_FAULT", bite]);
+      expect(answers.length).toBeGreaterThan(0);
+      await waitFor(
+        () => running.status()[1]?.state === "online" && running.status()[1]?.crashes === index + 1,
+        30_000,
+      );
+      expect(await running.call("cp.values", "take", 1)).toEqual({ type: "number", value: 1 });
+    }
+    expect(
+      rec.events.flatMap((event) =>
+        event.type === "fault" ? [[event.device, event.reset, event.error.data]] : [],
+      ),
+    ).toEqual([
+      ["cp", true, { watchdog: "event loop", timeout: 1_000 }],
+      ["cp", true, { watchdog: "event loop", timeout: 1_000 }],
+    ]);
+    // Within the rack's process, the same calls answer, and the sled device's watchdog doesn't
+    // bite.
+    expect(await running.call("sp.values", "take", build(array(near, CALL)))).toEqual({
+      type: "Array",
+      length: near - CALL - 1,
+      last: near - CALL - 2,
+    });
+    const made = (await running.call("sp.values", "make", {
+      spec: array(near, RESULT),
+    })) as number[];
+    expect(made.length).toBe(near - RESULT - 1);
+    expect(running.status()[0]).toMatchObject({ state: "online", crashes: 0 });
+  }, 120_000);
+
+  // On the workstation, the bridge's receipt and count of such an object held the instance's
+  // counters about 4 s, as the decision measured.
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-crossing-and-the-watchdog
+  test("with a watchdog of 1,000 ms, a call to a chassis device whose input is an object of keys 100000 + 2i that brings the count to 2^22 makes its event-loop watchdog bite before the refusal, and the device resets and answers the next call", async () => {
+    const { running } = await startRack(
+      { slots: { 1: slot(VALUES, { name: "cp", form: "chassis" }) } },
+      { watchdog: 1_000 },
+    );
+    // The object counts 1, and its keys.
+    const keys = build({ kind: "keys", n: COUNT_TOO_HIGH - CALL - 1 });
+    const error = await errorOf(running.call("cp.values", "take", keys));
+    expect([error.code, error.message]).toEqual([
+      "RACK_DEVICE_FAULT",
+      'cp: watchdog "event loop" was not fed for 1000 ms',
+    ]);
+    await waitFor(
+      () => running.status()[0]?.state === "online" && running.status()[0]?.crashes === 1,
+      60_000,
+    );
+    expect(await running.call("cp.values", "take", 1)).toEqual({ type: "number", value: 1 });
+  }, 120_000);
 });
