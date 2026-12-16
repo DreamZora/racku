@@ -18,6 +18,7 @@ import {
   groupRuns,
   killGroup,
   leadsOwnGroup,
+  nextPause,
   ownGroup,
   psRuns,
   statRuns,
@@ -258,6 +259,23 @@ describe("the kill's checks, and the lists that tell what runs", () => {
     expect(statRuns(line("S", 4301), 4300)).toBe(false);
     expect(statRuns("", 4300)).toBe(false);
     expect(statRuns("4321 no parentheses", 4300)).toBe(false);
+  });
+
+  // A group whose process outlives its instance's end, as one in uninterruptible sleep can for
+  // hours, costs a look every 2 s, where a look every 100 ms took a sixth of a core on a
+  // workstation of 1 200 processes.
+  test("the wait's pauses double from 2 ms to 100 ms, and grow from 1 s of waiting on to a tenth of the time waited, 2 s at most", () => {
+    const pauses: number[] = [];
+    for (let pause = 2, waited = 0; pauses.length < 7; waited += pause) {
+      pause = nextPause(pause, waited);
+      pauses.push(pause);
+    }
+    expect(pauses).toEqual([4, 8, 16, 32, 64, 100, 100]);
+    expect(nextPause(100, 999)).toBe(100);
+    expect(nextPause(100, 5_000)).toBe(500);
+    expect(nextPause(500, 12_345)).toBe(1_234);
+    expect(nextPause(1_234, 20_000)).toBe(2_000);
+    expect(nextPause(2_000, 3_600_000)).toBe(2_000);
   });
 
   test("the list of ps counts a process of the group whose state isn't a zombie's", () => {

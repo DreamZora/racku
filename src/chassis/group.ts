@@ -23,8 +23,10 @@ const LINUX = process.platform === "linux";
 
 /** The first pause of {@link waitGroup} between two looks at a group, in ms. */
 const FIRST_PAUSE_MS = 2;
-/** The longest pause of {@link waitGroup}, which the pauses double up to, in ms. */
+/** The pause that the pauses of {@link waitGroup} double up to, in ms. */
 const LAST_PAUSE_MS = 100;
+/** The longest pause of {@link waitGroup}, which it reaches once it has waited 20 s, in ms. */
+const SLOWEST_PAUSE_MS = 2_000;
 /** The longest that a run of `ps` may take, after which it is killed, in ms. */
 const PS_MS = 10_000;
 
@@ -158,9 +160,10 @@ export async function groupRuns(pgid: number): Promise<boolean> {
 
 /**
  * Waits until no process of the group runs, as {@link groupRuns} tells, looking at once and then
- * after pauses that double from 2 ms to 100 ms. It sets no bound of its own: the rack's end of the
+ * after the pauses of {@link nextPause}. It sets no bound of its own: the rack's end of the
  * instance waits for it within `hookTimeout`, and takes the instance for stuck after that, while
- * the wait goes on until the group's last process has ended. Resolves at once on Windows.
+ * the wait goes on until the group's last process has ended, which a process in uninterruptible
+ * sleep can put off for hours. Resolves at once on Windows.
  *
  * @param pgid The group's id, a safe integer above 1.
  * @param signal Ends the wait.
@@ -172,13 +175,32 @@ export async function groupRuns(pgid: number): Promise<boolean> {
  */
 export async function waitGroup(pgid: number, signal?: AbortSignal): Promise<boolean> {
   if (!isGroupId(pgid)) throw new RangeError(`${pgid} isn't the id of a child's process group`);
+  const started = performance.now();
   let pause = FIRST_PAUSE_MS;
   for (;;) {
     if (signal?.aborted === true) return false;
     if (!(await groupRuns(pgid))) return true;
     if (!(await sleep(pause, signal))) return false;
-    pause = Math.min(pause * 2, LAST_PAUSE_MS);
+    pause = nextPause(pause, performance.now() - started);
   }
+}
+
+/**
+ * The pause of {@link waitGroup} before its next look at a group: twice the last one, from 2 ms
+ * up to 100 ms, and from 1 s of waiting on, a tenth of the time that it has waited, up to 2 s. So
+ * the wait notices the end of a group within 100 ms of it, or a tenth of the time that it waited,
+ * while a group that outlives its instance's end costs a look every 2 s: each look reads every
+ * process's `/proc/<pid>/stat` on Linux, which took 17 ms of processor time for 1 200 processes on
+ * a workstation, and runs `ps` on macOS.
+ *
+ * @param last The last pause, in ms.
+ * @param waited The time since the wait began, in ms.
+ * @returns The next pause, in ms.
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
+ */
+export function nextPause(last: number, waited: number): number {
+  const doubled = Math.min(last * 2, LAST_PAUSE_MS);
+  return Math.min(Math.max(doubled, Math.floor(waited / 10)), SLOWEST_PAUSE_MS);
 }
 
 /** Waits `ms`: `true` after it, `false` as soon as `signal` aborts. */
