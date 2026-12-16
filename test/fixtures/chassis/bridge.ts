@@ -16,7 +16,12 @@
  *   right after the bridge reported the child's exit, before the bridge reported that no process
  *   of the child's group runs. On Linux and macOS, the bridge's kill of the child's group doesn't
  *   reach the group's other processes then, as a process that a kill doesn't end at once, such as
- *   one in uninterruptible sleep, would run on, so that the group outlives the bridge.
+ *   one in uninterruptible sleep, would run on, so that the group outlives the bridge;
+ * - `RACKU_TEST_KILL_CHILD_ALONE`, set to anything, without a file: on Linux and macOS, the
+ *   bridge's kill of its child's process group ends the child alone, so that the group's other
+ *   processes run on, as one that a kill doesn't end at once, such as one in uninterruptible sleep,
+ *   would; the bridge then waits for them, as for any process of its group, until the test ends
+ *   them.
  *
  * The bridges of a rack's later instances find no file once one of them has removed it, and add no
  * fault. Without any of the variables, it adds none.
@@ -33,10 +38,18 @@ const holdEnded = process.env.RACKU_TEST_HOLD_ENDED;
 const holdEnd = process.env.RACKU_TEST_HOLD_END;
 const exitAtOnce = process.env.RACKU_TEST_BRIDGE_EXIT;
 const exitReported = process.env.RACKU_TEST_BRIDGE_EXIT_REPORTED;
+const killChildAlone = process.env.RACKU_TEST_KILL_CHILD_ALONE;
 
 const post = MessagePort.prototype.postMessage;
 const listen = MessagePort.prototype.addEventListener;
 const kill = process.kill.bind(process);
+
+if (killChildAlone !== undefined && !WINDOWS) {
+  // The kill of the group, -id, reaches the process of that id alone; the bridge's looks at the
+  // group, with signal 0, stay as they are.
+  process.kill = ((target: number, signal?: string | number) =>
+    kill(target < 0 && signal === "SIGKILL" ? -target : target, signal)) as typeof process.kill;
+}
 
 /** The child's process id, from the bridge's report that it started the child. */
 let pid: number | undefined;

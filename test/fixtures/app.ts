@@ -247,6 +247,7 @@ export class Cli {
    */
   readonly ended: Promise<void>;
   readonly #hosted: boolean;
+  readonly #detached: boolean;
 
   /**
    * Runs `bun src/cli.ts <args>` with the Bun that runs the tests.
@@ -258,6 +259,9 @@ export class Cli {
    * @param input `"pipe"` runs the command directly with its standard input a pipe, as
    *   `--stop-on-stdin-close` does. `"console"` runs it on a console of its own on Windows, as
    *   `start` and `dev` run, for a command without either word, such as an executable's.
+   * @param detached On Linux and macOS, runs the command in a session and a process group of its
+   *   own, which {@link Cli.signalGroup} signals as a terminal signals its foreground group; on
+   *   Windows, where `start` and `dev` run on a console of their own, it changes nothing.
    */
   constructor(
     args: string[],
@@ -265,6 +269,7 @@ export class Cli {
     env: Record<string, string> = {},
     command = [process.execPath, join(ROOT, "src", "cli.ts"), ...args],
     input?: "pipe" | "console",
+    detached = false,
   ) {
     if (!controlDirInUse) {
       throw new Error("call useControlDir() at the top level of this test file");
@@ -274,6 +279,7 @@ export class Cli {
       WINDOWS &&
       !piped &&
       (input === "console" || command.includes("start") || command.includes("dev"));
+    this.#detached = detached && !WINDOWS;
     this.process = Bun.spawn(
       this.#hosted ? [process.execPath, CONSOLE_HOST, ...command] : command,
       {
@@ -282,6 +288,7 @@ export class Cli {
         stdin: this.#hosted || piped ? "pipe" : "ignore",
         stdout: "pipe",
         stderr: "pipe",
+        detached: this.#detached,
       },
     );
     this.ended = Promise.all([
@@ -336,6 +343,23 @@ export class Cli {
     } catch {
       // The console host has exited, and with it the command: there is nothing left to signal.
     }
+  }
+
+  /**
+   * Sends `signal` to the command's process group, as a terminal sends Ctrl-C to its foreground
+   * group: on Linux and macOS, to every process of the group that a command run `detached` leads;
+   * on Windows, to the command's console as {@link Cli.kill} does, whose events every process on
+   * the console receives.
+   *
+   * @throws Error on Linux and macOS for a command not run `detached`, whose group is the test's.
+   */
+  signalGroup(signal: NodeJS.Signals = "SIGINT"): void {
+    if (WINDOWS) {
+      this.kill(signal);
+      return;
+    }
+    if (!this.#detached) throw new Error("only a command run detached leads a group of its own");
+    process.kill(-this.process.pid, signal);
   }
 
   /** Closes the standard input of a command run with `--stop-on-stdin-close`. */

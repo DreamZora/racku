@@ -484,6 +484,33 @@ export const Native = connector("test.native/v1", {
 });
 
 /**
+ * A process that a device of the tests of a `chassis` device's processes started, as `Started` of
+ * `test/fixtures/processes.ts` describes it.
+ *
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#tests
+ */
+export const StartedProcess = v.object({
+  way: v.string(),
+  pid: v.number(),
+  command: v.array(v.string()),
+  program: v.optional(v.object({ pid: v.number(), command: v.array(v.string()) })),
+});
+
+/**
+ * The device of the tests of a `chassis` device's processes, `test/fixtures/chassis/spawner.ts`:
+ * it starts processes in the ways that `test/fixtures/processes.ts` names, and tells its own
+ * process id.
+ *
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#tests
+ */
+export const Spawner = connector("test.spawner/v1", {
+  /** Starts a process in each way that it names, and gives them once each runs. */
+  start: rpc(v.array(v.string()), v.array(StartedProcess)),
+  /** The id of the device's process: its child's for a `chassis` device. */
+  pid: rpc(v.undefined(), v.number()),
+});
+
+/**
  * A value that a device of the tests of what crosses a process makes in its own thread, as
  * `test/fixtures/chassis/kinds.ts` describes its kinds.
  *
