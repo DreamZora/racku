@@ -449,6 +449,36 @@ describe("hot-plug directories that a chassis path covers", () => {
     }
   });
 
+  // A chassis path covers a file by its real path, as rack compile keys it, so for a hot-plug
+  // directory that is a symbolic link, the path where the link leads covers its files, and the
+  // directory's own path covers none, without a warning, as for a hot-plug directory's path.
+  // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-chassis-path-that-covers-nothing
+  test("for a hot-plug directory that is a symbolic link, the path where the link leads covers its files, and the directory's own path covers none, without a warning", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write("connectors.ts", CONNECTORS);
+    await app.write("devices/host.ts", HOST);
+    await app.write("real-plugins/upper.ts", tool("upper", "text.toUpperCase()"));
+    await symlink(join(app.dir, "real-plugins"), join(app.dir, "plugins"), "dir");
+    const warnings = (rec: Recorder) =>
+      rec.logs.filter((entry) => entry.message.startsWith("chassis path "));
+    const named = await startRack({ ...SPEC, chassis: ["plugins"] }, { baseDir: app.dir });
+    expect(forms(named.running)).toEqual({ upper: "sled", host: "sled" });
+    expect(warnings(named.rec)).toEqual([]);
+    await named.running.stop();
+    for (const chassis of [["real-plugins"], ["."]]) {
+      const led = await startRack({ ...SPEC, chassis }, { baseDir: app.dir });
+      expect([chassis, forms(led.running)]).toEqual([
+        chassis,
+        { upper: "chassis", host: chassis[0] === "." ? "chassis" : "sled" },
+      ]);
+      expect(await host(led.running).run("upper", "Hi")).toBe("HI");
+      expect(warnings(led.rec)).toEqual([]);
+      await led.running.stop();
+    }
+  });
+
   test(". runs the fixed devices and the hot-plug devices chassis", async () => {
     const app = await hotplugApp();
     const { running } = await startRack({ ...SPEC, chassis: ["."] }, { baseDir: app.dir });
