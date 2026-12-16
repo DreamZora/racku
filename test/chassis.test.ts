@@ -13,6 +13,7 @@
  * @decision .agents/decisions/261210_142909-chassis-processes.md#tests
  * @decision .agents/decisions/261211_025602-chassis-details.md#tests
  */
+import { dlopen, FFIType } from "bun:ffi";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1665,6 +1666,75 @@ describe("a bridge that ends too soon", () => {
       });
     },
     15_000,
+  );
+
+  // The details decision takes it that nothing in the rack's process holds a Windows child's
+  // process once the bridge's Worker that started it has ended, so that Windows can give the
+  // child's id to another process, which an end or a wait by that id would then reach; no probe had
+  // measured it. This answers it in the Windows job of check.yml: Windows keeps an exited process,
+  // and its id, while any handle to it is open, so OpenProcess finds the exited child only while
+  // something holds it. If something does, a new decision restores the main thread's end of the
+  // child, as the decision's record has it.
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+  // @decision .agents/decisions/261211_025602-chassis-details.md#decision-process
+  test.skipIf(!WINDOWS)(
+    "on Windows, nothing in the rack's process holds a chassis child's process once its bridge's Worker has ended before it saw the child's exit",
+    async () => {
+      const { symbols: kernel32 } = dlopen("kernel32.dll", {
+        OpenProcess: { args: [FFIType.u32, FFIType.i32, FFIType.u32], returns: FFIType.u64 },
+        GetExitCodeProcess: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+        GetProcessTimes: {
+          args: [FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+          returns: FFIType.i32,
+        },
+        CloseHandle: { args: [FFIType.u64], returns: FFIType.i32 },
+      });
+      const QUERY_LIMITED_INFORMATION = 0x1000;
+      const STILL_ACTIVE = 259;
+      /**
+       * What has the id `pid`: no process, an exited process that something holds, the child
+       * still running, or a process that started at `after` or later, which took the id.
+       */
+      const look = (pid: number, after: number): string => {
+        const handle = kernel32.OpenProcess(QUERY_LIMITED_INFORMATION, 0, pid);
+        if (handle === 0n) return "no process";
+        try {
+          const code = new Uint32Array(1);
+          if (kernel32.GetExitCodeProcess(handle, code) === 0) return "a process it can't read";
+          if (code[0] !== STILL_ACTIVE) return `an exited process, code ${code[0]}, held`;
+          // FILETIMEs of its start, its exit, and its time in the kernel and in user mode.
+          const [created, exited, kernel, user] = [
+            new BigUint64Array(1),
+            new BigUint64Array(1),
+            new BigUint64Array(1),
+            new BigUint64Array(1),
+          ] as const;
+          if (kernel32.GetProcessTimes(handle, created, exited, kernel, user) === 0) {
+            return "a process it can't read";
+          }
+          // A FILETIME counts 100 ns from 1601.
+          const start = Number((created[0] ?? 0n) / 10_000n) - 11_644_473_600_000;
+          return start >= after ? "another process" : "the child, running";
+        } finally {
+          kernel32.CloseHandle(handle);
+        }
+      };
+      await withBridge("RACKU_TEST_BRIDGE_EXIT", false, async (trigger) => {
+        const { running, rec } = await startRack(NAT, { hookTimeout: 5_000, watchdog: 0 });
+        const pid = running.status()[0]?.pid as number;
+        const triggered = Date.now();
+        await Bun.write(trigger, "");
+        await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+        let seen = "";
+        await waitFor(() => {
+          seen = look(pid, triggered);
+          return seen === "no process" || seen === "another process";
+        }, 5_000).catch(() => undefined);
+        if (seen === "the child, running") process.kill(pid);
+        expect(["no process", "another process"]).toContain(seen);
+      });
+    },
+    20_000,
   );
 });
 
