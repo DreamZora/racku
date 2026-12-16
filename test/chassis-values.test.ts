@@ -647,6 +647,47 @@ describe("events that a relay drops, and the provider's bound of events", () => 
     }
   });
 
+  // With chassis devices at both ends of a link, the provider's host drops an event that can't
+  // cross and reports it as taken, and the consumer's bridge passes on the counts of the events
+  // that it sends, so that their corrections add up: the provider counts both events taken, and
+  // with a queueLimit of 1 sends the next.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  test("with a queueLimit of 1 on a link between two chassis devices, an event that can't cross, then one that can, and then another: each that can arrives", async () => {
+    const { running, rec } = await startRack(
+      {
+        slots: {
+          1: slot(VALUES, { name: "cp", form: "chassis" }),
+          2: slot(CLIENT, { name: "cc", form: "chassis" }),
+        },
+      },
+      { queueLimit: 1 },
+    );
+    await running.call("cp.values", "emit", { spec: { kind: "shared" } });
+    await dropped(rec, 1);
+    await running.call("cp.values", "emit", { spec: { kind: "number", n: 1 } });
+    await waitFor(async () => (await receivedBy(running, "cc")).length === 1);
+    // The consumer's taken of the event that arrived goes back through four relays.
+    await Bun.sleep(300);
+    await running.call("cp.values", "emit", { spec: { kind: "number", n: 2 } });
+    await waitFor(async () => (await receivedBy(running, "cc")).length === 2);
+    expect(await receivedBy(running, "cc")).toEqual([
+      { type: "number", value: 1 },
+      { type: "number", value: 2 },
+    ]);
+    expect(entries(rec, /^dropped /)).toEqual([
+      {
+        level: "warn",
+        device: "cp",
+        message: "dropped event value to cc: it can't cross a process",
+        data: { event: "value", to: "cc" },
+      },
+    ]);
+    const metrics = await running.metrics();
+    const port = metrics.devices.find((entry) => entry.device === "cp")?.provides.values;
+    expect(port?.value).toEqual({ kind: "event", emitted: 3, dropped: 0 });
+  });
+
   // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
   test.each([
     ["a host", "cp", "sc"],

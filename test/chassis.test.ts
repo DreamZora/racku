@@ -457,10 +457,14 @@ describe("the log", () => {
 });
 
 describe("calls, events, and streams", () => {
+  // With chassis devices at both ends, each message of the link crosses four relays: one
+  // device's host and bridge, and the other's bridge and host.
   // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
   test.each([
     ["sled", "chassis"],
     ["chassis", "sled"],
+    ["chassis", "chassis"],
   ] as const)(
     "a %s consumer calls a %s provider on a link, and takes its events",
     async (consumer, provider) => {
@@ -504,6 +508,7 @@ describe("calls, events, and streams", () => {
   test.each([
     ["sled", "chassis"],
     ["chassis", "sled"],
+    ["chassis", "chassis"],
   ] as const)(
     "a %s client streams to and from a %s streamer, and rack.call() streams to it",
     async (client, streamer) => {
