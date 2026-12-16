@@ -22,7 +22,7 @@ An error that racku throws to a caller, a failed call or the rejection of an ope
 | `RACK_OVERLOADED` | The call would exceed `queueLimit`, or the device refused it for a limit of its own. |
 | `RACK_MANIFEST` | The manifest or the assembly is invalid, such as a `form` other than `"sled"` and `"chassis"`, or a device that fails to load or boot, a `chassis` device whose process fails to start included. |
 | `RACK_SWAP_REJECTED` | A swap, plug, unplug, or reload was refused, for example while a thread of the device is stuck, or a fault injection, in a rack started without `faultInjection` or for a hang while watchdogs are off. |
-| `RACK_HOOK_FAILED` | A lifecycle hook failed or timed out. |
+| `RACK_HOOK_FAILED` | A lifecycle hook failed or timed out, such as the `snapshot` of a `chassis` device whose value can't cross a process. |
 
 ## Codes of the standard devices
 

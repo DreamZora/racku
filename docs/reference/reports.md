@@ -52,6 +52,7 @@ A running rack reports what it does in five ways: `status()`, `metrics()`, `hist
 - For the RPC members a device provides, `calls` counts the calls it served, including calls from `rack.call` and the HTTP panel; `active` counts the ones it is still serving. For the RPC members of its needs, `calls` counts the calls it made; `pending` counts the unfinished ones, and `queued` the ones waiting while the provider is swapped.
 - `ok` counts successes and `errors` counts failures by error code, `RACK_TIMEOUT` and `RACK_CANCELLED` included. `timeMs` is the total duration of the finished calls, so `timeMs / (ok + errors)` is the mean.
 - An event member a device provides counts `emitted` events and `dropped` deliveries; one it needs counts `received` events.
+- For a `chassis` device, a call or a result that can't cross a process counts as a failure at its caller, with `RACK_INVALID_INPUT` or `RACK_INVALID_OUTPUT`, in the caller's need or in `outside`, and a refused call doesn't count at its provider. A refused result counts as `ok` at its provider, which sent it, and an event that can't cross counts as `emitted` at its provider, and is `received` by no consumer.
 - A device's counters live in its Worker, which keeps them from the moment its instance boots, so they restart when a device swaps or resets. A device that does not answer within `hookTimeout` is left out.
 - `outside` counts the calls from outside the rack, through `call()`, the way a need counts its calls, by address and member:
 
@@ -199,6 +200,8 @@ The rack's entries that a program or an operator may look for:
 | `process <pid> <end>; its process group was killed` | info | On Linux and macOS, a `chassis` device's child exited, and the rack killed what was left of its process group: `<end>` is `ended by <signal>`, or `exited with code <n>`, whatever caused the end, such as `ended by SIGKILL` for an instance that the rack ended. At `debug` for a child that only read what a firmware declares. | `pid`, and `signal` or `code` |
 | `process <pid> <end>; its job object ends the rest` | info | The same on Windows, where the child's job object ends the processes that its device started. | `pid`, and `signal` or `code` |
 | `the rack runs as process 1, so the processes of chassis devices that it ends stay zombies until it ends; run it under an init, such as docker run --init` | warn | Once for each start of a rack that runs as process 1, at its first `chassis` child. | |
+| `dropped event <event> from <device>: it can't cross a process` | warn | A `chassis` device's bridge dropped an event of the named device, at a link's other end, that can't cross a process, such as one that holds a `SharedArrayBuffer`, and reported it to the provider as taken, so that it doesn't count against the provider's `queueLimit`. Once per link. `device` names the `chassis` device. | `event`, and `from`, the device at the link's other end |
+| `dropped event <event> to <device>: it can't cross a process` | warn | The same at a `chassis` device's host, for an event of the device to the named device, at a link's other end. | `event`, and `to`, the device at the link's other end |
 
 A dropped message counts against no device, and nothing acts on it: a call whose result was dropped fails at its timeout, with `RACK_TIMEOUT`.
 

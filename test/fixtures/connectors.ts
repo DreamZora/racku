@@ -482,3 +482,123 @@ export const Native = connector("test.native/v1", {
   ping: rpc(v.object({ n: v.number() }), v.undefined()),
   pinged: event(v.object({ n: v.number() })),
 });
+
+/**
+ * A value that a device of the tests of what crosses a process makes in its own thread, as
+ * `test/fixtures/chassis/kinds.ts` describes its kinds.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#tests
+ */
+export const ValueSpec = v.object({
+  kind: v.picklist([
+    "number",
+    "shared",
+    "blob",
+    "file",
+    "bunfile",
+    "wasm",
+    "deep",
+    "string",
+    "boxed",
+    "array",
+    "keys",
+    "map",
+  ]),
+  n: v.optional(v.number()),
+});
+
+/**
+ * The provider of the tests of what crosses a process, `test/fixtures/chassis/values.ts`: it
+ * takes inputs and answers what they are, makes values of each kind in its own thread and returns
+ * or emits them, with buffers that it moves or streams whose cancels it records, and fails with
+ * errors that hold them.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#tests
+ */
+export const Values = connector("test.values/v1", {
+  /** Answers what its input is, as `summary()` of `kinds.ts` tells it, without sending it back. */
+  take: rpc(v.unknown(), v.unknown()),
+  /** Reads its input stream whole, and answers what its `v` is and how many bytes it read. */
+  takeStream: rpc(v.object({ v: v.unknown(), bytes: stream() }), v.unknown()),
+  /**
+   * Returns the value that `spec` names, made in its thread; with `move`, `{ v, bytes }`, the value
+   * beside bytes whose buffer it lists to move, and keeps.
+   */
+  make: rpc(v.object({ spec: ValueSpec, move: v.optional(v.boolean()) }), v.unknown()),
+  /**
+   * Returns `{ v, bytes }`: the value that its input names, and a stream of 4 KiB whose cancel it
+   * records.
+   */
+  makeStream: rpc(ValueSpec, v.object({ v: v.unknown(), bytes: stream() })),
+  /**
+   * What the instance saw: the codes with which the sources of its output streams were
+   * cancelled, in order, and whether the buffer that it moved last is detached, `null` without
+   * one.
+   */
+  seen: rpc(
+    v.undefined(),
+    v.object({ cancelled: v.array(v.string()), detached: v.nullable(v.boolean()) }),
+  ),
+  /** Emits `value`, `times` times, 1 by default, with the value that `spec` names. */
+  emit: rpc(v.object({ spec: ValueSpec, times: v.optional(v.number()) }), v.undefined()),
+  /**
+   * Throws a `RackError`: of the code `VALUES_FAILED`, with the message `failed on purpose`, and
+   * with `{ v }` as its data, the value that `data` names; or with a code, or a message, of
+   * `codeLength` or `messageLength` characters, all `C` or `m`.
+   */
+  fail: rpc(
+    v.object({
+      data: v.optional(ValueSpec),
+      codeLength: v.optional(v.number()),
+      messageLength: v.optional(v.number()),
+    }),
+    v.undefined(),
+  ),
+  /** Answers `slow` after `ms` ms. */
+  slow: rpc(v.number(), v.string()),
+  /** Keeps its event loop busy for `ms` ms. */
+  spin: rpc(v.number(), v.undefined()),
+  /** Throws, from a task, an uncaught error whose message has `length` characters, all `e`. */
+  throwLong: rpc(v.number(), v.undefined()),
+  value: event(v.unknown()),
+});
+
+/**
+ * The consumer of the tests of what crosses a process, `test/fixtures/chassis/values-client.ts`,
+ * which calls its need, a `test.values/v1` port, with inputs that it makes in its own thread, and
+ * records the events that it receives.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#tests
+ */
+export const ValuesClient = connector("test.values-client/v1", {
+  /**
+   * Calls `member` of its need with `input`, or with the value that `spec` names, made in its
+   * thread: with `move`, as `{ v, bytes }`, beside bytes whose buffer it lists to move, and with
+   * `stream`, as `{ v, bytes }`, beside a stream of 4 KiB whose cancel it records. Answers the
+   * outcome: `value`, as `summary()` tells it, or as `take` and `takeStream` answer it, a summary
+   * already; or the error's code, message, and data; with `move`, whether the moved buffer is
+   * detached; with `stream`, the code with which its source was cancelled, or `null`.
+   */
+  call: rpc(
+    v.object({
+      member: v.string(),
+      input: v.optional(v.unknown()),
+      spec: v.optional(ValueSpec),
+      move: v.optional(v.boolean()),
+      stream: v.optional(v.boolean()),
+    }),
+    v.object({
+      ok: v.boolean(),
+      value: v.optional(v.unknown()),
+      code: v.optional(v.string()),
+      message: v.optional(v.string()),
+      data: v.optional(v.unknown()),
+      detached: v.optional(v.boolean()),
+      cancelled: v.optional(v.nullable(v.string())),
+    }),
+  ),
+  /** What it received of `value`, in order, each as `summary()` tells it. */
+  received: rpc(v.undefined(), v.array(v.unknown())),
+  /** Keeps its event loop busy for `ms` ms. */
+  spin: rpc(v.number(), v.undefined()),
+});

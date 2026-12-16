@@ -1,0 +1,650 @@
+/**
+ * Tests of what crosses a process to and from a `chassis` device, through a real rack: the values
+ * that can't cross, a `SharedArrayBuffer`, a `Blob`, a `File`, a file of `Bun.file()`, and a
+ * `WebAssembly.Module`, in each direction, through the instance's bridge and through its host,
+ * with the codes of their refusals, the buffers that a call or a result moved, the streams that a
+ * refusal cancels, and the counters at both ends; values nested as deep as `postMessage` carries
+ * them between two threads; and the counts of events that a relay drops, with a `queueLimit` of 1
+ * and of 4.
+ *
+ * The devices `test/fixtures/chassis/values.ts` and `values-client.ts` make each value that can't
+ * cross in their own thread, since a call's input can't bring one to a `chassis` device.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+ * @decision .agents/decisions/261210_082430-chassis-form.md#tests
+ * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+ * @decision .agents/decisions/261211_025602-chassis-details.md#tests
+ */
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { type RackHandle, rack, type SlotStatus, slot } from "racku";
+import { buildFirmware } from "../src/firmware.ts";
+import { Instance, type InstanceHost } from "../src/instance.ts";
+import { errorOf, FIXTURES, type Recorder, useRacks, waitFor } from "./fixtures/app.ts";
+import { build, type Spec } from "./fixtures/chassis/kinds.ts";
+
+const startRack = useRacks();
+
+const VALUES = "./chassis/values.ts";
+const CLIENT = "./chassis/values-client.ts";
+
+/** The outcome of a call of `values-client`, as its `call` answers it. */
+interface Outcome {
+  ok: boolean;
+  value?: Record<string, unknown>;
+  code?: string;
+  message?: string;
+  data?: unknown;
+  detached?: boolean;
+  cancelled?: string | null;
+}
+
+/**
+ * A rack of two pairs: `cc`, a `chassis` consumer of `sp`, a `sled` provider, and `sc`, a `sled`
+ * consumer of `cp`, a `chassis` provider. What goes from the rack's side to a `chassis` device
+ * crosses its bridge first, and what its device sends crosses its host first.
+ */
+const PAIRS = {
+  slots: {
+    1: slot(VALUES, { name: "sp" }),
+    2: slot(VALUES, { name: "cp", form: "chassis" }),
+    3: slot(CLIENT, { name: "cc", form: "chassis" }),
+    4: slot(CLIENT, { name: "sc" }),
+  },
+  patch: [
+    ["cc.values", "sp.values"],
+    ["sc.values", "cp.values"],
+  ] as [string, string][],
+};
+
+/** Calls `values-client`'s `call` on the device `name`. */
+const viaClient = (
+  running: RackHandle,
+  name: string,
+  input: { member: string; input?: unknown; spec?: Spec; move?: boolean; stream?: boolean },
+) => running.call(`${name}.client`, "call", input) as Promise<Outcome>;
+
+/** What `values-client` on `name` received of `value`. */
+const receivedBy = (running: RackHandle, name: string) =>
+  running.call(`${name}.client`, "received", undefined) as Promise<unknown[]>;
+
+/** The log entries whose message matches `pattern`, as the logger got them. */
+function entries(rec: Recorder, pattern: RegExp) {
+  return rec.logs
+    .filter((entry) => pattern.test(entry.message))
+    .map(({ level, device, message, data }) => ({ level, device, message, data }));
+}
+
+/** Each slot's state and crashes, by name. */
+function health(running: RackHandle): Record<string, [SlotStatus["state"], number]> {
+  return Object.fromEntries(running.status().map((s) => [s.name, [s.state, s.crashes]]));
+}
+
+const SERVING: Record<string, [SlotStatus["state"], number]> = {
+  sp: ["online", 0],
+  cp: ["online", 0],
+  cc: ["online", 0],
+  sc: ["online", 0],
+};
+
+/** The values that can't cross a process that the chassis decision and its details name. */
+const KINDS = [
+  ["a SharedArrayBuffer", "shared"],
+  ["a Blob", "blob"],
+  ["a File", "file"],
+  ["a file of Bun.file()", "bunfile"],
+  ["a WebAssembly.Module", "wasm"],
+] as const;
+
+describe("values that can't cross a process", () => {
+  // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/reference/reports.md#metrics
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  test.each(KINDS)(
+    "%s fails a call and a result, and its event doesn't arrive, through a bridge and through a host, and the counters count it where a host sees it",
+    async (_label, kind) => {
+      const { running, rec } = await startRack(PAIRS);
+      expect(running.status().map((s) => s.form ?? "sled")).toEqual([
+        "sled",
+        "chassis",
+        "chassis",
+        "sled",
+      ]);
+      const spec: Spec = { kind };
+      const cantCross = (where: string, what: "input" | "output") =>
+        `${where}: the ${what} holds a value that can't cross a process`;
+
+      // Through a bridge: a call to cp, from outside the rack and from sc; a result of sp to cc.
+      const outside = await errorOf(running.call("cp.values", "take", build(spec)));
+      expect([outside.code, outside.message]).toEqual([
+        "RACK_INVALID_INPUT",
+        cantCross("cp", "input"),
+      ]);
+      expect(await viaClient(running, "sc", { member: "take", spec })).toEqual({
+        ok: false,
+        code: "RACK_INVALID_INPUT",
+        message: cantCross("cp.values", "input"),
+      });
+      expect(await viaClient(running, "cc", { member: "make", input: { spec } })).toEqual({
+        ok: false,
+        code: "RACK_INVALID_OUTPUT",
+        message: cantCross("sp.values", "output"),
+      });
+      // Through a host: a call of cc to sp; a result of cp, to outside the rack and to sc.
+      expect(await viaClient(running, "cc", { member: "take", spec })).toEqual({
+        ok: false,
+        code: "RACK_INVALID_INPUT",
+        message: cantCross("sp.values", "input"),
+      });
+      const result = await errorOf(running.call("cp.values", "make", { spec }));
+      expect([result.code, result.message]).toEqual([
+        "RACK_INVALID_OUTPUT",
+        cantCross("cp", "output"),
+      ]);
+      expect(await viaClient(running, "sc", { member: "make", input: { spec } })).toEqual({
+        ok: false,
+        code: "RACK_INVALID_OUTPUT",
+        message: cantCross("cp.values", "output"),
+      });
+
+      // Events: sp's cross cc's bridge, and cp's its own host. Each relay warns once for its link.
+      for (const provider of ["sp", "cp"]) {
+        await running.call(`${provider}.values`, "emit", { spec, times: 2 });
+        await running.call(`${provider}.values`, "emit", { spec: { kind: "number", n: 7 } });
+      }
+      const number = { type: "number", value: 7 };
+      await waitFor(async () => (await receivedBy(running, "cc")).length === 1);
+      await waitFor(async () => (await receivedBy(running, "sc")).length === 1);
+      expect(await receivedBy(running, "cc")).toEqual([number]);
+      expect(await receivedBy(running, "sc")).toEqual([number]);
+      expect(entries(rec, /^dropped event /)).toEqual([
+        {
+          level: "warn",
+          device: "cc",
+          message: "dropped event value from sp: it can't cross a process",
+          data: { event: "value", from: "sp" },
+        },
+        {
+          level: "warn",
+          device: "cp",
+          message: "dropped event value to sc: it can't cross a process",
+          data: { event: "value", to: "sc" },
+        },
+      ]);
+      // A refusal is no malformed message, which a relay or a receiver would warn of.
+      expect(entries(rec, /^dropped a /)).toEqual([]);
+
+      // A refused call counts its code at its caller only; a refused result counts ok at its
+      // provider and its code at its caller; a dropped event counts as emitted.
+      const metrics = await running.metrics();
+      const of = (device: string) => metrics.devices.find((entry) => entry.device === device);
+      const served = (device: string) => of(device)?.provides.values;
+      const called = (device: string) => of(device)?.needs.values;
+      expect(metrics.outside.ports["cp.values"]).toMatchObject({
+        take: { calls: 1, ok: 0, errors: { RACK_INVALID_INPUT: 1 } },
+        make: { calls: 1, ok: 0, errors: { RACK_INVALID_OUTPUT: 1 } },
+      });
+      for (const device of ["sp", "cp"]) {
+        expect(served(device)?.take).toMatchObject({ calls: 0, ok: 0 });
+        const made = device === "cp" ? 2 : 1;
+        expect(served(device)?.make).toMatchObject({ calls: made, ok: made, errors: {} });
+        expect(served(device)?.value).toEqual({ kind: "event", emitted: 3, dropped: 0 });
+      }
+      for (const device of ["cc", "sc"]) {
+        expect(called(device)?.take).toMatchObject({
+          calls: 1,
+          ok: 0,
+          errors: { RACK_INVALID_INPUT: 1 },
+        });
+        expect(called(device)?.make).toMatchObject({
+          calls: 1,
+          ok: 0,
+          errors: { RACK_INVALID_OUTPUT: 1 },
+        });
+        expect(called(device)?.value).toEqual({ kind: "event", received: 1 });
+      }
+      expect(health(running)).toEqual(SERVING);
+    },
+  );
+});
+
+describe("buffers that move, and streams, beside a value that can't cross", () => {
+  const SHARED: Spec = { kind: "shared" };
+
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+  // @decision .agents/decisions/261116_213839-transfer-and-shared-buffers.md#transfer
+  test("a call or a result that moves a buffer beside a value that can't cross is refused, and the buffer is detached at its sender all the same", async () => {
+    const { running } = await startRack(PAIRS);
+    // Calls: from outside the rack and from sc through cp's bridge, and from cc through its host.
+    const bytes = new Uint8Array(16).fill(1);
+    const outside = await errorOf(
+      running.call(
+        "cp.values",
+        "take",
+        { v: new SharedArrayBuffer(8), bytes },
+        { transfer: [bytes.buffer] },
+      ),
+    );
+    expect(outside.code).toBe("RACK_INVALID_INPUT");
+    expect(bytes.buffer.detached).toBe(true);
+    for (const consumer of ["sc", "cc"]) {
+      expect(
+        await viaClient(running, consumer, { member: "take", spec: SHARED, move: true }),
+      ).toEqual(expect.objectContaining({ ok: false, code: "RACK_INVALID_INPUT", detached: true }));
+    }
+    // Results: of cp through its host, to outside the rack, and of sp through cc's bridge.
+    const result = await errorOf(running.call("cp.values", "make", { spec: SHARED, move: true }));
+    expect(result.code).toBe("RACK_INVALID_OUTPUT");
+    expect(
+      await viaClient(running, "cc", { member: "make", input: { spec: SHARED, move: true } }),
+    ).toEqual(expect.objectContaining({ ok: false, code: "RACK_INVALID_OUTPUT" }));
+    for (const provider of ["cp", "sp"]) {
+      expect(await running.call(`${provider}.values`, "seen", undefined)).toEqual({
+        cancelled: [],
+        detached: true,
+      });
+    }
+    // A value that crosses moves its buffer as before.
+    expect(
+      await viaClient(running, "sc", {
+        member: "take",
+        spec: { kind: "number", n: 1 },
+        move: true,
+      }),
+    ).toEqual({ ok: true, value: { type: "Object", keys: 2 }, detached: true });
+    expect(health(running)).toEqual(SERVING);
+  });
+
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+  // @decision .agents/decisions/261118_071155-backplane-streams.md#cancellation-and-errors
+  test("a call refused beside its input stream cancels the stream's source, and a result refused beside its output stream cancels it at its provider", async () => {
+    const { running, rec } = await startRack(PAIRS);
+    let cancelled: unknown;
+    const source = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          controller.enqueue(new Uint8Array(1024));
+        },
+        cancel(reason) {
+          cancelled = reason;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const outside = await errorOf(
+      running.call("cp.values", "takeStream", { v: new SharedArrayBuffer(8), bytes: source }),
+    );
+    expect(outside.code).toBe("RACK_INVALID_INPUT");
+    // The caller cancels the input stream of a call that failed, as for a sled provider's
+    // failure, once the refusal arrives.
+    await waitFor(() => cancelled !== undefined);
+    expect((cancelled as { code?: unknown }).code).toBe("RACK_CANCELLED");
+    // sc's call crosses cp's bridge first, and cc's its own host.
+    for (const consumer of ["sc", "cc"]) {
+      expect(
+        await viaClient(running, consumer, { member: "takeStream", spec: SHARED, stream: true }),
+      ).toEqual(
+        expect.objectContaining({
+          ok: false,
+          code: "RACK_INVALID_INPUT",
+          cancelled: "RACK_CANCELLED",
+        }),
+      );
+    }
+    // cp's result crosses its host first, and sp's cc's bridge.
+    expect((await errorOf(running.call("cp.values", "makeStream", SHARED))).code).toBe(
+      "RACK_INVALID_OUTPUT",
+    );
+    expect(await viaClient(running, "cc", { member: "makeStream", input: SHARED })).toEqual(
+      expect.objectContaining({ ok: false, code: "RACK_INVALID_OUTPUT" }),
+    );
+    for (const provider of ["cp", "sp"]) {
+      await waitFor(
+        async () =>
+          ((await running.call(`${provider}.values`, "seen", undefined)) as { cancelled: string[] })
+            .cancelled.length === 1,
+      );
+      expect(await running.call(`${provider}.values`, "seen", undefined)).toEqual({
+        cancelled: ["RACK_INVALID_OUTPUT"],
+        detached: null,
+      });
+    }
+    // A stream beside a value that crosses goes through.
+    expect(
+      await viaClient(running, "sc", {
+        member: "takeStream",
+        spec: { kind: "number", n: 1 },
+        stream: true,
+      }),
+    ).toEqual(expect.objectContaining({ ok: true }));
+    // The cancel that a relay posts back beside a refused call's failure finds the stream ended,
+    // and drops nothing as malformed.
+    expect(entries(rec, /^dropped /)).toEqual([]);
+    expect(health(running)).toEqual(SERVING);
+  });
+});
+
+describe("errors whose data can't cross", () => {
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  test.each([
+    ["a SharedArrayBuffer", "shared"],
+    ["a WebAssembly.Module", "wasm"],
+  ] as const)(
+    "an error whose data holds %s crosses with its code and its message, without its data, through a host and through a bridge",
+    async (_label, kind) => {
+      const { running } = await startRack(PAIRS);
+      const failing = { data: { kind } };
+      const bare = { code: "VALUES_FAILED", message: "failed on purpose" };
+      // cp's failure crosses its host, to outside the rack and to sc; sp's crosses cc's bridge.
+      const outside = await errorOf(running.call("cp.values", "fail", failing));
+      expect([outside.code, outside.message, outside.data]).toEqual([
+        bare.code,
+        bare.message,
+        undefined,
+      ]);
+      expect(await viaClient(running, "sc", { member: "fail", input: failing })).toEqual({
+        ok: false,
+        ...bare,
+      });
+      expect(await viaClient(running, "cc", { member: "fail", input: failing })).toEqual({
+        ok: false,
+        ...bare,
+      });
+      // Within the rack's process, the data stays.
+      const kept = await errorOf(running.call("sp.values", "fail", failing));
+      expect(kept.data).toEqual({ v: expect.anything() });
+      expect(health(running)).toEqual(SERVING);
+    },
+  );
+});
+
+describe("requests of the rack, and replies, whose value can't cross", () => {
+  // @doc docs/reference/errors.md#codes
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+  test.each(KINDS)(
+    "a configuration that holds %s fails a chassis device's start with RACK_INVALID_CONFIG, and a reload that gives it one fails the device's replacement, while its instance serves on",
+    async (_label, kind) => {
+      const placed = (config: unknown) => ({
+        slots: { 1: slot(VALUES, { name: "cp", form: "chassis", config }) },
+      });
+      const refused = "cp: the boot request holds a value that can't cross a process";
+      const error = await errorOf(startRack(placed({ v: build({ kind }) })));
+      expect([error.code, error.message]).toEqual(["RACK_INVALID_CONFIG", refused]);
+
+      // The replacement reads what the firmware declares with the configuration first, which
+      // fails as a sled device's does with a configuration that can't be cloned.
+      const { running } = await startRack(placed({}));
+      const pid = running.status()[0]?.pid;
+      const results = await running.reload(rack("test", placed({ v: build({ kind }) })));
+      const describe = ": the describe request holds a value that can't cross a process";
+      expect(results.map(({ device, mode, error }) => [device, mode, error?.code])).toEqual([
+        ["cp", "hot", "RACK_SWAP_REJECTED"],
+      ]);
+      expect(results[0]?.error?.message).toEndWith(describe);
+      expect(await running.call("cp.values", "take", 1)).toEqual({ type: "number", value: 1 });
+      expect(running.status()[0]).toMatchObject({
+        state: "degraded",
+        crashes: 0,
+        pid,
+        error: { code: "RACK_SWAP_REJECTED" },
+      });
+    },
+  );
+
+  // @doc docs/reference/errors.md#codes
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  test.each(KINDS)(
+    "a snapshot that holds %s fails a hot swap of a chassis device with RACK_HOOK_FAILED, and its instance serves on",
+    async (_label, kind) => {
+      const { running } = await startRack({
+        slots: {
+          1: slot(VALUES, { name: "sp", config: { snapshot: { kind } } }),
+          2: slot(VALUES, { name: "cp", form: "chassis", config: { snapshot: { kind } } }),
+        },
+      });
+      const pid = running.status()[1]?.pid;
+      const error = await errorOf(running.swap("cp"));
+      const refused = "snapshot returned a value that can't cross a process";
+      expect([error.code, error.message]).toEqual(["RACK_HOOK_FAILED", refused]);
+      expect(await running.call("cp.values", "take", 1)).toEqual({ type: "number", value: 1 });
+      // A swap that failed leaves its device degraded, serving on, as on sled.
+      expect(running.status()[1]).toMatchObject({
+        state: "degraded",
+        crashes: 0,
+        pid,
+        error: { code: "RACK_HOOK_FAILED", message: refused },
+      });
+      // Within the rack's process, the snapshot hands its value over.
+      await running.swap("sp");
+    },
+  );
+
+  // A rack sends a chassis instance a restore whose state holds such a value only after a change
+  // of form, from a sled instance's snapshot; the test sends it through the instance itself.
+  // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+  test.each([...KINDS, ["a value nested as deep as postMessage carries it", "deep"]] as const)(
+    "a restore whose state holds %s fails at the bridge with RACK_INVALID_CONFIG, which the hook's failure names, and the instance answers on",
+    async (_label, kind) => {
+      const firmware = await buildFirmware(join(FIXTURES, "chassis", "values.ts"), FIXTURES);
+      const host: InstanceHost = {
+        onData: () => {},
+        onLog: () => {},
+        onExit: () => {},
+        onBite: () => {},
+        onAsk: () => Promise.resolve(undefined),
+      };
+      const instance = new Instance(firmware, "values", host, "chassis");
+      try {
+        await instance.boot({
+          name: "values",
+          u: 1,
+          config: undefined,
+          baseDir: FIXTURES,
+          callTimeout: 5_000,
+          watchdog: 0,
+          queueLimit: 100,
+          timeout: 10_000,
+        });
+        await instance.hook("powerOn", 10_000, { listeners: [] });
+        const spec: Spec = kind === "deep" ? { kind, n: deepest() } : { kind };
+        const error = await errorOf(instance.hook("restore", 10_000, { state: build(spec) }));
+        const refused = "values: the restore request holds a value that can't cross a process";
+        expect([error.code, error.message, error.data]).toEqual([
+          "RACK_HOOK_FAILED",
+          `values: restore failed: ${refused}`,
+          { hook: "restore", cause: { code: "RACK_INVALID_CONFIG", message: refused } },
+        ]);
+        expect(await instance.metrics(5_000)).toMatchObject({ provides: { values: {} } });
+        expect(instance.dead).toBe(false);
+      } finally {
+        await instance.end(5_000);
+      }
+    },
+  );
+});
+
+/**
+ * The most objects that a chain nested in a field of a message can hold for the message to cross
+ * between two threads, as `postMessage` carries it: 40,000 with Bun 1.4.4, which with the
+ * message's own level make the 40,001 levels that Bun's serializer carries. A relay's envelope
+ * adds a level around the message, so Bun's IPC refuses it.
+ */
+function deepest(): number {
+  const carries = (n: number) => {
+    try {
+      structuredClone({ m: build({ kind: "deep", n }) });
+      return true;
+    } catch (error) {
+      if (error instanceof RangeError) return false;
+      throw error;
+    }
+  };
+  let depth = 40_000;
+  while (!carries(depth)) depth--;
+  while (carries(depth + 1)) depth++;
+  return depth;
+}
+
+describe("values nested as deep as postMessage carries them between two threads", () => {
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  test("a call, a result, and an event so deep get the outcomes of a value that can't cross, through a bridge and through a host, and the relays and their channels serve on", async () => {
+    const { running, rec } = await startRack(PAIRS);
+    const n = deepest();
+    const deep: Spec = { kind: "deep", n };
+    // Between two threads, the value crosses.
+    expect(await running.call("sp.values", "take", build(deep))).toEqual({
+      type: "Object",
+      depth: n,
+    });
+    // Through a bridge: calls to cp, and sp's result and event to cc.
+    expect((await errorOf(running.call("cp.values", "take", build(deep)))).code).toBe(
+      "RACK_INVALID_INPUT",
+    );
+    expect(await viaClient(running, "sc", { member: "take", spec: deep })).toMatchObject({
+      ok: false,
+      code: "RACK_INVALID_INPUT",
+    });
+    expect(await viaClient(running, "cc", { member: "make", input: { spec: deep } })).toMatchObject(
+      {
+        ok: false,
+        code: "RACK_INVALID_OUTPUT",
+      },
+    );
+    // Through a host: cc's call to sp, and cp's results and event.
+    expect(await viaClient(running, "cc", { member: "take", spec: deep })).toMatchObject({
+      ok: false,
+      code: "RACK_INVALID_INPUT",
+    });
+    expect((await errorOf(running.call("cp.values", "make", { spec: deep }))).code).toBe(
+      "RACK_INVALID_OUTPUT",
+    );
+    expect(await viaClient(running, "sc", { member: "make", input: { spec: deep } })).toMatchObject(
+      {
+        ok: false,
+        code: "RACK_INVALID_OUTPUT",
+      },
+    );
+    for (const provider of ["sp", "cp"]) {
+      await running.call(`${provider}.values`, "emit", { spec: deep });
+      await running.call(`${provider}.values`, "emit", { spec: { kind: "number", n: 7 } });
+    }
+    for (const consumer of ["cc", "sc"]) {
+      await waitFor(async () => (await receivedBy(running, consumer)).length === 1);
+      expect(await receivedBy(running, consumer)).toEqual([{ type: "number", value: 7 }]);
+    }
+    expect(entries(rec, /^dropped event /).map((entry) => entry.message)).toEqual([
+      "dropped event value from sp: it can't cross a process",
+      "dropped event value to sc: it can't cross a process",
+    ]);
+    // The relays and their channels carry what comes next, each way.
+    expect(await running.call("cp.values", "take", build({ kind: "deep", n: 100 }))).toEqual({
+      type: "Object",
+      depth: 100,
+    });
+    for (const consumer of ["cc", "sc"]) {
+      expect(await viaClient(running, consumer, { member: "make", input: { spec: deep } })).toEqual(
+        expect.objectContaining({ ok: false }),
+      );
+      expect(
+        await viaClient(running, consumer, { member: "take", spec: { kind: "number", n: 2 } }),
+      ).toEqual({ ok: true, value: { type: "number", value: 2 } });
+    }
+    expect(health(running)).toEqual(SERVING);
+  });
+
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  test("a configuration so deep fails a chassis device's start with RACK_INVALID_CONFIG, and a snapshot so deep fails its hot swap with RACK_HOOK_FAILED", async () => {
+    const n = deepest();
+    const error = await errorOf(
+      startRack({
+        slots: {
+          1: slot(VALUES, { name: "cp", form: "chassis", config: build({ kind: "deep", n }) }),
+        },
+      }),
+    );
+    expect([error.code, error.message]).toEqual([
+      "RACK_INVALID_CONFIG",
+      "cp: the boot request holds a value that can't cross a process",
+    ]);
+    const { running } = await startRack({
+      slots: {
+        1: slot(VALUES, { name: "cp", form: "chassis", config: { snapshot: { kind: "deep", n } } }),
+      },
+    });
+    const swap = await errorOf(running.swap("cp"));
+    expect([swap.code, swap.message]).toEqual([
+      "RACK_HOOK_FAILED",
+      "snapshot returned a value that can't cross a process",
+    ]);
+    expect(await running.call("cp.values", "take", 1)).toEqual({ type: "number", value: 1 });
+    expect(running.status()[0]).toMatchObject({ state: "degraded", crashes: 0 });
+  });
+});
+
+describe("events that a relay drops, and the provider's bound of events", () => {
+  /** Waits for the warning of the relay that dropped an event, and for its taken to arrive. */
+  async function dropped(rec: Recorder, count: number): Promise<void> {
+    await waitFor(() => entries(rec, /^dropped event /).length === count);
+    await Bun.sleep(100);
+  }
+
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  test("with a queueLimit of 1, an event that can't cross and then one that can: the second arrives, through a host and through a bridge", async () => {
+    const { running, rec } = await startRack(PAIRS, { queueLimit: 1 });
+    await running.call("cp.values", "emit", { spec: { kind: "shared" } });
+    await running.call("sp.values", "emit", { spec: { kind: "shared" } });
+    await dropped(rec, 2);
+    await running.call("cp.values", "emit", { spec: { kind: "number", n: 1 } });
+    await running.call("sp.values", "emit", { spec: { kind: "number", n: 1 } });
+    for (const consumer of ["sc", "cc"]) {
+      await waitFor(async () => (await receivedBy(running, consumer)).length === 1);
+      expect(await receivedBy(running, consumer)).toEqual([{ type: "number", value: 1 }]);
+    }
+    const metrics = await running.metrics();
+    for (const device of ["sp", "cp"]) {
+      const port = metrics.devices.find((entry) => entry.device === device)?.provides.values;
+      expect(port?.value).toEqual({ kind: "event", emitted: 2, dropped: 0 });
+    }
+  });
+
+  // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
+  test.each([
+    ["a host", "cp", "sc"],
+    ["a bridge", "sp", "cc"],
+  ])(
+    "with a queueLimit of 4, once %s dropped events, a provider whose consumer's Worker is kept busy sends it at most 4 more, and counts the rest as dropped",
+    async (_relay, provider, consumer) => {
+      const { running, rec } = await startRack(PAIRS, { queueLimit: 4 });
+      // As many as the bound lets the provider send before the relay's takens come back.
+      await running.call(`${provider}.values`, "emit", { spec: { kind: "shared" }, times: 4 });
+      await dropped(rec, 1);
+      const spinning = running.call(`${consumer}.client`, "spin", 1_500);
+      await Bun.sleep(200);
+      await running.call(`${provider}.values`, "emit", {
+        spec: { kind: "number", n: 1 },
+        times: 10,
+      });
+      await spinning;
+      await waitFor(async () => (await receivedBy(running, consumer)).length === 4);
+      await Bun.sleep(200);
+      expect(await receivedBy(running, consumer)).toEqual(
+        Array.from({ length: 4 }, () => ({ type: "number", value: 1 })),
+      );
+      const metrics = await running.metrics();
+      const port = metrics.devices.find((entry) => entry.device === provider)?.provides.values;
+      expect(port?.value).toEqual({ kind: "event", emitted: 14, dropped: 6 });
+      // The consumer caught up, so the provider's next event goes out.
+      await running.call(`${provider}.values`, "emit", { spec: { kind: "number", n: 2 } });
+      await waitFor(async () => (await receivedBy(running, consumer)).length === 5);
+    },
+  );
+});
