@@ -586,9 +586,16 @@ describe("the rack's end", () => {
     );
   }
 
-  /** Runs `rack start` in the app, without watchdogs, so that a blocked device isn't bitten. */
+  /**
+   * Runs `rack start` in the app, without watchdogs, so that a blocked device isn't bitten. Started
+   * `detached`, on Linux and macOS, it runs in a session of its own, which a Ctrl-C to the test
+   * runner's terminal doesn't reach, so it also stops as its standard input closes, which only the
+   * test runner holds: when the runner ends, however it ends.
+   */
   function startCli(app: TempApp, detached = false): Cli {
-    const cli = new Cli(["start", "--no-watchdog"], app.dir, {}, undefined, undefined, detached);
+    const args = ["start", "--no-watchdog"];
+    if (detached && !WINDOWS) args.push("--stop-on-stdin-close");
+    const cli = new Cli(args, app.dir, {}, undefined, undefined, detached);
     clis.push(cli);
     return cli;
   }
