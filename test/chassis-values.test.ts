@@ -4,8 +4,9 @@
  * `WebAssembly.Module`, in each direction, through the instance's bridge and through its host,
  * with the codes of their refusals, the buffers that a call or a result moved, the streams that a
  * refusal cancels, and the counters at both ends; values nested as deep as `postMessage` carries
- * them between two threads; and the counts of events that a relay drops, with a `queueLimit` of 1
- * and of 4.
+ * them between two threads; the counts of events that a relay drops, with a `queueLimit` of 1 and
+ * of 4; and strings too long to cross, with an error's message that a refusal cuts and a crash's
+ * text that the main thread cuts first.
  *
  * The devices `test/fixtures/chassis/values.ts` and `values-client.ts` make each value that can't
  * cross in their own thread, since a call's input can't bring one to a `chassis` device.
@@ -14,10 +15,20 @@
  * @decision .agents/decisions/261210_082430-chassis-form.md#tests
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#tests
+ * @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
+ * @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
  */
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { type RackHandle, rack, type SlotStatus, slot } from "racku";
+import {
+  BOXED_TOO_LONG,
+  CUT_LOG_MESSAGE_MAX,
+  MESSAGE_CUT,
+  NAME_MAX,
+  STRING_TOO_LONG,
+} from "../src/chassis/wire.ts";
+import { LOG_MESSAGE_MAX } from "../src/errors.ts";
 import { buildFirmware } from "../src/firmware.ts";
 import { Instance, type InstanceHost } from "../src/instance.ts";
 import { errorOf, FIXTURES, type Recorder, useRacks, waitFor } from "./fixtures/app.ts";
@@ -647,4 +658,204 @@ describe("events that a relay drops, and the provider's bound of events", () => 
       await waitFor(async () => (await receivedBy(running, consumer)).length === 5);
     },
   );
+});
+
+describe("strings too long to cross a process", () => {
+  const cantCross = (where: string, what: "input" | "output") =>
+    `${where}: the ${what} holds a value that can't cross a process`;
+
+  // Strings of 2^28 one-byte characters, which the walk refuses before send(), so that no test
+  // serializes one.
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("a string of 2^28 characters fails a call to a chassis device and a result of it by their kinds, its event doesn't arrive, and the device serves on", async () => {
+    const { running, rec } = await startRack(PAIRS);
+    const long = "x".repeat(STRING_TOO_LONG);
+    const spec: Spec = { kind: "string", n: STRING_TOO_LONG };
+    // A call through cp's bridge, from outside the rack and from sc.
+    const outside = await errorOf(running.call("cp.values", "take", long));
+    expect([outside.code, outside.message]).toEqual([
+      "RACK_INVALID_INPUT",
+      cantCross("cp", "input"),
+    ]);
+    expect(await viaClient(running, "sc", { member: "take", spec })).toEqual({
+      ok: false,
+      code: "RACK_INVALID_INPUT",
+      message: cantCross("cp.values", "input"),
+    });
+    // A result through cp's host, to sc.
+    expect(await viaClient(running, "sc", { member: "make", input: { spec } })).toEqual({
+      ok: false,
+      code: "RACK_INVALID_OUTPUT",
+      message: cantCross("cp.values", "output"),
+    });
+    // An event through cp's host, warned of once for the link.
+    await running.call("cp.values", "emit", { spec, times: 2 });
+    await running.call("cp.values", "emit", { spec: { kind: "number", n: 3 } });
+    await waitFor(async () => (await receivedBy(running, "sc")).length === 1);
+    expect(await receivedBy(running, "sc")).toEqual([{ type: "number", value: 3 }]);
+    expect(entries(rec, /^dropped event /)).toEqual([
+      {
+        level: "warn",
+        device: "cp",
+        message: "dropped event value to sc: it can't cross a process",
+        data: { event: "value", to: "sc" },
+      },
+    ]);
+    const metrics = await running.metrics();
+    const cp = metrics.devices.find((entry) => entry.device === "cp")?.provides.values;
+    expect(cp?.make).toMatchObject({ calls: 1, ok: 1, errors: {} });
+    expect(cp?.take).toMatchObject({ calls: 0 });
+    expect(cp?.value).toEqual({ kind: "event", emitted: 3, dropped: 0 });
+    expect(await running.call("cp.values", "take", "xy")).toEqual({
+      type: "string",
+      length: 2,
+      start: "xy",
+      end: "xy",
+    });
+    expect(health(running)).toEqual(SERVING);
+  }, 30_000);
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("a configuration that holds a string of 2^28 characters fails a chassis device's start with RACK_INVALID_CONFIG, and a snapshot that does fails its hot swap with RACK_HOOK_FAILED", async () => {
+    const error = await errorOf(
+      startRack({
+        slots: {
+          1: slot(VALUES, {
+            name: "cp",
+            form: "chassis",
+            config: { s: "x".repeat(STRING_TOO_LONG) },
+          }),
+        },
+      }),
+    );
+    expect([error.code, error.message]).toEqual([
+      "RACK_INVALID_CONFIG",
+      "cp: the boot request holds a value that can't cross a process",
+    ]);
+    const spec: Spec = { kind: "string", n: STRING_TOO_LONG };
+    const { running } = await startRack({
+      slots: { 1: slot(VALUES, { name: "cp", form: "chassis", config: { snapshot: spec } }) },
+    });
+    const swap = await errorOf(running.swap("cp"));
+    expect([swap.code, swap.message]).toEqual([
+      "RACK_HOOK_FAILED",
+      "snapshot returned a value that can't cross a process",
+    ]);
+    expect(await running.call("cp.values", "take", 1)).toEqual({ type: "number", value: 1 });
+    expect(running.status()[0]).toMatchObject({ state: "degraded", crashes: 0 });
+  }, 30_000);
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
+  test("boxed strings of 2^16 characters in all fail a call to a chassis device with RACK_INVALID_INPUT, and of one fewer arrive", async () => {
+    const { running } = await startRack(PAIRS);
+    const boxed = (n: number) => new String("x".repeat(n));
+    const refused = await errorOf(running.call("cp.values", "take", boxed(BOXED_TOO_LONG)));
+    expect(refused.code).toBe("RACK_INVALID_INPUT");
+    expect(await running.call("cp.values", "take", boxed(BOXED_TOO_LONG - 1))).toEqual({
+      type: "String",
+      length: BOXED_TOO_LONG - 1,
+    });
+    expect(
+      await viaClient(running, "cc", {
+        member: "take",
+        spec: { kind: "boxed", n: BOXED_TOO_LONG },
+      }),
+    ).toEqual({ ok: false, code: "RACK_INVALID_INPUT", message: cantCross("sp.values", "input") });
+    expect(health(running)).toEqual(SERVING);
+  });
+
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+  test("an error whose message has 2^28 characters crosses with its code and its message cut, and one whose code has 2^28 characters fails its caller with RACK_INVALID_OUTPUT, through a host and through a bridge", async () => {
+    const { running } = await startRack(PAIRS);
+    const cut = `${"m".repeat(CUT_LOG_MESSAGE_MAX - MESSAGE_CUT.length - 1)}…${MESSAGE_CUT}`;
+    expect(cut).toHaveLength(CUT_LOG_MESSAGE_MAX);
+    const longMessage = { messageLength: STRING_TOO_LONG };
+    const longCode = { codeLength: STRING_TOO_LONG };
+    // cp's failures cross its host, to outside the rack; sp's cross cc's bridge.
+    const message = await errorOf(running.call("cp.values", "fail", longMessage));
+    expect([message.code, message.message, message.data]).toEqual([
+      "VALUES_FAILED",
+      cut,
+      undefined,
+    ]);
+    expect(await viaClient(running, "cc", { member: "fail", input: longMessage })).toEqual({
+      ok: false,
+      code: "VALUES_FAILED",
+      message: cut,
+    });
+    const code = await errorOf(running.call("cp.values", "fail", longCode));
+    expect([code.code, code.message]).toEqual(["RACK_INVALID_OUTPUT", cantCross("cp", "output")]);
+    expect(await viaClient(running, "cc", { member: "fail", input: longCode })).toEqual({
+      ok: false,
+      code: "RACK_INVALID_OUTPUT",
+      message: cantCross("sp.values", "output"),
+    });
+    expect(health(running)).toEqual(SERVING);
+  }, 30_000);
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
+  test("an event whose name has 2^28 characters, which a sled provider posts on its end of a link to a chassis consumer, is dropped by the consumer's bridge, which warns once with the name cut to 1,024 characters", async () => {
+    const { running, rec } = await startRack({
+      slots: {
+        1: slot("./devices/taker.ts", { name: "low" }),
+        2: slot("./devices/taker.ts", { name: "high", form: "chassis", config: { need: true } }),
+      },
+    });
+    expect(await running.call("high.taker", "peer", "before")).toBe("before");
+    const event = { t: "event", event: "e".repeat(STRING_TOO_LONG), payload: null };
+    await running.call("low.taker", "post", { on: "link", messages: [event, event] });
+    await waitFor(() => entries(rec, /^dropped event /).length === 1);
+    const name = `${"e".repeat(NAME_MAX - 1)}…`;
+    expect(await running.call("high.taker", "peer", "after")).toBe("after");
+    await Bun.sleep(50);
+    expect(entries(rec, /^dropped event /)).toEqual([
+      {
+        level: "warn",
+        device: "high",
+        message: `dropped event ${name} from low: it can't cross a process`,
+        data: { event: name, from: "low" },
+      },
+    ]);
+    expect(running.status().map((s) => [s.name, s.state, s.crashes])).toEqual([
+      ["low", "online", 0],
+      ["high", "online", 0],
+    ]);
+  }, 30_000);
+
+  // The main thread cuts a crash's text to the bound of a log entry's message where it receives
+  // it, so the down request of a chassis consumer's link crosses whole.
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+  test("a sled provider that crashes with an uncaught error of 2^28 characters fails its chassis consumer's calls in flight with RACK_DEVICE_FAULT and the message that the main thread cut to 16,384 characters, as a sled consumer's", async () => {
+    const { running } = await startRack({
+      slots: {
+        1: slot(VALUES, { name: "sp" }),
+        2: slot(CLIENT, { name: "cc", form: "chassis" }),
+        3: slot(CLIENT, { name: "sc" }),
+      },
+    });
+    const inFlight = ["cc", "sc"].map((consumer) =>
+      viaClient(running, consumer, { member: "slow", input: 60_000 }),
+    );
+    await waitFor(() => running.status()[0]?.inFlight === 2);
+    await running.call("sp.values", "throwLong", STRING_TOO_LONG);
+    const [chassis, sled] = await Promise.all(inFlight);
+    // Small facts of the long messages, so that a failure doesn't print them.
+    const message = chassis?.message ?? "";
+    expect([chassis?.ok, chassis?.code]).toEqual([false, "RACK_DEVICE_FAULT"]);
+    expect([sled?.ok, sled?.code]).toEqual([false, "RACK_DEVICE_FAULT"]);
+    expect(message === sled?.message).toBe(true);
+    const prefix = /^sp: instance exited with code \d+: /.exec(message)?.[0] ?? "";
+    expect(prefix).not.toBe("");
+    expect([message.length - prefix.length, message.at(-1)]).toEqual([LOG_MESSAGE_MAX, "…"]);
+    await waitFor(
+      () => running.status()[0]?.state === "online" && running.status()[0]?.crashes === 1,
+      10_000,
+    );
+    expect(await viaClient(running, "cc", { member: "take", input: 1 })).toEqual({
+      ok: true,
+      value: { type: "number", value: 1 },
+    });
+  }, 30_000);
 });
