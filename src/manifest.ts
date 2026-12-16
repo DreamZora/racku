@@ -374,8 +374,10 @@ function checkScan(name: string, spec: ScannedRackSpec): ScanSpec {
 
 /** A relative path inside the base directory, with `/` separators; `undefined` for others. */
 function relativeDir(path: string): string | undefined {
-  const normal = posix.normalize(path.replaceAll("\\", "/")).replace(/\/+$/, "");
-  if (posix.isAbsolute(normal) || /^[A-Za-z]:/.test(normal)) return undefined;
+  const joined = posix.normalize(path.replaceAll("\\", "/"));
+  // Absolute before the trailing separators go, which would leave nothing of a root such as `/`.
+  if (posix.isAbsolute(joined) || /^[A-Za-z]:/.test(joined)) return undefined;
+  const normal = joined.replace(/\/+$/, "");
   if (normal === ".." || normal.startsWith("../")) return undefined;
   return normal === "" ? "." : normal;
 }

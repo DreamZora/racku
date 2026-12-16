@@ -209,6 +209,17 @@ describe("chassis paths in a scanned manifest", () => {
       "rack r: chassis path /srv/app/devices must be a relative path inside the base directory",
       ["/srv/app/devices"],
     ],
+    ["the root", "rack r: chassis path / must be a relative path inside the base directory", ["/"]],
+    [
+      "the root of the current drive on Windows",
+      "rack r: chassis path \\ must be a relative path inside the base directory",
+      ["\\"],
+    ],
+    [
+      "the root by another name",
+      "rack r: chassis path /. must be a relative path inside the base directory",
+      ["/."],
+    ],
     [
       "a path with a drive letter",
       "rack r: chassis path C:/app/devices must be a relative path inside the base directory",
