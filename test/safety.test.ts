@@ -13,6 +13,7 @@ import { join } from "node:path";
 import {
   type RackHandle,
   type RackSpec,
+  type ReloadResult,
   rack,
   type SlotStatus,
   slot,
@@ -547,6 +548,112 @@ describe("active rollback", () => {
     expect(error.code).toBe("RACK_SWAP_REJECTED");
     expect(error.message).toContain("has other needs than the running plan");
     expect(counterStatus(running)?.firmware).toBe(v2);
+  });
+});
+
+// A change of form keeps the firmware, and a fallback and a rollback restore code only: each new
+// instance starts in the form of the instance that the slot runs, or ran last.
+// @doc docs/guides/updates.md#fallback
+// @doc docs/guides/updates.md#rollback
+// @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+// @decision .agents/decisions/261211_025602-chassis-details.md#tests
+describe("changes of form", () => {
+  /** The counter's rack, with the counter in `form`. */
+  const formRack = (form?: "chassis"): RackSpec => ({
+    slots: { 1: slot("./devices/base.ts"), 2: slot("./devices/counter.ts", { form }) },
+  });
+  const rows = (results: ReloadResult[]) =>
+    results.map((result) => [result.device, result.from, result.to, result.mode]);
+  /** Expects the counter to run chassis, in a child of its own, whose process id is new. */
+  const expectChassis = (running: RackHandle, before?: number) => {
+    const status = counterStatus(running);
+    expect(status?.form).toBe("chassis");
+    expect(status?.pid).toBeGreaterThan(0);
+    expect([process.pid, before]).not.toContain(status?.pid);
+  };
+
+  test("a change of form alone of a device on its known-good firmware starts no probation, a reload of its file starts the new firmware in the slot's form, and a change of form alone of a device on probation starts its probation again", async () => {
+    const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
+    const { running } = await startRack(formRack(), { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware ?? null;
+    expect(rows(await running.reload(rack("test", formRack("chassis"))))).toEqual([
+      ["counter", v1, v1, "hot"],
+    ]);
+    expectChassis(running);
+    expect(counterStatus(running)?.knownGood).toBe(v1);
+    expect(counterStatus(running)?.probationUntil).toBeUndefined();
+    await created.write("devices/counter.ts", counter("v2"));
+    await running.reload();
+    const v2 = counterStatus(running)?.firmware ?? null;
+    expect(v2).not.toBe(v1);
+    expectChassis(running);
+    const first = counterStatus(running)?.probationUntil as number;
+    expect(typeof first).toBe("number");
+    await Bun.sleep(5);
+    expect(rows(await running.reload(rack("test", formRack())))).toEqual([
+      ["counter", v2, v2, "hot"],
+    ]);
+    expect(counterStatus(running)?.form).toBeUndefined();
+    expect(counterStatus(running)?.knownGood).toBe(v1);
+    expect(counterStatus(running)?.probationUntil).toBeGreaterThan(first);
+  });
+
+  // A restart rebuilds the device from its file, which holds v2 throughout, so the restart keeps
+  // the firmware once the device runs v2 again.
+  test("after a change of form alone, and after a restart, rollback without to starts the firmware that the device ran before its current one, in the slot's form", async () => {
+    const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
+    const { running } = await startRack(formRack(), { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware ?? null;
+    await created.write("devices/counter.ts", counter("v2"));
+    await running.reload();
+    const v2 = counterStatus(running)?.firmware ?? null;
+    expect(await inc(running)).toEqual({ n: 1, version: "v2" });
+    expect(rows(await running.reload(rack("test", formRack("chassis"))))).toEqual([
+      ["counter", v2, v2, "hot"],
+    ]);
+    expect(await inc(running)).toEqual({ n: 2, version: "v2" });
+    const changed = counterStatus(running)?.pid;
+    expect(rows(await running.rollback("counter"))).toEqual([["counter", v2, v1, "hot"]]);
+    expectChassis(running, changed);
+    expect(await inc(running)).toEqual({ n: 3, version: "v1" });
+    await running.rollback("counter", { to: v2 as string });
+    expect(rows(await running.restart("counter"))).toEqual([["counter", v2, v2, "restart"]]);
+    const restarted = counterStatus(running)?.pid;
+    expect(rows(await running.rollback("counter"))).toEqual([["counter", v2, v1, "hot"]]);
+    expectChassis(running, restarted);
+    expect((await inc(running)).version).toBe("v1");
+    const records = running.history("counter").slice(0, 5);
+    expect(records.map((record) => [record.cause, record.from, record.to, record.ok])).toEqual([
+      ["rollback", v2, v1, true],
+      ["restart", v2, v2, true],
+      ["rollback", v1, v2, true],
+      ["rollback", v2, v1, true],
+      ["reload", v2, v2, true],
+    ]);
+  });
+
+  test("after an update that changes a device's file and its form together, a crash on probation falls back to the earlier firmware in the new form", async () => {
+    const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
+    const { running } = await startRack(formRack(), { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware ?? null;
+    await created.write("devices/counter.ts", counter("v2", { crashOnInc: true }));
+    const results = await running.reload(rack("test", formRack("chassis")));
+    const v2 = counterStatus(running)?.firmware ?? null;
+    expect(rows(results)).toEqual([["counter", v1, v2, "hot"]]);
+    expectChassis(running);
+    expect(counterStatus(running)?.knownGood).toBe(v1);
+    const updated = counterStatus(running)?.pid;
+    await inc(running);
+    await waitFor(
+      () => counterStatus(running)?.firmware === v1 && counterStatus(running)?.state === "degraded",
+    );
+    expectChassis(running, updated);
+    expect(await inc(running)).toEqual({ n: 1, version: "v1" });
+    const newest = await waitFor(() => {
+      const [record] = running.history("counter");
+      return record?.cause === "fallback" && record;
+    });
+    expect([newest.mode, newest.from, newest.to, newest.ok]).toEqual(["restart", v2, v1, true]);
   });
 });
 

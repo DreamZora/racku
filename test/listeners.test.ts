@@ -449,6 +449,39 @@ describe("listeners", () => {
     expect((await urlOf(running)).href).toBe(url);
   }, 20_000);
 
+  // A change of form is a hot swap that keeps the firmware, between a Worker of the rack's process
+  // and a child process of the device's own, which share the port for a moment, as two children do
+  // across a hot swap.
+  // @doc docs/guides/listeners.md#swaps-and-faults
+  // @doc docs/guides/listeners.md#observation
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+  test("a change of form in an edited manifest hands the listener over, from the rack's process to the device's child and back, on its port", async () => {
+    const placed = (form?: "chassis") => ({
+      slots: { 1: slot("./devices/listener.ts", { config: { port: 0 }, form }) },
+    });
+    const { running, rec } = await startRack(placed());
+    const url = (await urlOf(running)).href;
+    const firmware = statusOf(running).firmware;
+    const who = async () =>
+      (await text(new URL("/who", url), { keepalive: false })).split(" ")[0] as string;
+    const sled = await who();
+    const unchanged = [{ device: "listener", from: firmware, to: firmware, mode: "hot" as const }];
+    expect(await running.reload(rack("test", placed("chassis")))).toEqual(unchanged);
+    expect(statusOf(running).form).toBe("chassis");
+    expect((await urlOf(running)).href).toBe(url);
+    const chassis = await who();
+    expect(chassis).not.toBe(sled);
+    expect(await running.reload(rack("test", placed()))).toEqual(unchanged);
+    expect("form" in statusOf(running)).toBe(false);
+    expect((await urlOf(running)).href).toBe(url);
+    expect([sled, chassis]).not.toContain(await who());
+    const handedOver = { url, from: firmware, to: firmware };
+    expect(rec.logs.filter((entry) => entry.message === "listener handed over")).toEqual([
+      expect.objectContaining({ device: "listener", data: handedOver }),
+      expect.objectContaining({ device: "listener", data: handedOver }),
+    ]);
+  });
+
   // @doc docs/guides/listeners.md#swaps-and-faults
   // @doc docs/guides/listeners.md#observation
   test("listeners on port 0 that serve() opens at once keep their ports, each its own, through swaps and restarts", async () => {

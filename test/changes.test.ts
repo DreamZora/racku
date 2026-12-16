@@ -1,12 +1,18 @@
 /**
  * Tests for applying a changed plan, or an edited manifest, to a running rack: devices are
- * plugged, moved, rewired, replaced, and unplugged while the rest keeps running.
+ * plugged, moved, rewired, replaced, and unplugged while the rest keeps running, and replaced in
+ * the form that the manifest changes them to.
  *
  * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#applying-a-changed-plan
+ * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { type RackSpec, rack, slot } from "racku";
-import { errorOf, type TempApp, tempApp, useRacks } from "./fixtures/app.ts";
+import { stat } from "node:fs/promises";
+import { join } from "node:path";
+import { type RackHandle, type RackSpec, rack, type SlotStatus, slot } from "racku";
+import { reloadHotplug } from "../src/rack.ts";
+import { errorOf, type TempApp, tempApp, useRacks, WINDOWS, waitFor } from "./fixtures/app.ts";
+import { HOST, host, CONNECTORS as TOOLS, tool } from "./fixtures/tools.ts";
 
 const startRack = useRacks();
 
@@ -26,6 +32,10 @@ export const F = counter("demo.f/v1");
 export const Poke = connector("demo.poke/v1", { inc: rpc(v.string(), v.number()) });
 /** Reports a device's configured label. */
 export const Label = connector("demo.label/v1", { label: rpc(v.undefined(), v.string()) });
+/** Counts, and tells the process that counted. */
+export const Keep = connector("demo.keep/v1", {
+  inc: rpc(v.undefined(), v.object({ n: v.number(), pid: v.number() })),
+});
 `;
 
 function counter(model: string, connector: string): string {
@@ -54,6 +64,35 @@ export default device({
   needs: { ${list} },
   provides: { poke: Poke },
   powerOn: (ctx) => ({ poke: { inc: (need) => ctx.ports[need].inc(undefined) } }),
+});
+`;
+}
+
+/**
+ * A counter that tells the process it runs in, and hands its count over through a snapshot. With
+ * `onlyIn` in its configuration, it powers on only in the process of that id, such as the rack's,
+ * so that no instance of it in a child process of its own starts.
+ */
+function keeper(swap: "hot" | "cold" = "hot"): string {
+  return `import { device } from "racku";
+import { Keep } from "../connectors.ts";
+
+let n = 0;
+
+export default device({
+  model: "keeper",${swap === "cold" ? '\n  swap: "cold",' : ""}
+  provides: { keep: Keep },
+  powerOn(ctx) {
+    const only = (ctx.config as { onlyIn?: number } | undefined)?.onlyIn;
+    if (only !== undefined && only !== process.pid) {
+      throw new Error("powers on only in process " + only);
+    }
+    return { keep: { inc: () => ({ n: ++n, pid: process.pid }) } };
+  },
+  snapshot: () => ({ n }),
+  restore(ctx, state) {
+    n = (state as { n: number }).n;
+  },
 });
 `;
 }
@@ -249,6 +288,225 @@ describe("edited manifests", () => {
       ["x", "hot", "RACK_MANIFEST"],
       ["d", "unplug", "RACK_SWAP_REJECTED"],
     ]);
+    expect(await running.call("x.poke", "inc", "d")).toBe(1);
+  });
+});
+
+// A change of form alone keeps the firmware, so reload() reports it as a replacement whose
+// firmware stays the same, and the history records the same firmware before and after.
+// @doc docs/reference/reports.md#status
+// @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+// @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+// @decision .agents/decisions/261211_025602-chassis-details.md#tests
+describe("changes of form", () => {
+  /** A rack of the keeper alone, in `form`, with `config`. */
+  const placed = (form?: "chassis", config?: unknown): RackSpec => ({
+    slots: { 1: slot("./devices/keeper.ts", { name: "keeper", config, form }) },
+  });
+  const keep = (running: RackHandle) =>
+    running.call("keeper.keep", "inc", undefined) as Promise<{ n: number; pid: number }>;
+  const statusOf = (running: RackHandle, name = "keeper") =>
+    running.status().find((status) => status.name === name) as SlotStatus;
+  /** Each device's form as `status()` reports it, `sled` for one that reports none. */
+  const forms = (running: RackHandle) =>
+    Object.fromEntries(running.status().map((status) => [status.name, status.form ?? "sled"]));
+
+  test("an edited manifest that changes a device's form replaces it by a hot swap, from sled to chassis and back, with its state handed over and its firmware kept", async () => {
+    const created = await app({ "devices/keeper.ts": keeper() });
+    const { running } = await startRack(placed(), { baseDir: created.dir });
+    const firmware = statusOf(running).firmware;
+    expect(await keep(running)).toEqual({ n: 1, pid: process.pid });
+
+    const toChassis = await running.reload(rack("test", placed("chassis")));
+    expect(toChassis).toEqual([{ device: "keeper", from: firmware, to: firmware, mode: "hot" }]);
+    const chassis = statusOf(running);
+    expect([chassis.form, chassis.state, chassis.firmware]).toEqual([
+      "chassis",
+      "online",
+      firmware,
+    ]);
+    expect(chassis.pid).toBeGreaterThan(0);
+    expect(chassis.pid).not.toBe(process.pid);
+    expect(await keep(running)).toEqual({ n: 2, pid: chassis.pid as number });
+
+    const toSled = await running.reload(rack("test", placed()));
+    expect(toSled).toEqual([{ device: "keeper", from: firmware, to: firmware, mode: "hot" }]);
+    const sled = statusOf(running);
+    expect([sled.state, "form" in sled, "pid" in sled]).toEqual(["online", false, false]);
+    expect(await keep(running)).toEqual({ n: 3, pid: process.pid });
+    const records = running.history("keeper");
+    expect(records.map((r) => [r.cause, r.mode, r.from, r.to, r.ok])).toEqual([
+      ["reload", "hot", firmware, firmware, true],
+      ["reload", "hot", firmware, firmware, true],
+    ]);
+  });
+
+  test('a device that declares swap: "cold" changes its form by a cold swap, with its state handed over', async () => {
+    const created = await app({ "devices/keeper.ts": keeper("cold") });
+    const { running } = await startRack(placed(), { baseDir: created.dir });
+    expect(await keep(running)).toEqual({ n: 1, pid: process.pid });
+    expect(summary(await running.reload(rack("test", placed("chassis"))))).toEqual([
+      ["keeper", "cold", null],
+    ]);
+    const chassis = statusOf(running);
+    expect(chassis.form).toBe("chassis");
+    expect(chassis.pid).not.toBe(process.pid);
+    expect(await keep(running)).toEqual({ n: 2, pid: chassis.pid as number });
+    expect(summary(await running.reload(rack("test", placed())))).toEqual([
+      ["keeper", "cold", null],
+    ]);
+    expect("form" in statusOf(running)).toBe(false);
+    expect(await keep(running)).toEqual({ n: 3, pid: process.pid });
+  });
+
+  // The keeper's configuration lets it power on only in the rack's process, so its instance in a
+  // child fails powerOn: by a hot swap before the switch, and by a cold swap after the old instance
+  // stopped, which starts the old firmware again in the form that it ran in.
+  // @doc docs/reference/limits.md#chassis-devices
+  test.each(["hot", "cold"] as const)(
+    "a change of form whose new instance can't start, by a %s swap, leaves the device serving in its form, which its swaps and resets keep, reload() reports the failure, and each reload that brings the manifest tries it again",
+    async (swap) => {
+      const created = await app({ "devices/keeper.ts": keeper(swap) });
+      const config = { onlyIn: process.pid };
+      const sled = rack("test", placed(undefined, config));
+      const chassis = rack("test", placed("chassis", config));
+      const { running } = await startRack(placed(undefined, config), {
+        baseDir: created.dir,
+        faultInjection: true,
+      });
+      expect(await keep(running)).toEqual({ n: 1, pid: process.pid });
+      const results = await running.reload(chassis);
+      expect(summary(results)).toEqual([["keeper", swap, "RACK_HOOK_FAILED"]]);
+      expect(results[0]?.error?.message).toContain(`powers on only in process ${process.pid}`);
+      const failed = statusOf(running);
+      expect([failed.state, "form" in failed, "pid" in failed]).toEqual(["degraded", false, false]);
+      expect(await keep(running)).toEqual({ n: 2, pid: process.pid });
+      // A swap, and a reset after a crash, start their instances in the form that serves.
+      await running.swap("keeper");
+      expect([statusOf(running).state, "form" in statusOf(running)]).toEqual(["online", false]);
+      expect(await keep(running)).toEqual({ n: 3, pid: process.pid });
+      await running.injectFault("keeper", "crash");
+      await waitFor(() => statusOf(running).crashes === 1 && statusOf(running).state === "online");
+      expect("form" in statusOf(running)).toBe(false);
+      expect(await keep(running)).toEqual({ n: 1, pid: process.pid });
+      // A reload without a manifest compares the devices with none, and one that brings the
+      // manifest tries the change again, until the manifest gives the form that serves.
+      expect(await running.reload()).toEqual([]);
+      expect(summary(await running.reload(chassis))).toEqual([
+        ["keeper", swap, "RACK_HOOK_FAILED"],
+      ]);
+      expect(await running.reload(sled)).toEqual([]);
+      expect("form" in statusOf(running)).toBe(false);
+      expect(await keep(running)).toEqual({ n: 2, pid: process.pid });
+    },
+  );
+
+  // The fixture's guard refuses to abort the test runner's process, where the file would load if
+  // the rack read it sled. A system that holds the exit back, as GitHub's Ubuntu runners do, fails
+  // the reading at the default hookTimeout, which lets the late exit end the child first.
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  test("a change of form reads the new firmware in the new form: a file whose loading aborts its process fails the change, naming the signal, and the device serves on in its form", async () => {
+    const { running } = await startRack({
+      slots: { 1: slot("./devices/probe.ts", { name: "dev" }) },
+    });
+    const results = await running.reload(
+      rack("test", {
+        slots: { 1: slot("./chassis/aborts-at-load.ts", { name: "dev", form: "chassis" }) },
+      }),
+    );
+    expect(summary(results)).toEqual([["dev", "hot", "RACK_SWAP_REJECTED"]]);
+    const own = WINDOWS
+      ? /: instance process \d+ exited with code 134$/
+      : /: instance process \d+ ended by SIGABRT$/;
+    const message = results[0]?.error?.message ?? "";
+    expect(own.test(message) || /describe timed out after 30000 ms$/.test(message)).toBe(true);
+    expect("form" in statusOf(running, "dev")).toBe(false);
+    expect(await running.call("dev.probe", "echo", "on")).toBe("on");
+  }, 120_000);
+
+  // The scan read the host's file before, so the rack starts the new instance without reading it
+  // again, and the boot, whose configuration can't cross a process, fails.
+  // @doc docs/reference/limits.md#chassis-devices
+  test("a change of form that fails, as for a configuration that holds a SharedArrayBuffer, is tried again by each reload of a scanned rack, and not by a reload of its hot-plug devices alone", async () => {
+    const created = await tempApp();
+    apps.push(created);
+    await created.write("connectors.ts", TOOLS);
+    await created.write("devices/host.ts", HOST);
+    await created.write("plugins/upper.ts", tool("upper", "text.toUpperCase()"));
+    const config = { shared: new SharedArrayBuffer(8) };
+    const scanned = (chassis?: string[]): RackSpec => ({
+      devices: [slot("./devices/host.ts", { config })],
+      hotplug: ["./plugins"],
+      roots: ["host"],
+      chassis,
+    });
+    const { running } = await startRack(scanned(), { baseDir: created.dir });
+    const failures = () => running.history("host").filter((record) => !record.ok).length;
+    expect(summary(await running.reload(rack("test", scanned(["devices"]))))).toEqual([
+      ["host", "hot", "RACK_INVALID_CONFIG"],
+    ]);
+    expect(forms(running)).toEqual({ upper: "sled", host: "sled" });
+    expect(await host(running).run("upper", "hi")).toBe("HI");
+    expect(failures()).toBe(1);
+    await created.write("plugins/lower.ts", tool("lower", "text.toLowerCase()"));
+    expect(summary(await reloadHotplug(running))).toEqual([["lower", "plug", null]]);
+    expect(failures()).toBe(1);
+    expect(forms(running)).toEqual({ lower: "sled", upper: "sled", host: "sled" });
+    expect(summary(await running.reload())).toEqual([["host", "hot", "RACK_INVALID_CONFIG"]]);
+    expect(failures()).toBe(2);
+    expect(await host(running).run("lower", "Hi")).toBe("hi");
+  });
+
+  test("a scanned rack that gains a chassis path replaces only the instances that it covers, own copies included, and leaves the plan file as it is", async () => {
+    const created = await app(scannedFiles());
+    const { running } = await startRack(SCANNED, { baseDir: created.dir, plan: "update" });
+    const planFile = join(created.dir, "test.plan");
+    const plan = [await created.read("test.plan"), (await stat(planFile)).mtimeMs];
+    const pokes = async () => [
+      await running.call("a.poke", "inc", "d"),
+      await running.call("a.poke", "inc", "f"),
+      await running.call("c.poke", "inc", "f"),
+      await running.call("b.poke", "inc", "e"),
+    ];
+    expect(await pokes()).toEqual([1, 1, 1, 1]);
+    const results = await running.reload(rack("test", { ...SCANNED, chassis: ["devices/f.ts"] }));
+    expect(summary(results)).toEqual([
+      ["a-f", "hot", null],
+      ["c-f", "hot", null],
+    ]);
+    expect(forms(running)).toEqual({
+      "a-d": "sled",
+      "a-f": "chassis",
+      "c-f": "chassis",
+      e: "sled",
+      a: "sled",
+      b: "sled",
+      c: "sled",
+    });
+    // The copies of f start again in their children, without a state to hand over, while the
+    // other instances run on.
+    expect(await pokes()).toEqual([2, 1, 1, 2]);
+    expect([await created.read("test.plan"), (await stat(planFile)).mtimeMs]).toEqual(plan);
+  });
+
+  // The provider's new contract takes its consumer along, as a group replaced cold, and each
+  // starts in the form that the edited manifest gives it.
+  test("a contract change replaces the provider and its consumer as a group, each in the form that the edited manifest changes it to", async () => {
+    const created = await app({
+      "devices/d.ts": counter("d", "D"),
+      "devices/x.ts": consumer("x", { d: "D" }),
+    });
+    const devices = (form?: "chassis"): RackSpec => ({
+      slots: { 1: slot("./devices/d.ts", { form }), 3: slot("./devices/x.ts", { form }) },
+    });
+    const { running } = await startRack(devices(), { baseDir: created.dir });
+    expect(await running.call("x.poke", "inc", "d")).toBe(1);
+    await created.write("connectors.ts", CONNECTORS.replace("demo.d/v1", "demo.d/v2"));
+    expect(summary(await running.reload(rack("test", devices("chassis"))))).toEqual([
+      ["d", "cold", null],
+      ["x", "cold", null],
+    ]);
+    expect(forms(running)).toEqual({ d: "chassis", x: "chassis" });
     expect(await running.call("x.poke", "inc", "d")).toBe(1);
   });
 });

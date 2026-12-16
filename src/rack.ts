@@ -2502,7 +2502,15 @@ class Rack implements InstanceHost {
         continue;
       }
       if (firmware.hash === slot.firmware.hash && !change?.forced.has(slot.name)) continue;
-      results.push(...(await this.#replace(slot, firmware, slot.source, builds, done)).results);
+      const replaced = await this.#replace(
+        slot,
+        firmware,
+        slot.source,
+        builds,
+        done,
+        change?.forms,
+      );
+      results.push(...replaced.results);
     }
     if (change !== undefined) results.push(...(await this.#finishChange(change, done, results)));
     await this.#logLeftOut();
@@ -2526,7 +2534,15 @@ class Rack implements InstanceHost {
           builds.set(slot.source, Promise.resolve(slot.firmware));
         }
       }
-      return this.#targetWithHotplug(this.#plan, this.#fixedModels, builds);
+      const target = await this.#targetWithHotplug(this.#plan, this.#fixedModels, builds);
+      // They keep their form too, so that a change of form that failed is tried again only by a
+      // reload that compares the devices with the manifest.
+      // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+      for (const [name, device] of target.devices) {
+        const slot = this.#slots.get(name);
+        if (device.hotplug !== true && slot !== undefined && !slot.removed) device.form = slot.form;
+      }
+      return target;
     }
     const models = await this.#scanModels(builds);
     this.#fixedModels = models;
@@ -2619,7 +2635,8 @@ class Rack implements InstanceHost {
    * Starts moving the running rack to a target layout:
    * - marks the devices that leave, which keep serving until nothing uses them;
    * - moves the devices that stay to their new slots, which restarts nothing;
-   * - adopts the new wiring, and records changed sources and configurations;
+   * - adopts the new wiring, records changed sources and configurations, and notes the devices
+   *   whose form changes, which their replacements, and not this step, give the new form;
    * - plugs the devices that arrive, from the bottom up.
    *
    * Replacements follow in the caller, and rewiring and unplugging in {@link #finishChange}.
@@ -2644,12 +2661,22 @@ class Rack implements InstanceHost {
     for (const slot of leaving) slot.removed = true;
     this.#patch = target.patch;
     const forced = new Set<string>();
+    const forms = new Map<string, Form>();
     for (const slot of staying) {
       const next = wanted(slot);
       slot.u = next.u;
       slot.source = next.source;
       if (!Bun.deepEquals(next.config, slot.config, true)) {
         slot.config = next.config;
+        forced.add(slot.name);
+      }
+      // A changed form replaces the device, as a changed configuration does. The slot keeps the
+      // form of the instance that it runs until the replacement installs one in the new form, so
+      // that one that fails leaves the device, and its resets, in the form that serves.
+      // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+      const form = next.form ?? "sled";
+      if (form !== slot.form) {
+        forms.set(slot.name, form);
         forced.add(slot.name);
       }
     }
@@ -2703,7 +2730,7 @@ class Rack implements InstanceHost {
         }
       }
     }
-    return { target, forced, leaving, results };
+    return { target, forced, forms, leaving, results };
   }
 
   /**
@@ -2864,8 +2891,11 @@ class Rack implements InstanceHost {
    * @param builds Firmware built for this replacement, by source; consumers of a changed
    *   contract take their new firmware from it, or are built into it.
    * @param done Collects the names of the devices replaced, so that a caller can skip them.
+   * @param forms The form of each device whose form an edited manifest changes, by name, in which
+   *   its new instance starts; every other device's starts in its slot's form.
    * @returns One result per device replaced or tried, and the error when the replacement failed.
    * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#choosing-the-kind-in-reload
+   * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
    */
   async #replace(
     slot: Slot,
@@ -2873,13 +2903,15 @@ class Rack implements InstanceHost {
     source: string,
     builds: Map<string, Promise<Firmware>>,
     done: Set<string> = new Set(),
+    forms: ReadonlyMap<string, Form> = new Map(),
   ): Promise<{ results: ReloadResult[]; error?: RackError }> {
     const from = slot.installed?.firmware.hash ?? null;
+    const form = forms.get(slot.name) ?? slot.form;
     let members: Member[];
     let cold: boolean;
     try {
-      const fru = await this.#describeForSwap(firmware, slot.config, slot.form);
-      members = await this.#groupFor(slot, firmware, source, fru, builds);
+      const fru = await this.#describeForSwap(firmware, slot.config, form);
+      members = await this.#groupFor(slot, firmware, source, fru, builds, forms);
       cold = members.length > 1 || slot.fru.swap === "cold" || fru.swap === "cold";
     } catch (error) {
       if (slot.installed !== null && !slot.busy) slot.state = "degraded";
@@ -2902,7 +2934,7 @@ class Rack implements InstanceHost {
     for (const member of members) done.add(member.slot.name);
     if (!cold) {
       try {
-        await this.#swapSlot(slot, firmware, source);
+        await this.#swapSlot(slot, firmware, source, form);
         return { results: [{ device: slot.name, from, to: firmware.hash, mode: "hot" }] };
       } catch (error) {
         const failure = asRackError(error);
@@ -2962,6 +2994,8 @@ class Rack implements InstanceHost {
    * Collects the devices a replacement must take along: every consumer whose wired needs the
    * new firmware no longer fits, with that consumer's own new firmware, and so on upward.
    *
+   * @param forms As for {@link #replace}: the form that each device whose form changes starts
+   *   in, so that a consumer taken along starts in its new form too.
    * @returns The device itself first, then the consumers it takes along.
    * @throws RackError `RACK_SWAP_REJECTED` when such a consumer has no new firmware.
    * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#contract-changes
@@ -2972,8 +3006,10 @@ class Rack implements InstanceHost {
     source: string,
     fru: Fru,
     builds: Map<string, Promise<Firmware>>,
+    forms: ReadonlyMap<string, Form> = new Map(),
   ): Promise<Member[]> {
-    const members: Member[] = [{ slot, firmware, source }];
+    const formOf = (member: Slot) => forms.get(member.name) ?? member.form;
+    const members: Member[] = [{ slot, firmware, source, form: formOf(slot) }];
     const frus = new Map<string, Fru>([[slot.name, fru]]);
     for (let index = 0; index < members.length; index++) {
       const provider = (members[index] as Member).slot;
@@ -3013,8 +3049,9 @@ class Rack implements InstanceHost {
             `${why}; ${consumer.name} has no new firmware to replace with it`,
           );
         }
-        members.push({ slot: consumer, firmware: next, source: consumer.source });
-        frus.set(consumer.name, await this.#describeForSwap(next, consumer.config, consumer.form));
+        const form = formOf(consumer);
+        members.push({ slot: consumer, firmware: next, source: consumer.source, form });
+        frus.set(consumer.name, await this.#describeForSwap(next, consumer.config, form));
       }
     }
     return members;
@@ -3087,7 +3124,7 @@ class Rack implements InstanceHost {
             m.slot.u,
             m.slot.config,
             "RACK_SWAP_REJECTED",
-            m.slot.form,
+            m.form,
           ),
         );
       }
@@ -3269,8 +3306,8 @@ class Rack implements InstanceHost {
   /**
    * Brings a group back to its old firmware after a cold replacement failed to start: stops the
    * new instances already installed, from the top down, then starts the old firmware from the
-   * bottom up with the snapshots taken before. A device whose old firmware fails too is marked
-   * faulted, and the calls held for it fail.
+   * bottom up with the snapshots taken before, each in the form that it ran in. A device whose old
+   * firmware fails too is marked faulted, and the calls held for it fail.
    */
   async #rollBackCold(
     ordered: Member[],
@@ -3296,13 +3333,16 @@ class Rack implements InstanceHost {
         continue;
       }
       try {
+        // The slot's form, put back with the rest, is the one that served, not the one that a
+        // change of form failed to start.
+        // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
         const instance = await this.#boot(
           was.fields.firmware,
           m.slot.name,
           m.slot.u,
           m.slot.config,
           "RACK_SWAP_REJECTED",
-          m.slot.form,
+          was.fields.form,
         );
         instance.wiring = was.fields.wiring;
         await this.#startReplacement(m.slot, instance, states.get(m.slot));
@@ -3356,7 +3396,12 @@ class Rack implements InstanceHost {
       if (![...consumer.wiring.values()].some((wire) => wire.provider === name)) continue;
       const current = consumer.firmware;
       if (consumer.fru.swap === "cold") {
-        const member = { slot: consumer, firmware: current, source: consumer.source };
+        const member = {
+          slot: consumer,
+          firmware: current,
+          source: consumer.source,
+          form: consumer.form,
+        };
         results.push(...(await this.#replaceAll([member], new Set())).results);
         continue;
       }
@@ -3380,8 +3425,18 @@ class Rack implements InstanceHost {
   /**
    * Runs the swap sequence: standby instance, compatibility check, `powerOn` and `selfTest`,
    * handover, one-step switch, and retirement of the old instance; rolls back on failure.
+   *
+   * @param form The form in which the new instance starts: the slot's, unless an edited manifest
+   *   changes the device's form. The slot takes it only when the new instance is installed, so a
+   *   swap that fails leaves the old instance serving in its form.
+   * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
    */
-  async #swapSlot(slot: Slot, firmware: Firmware, source: string): Promise<void> {
+  async #swapSlot(
+    slot: Slot,
+    firmware: Firmware,
+    source: string,
+    form: Form = slot.form,
+  ): Promise<void> {
     const from = slot.installed?.firmware.hash ?? null;
     if (slot.busy) {
       const busy = new RackError(
@@ -3427,14 +3482,7 @@ class Rack implements InstanceHost {
       handover = { bound, stopped };
     };
     try {
-      neo = await this.#boot(
-        firmware,
-        slot.name,
-        slot.u,
-        slot.config,
-        "RACK_SWAP_REJECTED",
-        slot.form,
-      );
+      neo = await this.#boot(firmware, slot.name, slot.u, slot.config, "RACK_SWAP_REJECTED", form);
       const fru = neo.fru as Fru;
       if (fru.height !== slot.height) {
         this.#checkLayout(
@@ -3838,7 +3886,9 @@ class Rack implements InstanceHost {
           `firmware ${firmware.hash} of ${record.device} has other needs than the running plan`,
         );
       }
-      members.push({ slot: member, firmware, source: firmware.source });
+      // A rollback restores code only: the earlier firmware starts in the slot's form.
+      // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+      members.push({ slot: member, firmware, source: firmware.source, form: member.form });
     }
     const only = members[0] as Member;
     if (members.length === 1 && only.slot.fru.swap !== "cold") {
@@ -3901,7 +3951,9 @@ class Rack implements InstanceHost {
       const slot = this.#slots.get(name);
       const good = this.#knownGood.get(name);
       if (slot === undefined || slot.removed || good === undefined) continue;
-      members.push({ slot, firmware: good, source: good.source });
+      // A fallback restores code only: the known-good firmware starts in the slot's form.
+      // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+      members.push({ slot, firmware: good, source: good.source, form: slot.form });
     }
     try {
       const context = { cause: "fallback" as const, started: Date.now(), crash };
@@ -5019,6 +5071,11 @@ interface Member {
   firmware: Firmware;
   /** Absolute path of the device file the firmware was built from. */
   source: string;
+  /**
+   * The form in which its new instance starts: the slot's, or the one that an edited manifest
+   * changes the device to, which the slot takes only once that instance is installed.
+   */
+  form: Form;
 }
 
 /** What a slot had before a cold replacement, to restore it when the replacement fails. */
@@ -5089,8 +5146,10 @@ interface Target {
 /** A change of layout in progress. */
 interface Change {
   target: Target;
-  /** Devices whose configuration changed, replaced even when their firmware did not. */
+  /** Devices whose configuration or form changed, replaced even when their firmware did not. */
   forced: Set<string>;
+  /** The form that each device whose form changes is replaced in, by name. */
+  forms: Map<string, Form>;
   /** Devices that leave, unplugged once nothing uses them. */
   leaving: Slot[];
   /** Results of the plugs so far. */
