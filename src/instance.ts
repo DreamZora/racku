@@ -6,8 +6,9 @@
  * A `chassis` instance's Worker runs the chassis bridge instead, which runs the device in a child
  * process of its own. The main thread drives it through the same requests, replies, data channel,
  * links, and shared counters; it differs only in the Worker that it starts, in how
- * {@link Instance.terminate} ends it, by asking the bridge to end the child, and in the bridge's
- * notices, which report the child's process id, its exit, and the end of the bridge's work.
+ * {@link Instance.terminate} ends it, by asking the bridge to end the child, in the bridge's
+ * notices, which report the child's process id, its exit, and the end of the bridge's work, and
+ * in what the main thread does in the bridge's place when the bridge's Worker ends too soon.
  *
  * @decision .agents/decisions/261116_024226-backplane-links.md#channels
  * @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
@@ -25,8 +26,10 @@
  * @decision .agents/decisions/261210_082430-chassis-form.md#observation
  * @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+ * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
  */
-import { bridgeUrl, chassisStart } from "./chassis/entries.ts";
+import { bridgeUrl, chassisStart, processId } from "./chassis/entries.ts";
+import { killGroup, ownGroup, waitGroup } from "./chassis/group.ts";
 import { exitCodeText } from "./chassis/wire.ts";
 import type { HookName } from "./device.ts";
 import { cutMessage, fromWireError, RackError, toWireError } from "./errors.ts";
@@ -70,6 +73,8 @@ import type { WatchdogStatus } from "./reports.ts";
 import { armTimer, LONGEST_TIMER, type LongTimer } from "./timers.ts";
 
 const WORKER_URL = new URL("./worker.ts", import.meta.url).href;
+
+const WINDOWS = process.platform === "win32";
 
 /**
  * How a device's instances run: `sled`, each in a Worker of the rack's process, or `chassis`, each
@@ -1002,13 +1007,104 @@ export class Instance {
    * left to do. Before it reported a cause, its own end names the crash: `bridge exited with code
    * <n>`, with its uncaught error.
    *
+   * A bridge that reported its child's process id and ended before it reported that its work is
+   * done ended too soon: the main thread acts in its place by {@link #actForBridge}, and the
+   * instance's thread counts as stopped once that is done.
+   *
    * @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
    * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
    */
   #bridgeClosed(code: number): void {
     if (this.#bridgeEnded) return;
     this.#control.close();
-    this.#closed.resolve();
+    const left = this.pid === undefined ? undefined : this.#actForBridge(this.pid);
     this.#exit(`bridge exited with code ${code}${this.#lastError ? `: ${this.#lastError}` : ""}`);
+    if (left === undefined) this.#closed.resolve();
+    else void left.then(() => this.#closed.resolve());
+  }
+
+  /**
+   * Does what the bridge of the child `pid` would have done once its Worker ended too soon, and
+   * logs a warning that says what that is.
+   *
+   * On Linux and macOS, it kills the child's process group, once and at once, unless the bridge
+   * had reported the child's exit, which it reports after it killed the group, so that one thread
+   * kills a group once. It then waits until no process of the group runs, as the bridge waits: a
+   * process that has ended and that nothing has reaped doesn't count, such as the child itself,
+   * which no thread reaps once the Worker that started it has ended. It acts only on the first id
+   * that the bridge reported, and only on one above 1 that is neither the rack's own process nor
+   * its process group, which it must be able to read; otherwise it kills nothing and waits for
+   * nothing.
+   *
+   * On Windows, it ends nothing and waits for nothing: the child's host ends its own process when
+   * its channel closes, which happens as the bridge's Worker ends, and the job objects end the
+   * rest. An end or a wait by the id would come after the child's own end, when Windows can have
+   * given the id to another process. A bridge that ended after it reported the child's exit ended
+   * in time there, and gets no warning.
+   *
+   * @returns What the instance's end waits for, which the rack bounds by `hookTimeout`, after
+   *   which the instance is stuck until it is done; `undefined` when it waits for nothing.
+   * @decision .agents/decisions/261210_142909-chassis-processes.md#when-a-bridge-ends-without-ending-its-child
+   * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+   * @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+   * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+   */
+  #actForBridge(pid: number): Promise<void> | undefined {
+    const data = JSON.stringify({ pid });
+    if (WINDOWS) {
+      if (this.#childExited) return undefined;
+      this.#host.onLog(this, {
+        op: "log",
+        level: "warn",
+        message: `process ${pid}: its bridge ended before it reported the process's exit; the process's host ends itself, and the job objects end the rest`,
+        data,
+      });
+      return undefined;
+    }
+    const own = ownGroup();
+    if (
+      pid <= 1 ||
+      pid === process.pid ||
+      pid === processId() ||
+      own === undefined ||
+      pid === own
+    ) {
+      this.#host.onLog(this, {
+        op: "log",
+        level: "warn",
+        message: `process ${pid}: its bridge ended too soon, and the rack ends nothing and waits for nothing, since the id may name its own process or process group`,
+        data,
+      });
+      return undefined;
+    }
+    if (this.#childExited) {
+      this.#host.onLog(this, {
+        op: "log",
+        level: "warn",
+        message: `process ${pid}: its bridge ended after it killed the process's group, before the group ended; the rack waits for the group to end`,
+        data,
+      });
+    } else {
+      try {
+        killGroup(pid);
+      } catch {
+        // The system refused the kill for a reason of its own: the wait below takes the instance
+        // for stuck, until the group's processes end.
+      }
+      // A stuck entry dates the instance from this kill, unless the rack ended it before.
+      this.terminatedAt ??= Date.now();
+      this.#host.onLog(this, {
+        op: "log",
+        level: "warn",
+        message: `process ${pid}: its bridge ended before it reported the process's exit, so the rack killed the process's group, and waits for the group to end`,
+        data,
+      });
+    }
+    // waitGroup() throws only for an id that can't name a child's group, which the checks above
+    // rule out; the instance's end settles either way.
+    return waitGroup(pid).then(
+      () => undefined,
+      () => undefined,
+    );
   }
 }

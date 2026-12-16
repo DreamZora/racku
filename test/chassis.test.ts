@@ -14,7 +14,7 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#tests
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -95,6 +95,71 @@ function exists(pid: number): boolean {
     return true;
   } catch (error) {
     return (error as { code?: unknown }).code !== "ESRCH";
+  }
+}
+
+/**
+ * The state of a process on Linux and macOS, by `/proc/<pid>/stat` or by `ps`: `Z` for a zombie,
+ * which has ended and which nothing has reaped; `undefined` once the process is gone.
+ */
+async function stateOf(pid: number): Promise<string | undefined> {
+  if (process.platform === "linux") {
+    try {
+      const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ", 1)[0];
+    } catch {
+      // No such file: the process is gone.
+      return undefined;
+    }
+  }
+  const ps = Bun.spawn(["ps", "-o", "stat=", "-p", String(pid)], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const text = (await new Response(ps.stdout).text()).trim();
+  await ps.exited;
+  return text === "" ? undefined : text.slice(0, 1);
+}
+
+/**
+ * Kills each process of `left` that is still there, so that none that a failed test left behind
+ * outlives it. A test removes from `left` each process that it saw end, whose id the system may
+ * have given to another process since; a zombie keeps its id, and takes the signal as done.
+ */
+function endLeft(left: Set<number>): void {
+  for (const pid of left) {
+    if (!exists(pid)) continue;
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // It ended in between.
+    }
+  }
+}
+
+/**
+ * Runs `body` with racku's bridge in the fixture bridge of `test/fixtures/chassis/bridge.ts`, with
+ * the fault that the variable `variable` names, through a file in a directory of its own, which
+ * it makes first when `made` says so, and removes when `body` ends. Every instance that starts
+ * while the variable is set takes it: a test deletes it once the instances that it means to fault
+ * have started.
+ */
+async function withBridge(
+  variable: string,
+  made: boolean,
+  body: (file: string) => Promise<void>,
+): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), "racku-bridge-"));
+  const file = join(dir, "fault");
+  if (made) await Bun.write(file, "held");
+  process.env[variable] = file;
+  setSeams({ bridgeUrl: pathToFileURL(join(FIXTURES, "chassis", "bridge.ts")).href });
+  try {
+    await body(file);
+  } finally {
+    delete process.env[variable];
+    await rm(dir, { recursive: true, force: true });
   }
 }
 
@@ -1109,19 +1174,8 @@ describe("stuck instances", () => {
    * Runs `body` with racku's bridge in the fixture bridge, which holds back the end of its work
    * while a file exists, and the file, which it removes when `body` ends.
    */
-  async function holding(body: (held: string) => Promise<void>): Promise<void> {
-    const dir = await mkdtemp(join(tmpdir(), "racku-held-"));
-    const held = join(dir, "held");
-    await Bun.write(held, "held");
-    process.env.RACKU_TEST_HOLD_ENDED = held;
-    setSeams({ bridgeUrl: pathToFileURL(join(FIXTURES, "chassis", "bridge.ts")).href });
-    try {
-      await body(held);
-    } finally {
-      delete process.env.RACKU_TEST_HOLD_ENDED;
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  const holding = (body: (held: string) => Promise<void>) =>
+    withBridge("RACKU_TEST_HOLD_ENDED", true, body);
 
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/errors.md#codes
@@ -1204,6 +1258,216 @@ describe("stuck instances", () => {
       await waitFor(() => running.status()[0]?.stuck.length === 0);
     });
   }, 20_000);
+});
+
+describe("a bridge that ends too soon", () => {
+  const TOO_SOON = /^process \d+: its bridge ended /;
+  const NAT = { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } };
+
+  // A host that can't run when its channel closes, a stopped one or one that ignores the close,
+  // outlives the bridge's Worker until the rack's main thread kills its group.
+  // @doc docs/reference/reports.md#the-log
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#when-a-bridge-ends-without-ending-its-child
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#tests
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test.skipIf(WINDOWS).each([
+    ["ignores its channel's close", "ignore-close"],
+    ["is stopped", "stopped"],
+  ] as const)(
+    "on Linux and macOS, once a chassis bridge's Worker ends before it reported its child's exit, while the child's host %s, the rack kills the child's group and warns, the child stays a zombie, and the device starts again",
+    async (_label, host) => {
+      await withBridge("RACKU_TEST_BRIDGE_EXIT", false, async (trigger) => {
+        if (host === "ignore-close") setSeams({ command: testHost("ignore-close") });
+        const { running, rec } = await startRack(NAT, { hookTimeout: 5_000, watchdog: 0 });
+        const pid = running.status()[0]?.pid as number;
+        const started = (await running.call("nat.native", "spawn", undefined)) as number;
+        const left = new Set([pid, started]);
+        try {
+          if (host === "stopped") process.kill(pid, "SIGSTOP");
+          await Bun.write(trigger, "");
+          await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+          expect(entries(rec, TOO_SOON)).toEqual([
+            {
+              time: expect.any(Number),
+              level: "warn",
+              device: "nat",
+              message: `process ${pid}: its bridge ended before it reported the process's exit, so the rack killed the process's group, and waits for the group to end`,
+              data: { pid },
+            },
+          ]);
+          expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
+            "nat crashed: bridge exited with code 7",
+          ]);
+          expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
+          expect(running.status()[0]?.pid).not.toBe(pid);
+          // No thread of the rack reaps a child whose bridge's Worker has ended.
+          expect(await stateOf(pid)).toBe("Z");
+          await waitFor(async () => [undefined, "Z"].includes(await stateOf(started)));
+          left.delete(started);
+          expect(await running.call("nat.native", "echo", "again")).toBe("again");
+        } finally {
+          endLeft(left);
+        }
+      });
+    },
+    15_000,
+  );
+
+  // The bridge kills the group as it sees the child's exit, and reports the exit after; a process
+  // that such a kill doesn't end at once, which the fixture bridge stands for, runs on.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+  test.skipIf(WINDOWS)(
+    "on Linux and macOS, once a chassis bridge's Worker ends after it reported its child's exit, before a process of the child's group ended, the rack kills nothing and warns, and the device starts again only once the group has ended",
+    async () => {
+      await withBridge("RACKU_TEST_BRIDGE_EXIT_REPORTED", false, async (trigger) => {
+        const { running, rec } = await startRack(NAT, { hookTimeout: 10_000, watchdog: 0 });
+        const pid = running.status()[0]?.pid as number;
+        const started = (await running.call("nat.native", "spawn", undefined)) as number;
+        const left = new Set([started]);
+        try {
+          await Bun.write(trigger, "");
+          await waitFor(() => entries(rec, TOO_SOON).length === 1, 10_000);
+          expect(entries(rec, TOO_SOON)).toEqual([
+            {
+              time: expect.any(Number),
+              level: "warn",
+              device: "nat",
+              message: `process ${pid}: its bridge ended after it killed the process's group, before the group ended; the rack waits for the group to end`,
+              data: { pid },
+            },
+          ]);
+          expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
+            `nat crashed: process ${pid} ended by SIGKILL`,
+          ]);
+          // The rack killed nothing: the process of the group runs on, and the device waits.
+          await Bun.sleep(300);
+          expect([undefined, "Z"]).not.toContain(await stateOf(started));
+          expect(rec.events.filter(poweredOn)).toEqual([]);
+          expect(running.status()[0]?.state).toBe("resetting");
+          const ended = Date.now();
+          process.kill(started, "SIGKILL");
+          left.delete(started);
+          await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+          const restarted = entries(rec, /^process \d+ started$/).at(-1);
+          expect(restarted?.time).toBeGreaterThanOrEqual(ended);
+          expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
+          expect(await running.call("nat.native", "echo", "again")).toBe("again");
+        } finally {
+          endLeft(left);
+        }
+      });
+    },
+    20_000,
+  );
+
+  // The rack acts only on an id that names a child's group, never on its own process or group.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+  // @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
+  test.skipIf(WINDOWS)(
+    "on Linux and macOS, the rack ends nothing and waits for nothing for a bridge that ended too soon whose child's id it takes for its own, and warns",
+    async () => {
+      await withBridge("RACKU_TEST_BRIDGE_EXIT", false, async (trigger) => {
+        setSeams({ command: testHost("ignore-close") });
+        const { running, rec } = await startRack(NAT, { hookTimeout: 5_000, watchdog: 0 });
+        const pid = running.status()[0]?.pid as number;
+        const left = new Set([pid]);
+        try {
+          setSeams({ processId: pid });
+          await Bun.write(trigger, "");
+          await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+          expect(entries(rec, TOO_SOON)).toEqual([
+            {
+              time: expect.any(Number),
+              level: "warn",
+              device: "nat",
+              message: `process ${pid}: its bridge ended too soon, and the rack ends nothing and waits for nothing, since the id may name its own process or process group`,
+              data: { pid },
+            },
+          ]);
+          // The child runs on, as its host ignores its channel's close: nothing killed it.
+          expect([undefined, "Z"]).not.toContain(await stateOf(pid));
+          expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1 });
+        } finally {
+          endLeft(left);
+        }
+      });
+    },
+    15_000,
+  );
+
+  // @doc docs/reference/reports.md#the-log
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test.skipIf(!WINDOWS).each([
+    ["ends itself", "racku"],
+    ["ignores its channel's close, still runs after that, and the test ends it", "ignore-close"],
+  ] as const)(
+    "on Windows, once a chassis bridge's Worker ends before it reported its child's exit, the rack ends nothing and warns, and the device starts again, while the child's host %s",
+    async (_label, host) => {
+      await withBridge("RACKU_TEST_BRIDGE_EXIT", false, async (trigger) => {
+        if (host === "ignore-close") setSeams({ command: testHost("ignore-close") });
+        const { running, rec } = await startRack(NAT, { hookTimeout: 5_000, watchdog: 0 });
+        const pid = running.status()[0]?.pid as number;
+        const left = new Set([pid]);
+        try {
+          await Bun.write(trigger, "");
+          await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+          expect(entries(rec, TOO_SOON)).toEqual([
+            {
+              time: expect.any(Number),
+              level: "warn",
+              device: "nat",
+              message: `process ${pid}: its bridge ended before it reported the process's exit; the process's host ends itself, and the job objects end the rest`,
+              data: { pid },
+            },
+          ]);
+          expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
+            "nat crashed: bridge exited with code 7",
+          ]);
+          expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
+          expect(running.status()[0]?.pid).not.toBe(pid);
+          if (host === "ignore-close") {
+            expect(exists(pid)).toBe(true);
+            process.kill(pid);
+          }
+          await waitFor(() => !exists(pid));
+          left.delete(pid);
+          expect(await running.call("nat.native", "echo", "again")).toBe("again");
+        } finally {
+          endLeft(left);
+        }
+      });
+    },
+    15_000,
+  );
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+  test.skipIf(!WINDOWS)(
+    "on Windows, a chassis bridge's Worker that ends after it reported its child's exit leaves no warning, and the device starts again",
+    async () => {
+      await withBridge("RACKU_TEST_BRIDGE_EXIT_REPORTED", false, async (trigger) => {
+        const { running, rec } = await startRack(NAT, { hookTimeout: 5_000, watchdog: 0 });
+        const pid = running.status()[0]?.pid as number;
+        await Bun.write(trigger, "");
+        await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+        expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
+          expect.stringMatching(
+            new RegExp(`^nat crashed: process ${pid} (exited with code|ended by) `),
+          ),
+        ]);
+        expect(entries(rec, TOO_SOON)).toEqual([]);
+        expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
+        expect(await running.call("nat.native", "echo", "again")).toBe("again");
+      });
+    },
+    15_000,
+  );
 });
 
 describe("log entries across a process", () => {

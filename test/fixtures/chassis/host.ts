@@ -12,9 +12,12 @@
  * - `forge`: after its first message, a control message of the bridge's own kind, as code in the
  *   child that writes to the channel could send;
  * - `malformed`: an envelope that fails the bridge's check, in place of a call to `echo` whose
- *   input is `"malformed"`.
+ *   input is `"malformed"`;
+ * - `ignore-close`: nothing when its channel closes, so that it runs on until something ends it,
+ *   as a host that can't run then, such as a stopped one, would.
  *
- * It runs only as a bridge's child, as racku's host does, and ends when its channel closes.
+ * It runs only as a bridge's child, as racku's host does, and ends when its channel closes, but
+ * with `ignore-close`.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
  */
@@ -38,9 +41,11 @@ function changeFirst(change: (hello: Record<string, unknown>) => unknown): void 
   }) as typeof process.send;
 }
 
-/** Sends, in place of a call to `echo` whose input is `"malformed"`, an envelope of no kind. */
-function malformOnEcho(): void {
-  const send = process.send?.bind(process) as Send | undefined;
+/**
+ * Runs `act` when the bridge sends a call to `echo` whose input is `input`, and has the host take
+ * the call as well, or with `instead`, not.
+ */
+function onEcho(input: string, act: () => void, instead = false): void {
   const on = process.on.bind(process) as (
     event: string,
     listener: (value: unknown) => void,
@@ -55,14 +60,41 @@ function malformOnEcho(): void {
         k?: unknown;
         m?: { t?: unknown; member?: unknown; input?: unknown };
       };
-      if (k === "data" && m?.t === "call" && m.member === "echo" && m.input === "malformed") {
-        send?.({ k: "bogus" });
-        return;
-      }
-      listener(envelope);
+      const echo = k === "data" && m?.t === "call" && m.member === "echo" && m.input === input;
+      if (echo) act();
+      if (!(echo && instead)) listener(envelope);
     });
     return process;
   }) as typeof process.on;
+}
+
+/** Sends, in place of a call to `echo` whose input is `"malformed"`, an envelope of no kind. */
+function malformOnEcho(): void {
+  const send = process.send?.bind(process) as Send | undefined;
+  onEcho("malformed", () => send?.({ k: "bogus" }), true);
+}
+
+/** Takes nothing that `process.on` registers for `event`, which then never runs its listener. */
+function ignore(event: string): void {
+  const on = process.on.bind(process) as (event: string, listener: unknown) => void;
+  process.on = ((name: string, listener: unknown) => {
+    if (name !== event) on(name, listener);
+    return process;
+  }) as typeof process.on;
+}
+
+/** Sends nothing once the channel has closed, where racku's host would have ended itself. */
+function quietAfterClose(): void {
+  const send = process.send?.bind(process) as Send | undefined;
+  if (send === undefined) return;
+  process.send = ((message: unknown) => {
+    try {
+      return send(message);
+    } catch {
+      // A closed channel: what the host sends goes nowhere.
+      return false;
+    }
+  }) as typeof process.send;
 }
 
 switch (fault) {
@@ -107,6 +139,11 @@ switch (fault) {
     break;
   case "malformed":
     malformOnEcho();
+    runChassisHost({ workerUrl, build: bunBuild() });
+    break;
+  case "ignore-close":
+    ignore("disconnect");
+    quietAfterClose();
     runChassisHost({ workerUrl, build: bunBuild() });
     break;
   default:

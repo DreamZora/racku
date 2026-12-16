@@ -1,26 +1,64 @@
 /**
  * A chassis bridge for the tests, which the bridge seam of `src/chassis/entries.ts` starts in
- * place of racku's: it runs racku's bridge, `src/chassis/bridge.ts`, and holds back the bridge's
- * report that no process of its child's group runs, while the file that `RACKU_TEST_HOLD_ENDED`
- * names exists, as a bridge that doesn't end would, so that the instance is stuck until the test
- * removes the file. Without the variable, it adds no fault.
+ * place of racku's: it runs racku's bridge, `src/chassis/bridge.ts`, and adds the fault that a
+ * variable of its environment names, each with the path of a file, which racku's own bridge never
+ * makes:
+ * - `RACKU_TEST_HOLD_ENDED`: it holds back the bridge's report that no process of its child's
+ *   group runs, while the file exists, as a bridge that doesn't end would, so that the instance is
+ *   stuck until the test removes the file;
+ * - `RACKU_TEST_BRIDGE_EXIT`: once the file exists, it removes the file, and its Worker ends at
+ *   once, with code 7, before the bridge reported its child's exit, as a bridge that ends too soon
+ *   by a defect of racku's would;
+ * - `RACKU_TEST_BRIDGE_EXIT_REPORTED`: once the file exists, it removes the file and kills its
+ *   child's process alone, as a crash of the child would end it, and its Worker ends with code 7
+ *   right after the bridge reported the child's exit, before the bridge reported that no process
+ *   of the child's group runs. On Linux and macOS, the bridge's kill of the child's group doesn't
+ *   reach the group's other processes then, as a process that a kill doesn't end at once, such as
+ *   one in uninterruptible sleep, would run on, so that the group outlives the bridge.
+ *
+ * The bridges of a rack's later instances find no file once one of them has removed it, and add no
+ * fault. Without any of the variables, it adds none.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
+ * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
  */
 import "../../../src/chassis/bridge.ts";
+import { existsSync, unlinkSync } from "node:fs";
 
-const held = process.env.RACKU_TEST_HOLD_ENDED;
+const WINDOWS = process.platform === "win32";
+
+const holdEnded = process.env.RACKU_TEST_HOLD_ENDED;
+const exitAtOnce = process.env.RACKU_TEST_BRIDGE_EXIT;
+const exitReported = process.env.RACKU_TEST_BRIDGE_EXIT_REPORTED;
+
 const post = MessagePort.prototype.postMessage;
+const kill = process.kill.bind(process);
 
-/** Whether a message is the bridge's report that its work is done. */
-function isEnded(message: unknown): boolean {
+/** The child's process id, from the bridge's report that it started the child. */
+let pid: number | undefined;
+/** The Worker ends once the bridge has reported its child's exit. */
+let endAfterReport = false;
+
+/** A notice of the bridge's own kind, `kind`, as racku's bridge posts it. */
+function isNotice(message: unknown, kind: string): message is { pid?: unknown } {
   const notice = message as { op?: unknown; kind?: unknown } | null;
-  return typeof notice === "object" && notice?.op === "chassis" && notice.kind === "ended";
+  return typeof notice === "object" && notice?.op === "chassis" && notice.kind === kind;
 }
 
-async function later(port: MessagePort, message: unknown): Promise<void> {
-  while (held !== undefined && (await Bun.file(held).exists())) await Bun.sleep(10);
-  post.call(port, message);
+/** Whether the file exists, and was removed now by this bridge, and by no other. */
+function take(file: string): boolean {
+  if (!existsSync(file)) return false;
+  try {
+    unlinkSync(file);
+    return true;
+  } catch {
+    // Another bridge removed it first, and took the fault.
+    return false;
+  }
+}
+
+async function whileExists(file: string): Promise<void> {
+  while (await Bun.file(file).exists()) await Bun.sleep(10);
 }
 
 MessagePort.prototype.postMessage = function (
@@ -28,9 +66,29 @@ MessagePort.prototype.postMessage = function (
   message: unknown,
   ...rest: unknown[]
 ): void {
-  if (held !== undefined && isEnded(message)) {
-    void later(this, message);
+  if (isNotice(message, "spawned") && typeof message.pid === "number") pid = message.pid;
+  if (holdEnded !== undefined && isNotice(message, "ended")) {
+    void whileExists(holdEnded).then(() => post.call(this, message));
     return;
   }
   (post as (message: unknown, ...rest: unknown[]) => void).call(this, message, ...rest);
+  if (endAfterReport && isNotice(message, "exited")) process.exit(7);
 };
+
+if (exitAtOnce !== undefined || exitReported !== undefined) {
+  setInterval(() => {
+    if (pid === undefined) return;
+    if (exitAtOnce !== undefined && take(exitAtOnce)) process.exit(7);
+    if (exitReported !== undefined && take(exitReported)) {
+      endAfterReport = true;
+      if (WINDOWS) {
+        kill(pid);
+        return;
+      }
+      // The bridge's kill of the group, which it sends as it sees the child's exit, goes nowhere.
+      process.kill = ((target: number, signal?: string | number) =>
+        target < 0 ? true : kill(target, signal)) as typeof process.kill;
+      kill(pid, "SIGKILL");
+    }
+  }, 10);
+}
