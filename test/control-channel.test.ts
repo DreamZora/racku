@@ -532,6 +532,40 @@ describe("the two channels' warnings", () => {
   });
 });
 
+describe("the chassis bridge's notices", () => {
+  // Only a chassis instance takes its bridge's notices, from the bridge's own Worker; a sled
+  // Worker that posts one posts what its Worker host doesn't send.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+  test("a sled device that posts the notices of a chassis bridge on its control port is dropped as foreign, with one warning, and gets no process id, and nothing ends", async () => {
+    const { running, rec } = await startRack(RACK);
+    const notices = [
+      { op: "chassis", kind: "spawned", pid: 1 },
+      {
+        op: "chassis",
+        kind: "exited",
+        detail: "forged",
+        code: 0,
+        signal: null,
+        group: "killed",
+      },
+      { op: "chassis", kind: "ended" },
+    ];
+    for (const notice of notices) expect(await call(running, "post", notice)).toBeNull();
+    await droppedOnce(running, rec);
+    await Bun.sleep(50);
+    expect(dropped(rec)).toEqual([
+      expect.objectContaining({
+        message: "dropped a message on the device's control port that its Worker host doesn't send",
+      }),
+    ]);
+    const status = forger(running);
+    expect("pid" in status || "form" in status).toBe(false);
+    expect(rec.logs.filter((entry) => /^process \d+ /.test(entry.message))).toEqual([]);
+    expect(await call(running, "url")).toBeNull();
+  });
+});
+
 describe("errors whose message or code isn't text", () => {
   test("a hook that throws one fails with its message as text", async () => {
     steer({ fail: "activate" });
