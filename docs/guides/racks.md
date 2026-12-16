@@ -25,6 +25,7 @@ The `web` device is defined under [HTTP panel](http.md). The panel is a device t
 
 - Relative device paths resolve against the rack base directory, which for `rack start` and `rack dev` is the manifest's directory.
 - A device's name defaults to its model. Give devices that share a model distinct names with `slot(path, { name })`.
+- A device's form says how its instances run: `sled`, the default, each in a Worker of the rack's process, or `chassis`, each in a child process of its own, so that a crash or a hang in its native code, such as in a native extension, ends only its instance, which the rack resets as after any crash, while the other devices serve on. `slot(path, { form: "chassis" })` gives the form, and so does the `form` option of the standard devices, such as `memkv({ form: "chassis" })`; another value fails with `RACK_MANIFEST`. `status()` gives a `chassis` device its `form` and its process's id, `pid`, as [status()](../reference/reports.md#status) describes, and [Chassis devices](../reference/limits.md#chassis-devices) gives the form's limits.
 - Each need is wired to the only port with the same connector id among the devices below it. When there are several, add a patch: `patch: [["greeter.cache", "memkv.kv"]]`.
 - The rack refuses to start when slots overlap, a device does not fit, two devices share a name, a need has no provider below it or more than one, or a patch names something that does not exist.
 
@@ -53,6 +54,10 @@ export default rack("app", {
   - A `slot()` or standard-device spec adds one file, and its `config` becomes that model's default. A `name` in it defines a variant: the same file under another model name.
 - **`roots`** names the models the rack starts on its own. Everything else starts only when something needs it, such as the models that a panel's routes name.
 - **`hotplug`** names directories whose devices start on their own, and come and go with their files while the rack runs, as [Hot-plug devices](hotplug.md) describes.
+- **`chassis`** names paths of directories and device files, relative to the base directory and inside it, whose device files run `chassis`, as [Placing devices by hand](#placing-devices-by-hand) describes the form, those of hot-plug directories included; `.` names them all. A spec in `devices` with `form: "chassis"` makes its file `chassis` too.
+  - A file has one form, in which the rack reads it as it plans, and runs every model of it, every variant, and every instance, own copies included.
+  - A path covers the app's own files, by their real paths, so a symbolic link counts where it leads. It covers no file in `node_modules` or outside the base directory, such as racku's standard devices and the devices of packages, which only a spec's `form` makes `chassis`.
+  - Specs of one file that give it both forms, and a spec with `form: "sled"` of a file that a path covers, fail the start with `RACK_MANIFEST`. A path that covers no device file warns in the log, and the devices meant for it run `sled`, unless it is a hot-plug directory, lies in one, or holds one, whose files can come later.
 
 ## Shared instances and own copies
 
@@ -91,6 +96,7 @@ The rack keeps the plan in `<rack name>.plan` next to the manifest, one line per
 
 - The first start writes it. After that, `rack start` follows the file as written while it fits the devices. When it no longer fits, `rack start` refuses to start and lists the differences.
 - A changed priority alone doesn't change the order `rack start` follows.
+- It records no forms: a rack with `chassis` paths has the plan file of the same rack without them, and `rack dev` leaves the file as it is when an edit changes only forms.
 - `rack dev` rewrites the file whenever the devices or the priorities give another plan, and leaves it as it is otherwise. It applies a new order to the running rack by moving slot numbers.
 - `rack plan` prints the plan without starting the rack. `rack plan --write` writes the file, and `rack plan --check` exits with code 1 while the file is missing or no longer fits, for CI.
 - `rack start --no-plan`, `rack dev --no-plan`, and `start(manifest, { plan: false })` run without a plan file; the graph and the priorities alone decide the order.

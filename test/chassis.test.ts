@@ -232,6 +232,7 @@ async function chassisTaker(): Promise<{ instance: Instance; logs: LogNotice[] }
 describe("status", () => {
   // @doc docs/reference/reports.md#status
   // @doc docs/reference/api.md#the-rack-handle
+  // @doc docs/guides/racks.md#placing-devices-by-hand
   // @decision .agents/decisions/261210_082430-chassis-form.md#observation
   test("a chassis slot reports its form and its child's process id, which a restart changes, and a sled slot neither", async () => {
     const { running } = await startRack({
@@ -578,6 +579,7 @@ describe("standard devices", () => {
   // Windows the two share the port for a moment, and on macOS the new one takes every connection
   // as it binds, as the probes of the decision on a chassis device's processes found.
   // @doc docs/reference/api.md#standard-devices
+  // @doc docs/guides/racks.md#placing-devices-by-hand
   // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
   // @decision .agents/decisions/261118_070617-panels-as-devices.md#hot-swaps
   test("the standard devices run chassis: the HTTP panel serves a device's routes and hands its listener over across a hot swap, memkv keeps its entries across one, and sqlite answers", async () => {
@@ -669,6 +671,7 @@ describe("crashes", () => {
   // @doc docs/reference/reports.md#the-log
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/api.md#manifests
+  // @doc docs/guides/racks.md#placing-devices-by-hand
   // @decision .agents/decisions/261210_142909-chassis-processes.md#crashes-whose-exit-comes-late
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   test("abort() in a chassis device while it serves resets its slot, and the other devices serve on", async () => {
@@ -2397,6 +2400,7 @@ export default device({
 
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/api.md#manifests
+  // @doc docs/guides/racks.md#placing-devices-by-hand
   // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
   test("a chassis device blocked in native code is bitten, its process is killed, and its slot serves again, with no stuck instance", async () => {

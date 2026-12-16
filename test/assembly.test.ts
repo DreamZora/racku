@@ -678,6 +678,7 @@ export default device({
 }
 
 // @doc docs/reference/api.md#manifests
+// @doc docs/guides/racks.md#scanned-racks
 // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
 // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
@@ -687,6 +688,7 @@ describe("chassis files in scanned racks", () => {
   const each = (form: string) => Object.fromEntries(ALL.map((name) => [name, form]));
 
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/racks.md#the-plan-file
   test("a chassis directory runs every instance of its files chassis, own copies included, reads each file in a child of its own, and the plan file is the one of the rack without it", async () => {
     const app = await exampleApp();
     const logs: LogEntry[] = [];

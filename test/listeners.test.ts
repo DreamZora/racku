@@ -454,6 +454,7 @@ describe("listeners", () => {
   // across a hot swap.
   // @doc docs/guides/listeners.md#swaps-and-faults
   // @doc docs/guides/listeners.md#observation
+  // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
   test("a change of form in an edited manifest hands the listener over, from the rack's process to the device's child and back, on its port", async () => {
     const placed = (form?: "chassis") => ({

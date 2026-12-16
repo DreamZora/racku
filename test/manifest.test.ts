@@ -89,6 +89,7 @@ describe("rack", () => {
 });
 
 // @doc docs/reference/api.md#manifests
+// @doc docs/guides/racks.md#placing-devices-by-hand
 // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#placed-racks
 describe("the form of a device", () => {
@@ -180,6 +181,7 @@ describe("scanned manifests", () => {
 });
 
 // @doc docs/reference/api.md#manifests
+// @doc docs/guides/racks.md#scanned-racks
 // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
 describe("chassis paths in a scanned manifest", () => {
@@ -235,6 +237,7 @@ describe("chassis paths in a scanned manifest", () => {
   });
 });
 
+// @doc docs/guides/racks.md#scanned-racks
 // @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
 // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
 describe("the forms of a scanned rack's files", () => {

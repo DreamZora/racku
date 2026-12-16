@@ -241,6 +241,7 @@ describe("edited manifests", () => {
     ]);
   });
 
+  // @doc docs/reference/api.md#the-rack-handle
   test("a changed configuration replaces the device, and a changed patch rewires without a restart", async () => {
     const created = await app(files());
     const labelled = (label: string, target: string): RackSpec => ({
@@ -295,6 +296,8 @@ describe("edited manifests", () => {
 // A change of form alone keeps the firmware, so reload() reports it as a replacement whose
 // firmware stays the same, and the history records the same firmware before and after.
 // @doc docs/reference/reports.md#status
+// @doc docs/reference/api.md#the-rack-handle
+// @doc docs/guides/updates.md#changed-plans-and-edited-manifests
 // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#tests
@@ -457,6 +460,7 @@ describe("changes of form", () => {
     expect(await host(running).run("lower", "Hi")).toBe("hi");
   });
 
+  // @doc docs/guides/racks.md#the-plan-file
   test("a scanned rack that gains a chassis path replaces only the instances that it covers, own copies included, and leaves the plan file as it is", async () => {
     const created = await app(scannedFiles());
     const { running } = await startRack(SCANNED, { baseDir: created.dir, plan: "update" });

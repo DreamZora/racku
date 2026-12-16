@@ -555,6 +555,7 @@ describe("active rollback", () => {
 // instance starts in the form of the instance that the slot runs, or ran last.
 // @doc docs/guides/updates.md#fallback
 // @doc docs/guides/updates.md#rollback
+// @doc docs/guides/updates.md#changed-plans-and-edited-manifests
 // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#tests
 describe("changes of form", () => {

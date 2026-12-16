@@ -51,11 +51,15 @@ A hot swap hands over everything the rack holds. In-memory state crosses only th
 When a scanned rack's plan changes, or `rack dev` sees the manifest change, the running rack moves to the new layout without a restart:
 
 1. Devices that are new are plugged, from the bottom up, and devices that stay move to their new slots without restarting.
-2. Devices whose firmware or configuration changed are replaced.
+2. Devices whose firmware, configuration, or [form](racks.md#placing-devices-by-hand) changed are replaced.
 3. Needs whose provider changed are rewired. The device keeps running, and only its calls switch to the new provider.
 4. Devices that left are unplugged, from the top down, once nothing uses them.
 
 - **Failures:** each step leaves a valid rack. A step that fails is reported in the results of `reload()`, and the rest of the rack keeps running.
+- **A change of form,** which the edited manifest, or a scanned rack's `chassis` paths, make, replaces the device as any change does: by a hot swap, a cold swap, or with its group for a contract change, with its state and its [listeners](listeners.md) handed over.
+  - Its firmware stays the same, so its result and its record in `history()` name the same firmware before and after, and a device that runs its known-good firmware starts no probation.
+  - The device runs in its old form until its new instance serves. When the replacement fails, such as for a configuration that can't cross a process, the device serves on in its old form, `degraded`, and its swaps and resets start it in that form, while `reload()` reports the failure.
+  - Each later reload that compares the devices with the manifest tries the change again: every reload of a scanned rack, and each `reload(manifest)`, as `rack dev` runs one.
 - **Under `rack start`:** the plan file decides. A new plan runs only once the file records it, for example after `rack plan --write`.
 - **Restart needed:** renaming the rack, and switching between slots and scanned devices.
 - **From code:** `reload(manifest)` applies an edited manifest the same way.

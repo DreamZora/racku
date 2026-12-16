@@ -40,7 +40,7 @@ Each operation is `POST /v1/<operation>` with the body `{ "args": [...] }`, and 
 - It answers JSON, with HTTP 200: `{ "ok": true, "value": ... }`, or `{ "ok": false, "error": { code, message, data?, cut? } }`, the error in its reported form, which JSON always writes.
 - An operation that ran is never answered as failed. A result that JSON can't write, which only a defect of racku causes, is answered `{ "ok": true, "value": null, "cut": true }`, and the rack's log says why.
 - An exception that leaves the endpoint, also a defect, is answered with HTTP 500 and the JSON of a `RACK_INVALID_OUTPUT` error, whose message says that an operation may have run, and that `rack ctl history` shows its outcome. `rack ctl` and `rack dashboard` show its code and message, and the rack logs it.
-- `plug` takes its slot spec as `{ source, name?, config? }`.
+- `plug` takes its slot spec as `{ source, name?, config?, form? }`, and checks `form` as `slot()` does: `"chassis"` plugs a device whose instances each run in a child process of its own, as [Racks](racks.md#placing-devices-by-hand) describes, and a `form` other than `"sled"` and `"chassis"` fails with `RACK_MANIFEST`.
 - Operations from the endpoint and from code share one queue, so they run one at a time, in call order.
 
 From code, `start(manifest, { control: true })` opens the same endpoint.

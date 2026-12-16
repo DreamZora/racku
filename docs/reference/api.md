@@ -139,7 +139,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 | `call(address, method, input, options?)` | `Promise<unknown>` | Call a port from outside the rack; the promise resolves with the member's output. |
 | `swap(name, source?)` | `Promise<void>` | Replace a device now: with a new build of its own file, even when that hasn't changed, or, in a rack placed by hand, with another device file, a path relative to the base directory. The promise resolves once the new instance serves. When the swap fails, it rejects, and the device keeps its old firmware. |
 | `restart(name, { cascade? })` | `Promise<ReloadResult[]>` | Stop a device and start it again from scratch; its direct consumers then reload. |
-| `reload(manifest?)` | `Promise<ReloadResult[]>` | Rebuild all firmware and replace the devices whose hash changed; with a manifest, also move to its layout. |
+| `reload(manifest?)` | `Promise<ReloadResult[]>` | Rebuild all firmware and replace the devices whose hash changed; with a manifest, also move to its layout, and replace the devices whose configuration or form it changes. A scanned rack compares each device's form with its manifest's at every reload, so it tries again a change of form that failed. See [Changed plans and edited manifests](../guides/updates.md#changed-plans-and-edited-manifests). |
 | `rollback(name, { to? })` | `Promise<ReloadResult[]>` | Go back to earlier firmware that the history keeps. |
 | `history(name?)` | `UpdateRecord[]` | List the updates, newest first. |
 | `events(after?)` | `EventRecord[]` | List the rack's recent events, oldest first: those whose `seq` is greater than `after`, or every one the rack keeps. See [Reports](reports.md#events). |

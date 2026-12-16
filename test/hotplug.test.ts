@@ -362,6 +362,8 @@ function forms(running: RackHandle): Record<string, string> {
 }
 
 // @doc docs/reference/api.md#manifests
+// @doc docs/guides/hotplug.md#hot-plug-directories
+// @doc docs/guides/racks.md#scanned-racks
 // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
 // @decision .agents/decisions/261211_025602-chassis-details.md#tests
