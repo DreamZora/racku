@@ -919,23 +919,34 @@ describe("messages whose objects and keys reach the count from which the relays 
     expect(running.status()[0]).toMatchObject({ state: "online", crashes: 0 });
   }, 60_000);
 
-  /** Calls the sled device `sp` every 50 ms until `work` settles, and gives what it answered. */
-  async function throughout<T>(running: RackHandle, work: Promise<T>) {
-    const answers: unknown[] = [];
+  /**
+   * Calls the sled device `sp` every 50 ms, from before `start` starts its work until the work
+   * settles, and gives the work's outcome, and the longest time in which `sp` answered nothing
+   * while the work ran: between two answers, or between the start or the end of the work and the
+   * answer next to it.
+   */
+  async function throughout<T>(running: RackHandle, start: () => Promise<T>) {
+    const times: number[] = [];
     let settled = false;
     const polling = (async () => {
       while (!settled) {
-        answers.push(await running.call("sp.values", "take", answers.length));
+        await running.call("sp.values", "take", times.length);
+        times.push(performance.now());
         await Bun.sleep(50);
       }
     })();
-    const outcome = await work.then(
+    await waitFor(() => times.length > 0);
+    const begun = performance.now();
+    const outcome = await start().then(
       (value) => ({ ok: true as const, value }),
       (error: unknown) => ({ ok: false as const, error }),
     );
+    const end = performance.now();
     settled = true;
     await polling;
-    return { outcome, answers };
+    const within = [begun, ...times.filter((time) => time > begun && time < end), end];
+    const gaps = within.slice(1).map((time, index) => time - (within[index] as number));
+    return { outcome, silent: Math.max(...gaps) };
   }
 
   // The array makes the bite show the relays' hold alone: a device's own post of such an array
@@ -953,16 +964,21 @@ describe("messages whose objects and keys reach the count from which the relays 
     );
     const bite = 'cp: watchdog "event loop" was not fed for 1000 ms';
     const near = COUNT_TOO_HIGH - 1;
+    const input = build(array(near, CALL));
     const calls = [
-      () => running.call("cp.values", "take", build(array(near, CALL))),
+      () => running.call("cp.values", "take", input),
       () => running.call("cp.values", "make", { spec: array(near, RESULT) }),
     ];
     for (const [index, call] of calls.entries()) {
-      const { outcome, answers } = await throughout(running, call());
+      const { outcome, silent } = await throughout(running, call);
       expect(outcome.ok).toBe(false);
       const error = (outcome as { error: { code?: string; message?: string } }).error;
       expect([error.code, error.message]).toEqual(["RACK_DEVICE_FAULT", bite]);
-      expect(answers.length).toBeGreaterThan(0);
+      // On the workstation, the sled device was silent at most 80 ms while such a call ran, the
+      // main thread's copy of the input included, as the bridge's Worker and the child carried
+      // the message; a silence of half the watchdog's timeout would mean that the crossing held
+      // the rack's main thread, or the sled device, too.
+      expect(silent).toBeLessThan(500);
       await waitFor(
         () => running.status()[1]?.state === "online" && running.status()[1]?.crashes === index + 1,
         30_000,
