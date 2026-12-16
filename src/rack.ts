@@ -1653,8 +1653,9 @@ class Rack implements InstanceHost {
   /**
    * Builds and describes every device file the manifest names, keyed by model name. Each file is
    * described in its form, which its specs and the chassis paths give it before any of its code
-   * loads, and every description ends before the scan fails, so that a failed start leaves no
-   * instance that reads a file running.
+   * loads. The scan fails with the first description that fails, once every description of a
+   * `chassis` file has ended, so that a failed start leaves no child process that reads a file
+   * running.
    *
    * @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
    * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
@@ -1689,37 +1690,42 @@ class Rack implements InstanceHost {
     for (const { source } of found) {
       if (!builds.has(source)) builds.set(source, this.#build(source));
     }
-    const settled = await Promise.allSettled(
-      found.map(async (item, i) => {
-        const form = forms[i] as Form;
-        const firmware = await (builds.get(item.source) as Promise<Firmware>).catch(
-          (error: unknown) => {
-            throw this.#buildFailure(item.source, error);
-          },
-        );
-        let fru: Fru;
-        let config = item.config;
-        try {
+    const readings = found.map(async (item, i) => {
+      const form = forms[i] as Form;
+      const firmware = await (builds.get(item.source) as Promise<Firmware>).catch(
+        (error: unknown) => {
+          throw this.#buildFailure(item.source, error);
+        },
+      );
+      let fru: Fru;
+      let config = item.config;
+      try {
+        fru = await this.#describe(firmware, config, form);
+        // Needs that come from the configuration come from the configuration of the model's
+        // shared instance, which the model's entry in `config` gives before the spec does.
+        // @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
+        const name = item.variant ?? fru.model;
+        if (fru.computedNeeds && Object.hasOwn(scan.config, name)) {
+          config = scan.config[name];
           fru = await this.#describe(firmware, config, form);
-          // Needs that come from the configuration come from the configuration of the model's
-          // shared instance, which the model's entry in `config` gives before the spec does.
-          // @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
-          const name = item.variant ?? fru.model;
-          if (fru.computedNeeds && Object.hasOwn(scan.config, name)) {
-            config = scan.config[name];
-            fru = await this.#describe(firmware, config, form);
-          }
-        } catch (error) {
-          throw this.#outsideFailure(firmware, error);
         }
-        this.#noteOutside(item.source, firmware, fru, config, form);
-        return { ...item, form, key: keys[i] as string, firmware, fru };
-      }),
-    );
-    const described = settled.map((result) => {
-      if (result.status === "rejected") throw result.reason;
-      return result.value;
+      } catch (error) {
+        throw this.#outsideFailure(firmware, error);
+      }
+      this.#noteOutside(item.source, firmware, fru, config, form);
+      return { ...item, form, key: keys[i] as string, firmware, fru };
     });
+    let described: Awaited<(typeof readings)[number]>[];
+    try {
+      described = await Promise.all(readings);
+    } catch (error) {
+      // A reading of a chassis file runs a child process, which a failed start must not leave
+      // running, so the scan waits for each such reading to end. A sled reading's Worker ends with
+      // its reading, and the scan doesn't wait for it, as before the chassis form.
+      // @decision .agents/decisions/261210_082430-chassis-form.md#the-racks-life
+      await Promise.allSettled(readings.filter((_, i) => forms[i] === "chassis"));
+      throw error;
+    }
     const models = new Map<string, ModelSource>();
     for (const item of described) {
       const name = item.variant ?? item.fru.model;

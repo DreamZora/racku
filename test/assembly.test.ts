@@ -931,4 +931,36 @@ describe("chassis files in scanned racks", () => {
     expect(started).toHaveLength(2);
     expect(pids(/^process (\d+) (?:ended by|exited with code) /)).toEqual(started);
   });
+
+  // A sled reading's Worker ends with its reading, so a scan of sled files fails at its first
+  // failure, as before the chassis form. The slow file sorts first, and waits for a file that the
+  // test writes once the start has failed: a scan that waited for it would fail only at its
+  // hookTimeout, with its failure first.
+  // @decision .agents/decisions/261210_082430-chassis-form.md#impact
+  test("a start whose reading of a sled file fails fails at once, with that failure, while the reading of another sled file runs on", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    const go = join(app.dir, "go");
+    const done = join(app.dir, "slow-done");
+    await app.write(
+      "devices/a-slow.ts",
+      `${plain("slow")}while (!(await Bun.file(${JSON.stringify(go)}).exists())) await Bun.sleep(10);\nawait Bun.write(${JSON.stringify(done)}, "");\n`,
+    );
+    await app.write("devices/b-fast.ts", `${plain("fast")}process.exit(3);\n`);
+    const [error, slowDone] = await errorOf(
+      startRack(
+        { devices: ["./devices"], roots: ["fast", "slow"] },
+        { baseDir: app.dir, plan: false, hookTimeout: 20_000 },
+      ),
+    )
+      .then(async (failure) => [failure, await Bun.file(done).exists()] as const)
+      .finally(() => app.write("go", ""));
+    expect([error.code, error.message]).toEqual([
+      "RACK_MANIFEST",
+      `${join(app.dir, "devices", "b-fast.ts")}: instance exited with code 3`,
+    ]);
+    expect(slowDone).toBe(false);
+    // The slow file's reading runs on, and ends once the file that it waits for is there.
+    await waitFor(() => Bun.file(done).exists(), 25_000);
+  }, 60_000);
 });
