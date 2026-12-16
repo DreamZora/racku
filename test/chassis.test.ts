@@ -333,6 +333,42 @@ describe("the form at each load of a device", () => {
     expect(running.status().map((status) => status.name)).toEqual(["probe"]);
     expect(entries(rec, /^process \d+ started$|plugged in at/)).toEqual([]);
   });
+
+  // @doc docs/reference/api.md#the-rack-handle
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  test("plug() of a chassis spec starts the device in a child process", async () => {
+    const { running, rec } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });
+    await running.plug(3, slot(NATIVE, { name: "nat", form: "chassis" }));
+    await expectChassis(running, rec, "nat");
+    expect(running.status()[0]?.form).toBeUndefined();
+  });
+
+  // The rack boots a placed device without reading its firmware first, so the rollback reads the
+  // firmware that the device started with.
+  // @doc docs/reference/api.md#the-rack-handle
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+  test("a rollback after a swap reads the earlier firmware in a child process, and starts it in the slot's form", async () => {
+    const { running, rec } = await startRack({
+      slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) },
+    });
+    const first = running.status()[0]?.firmware as string;
+    await running.swap("nat", "./devices/probe.ts");
+    expect(await running.call("nat.probe", "echo", "swapped")).toBe("swapped");
+    expect(running.status()[0]?.form).toBe("chassis");
+    const results = await running.rollback("nat");
+    expect(results.map((result) => [result.device, result.to, result.error])).toEqual([
+      ["nat", first, undefined],
+    ]);
+    const source = join(FIXTURES, "chassis", "native.ts");
+    expect(
+      entries(rec, /^process \d+ started$/).filter(
+        (entry) => entry.level === "debug" && entry.device === source,
+      ),
+    ).toEqual([expect.objectContaining({ data: { pid: expect.any(Number) } })]);
+    expect(running.status()[0]?.firmware).toBe(first);
+    await expectChassis(running, rec, "nat");
+  });
 });
 
 describe("process groups", () => {

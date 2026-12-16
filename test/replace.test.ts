@@ -9,6 +9,7 @@
  * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#contract-changes
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { basename } from "node:path";
 import { slot } from "racku";
 import { errorOf, type TempApp, tempApp, useRacks } from "./fixtures/app.ts";
 
@@ -268,6 +269,47 @@ describe("contract changes", () => {
     expect(await running.call("client.client", "seen", undefined)).toBe(
       await running.call("store.store", "id", undefined),
     );
+  });
+
+  // Each member of the group reads its new firmware, and starts, in its slot's form.
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  test("a contract change replaces chassis members of the group in their form, and the provider's state crosses with it", async () => {
+    const created = await app({ "devices/store.ts": STORE, "devices/client.ts": CLIENT });
+    const { running, rec } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/store.ts", { form: "chassis" }),
+          2: slot("./devices/client.ts", { form: "chassis" }),
+        },
+      },
+      { baseDir: created.dir },
+    );
+    const before = running.status().map((status) => status.pid);
+    await running.call("store.count", "inc", undefined);
+    await created.write("connectors.ts", CONNECTORS.replace("demo.store/v1", "demo.store/v2"));
+    const results = await running.reload();
+    expect(results.map((result) => [result.device, result.mode, result.error])).toEqual([
+      ["store", "cold", undefined],
+      ["client", "cold", undefined],
+    ]);
+    expect(await running.call("store.count", "inc", undefined)).toEqual({ n: 2, version: "v1" });
+    expect(await running.call("client.client", "seen", undefined)).toBe(
+      await running.call("store.store", "id", undefined),
+    );
+    // Each new firmware was read in a child of its own, whose entries are at debug.
+    const inspected = rec.logs.filter(
+      (entry) => entry.level === "debug" && /^process \d+ started$/.test(entry.message),
+    );
+    expect(inspected.map((entry) => basename(entry.device ?? "")).sort()).toEqual([
+      "client.ts",
+      "store.ts",
+    ]);
+    const after = running.status();
+    expect(after.map((status) => status.form)).toEqual(["chassis", "chassis"]);
+    for (const [index, status] of after.entries()) {
+      expect(status.pid).toBeGreaterThan(0);
+      expect([process.pid, before[index]]).not.toContain(status.pid);
+    }
   });
 
   test("a contract change that a consumer's firmware does not follow is refused, and nothing stops", async () => {
