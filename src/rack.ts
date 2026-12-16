@@ -1812,7 +1812,11 @@ class Rack implements InstanceHost {
       // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
       const message = cutMessage(asRackError(error).message);
       const why = explainMissingPackage(message, firmware, this.#baseDir);
-      throw new RackError("RACK_MANIFEST", `${firmware.source}: ${message}${why}`);
+      // The instance's own errors, such as its end or a timeout, name its slot, which is the file
+      // here, so the file is named once.
+      const named = message.startsWith(`${firmware.source}: `);
+      const file = named ? "" : `${firmware.source}: `;
+      throw new RackError("RACK_MANIFEST", `${file}${message}${why}`);
     } finally {
       await this.#end(instance, undefined);
     }

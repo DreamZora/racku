@@ -305,6 +305,42 @@ export default device({
     ]);
   });
 
+  // The rack reads what a file declares in an instance whose slot is the file, which the
+  // instance's own errors name, such as its end; the rack named the file a second time before.
+  // @decision .agents/decisions/261117_185131-ending-instances.md#inspecting-firmware
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  test("a file whose instance ends while the rack reads what it declares fails a start, or a swap in either form, naming the file once", async () => {
+    const app = await exampleApp();
+    const gone = join(app.dir, "devices", "gone.ts");
+    await app.write("devices/gone.ts", `${counter("gone", "D")}process.exit(3);\n`);
+    const failed = await errorOf(startRack(SPEC, { baseDir: app.dir, plan: false }));
+    expect([failed.code, failed.message]).toEqual([
+      "RACK_MANIFEST",
+      `${gone}: instance exited with code 3`,
+    ]);
+    const { running } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/d.ts", { name: "s" }),
+          3: slot("./devices/d.ts", { name: "c", form: "chassis" }),
+        },
+      },
+      { baseDir: app.dir },
+    );
+    for (const name of ["s", "c"]) {
+      const swap = await errorOf(running.swap(name, "./devices/gone.ts"));
+      expect([name, swap.code, swap.message]).toEqual([
+        name,
+        "RACK_SWAP_REJECTED",
+        `${gone}: instance exited with code 3`,
+      ]);
+    }
+    expect(running.status().map((s) => [s.name, s.form ?? "sled", s.state])).toEqual([
+      ["s", "sled", "degraded"],
+      ["c", "chassis", "degraded"],
+    ]);
+  });
+
   // @doc docs/guides/racks.md#shared-instances-and-own-copies
   // @doc docs/reference/api.md#the-rack-handle
   // @doc docs/guides/testing.md#swaps
