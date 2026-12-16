@@ -13,6 +13,12 @@
  * The receiver of each message from a device's thread checks it before it reads it, with the
  * checks here, in a realm that the sending device's code can't change.
  *
+ * A `chassis` instance's Worker runs the chassis bridge instead of the Worker host: it takes the
+ * same control port, data channel, and links, and relays them to the Worker host in the instance's
+ * child, so that the main thread drives both forms with these messages. The bridge adds its own
+ * notices, {@link BridgeNotice}, and takes {@link EndRequest}.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
  * @decision .agents/decisions/261116_024226-backplane-links.md#channels
  * @decision .agents/decisions/261116_024226-backplane-links.md#links
  * @decision .agents/decisions/261116_024226-backplane-links.md#rpc
@@ -21,6 +27,7 @@
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
  * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
  */
+import type { ChassisStart } from "./chassis/entries.ts";
 import type { ConnectorInfo } from "./connector.ts";
 import type { HookName, LogLevel } from "./device.ts";
 import { LOG_DATA_MAX, LOG_MESSAGE_MAX, type WireError } from "./errors.ts";
@@ -390,11 +397,85 @@ export type Marker = [link: number, token: number];
  * own channel: the Worker's end of the instance's control port. Every control request, reply,
  * answer, and notice travels on the port from then on.
  *
+ * The Worker of a `chassis` instance runs the chassis bridge, which takes the same port, and with
+ * it `chassis`: how it starts the instance's child, and the build that the child must name.
+ *
  * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+ * @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
  */
 export interface ControlHandOver {
   op: "control";
   port: MessagePort;
+  chassis?: ChassisStart;
+}
+
+/**
+ * Main thread to the chassis bridge, on the control port: end the instance's child, which the
+ * bridge does by killing its process group, or on Windows the child, and then waiting for them.
+ * It carries no id, and gets no reply: the bridge's notices report the child's end.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
+ */
+export interface EndRequest {
+  op: "end";
+}
+
+/**
+ * Chassis bridge to main thread, on the control port of a `chassis` instance:
+ * - `spawned`: the bridge started the instance's child, whose process id is `pid`, on Linux and
+ *   macOS also the id of its process group;
+ * - `exited`: the child has exited, after the bridge killed its process group, `group: "killed"`,
+ *   or on Windows, where the child's job object ends the rest, `group: "job"`; or no child
+ *   started, `group: "none"`. `detail` names the first cause that the bridge learned of, as the
+ *   detail of a crash, and `code` or `signal` the child's own end;
+ * - `ended`: no process of the child's group runs any more, and the bridge's work is done.
+ *
+ * Only a `chassis` instance takes them, from its bridge's Worker, which runs racku's code only;
+ * `isControlNotice()` refuses them, so that nothing that a device's Worker host posts passes for
+ * one.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#observation
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#when-a-bridge-ends-without-ending-its-child
+ * @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+ */
+export type BridgeNotice =
+  | { op: "chassis"; kind: "spawned"; pid: number }
+  | {
+      op: "chassis";
+      kind: "exited";
+      detail: string;
+      code: number | null;
+      signal: string | null;
+      group: "killed" | "job" | "none";
+    }
+  | { op: "chassis"; kind: "ended" };
+
+/**
+ * Whether a message on a `chassis` instance's control port is one of its bridge's notices: of a
+ * kind that the bridge posts, with the fields of the type and the range that the bridge gives
+ * them. The main thread checks one only on the control port of a `chassis` instance.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+ */
+export function isBridgeNotice(value: unknown): value is BridgeNotice {
+  if (!isRecord(value) || value.op !== "chassis") return false;
+  switch (value.kind) {
+    case "spawned":
+      return Number.isSafeInteger(value.pid) && (value.pid as number) > 0;
+    case "exited":
+      return (
+        typeof value.detail === "string" &&
+        (value.code === null || Number.isSafeInteger(value.code)) &&
+        (value.signal === null || typeof value.signal === "string") &&
+        (value.group === "killed" || value.group === "job" || value.group === "none")
+      );
+    case "ended":
+      return true;
+    default:
+      return false;
+  }
 }
 
 /**

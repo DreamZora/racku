@@ -16,11 +16,11 @@ An error that racku throws to a caller, a failed call or the rejection of an ope
 | `RACK_CANCELLED` | The caller cancelled the call. |
 | `RACK_LINK_DOWN` | The provider is offline, resetting, faulted, or retired, or the rack is stopped. |
 | `RACK_NO_ROUTE` | No such device, port, or method. |
-| `RACK_INVALID_INPUT` / `RACK_INVALID_OUTPUT` | Input or output failed its schema, cannot be cloned, or lists a buffer that cannot be transferred. A method of the rack handle also fails with `RACK_INVALID_INPUT` for an argument of the wrong kind, such as `events()`'s `after`, `rollback()`'s `to`, or `restart()`'s `cascade`, before it does anything. The management endpoint answers `RACK_INVALID_OUTPUT`, with HTTP 500, when it failed to answer, which only a defect of racku causes: an operation may have run, and the history shows its outcome. |
-| `RACK_INVALID_CONFIG` | A device's configuration failed its schema. |
-| `RACK_DEVICE_FAULT` | The device threw a non-`RackError` exception, crashed, hung until a watchdog bit, stopped answering its hooks while it stopped, or has a stuck thread. |
+| `RACK_INVALID_INPUT` / `RACK_INVALID_OUTPUT` | Input or output failed its schema, cannot be cloned, holds a value that can't cross a process to or from a `chassis` device, such as a `SharedArrayBuffer`, or lists a buffer that cannot be transferred. A method of the rack handle also fails with `RACK_INVALID_INPUT` for an argument of the wrong kind, such as `events()`'s `after`, `rollback()`'s `to`, or `restart()`'s `cascade`, before it does anything. The management endpoint answers `RACK_INVALID_OUTPUT`, with HTTP 500, when it failed to answer, which only a defect of racku causes: an operation may have run, and the history shows its outcome. |
+| `RACK_INVALID_CONFIG` | A device's configuration failed its schema, or a request of the rack to a `chassis` device, such as its boot with its configuration, holds a value that can't cross a process. |
+| `RACK_DEVICE_FAULT` | The device threw a non-`RackError` exception, crashed, hung until a watchdog bit, stopped answering its hooks while it stopped, or has a stuck thread. For a `chassis` device, also when its process ended, as by `abort()` in native code, or the rack ended it for a cause of its own, such as a message of its process that the rack doesn't take, as [The log](reports.md#the-log) lists the details; or when its process, or a process of its group, is stuck. |
 | `RACK_OVERLOADED` | The call would exceed `queueLimit`, or the device refused it for a limit of its own. |
-| `RACK_MANIFEST` | The manifest or the assembly is invalid. |
+| `RACK_MANIFEST` | The manifest or the assembly is invalid, such as a `form` other than `"sled"` and `"chassis"`, or a device that fails to load or boot, a `chassis` device whose process fails to start included. |
 | `RACK_SWAP_REJECTED` | A swap, plug, unplug, or reload was refused, for example while a thread of the device is stuck, or a fault injection, in a rack started without `faultInjection` or for a hang while watchdogs are off. |
 | `RACK_HOOK_FAILED` | A lifecycle hook failed or timed out. |
 

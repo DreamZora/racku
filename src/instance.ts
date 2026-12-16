@@ -3,6 +3,12 @@
  * ends of its control port and its data channel, and the Worker's own channel, which carries
  * nothing of racku's but the Worker's first message, the control port.
  *
+ * A `chassis` instance's Worker runs the chassis bridge instead, which runs the device in a child
+ * process of its own. The main thread drives it through the same requests, replies, data channel,
+ * links, and shared counters; it differs only in the Worker that it starts, in how
+ * {@link Instance.terminate} ends it, by asking the bridge to end the child, and in the bridge's
+ * notices, which report the child's process id, its exit, and the end of the bridge's work.
+ *
  * @decision .agents/decisions/261116_024226-backplane-links.md#channels
  * @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
  * @decision .agents/decisions/261116_024226-backplane-links.md#faults-and-resets
@@ -14,7 +20,14 @@
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
  * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+ * @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+ * @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
+ * @decision .agents/decisions/261210_082430-chassis-form.md#observation
+ * @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
  */
+import { bridgeUrl, chassisStart } from "./chassis/entries.ts";
+import { exitCodeText } from "./chassis/wire.ts";
 import type { HookName } from "./device.ts";
 import { cutMessage, fromWireError, RackError, toWireError } from "./errors.ts";
 import type { Firmware } from "./firmware.ts";
@@ -23,16 +36,19 @@ import { packaged } from "./packaged.ts";
 import {
   type AnswerMessage,
   type AskNotice,
+  type BridgeNotice,
   type ControlHandOver,
   type ControlNotice,
   type ControlPayload,
   type ControlRequest,
   type DataFromWorker,
   type DataToWorker,
+  type EndRequest,
   type Fru,
   fruProblem,
   type InheritedListener,
   type InjectedFault,
+  isBridgeNotice,
   isControlNotice,
   isDataFromWorker,
   isReplyValue,
@@ -54,6 +70,14 @@ import type { WatchdogStatus } from "./reports.ts";
 import { armTimer, LONGEST_TIMER, type LongTimer } from "./timers.ts";
 
 const WORKER_URL = new URL("./worker.ts", import.meta.url).href;
+
+/**
+ * How a device's instances run: `sled`, each in a Worker of the rack's process, or `chassis`, each
+ * in a child process of its own, which a Worker of the rack's process, the bridge, starts.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+ */
+export type Form = "sled" | "chassis";
 
 /** A BroadcastChannel that can stop keeping the process alive, as Bun's can. */
 type Unrefable = BroadcastChannel & { unref(): void };
@@ -229,6 +253,13 @@ export class Instance {
   terminatedAt: number | undefined;
   /** The instance's listeners, as its Worker host last reported them. */
   listenerReports: ListenerReport[] = [];
+  /** How the instance runs: in a Worker of the rack's process, or in a child process. */
+  readonly form: Form;
+  /**
+   * The process id of a `chassis` instance's child, the first that its bridge reported, which on
+   * Linux and macOS is also its process group's; `undefined` until then, and for `sled`.
+   */
+  pid: number | undefined;
 
   readonly #worker: Worker;
   /** The main thread's end of the control port, which the Worker's first message handed over. */
@@ -262,33 +293,43 @@ export class Instance {
   #malformedData = false;
   /** The asks the main thread took from the Worker: the host asks once for each listener. */
   #asks = 0;
+  /** The instance only reads what its firmware declares, which the log tells at `debug`. */
+  #inspecting = false;
+  /** A `chassis` bridge reported its child's exit. */
+  #childExited = false;
+  /** A `chassis` bridge reported that no process of its child's group runs any more. */
+  #bridgeEnded = false;
 
   /**
-   * Starts a Worker for the firmware. The Worker gets a copy of the environment as it is now.
+   * Starts a Worker for the firmware. The Worker gets a copy of the environment as it is now. For
+   * a `chassis` instance, the Worker runs the chassis bridge, which starts the instance's child at
+   * once, with that environment.
    *
    * @param firmware The firmware to boot later with {@link boot}.
    * @param slot Name of the slot, or the planned name when the model will decide it.
    * @param host Receiver for data messages, logs, and exits.
+   * @param form How the instance runs; `sled` by default.
    */
-  constructor(firmware: Firmware, slot: string, host: InstanceHost) {
+  constructor(firmware: Firmware, slot: string, host: InstanceHost, form: Form = "sled") {
     this.firmware = firmware;
     this.slot = slot;
     this.#host = host;
+    this.form = form;
     // Bun Workers otherwise see the environment of process start, not of this moment.
     // @decision .agents/decisions/261112_043034-device-api.md#device-context
     // In an executable, the Worker host is the one packaged inside it.
     // @decision .agents/decisions/261120_011627-single-executables.md#running-an-executable
-    this.#worker = new Worker(packaged()?.workerUrl ?? WORKER_URL, {
-      env: { ...process.env } as Record<string, string>,
-    });
+    const url = form === "chassis" ? bridgeUrl() : (packaged()?.workerUrl ?? WORKER_URL);
+    this.#worker = new Worker(url, { env: { ...process.env } as Record<string, string> });
     // The Worker host takes the control port from its first message, before any device code
-    // runs, so that racku's control traffic never passes the Worker's own channel.
+    // runs, so that racku's control traffic never passes the Worker's own channel. A chassis
+    // bridge takes it the same way, with how to start the instance's child.
     // @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
     const control = new MessageChannel();
     this.#control = control.port1;
-    this.#worker.postMessage({ op: "control", port: control.port2 } satisfies ControlHandOver, [
-      control.port2,
-    ]);
+    const handOver: ControlHandOver = { op: "control", port: control.port2 };
+    if (form === "chassis") handOver.chassis = chassisStart();
+    this.#worker.postMessage(handOver, [control.port2]);
     const channel = new MessageChannel();
     this.#data = channel.port1;
     this.#bootPort = channel.port2;
@@ -302,6 +343,13 @@ export class Instance {
     this.#control.addEventListener("message", (event) => {
       const data = (event as MessageEvent<unknown>).data;
       relay.run(() => {
+        // Only a chassis bridge posts its notices, which report the child after the end too; the
+        // relays drop one that the child posts, and a sled instance's port takes none.
+        // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+        if (this.form === "chassis" && isBridgeNotice(data)) {
+          this.#onBridge(data);
+          return;
+        }
         // What arrives after the end answers nothing that still waits.
         if (this.dead) return;
         // Code that took the port can post on it too; only the Worker host's messages count.
@@ -327,6 +375,10 @@ export class Instance {
     this.#worker.addEventListener("close", (event: Event) => {
       const code = (event as CloseEvent).code;
       relay.run(() => {
+        if (this.form === "chassis") {
+          this.#bridgeClosed(code);
+          return;
+        }
         this.#closed.resolve();
         this.#exit(`exited with code ${code}${this.#lastError ? `: ${this.#lastError}` : ""}`);
       });
@@ -436,6 +488,7 @@ export class Instance {
    *   ms.
    */
   async describe(timeout: number, baseDir: string, config?: unknown): Promise<Fru> {
+    this.#inspecting = true;
     const value = await this.request(
       {
         op: "describe",
@@ -609,17 +662,32 @@ export class Instance {
 
   /**
    * Terminates the Worker on purpose; the exit is not treated as a crash. The instance is gone at
-   * once, but its thread may run on: see {@link end}.
+   * once, but its thread may run on: see {@link end}. A `chassis` instance asks its bridge to end
+   * its child instead, which the bridge does by killing the child's process group, or on Windows
+   * the child, whose job object ends the rest.
+   *
+   * @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
    */
   terminate(): void {
     if (this.dead) return;
     this.#deliberate = true;
     this.terminatedAt = Date.now();
-    this.#worker.terminate();
+    if (this.form === "chassis") {
+      try {
+        this.#control.postMessage({ op: "end" } satisfies EndRequest);
+      } catch {
+        // A closed port: the bridge's work is done, and the child has ended.
+      }
+    } else {
+      this.#worker.terminate();
+    }
     this.#exit("terminated by the rack");
   }
 
-  /** Settles when the Worker's thread has stopped, which can come later than {@link dead}. */
+  /**
+   * Settles when the Worker's thread has stopped, which can come later than {@link dead}; for a
+   * `chassis` instance, once its bridge has reported that no process of its child's group runs.
+   */
   get closed(): Promise<void> {
     return this.#closed.promise;
   }
@@ -627,7 +695,8 @@ export class Instance {
   /**
    * Ends the instance: terminates the Worker, as {@link terminate} does, and waits for its thread
    * to stop. A Worker that hangs in JavaScript stops within milliseconds, but one blocked in
-   * native code only when that call returns.
+   * native code only when that call returns. A `chassis` instance's thread counts as stopped once
+   * its bridge has ended, after its child and its child's process group have.
    *
    * @returns Whether the Worker's thread stopped within `timeout` ms.
    */
@@ -850,8 +919,96 @@ export class Instance {
       request.reject(new RackError("RACK_DEVICE_FAULT", `${this.slot}: instance ${detail}`));
     }
     this.#requests.clear();
-    this.#control.close();
+    // A chassis bridge reports its child's end on the port after the instance is gone.
+    if (this.form === "sled") this.#control.close();
     this.#data.close();
     this.#host.onExit(this, this.#deliberate, detail);
+  }
+
+  // ---- The chassis bridge ----
+
+  /**
+   * A notice of the instance's chassis bridge: the child's start, its exit, or the end of the
+   * bridge's work. The log tells the child's start and exit, at `debug` for an instance that only
+   * reads what its firmware declares. An exit that the rack didn't cause is a crash, whose detail
+   * the bridge names.
+   *
+   * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+   * @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+   * @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+   */
+  #onBridge(notice: BridgeNotice): void {
+    const level = this.#inspecting ? "debug" : "info";
+    switch (notice.kind) {
+      case "spawned": {
+        // The first process id only: the one that the bridge started, whose group it kills.
+        if (this.pid !== undefined) return;
+        const pid = notice.pid;
+        this.pid = pid;
+        this.#host.onLog(this, {
+          op: "log",
+          level,
+          message: `process ${pid} started`,
+          data: JSON.stringify({ pid }),
+        });
+        return;
+      }
+      case "exited": {
+        if (this.#childExited) return;
+        this.#childExited = true;
+        // The bridge killed the child's group as it saw the exit, which a stuck entry dates.
+        this.terminatedAt ??= Date.now();
+        const pid = this.pid;
+        if (pid !== undefined) {
+          const end =
+            notice.signal !== null
+              ? `ended by ${notice.signal}`
+              : `exited with code ${exitCodeText(notice.code ?? 0)}`;
+          const data = JSON.stringify(
+            notice.signal !== null ? { pid, signal: notice.signal } : { pid, code: notice.code },
+          );
+          this.#host.onLog(
+            this,
+            notice.group === "job"
+              ? {
+                  op: "log",
+                  level,
+                  message: `process ${pid} ${end}; its job object ends the rest`,
+                  data,
+                }
+              : {
+                  op: "log",
+                  level,
+                  message: `process ${pid} ${end}; its process group was killed`,
+                  data,
+                },
+          );
+        }
+        this.#exit(notice.detail);
+        return;
+      }
+      case "ended":
+        this.#bridgeEnded = true;
+        this.#control.close();
+        // The bridge's work is done, and nothing of it is left to wait for.
+        this.#worker.terminate();
+        this.#closed.resolve();
+        return;
+    }
+  }
+
+  /**
+   * The bridge's Worker has ended. After the bridge reported that its work is done, nothing is
+   * left to do. Before it reported a cause, its own end names the crash: `bridge exited with code
+   * <n>`, with its uncaught error.
+   *
+   * @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+   * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+   */
+  #bridgeClosed(code: number): void {
+    if (this.#bridgeEnded) return;
+    this.#control.close();
+    this.#closed.resolve();
+    this.#exit(`bridge exited with code ${code}${this.#lastError ? `: ${this.#lastError}` : ""}`);
   }
 }

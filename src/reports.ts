@@ -61,6 +61,24 @@ export interface SlotStatus {
    * @decision .agents/decisions/261121_065823-hot-plug-directories.md#observation
    */
   hotplug?: true;
+  /**
+   * `"chassis"` for a device whose instances run each in a child process of its own; absent for a
+   * `sled` device, whose instances run in Workers of the rack's process. It is the form of the
+   * instance that the slot runs, or ran last.
+   *
+   * @decision .agents/decisions/261210_082430-chassis-form.md#observation
+   * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+   */
+  form?: "chassis";
+  /**
+   * For a `chassis` device, the process id of its installed instance's child, which on Linux and
+   * macOS is also the id of the child's process group, so `pgrep -g <pid>` lists what ends with the
+   * instance; absent while no instance is installed, and for a `sled` device.
+   *
+   * @decision .agents/decisions/261210_082430-chassis-form.md#observation
+   * @decision .agents/decisions/261210_142909-chassis-processes.md#observation
+   */
+  pid?: number;
   /** Hash of the firmware the device falls back to when a new instance crashes on probation. */
   knownGood: string | null;
   /** While the installed instance is on probation: when probation ends, a millisecond timestamp. */
@@ -72,7 +90,9 @@ export interface SlotStatus {
   watchdogs: WatchdogStatus[];
   /**
    * Threads of the device's earlier instances that didn't stop within `hookTimeout` of their
-   * termination, stuck in native code. No other instance of the device starts until they stop.
+   * termination, stuck in native code; for a `chassis` device, children of earlier instances, or
+   * processes of their groups, that didn't end within `hookTimeout` of the end of their instances.
+   * No other instance of the device starts until they stop.
    */
   stuck: StuckThread[];
   /** The last failed swap or crash, in its reported form. */
@@ -130,15 +150,26 @@ export interface WatchdogStatus {
 }
 
 /**
- * A thread of an ended instance that is still running, stuck in native code.
+ * A thread of an ended instance that is still running, stuck in native code; or for a `chassis`
+ * device, an ended instance whose child, or a process of the child's group, still runs.
  *
  * @decision .agents/decisions/261117_185131-ending-instances.md#observation
+ * @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
  */
 export interface StuckThread {
   /** Firmware hash of the instance. */
   firmware: string;
-  /** When the rack terminated the instance, a millisecond timestamp. */
+  /**
+   * When the rack terminated the instance, a millisecond timestamp; for a `chassis` child that
+   * exited by itself, when its process group was killed.
+   */
   since: number;
+  /**
+   * For a `chassis` device, the process id of the instance's child, which on Linux and macOS is
+   * also the id of its process group, by which an operator ends what still runs; absent for a
+   * `sled` device.
+   */
+  pid?: number;
   /**
    * The listeners the thread hadn't stopped, which keep their ports until it stops; the system
    * still accepts connections to them, and nothing answers.

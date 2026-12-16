@@ -176,6 +176,20 @@ function onRequest(event: Event): void {
   if (reply !== undefined) post({ ...reply, id: message.id });
 }
 
+/**
+ * A message with each text `<shared>` in it, in its fields and its items, replaced by a
+ * `SharedArrayBuffer` of 8 bytes, which a call's input can't bring to a `chassis` forger, since it
+ * can't cross a process.
+ *
+ * @decision .agents/decisions/261212_043208-chassis-log-data.md#tests
+ */
+function revive(value: unknown): unknown {
+  if (value === "<shared>") return new SharedArrayBuffer(8);
+  if (Array.isArray(value)) return value.map(revive);
+  if (typeof value !== "object" || value === null) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, revive(item)]));
+}
+
 /** An error whose message is an object without a conversion to text. */
 function untextual(): Error {
   const error = new Error("replaced");
@@ -207,7 +221,7 @@ export default device({
     return {
       forger: {
         post(message) {
-          post(message);
+          post(revive(message));
           return null;
         },
         fail(kind) {

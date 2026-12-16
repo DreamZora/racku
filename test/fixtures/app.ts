@@ -44,6 +44,12 @@ removeFixtureRackDir();
 /** Whether the tests run on Windows, which lacks POSIX signals, FIFOs, and Unix sockets. */
 export const WINDOWS = process.platform === "win32";
 
+// The fixtures of the chassis tests that abort their process refuse to in the process of this id,
+// the test runner's, as when a test mounted one as sled; the environment of every Worker and
+// chassis child of a rack that a test starts carries it.
+// @decision .agents/decisions/261210_082430-chassis-form.md#tests
+process.env.RACKU_TEST_RUNNER_PID = String(process.pid);
+
 /**
  * Runs `rack` processes on Windows, where a test can stop one in order only through a console.
  *

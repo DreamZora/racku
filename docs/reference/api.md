@@ -99,11 +99,11 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 | `slot(source, options?)` | function | Describes a device to mount: its file, and its name and configuration. |
 | `RackManifest` | type | A validated manifest, as `rack()` returns it. |
 | `RackSpec` | type | What a manifest passes to `rack()`: a `PlacedRackSpec` or a `ScannedRackSpec`. |
-| `PlacedRackSpec` | type | A rack whose devices are placed in slots by hand, with its `size`, its `slots`, and its `patch` list. |
+| `PlacedRackSpec` | type | A rack whose devices are placed in slots by hand, with its `size`, its `slots`, and its `patch` list. Each slot's spec gives its device's form, so `rack()` fails with `RACK_MANIFEST` for a placed rack with `chassis` paths. |
 | `ScannedRackSpec` | type | A rack whose devices are scanned from directories, and placed by its plan. |
 | `ScanSpec` | type | How a scanned rack finds and plans its devices: `devices`, `roots`, `use`, and `config`. |
 | `SlotSpec` | type | A device to mount, as `slot()` and the factories of `racku/std` return it. |
-| `SlotOptions` | type | The options of `slot()`: `name` and `config`. |
+| `SlotOptions` | type | The options of `slot()`: `name`, `config`, and `form`, how the device's instances run: `"sled"`, the default, each in a Worker of the rack's process, or `"chassis"`, each in a child process of its own, so that a crash or a hang in native code ends only its instance. Another `form` fails with `RACK_MANIFEST`. See [status()](reports.md#status) for what a `chassis` device reports. |
 
 ### start()
 
@@ -135,7 +135,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 
 | Method | Returns | Purpose |
 |---|---|---|
-| `status()` | `SlotStatus[]` | Each device's slot, height, state, firmware and known-good hashes, probation, calls in flight, recent crashes, watchdogs, stuck threads, and, for a copy, its `owner`. |
+| `status()` | `SlotStatus[]` | Each device's slot, height, state, firmware and known-good hashes, probation, calls in flight, recent crashes, watchdogs, stuck threads, for a copy, its `owner`, and for a `chassis` device, its `form` and its child's process id, `pid`. |
 | `call(address, method, input, options?)` | `Promise<unknown>` | Call a port from outside the rack; the promise resolves with the member's output. |
 | `swap(name, source?)` | `Promise<void>` | Replace a device now: with a new build of its own file, even when that hasn't changed, or, in a rack placed by hand, with another device file, a path relative to the base directory. The promise resolves once the new instance serves. When the swap fails, it rejects, and the device keeps its old firmware. |
 | `restart(name, { cascade? })` | `Promise<ReloadResult[]>` | Stop a device and start it again from scratch; its direct consumers then reload. |
@@ -220,7 +220,7 @@ The standard connectors, and the factories that mount the standard devices. See 
 | `memkv(options?)` | function | Mounts `memkv`, an in-memory `kv/v1` store whose entries move to the new instance in a swap. |
 | `sqlite(config, options?)` | function | Mounts `sqlite`, a `sql/v1` database on `bun:sqlite`. |
 | `httpPanel(config, options?)` | function | Mounts `http-panel`, the standard HTTP panel. |
-| `StdDeviceOptions` | type | The options of every factory: `name`, to rename the device. |
+| `StdDeviceOptions` | type | The options of every factory: `name`, to rename the device, and `form`, `"sled"` or `"chassis"`, as `slot()` takes it. |
 | `SqliteConfig` | type | The configuration of `sqlite`: `path`, a file relative to the base directory, or `":memory:"`. |
 | `HttpPanelConfig` | type | The configuration of `http-panel`, as [Configuration](../guides/http.md#configuration) lists it. |
 | `HttpPanelPair` | type | A certificate and its key for the HTTP panel: paths of PEM files, relative to the base directory. |

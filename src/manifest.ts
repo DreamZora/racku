@@ -9,6 +9,8 @@
  * @decision .agents/decisions/261116_233919-automatic-assembly.md#scanned-manifests
  * @decision .agents/decisions/261118_071513-http-panel-device.md#manifests
  * @decision .agents/decisions/261121_065823-hot-plug-directories.md#hot-plug-directories
+ * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+ * @decision .agents/decisions/261211_025602-chassis-details.md#placed-racks
  */
 import { posix } from "node:path";
 import { isConnectorId, isIdentifierName } from "./connector.ts";
@@ -24,6 +26,15 @@ export interface SlotOptions {
   name?: string | undefined;
   /** Configuration, validated by the device's config schema at boot; must be structured-cloneable. */
   config?: unknown;
+  /**
+   * How the device's instances run: `"sled"`, the default, each in a Worker of the rack's process,
+   * or `"chassis"`, each in a child process of its own, so that a crash in native code, or a hang
+   * there, ends only its instance. The rack knows the form before any of the device's code loads,
+   * and loads that code in it.
+   *
+   * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+   */
+  form?: "sled" | "chassis" | undefined;
 }
 
 /** A mount description: the device file and how to mount it. */
@@ -33,6 +44,8 @@ export interface SlotSpec {
   readonly source: string | URL;
   readonly name: string | undefined;
   readonly config: unknown;
+  /** The form that the spec gives its device; `undefined` when it gives none, which is `sled`. */
+  readonly form: "sled" | "chassis" | undefined;
 }
 
 /** A rack whose devices are placed in slots by hand. */
@@ -45,6 +58,8 @@ export interface PlacedRackSpec {
   patch?: ReadonlyArray<readonly [string, string]>;
   devices?: never;
   hotplug?: never;
+  /** A placed rack gives each device's form in its slot's spec, with `slot(source, { form })`. */
+  chassis?: never;
 }
 
 /** A rack whose devices are scanned from files and placed by its plan. */
@@ -116,9 +131,10 @@ export interface Address {
  *
  * @param source Path of the device file, as a string or a `file:` URL; a relative path resolves
  *   against the rack base directory when the rack starts.
- * @param options Device name and configuration.
+ * @param options Device name, configuration, and form.
  * @returns A mount description; no device code is loaded.
- * @throws RackError `RACK_MANIFEST` when the source or the name is malformed.
+ * @throws RackError `RACK_MANIFEST` when the source or the name is malformed, or the form is
+ *   neither `"sled"` nor `"chassis"`.
  */
 export function slot(source: string | URL, options: SlotOptions = {}): SlotSpec {
   if (source instanceof URL) {
@@ -128,9 +144,22 @@ export function slot(source: string | URL, options: SlotOptions = {}): SlotSpec 
   } else if (typeof source !== "string" || source === "") {
     throw new RackError("RACK_MANIFEST", "slot() requires a device file path");
   }
-  const { name, config } = options;
+  const { name, config, form } = options;
   if (name !== undefined) checkDeviceName(name);
-  return Object.freeze({ [SLOT]: true as const, source, name, config });
+  checkForm(form);
+  return Object.freeze({ [SLOT]: true as const, source, name, config, form });
+}
+
+/**
+ * Checks the form of a spec: absent, `"sled"`, or `"chassis"`.
+ *
+ * @throws RackError `RACK_MANIFEST` for any other value.
+ * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+ */
+function checkForm(form: unknown): asserts form is "sled" | "chassis" | undefined {
+  if (form === undefined || form === "sled" || form === "chassis") return;
+  const given = typeof form === "string" ? JSON.stringify(form) : `a ${typeof form}`;
+  throw new RackError("RACK_MANIFEST", `form must be "sled" or "chassis", not ${given}`);
 }
 
 /**
@@ -140,8 +169,9 @@ export function slot(source: string | URL, options: SlotOptions = {}): SlotSpec 
  * @param spec Size, with either slots and patches, or the devices to scan.
  * @returns The validated manifest.
  * @throws RackError `RACK_MANIFEST` when a field is malformed, when a spec has both `slots`
- *   and `devices`, or when it has a `panel` section, which `httpPanel()` replaces. Checks that
- *   need the devices' FRU data, such as overlap and wiring, run when the rack starts.
+ *   and `devices`, when it has a `panel` section, which `httpPanel()` replaces, or when a placed
+ *   rack has `chassis`, since a slot's spec gives its device's form. Checks that need the
+ *   devices' FRU data, such as overlap and wiring, run when the rack starts.
  */
 export function rack(name: string, spec: RackSpec): RackManifest {
   if (typeof name !== "string" || name === "") {
@@ -181,6 +211,14 @@ export function rack(name: string, spec: RackSpec): RackManifest {
   if (typeof spec.slots !== "object" || spec.slots === null) {
     throw new RackError("RACK_MANIFEST", `rack ${name}: slots must be an object`);
   }
+  // Ignored, it would leave a device that the manifest meant for a chassis in the rack's process.
+  // @decision .agents/decisions/261211_025602-chassis-details.md#placed-racks
+  if ((spec as { chassis?: unknown }).chassis !== undefined) {
+    throw new RackError(
+      "RACK_MANIFEST",
+      `rack ${name}: chassis paths are for a scanned rack; in a placed rack, a slot's spec takes the form of its device, as slot(source, { form: "chassis" })`,
+    );
+  }
   const slots: ManifestSlot[] = [];
   for (const [key, value] of Object.entries(spec.slots)) {
     const u = Number(key);
@@ -191,6 +229,15 @@ export function rack(name: string, spec: RackSpec): RackManifest {
       throw new RackError(
         "RACK_MANIFEST",
         `rack ${name}: slot ${key} must be created by slot() or a standard device factory`,
+      );
+    }
+    // Any object can carry the brand, which is `Symbol.for`, so the form is checked again.
+    try {
+      checkForm(value.form);
+    } catch (error) {
+      throw new RackError(
+        "RACK_MANIFEST",
+        `rack ${name}: slot ${key}: ${(error as Error).message}`,
       );
     }
     slots.push({ u, spec: value });

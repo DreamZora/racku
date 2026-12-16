@@ -94,6 +94,21 @@ See [The HTTP panel](../guides/http.md).
 
 See [Faults and overload](../guides/faults.md), [Updates](../guides/updates.md#history), and [events()](reports.md#events).
 
+## Chassis devices
+
+A `chassis` device runs each of its instances in a child process of its own, which a Worker of the rack's process starts and ends, as `slot(source, { form: "chassis" })` declares.
+
+| Bound | Value | Beyond it |
+|---|---|---|
+| Child processes of a `chassis` device | One for each instance, so two while a replacement runs, and one more for a moment for each inspection of a firmware, as before a swap; besides those that are stuck | |
+| The start of a child, its first message included | `hookTimeout`, as for the boot or the inspection that starts it | The start fails with `RACK_MANIFEST`, as a boot that times out. |
+| The counters of an instance, which the watchdogs and `status()` read | Sent by its child every 100 ms | They lag by up to 100 ms, and by the time that the messages ahead of them take to cross; a watchdog's timeout, of 1 000 ms at least, covers that while the device idles. |
+| The end of a child and of the processes of its group, after the rack ends its instance | `hookTimeout` | The instance is stuck: `status()` lists it with the child's `pid`, and no other instance of the device starts until they end. |
+| Processes that a `chassis` device starts | On Linux and macOS, those started without `detached` are in its child's process group, and end with the instance | |
+| Zombies of a rack that runs as process 1 | One for each process that the end of a `chassis` instance kills, until the rack ends | The rack warns once, at its first `chassis` child; run it under an init, such as `docker run --init`. |
+
+A `chassis` device's process gets the instance's environment without the variables of Bun's options, `BUN_OPTIONS` and those whose names start with `BUN_INSPECT`, and the rack's working directory.
+
 ## Dropped messages
 
 The main thread drops everything that a device's code posts on its Worker's own channel. Where a message from a device's thread arrives on another channel, at the main thread or at another device's Worker host, the receiver checks it, and drops one that its sender's host doesn't send. [The log](reports.md#the-log) lists the warnings of these drops.

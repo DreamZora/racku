@@ -1,0 +1,959 @@
+/**
+ * Tests of the `chassis` form in a placed rack: each instance of a `chassis` device runs in a
+ * child process of its own, which a Worker of the rack's process, the bridge, starts and ends.
+ * They hold its status, its process group, its log, its calls, events, and streams to and from
+ * `sled` devices, its crashes, the environment that its device gets, the child's first message and
+ * its build, and the warning of a rack that runs as process 1, through the seams of
+ * `src/chassis/entries.ts` where racku's own bridge and host never make a fault.
+ *
+ * The fixtures of `test/fixtures/chassis/` that abort their process refuse to in the test
+ * runner's, as `test/fixtures/app.ts` says.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#tests
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#tests
+ * @decision .agents/decisions/261211_025602-chassis-details.md#tests
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { type LogEntry, type RackEvent, type RackHandle, slot } from "racku";
+import { resetSeams, setSeams } from "../src/chassis/entries.ts";
+import { bunBuild } from "../src/chassis/wire.ts";
+import {
+  codeOf,
+  errorOf,
+  FIXTURES,
+  type Recorder,
+  ROOT,
+  useRacks,
+  WINDOWS,
+  waitFor,
+} from "./fixtures/app.ts";
+
+const startRack = useRacks();
+
+afterEach(() => {
+  resetSeams();
+});
+
+const NATIVE = "./chassis/native.ts";
+
+/** What the native fixture tells of where it runs. */
+interface Whoami {
+  pid: number;
+  cwd: string;
+  env: Record<string, string>;
+}
+
+const whoami = (running: RackHandle, name: string) =>
+  running.call(`${name}.native`, "whoami", undefined) as Promise<Whoami>;
+
+/** The command of a test host of `test/fixtures/chassis/host.ts` with a fault, for the seam. */
+function testHost(fault: string): string[] {
+  return [
+    process.execPath,
+    "--no-env-file",
+    `--config=${join(ROOT, "src", "chassis", "empty-bunfig.toml")}`,
+    join(FIXTURES, "chassis", "host.ts"),
+    fault,
+  ];
+}
+
+/** The log entries of a device whose message matches `pattern`. */
+function entries(rec: Recorder, pattern: RegExp): LogEntry[] {
+  return rec.logs.filter((entry) => pattern.test(entry.message));
+}
+
+const poweredOn = (event: RackEvent) => event.type === "power" && event.state === "on";
+
+/** The process group of a process, on Linux and macOS, by `ps`. */
+async function groupOf(pid: number): Promise<number> {
+  const ps = Bun.spawn(["ps", "-o", "pgid=", "-p", String(pid)], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const text = await new Response(ps.stdout).text();
+  await ps.exited;
+  return Number(text.trim());
+}
+
+/** Whether a process of this id is still there, a zombie included. */
+function exists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: unknown }).code !== "ESRCH";
+  }
+}
+
+describe("status", () => {
+  // @doc docs/reference/reports.md#status
+  // @doc docs/reference/api.md#the-rack-handle
+  // @decision .agents/decisions/261210_082430-chassis-form.md#observation
+  test("a chassis slot reports its form and its child's process id, which a restart changes, and a sled slot neither", async () => {
+    const { running } = await startRack({
+      slots: {
+        1: slot(NATIVE, { name: "nat", form: "chassis" }),
+        3: slot("./devices/probe.ts", { form: "sled" }),
+      },
+    });
+    const [nat, probe] = running.status();
+    expect(nat).toMatchObject({ name: "nat", state: "online", form: "chassis" });
+    expect(nat?.pid).toBeGreaterThan(0);
+    expect(nat?.pid).not.toBe(process.pid);
+    expect((await whoami(running, "nat")).pid).toBe(nat?.pid as number);
+    expect(probe !== undefined && ("form" in probe || "pid" in probe)).toBe(false);
+
+    await running.restart("nat");
+    const after = running.status()[0];
+    expect(after).toMatchObject({ form: "chassis", state: "online" });
+    expect(after?.pid).not.toBe(nat?.pid);
+    expect((await whoami(running, "nat")).pid).toBe(after?.pid as number);
+  });
+
+  // @doc docs/reference/reports.md#status
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+  test("a faulted chassis slot keeps its form, and has no process id while no instance is installed", async () => {
+    const { running, rec } = await startRack(
+      { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+      { faultInjection: true },
+    );
+    for (let n = 1; n <= 3; n++) {
+      await running.injectFault("nat", "crash");
+      await waitFor(() => rec.events.filter(poweredOn).length === n);
+    }
+    await running.injectFault("nat", "crash");
+    await waitFor(() => running.status()[0]?.state === "faulted");
+    const status = running.status()[0];
+    expect(status).toMatchObject({ form: "chassis", firmware: null, crashes: 4 });
+    expect(status !== undefined && "pid" in status).toBe(false);
+  });
+});
+
+describe("process groups", () => {
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#observation
+  test.skipIf(WINDOWS)(
+    "on Linux and macOS, a chassis child leads a process group of its own, which holds what its device starts and ends with its instance",
+    async () => {
+      const { running } = await startRack({
+        slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) },
+      });
+      const pid = running.status()[0]?.pid as number;
+      expect(await groupOf(pid)).toBe(pid);
+      const started = (await running.call("nat.native", "spawn", undefined)) as number;
+      expect(await groupOf(started)).toBe(pid);
+      await running.restart("nat");
+      await waitFor(() => !exists(started));
+    },
+  );
+});
+
+describe("the log", () => {
+  // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+  test("the log tells each child's start and exit, with its process id, and an inspection's at debug, which events() leaves out", async () => {
+    const { running, rec } = await startRack({
+      slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) },
+    });
+    const first = running.status()[0]?.pid as number;
+    expect(entries(rec, /^process \d+ started$/)).toEqual([
+      expect.objectContaining({ level: "info", device: "nat", data: { pid: first } }),
+    ]);
+
+    // A swap reads the new firmware's FRU data in a child of its own first.
+    await running.swap("nat");
+    const second = running.status()[0]?.pid as number;
+    const source = join(FIXTURES, "chassis", "native.ts");
+    const inspected = entries(rec, /^process \d+ started$/).filter((e) => e.level === "debug");
+    expect(inspected).toEqual([expect.objectContaining({ device: source })]);
+    const inspection = (inspected[0]?.data as { pid?: number } | undefined)?.pid;
+    expect([first, second]).not.toContain(inspection);
+    const rest = WINDOWS ? "its job object ends the rest" : "its process group was killed";
+    await waitFor(() => entries(rec, new RegExp(`^process ${first} `)).length === 2);
+    expect(entries(rec, new RegExp(`^process (${first}|${inspection}) ended`))).toEqual([
+      {
+        time: expect.any(Number),
+        level: "debug",
+        device: source,
+        message: `process ${inspection} ended by SIGKILL; ${rest}`,
+        data: { pid: inspection, signal: "SIGKILL" },
+      },
+      {
+        time: expect.any(Number),
+        level: "info",
+        device: "nat",
+        message: `process ${first} ended by SIGKILL; ${rest}`,
+        data: { pid: first, signal: "SIGKILL" },
+      },
+    ]);
+    const kept = running.events().map((record) => (record.type === "log" ? record.message : ""));
+    expect(kept).toContain(`process ${second} started`);
+    expect(kept.filter((message) => message.includes(`process ${inspection} `))).toEqual([]);
+  });
+
+  // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
+  // @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
+  test("a rack that runs as process 1 warns once, at its first chassis child, and a rack of sled devices doesn't", async () => {
+    setSeams({ processId: 1 });
+    const warning =
+      "the rack runs as process 1, so the processes of chassis devices that it ends stay zombies until it ends; run it under an init, such as docker run --init";
+    const sled = await startRack({ slots: { 1: slot(NATIVE, { name: "nat" }) } });
+    expect(entries(sled.rec, /process 1/)).toEqual([]);
+    const { rec } = await startRack({
+      slots: {
+        1: slot(NATIVE, { name: "one", form: "chassis" }),
+        3: slot(NATIVE, { name: "two", form: "chassis" }),
+      },
+    });
+    expect(entries(rec, /process 1,/)).toEqual([
+      { time: expect.any(Number), level: "warn", message: warning },
+    ]);
+  });
+});
+
+describe("calls, events, and streams", () => {
+  // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+  test.each([
+    ["sled", "chassis"],
+    ["chassis", "sled"],
+  ] as const)(
+    "a %s consumer calls a %s provider on a link, and takes its events",
+    async (consumer, provider) => {
+      const { running } = await startRack({
+        slots: {
+          1: slot("./devices/probe.ts", { form: provider }),
+          3: slot("./devices/relay.ts", { form: consumer }),
+        },
+      });
+      expect(running.status().map((s) => s.form ?? "sled")).toEqual([provider, consumer]);
+      expect(await running.call("relay.relay", "call", { member: "double", input: 21 })).toEqual({
+        ok: true,
+        value: 42,
+      });
+      expect(
+        await running.call("relay.relay", "call", { member: "echo", input: { a: [1, "b"] } }),
+      ).toEqual({ ok: true, value: { a: [1, "b"] } });
+      // A failure crosses with its code, its message, and its data.
+      expect(
+        await running.call("relay.relay", "call", {
+          member: "fail",
+          input: { code: "TEST_FAIL", message: "failed on purpose", data: { n: 1 } },
+        }),
+      ).toMatchObject({
+        ok: false,
+        code: "TEST_FAIL",
+        message: "failed on purpose",
+        data: { n: 1 },
+      });
+      for (let n = 1; n <= 3; n++) await running.call("probe.probe", "ping", { n });
+      await waitFor(
+        async () =>
+          ((await running.call("relay.relay", "received", undefined)) as number[]).length === 3,
+      );
+      expect(await running.call("relay.relay", "received", undefined)).toEqual([1, 2, 3]);
+    },
+  );
+
+  // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+  // @decision .agents/decisions/261118_071155-backplane-streams.md#streams-in-calls
+  test.each([
+    ["sled", "chassis"],
+    ["chassis", "sled"],
+  ] as const)(
+    "a %s client streams to and from a %s streamer, and rack.call() streams to it",
+    async (client, streamer) => {
+      const { running } = await startRack({
+        slots: {
+          1: slot("./devices/streamer.ts", { form: streamer }),
+          3: slot("./devices/stream-client.ts", { form: client }),
+        },
+      });
+      const MiB = 1024 * 1024;
+      const id = await running.call("stream-client.client", "upload", {
+        size: 2 * MiB,
+        chunk: 100 * 1024,
+      });
+      expect(await running.call("stream-client.client", "finished", id)).toMatchObject({
+        ok: true,
+        code: null,
+        total: 2 * MiB,
+      });
+      const opened = await running.call("stream-client.client", "open", {
+        args: { size: 5 * MiB, chunk: 64 * 1024 },
+      });
+      expect(await running.call("stream-client.client", "read", { id: opened })).toMatchObject({
+        ok: true,
+        code: null,
+        total: 5 * MiB,
+      });
+      const bytes = new Blob([new Uint8Array(3 * MiB).fill(2)]).stream();
+      expect(await running.call("streamer.streams", "consume", { bytes })).toMatchObject({
+        total: 3 * MiB,
+        sum: 6 * MiB,
+      });
+    },
+  );
+
+  // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+  // @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
+  test("calls sent in a burst before a hot swap of a chassis provider reach it in order, and the calls held for the swap the new instance", async () => {
+    const { running } = await startRack({
+      slots: {
+        1: slot("./devices/probe.ts"),
+        2: slot("./devices/counter.ts", { form: "chassis" }),
+        3: slot("./devices/pump.ts"),
+      },
+    });
+    const before = running.status()[1]?.pid;
+    const slow = running.call("counter.counter", "slowInc", 200);
+    await Bun.sleep(20);
+    const pumped = running.call("pump.pump", "incs", { n: 100, gapMs: 5 }) as Promise<{
+      values: number[];
+    }>;
+    await Bun.sleep(20);
+    await running.swap("counter");
+    const { values } = await pumped;
+    expect(typeof (await slow)).toBe("number");
+    // Strictly increasing: no call was lost or reordered, and the count crossed in the snapshot.
+    for (let i = 1; i < values.length; i++) {
+      expect(values[i] as number).toBeGreaterThan(values[i - 1] as number);
+    }
+    expect(await running.call("counter.counter", "get", undefined)).toMatchObject({ n: 101 });
+    expect(running.status()[1]?.pid).not.toBe(before);
+  });
+});
+
+describe("crashes", () => {
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test.each(["throw", "exit"] as const)(
+    "a crash by %s resets a chassis device, with the detail of a sled crash",
+    async (kind) => {
+      const { running, rec } = await startRack({
+        slots: { 1: slot("./devices/probe.ts", { form: "chassis" }) },
+      });
+      const before = running.status()[0]?.pid;
+      await running.call("probe.probe", "crash", kind).catch(() => undefined);
+      await waitFor(() => rec.events.filter(poweredOn).length === 1);
+      const crashed = entries(rec, /^probe crashed: /);
+      expect(crashed).toHaveLength(1);
+      if (kind === "throw") {
+        expect(crashed[0]?.message).toMatch(/^probe crashed: exited with code 1: /);
+        expect(crashed[0]?.message).toContain("thrown on purpose");
+      } else {
+        expect(crashed[0]?.message).toBe("probe crashed: exited with code 3");
+      }
+      expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, form: "chassis" });
+      expect(running.status()[0]?.pid).not.toBe(before);
+      expect(await running.call("probe.probe", "echo", "back")).toBe("back");
+    },
+  );
+
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  // @decision .agents/decisions/261119_205416-injected-faults.md#injectfault
+  test("an injected crash resets a chassis device, as it resets a sled one", async () => {
+    const { running, rec } = await startRack(
+      { slots: { 1: slot("./devices/probe.ts", { form: "chassis" }) } },
+      { faultInjection: true },
+    );
+    await running.injectFault("probe", "crash");
+    await waitFor(() => rec.events.filter(poweredOn).length === 1);
+    const crashed = entries(rec, /^probe crashed: /);
+    expect(crashed[0]?.message).toMatch(/^probe crashed: exited with code 1: /);
+    expect(crashed[0]?.message).toContain("injected crash");
+    expect(await running.call("probe.probe", "echo", "back")).toBe("back");
+  });
+
+  // A system that holds a crash's exit back, as GitHub's Ubuntu runners do, gives a bite of the
+  // event-loop watchdog first; Windows gives exit code 134.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#crashes-whose-exit-comes-late
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test("abort() in a chassis device while it serves resets its slot, and the other devices serve on", async () => {
+    const { running, rec } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/probe.ts"),
+          3: slot(NATIVE, { name: "nat", form: "chassis" }),
+        },
+      },
+      { watchdog: 1_000 },
+    );
+    const pid = running.status()[1]?.pid as number;
+    await running.call("nat.native", "abort", undefined);
+    expect(await running.call("probe.probe", "echo", "on")).toBe("on");
+    await waitFor(() => rec.events.filter(poweredOn).length === 1, 55_000);
+    const error = running.status()[1]?.error?.message ?? "";
+    const own = WINDOWS
+      ? `nat: instance process ${pid} exited with code 134`
+      : `nat: instance process ${pid} ended by SIGABRT`;
+    const bite = 'nat: watchdog "event loop" was not fed for 1000 ms';
+    expect([own, bite]).toContain(error);
+    expect(running.status()[1]).toMatchObject({ state: "online", crashes: 1 });
+    expect(await running.call("nat.native", "echo", "again")).toBe("again");
+    expect(await running.call("probe.probe", "echo", "on")).toBe("on");
+  }, 60_000);
+
+  // A system that holds the exit back fails the boot at its timeout instead.
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test("abort() while a chassis device loads fails the start with RACK_MANIFEST, and the test runner runs on", async () => {
+    const error = await errorOf(
+      startRack(
+        { slots: { 1: slot("./chassis/aborts-at-load.ts", { form: "chassis" }) } },
+        { hookTimeout: 5_000 },
+      ),
+    );
+    expect(error.code).toBe("RACK_MANIFEST");
+    const own = WINDOWS ? / exited with code 134$/ : / ended by SIGABRT$/;
+    expect(own.test(error.message) || /boot timed out after 5000 ms$/.test(error.message)).toBe(
+      true,
+    );
+  }, 30_000);
+
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test("abort() in a chassis device's powerOn fails the start with RACK_HOOK_FAILED", async () => {
+    const error = await errorOf(
+      startRack(
+        {
+          slots: {
+            1: slot(NATIVE, { name: "nat", form: "chassis", config: { abortIn: "powerOn" } }),
+          },
+        },
+        { hookTimeout: 5_000 },
+      ),
+    );
+    expect(error.code).toBe("RACK_HOOK_FAILED");
+  }, 30_000);
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test("a child that fails to start fails the start, naming why", async () => {
+    setSeams({ command: [join(FIXTURES, "chassis", "no-such-program")] });
+    const error = await errorOf(
+      startRack({ slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } }),
+    );
+    expect(error.code).toBe("RACK_MANIFEST");
+    expect(error.message).toContain("nat: instance process failed to start: ");
+  });
+});
+
+describe("the device's environment", () => {
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
+  // @decision .agents/decisions/261211_025602-chassis-details.md#buns-options-in-the-child
+  test("a chassis device gets the instance's environment, without the channel's variables and Bun's options, and the rack's working directory", async () => {
+    const set = {
+      BUN_OPTIONS: "--smol",
+      BUN_INSPECT_PRELOAD: join(FIXTURES, "chassis", "no-such-preload.ts"),
+      BUN_FEATURE_FLAG_NO_ORPHANS: "1",
+      RACKU_TEST_CHASSIS_ENV: "reaches both forms",
+    };
+    Object.assign(process.env, set);
+    let started: Awaited<ReturnType<typeof startRack>>;
+    try {
+      started = await startRack({
+        slots: {
+          1: slot(NATIVE, { name: "nat", form: "chassis" }),
+          3: slot(NATIVE, { name: "sledded" }),
+        },
+      });
+    } finally {
+      for (const name of Object.keys(set)) delete process.env[name];
+    }
+    const chassis = await whoami(started.running, "nat");
+    const sled = await whoami(started.running, "sledded");
+    expect(chassis.pid).not.toBe(sled.pid);
+    expect(chassis.cwd).toBe(sled.cwd);
+    expect(chassis.cwd).toBe(process.cwd());
+    const { BUN_OPTIONS, BUN_INSPECT_PRELOAD, BUN_FEATURE_FLAG_NO_ORPHANS, ...rest } = sled.env;
+    expect([BUN_OPTIONS, BUN_INSPECT_PRELOAD, BUN_FEATURE_FLAG_NO_ORPHANS]).toEqual([
+      set.BUN_OPTIONS,
+      set.BUN_INSPECT_PRELOAD,
+      set.BUN_FEATURE_FLAG_NO_ORPHANS,
+    ]);
+    expect(chassis.env).toEqual(rest);
+    expect(chassis.env.RACKU_TEST_CHASSIS_ENV).toBe("reaches both forms");
+    for (const name of [
+      "RACKU_CHASSIS_TOKEN",
+      "NODE_CHANNEL_FD",
+      "NODE_CHANNEL_SERIALIZATION_MODE",
+    ]) {
+      expect(name in chassis.env).toBe(false);
+    }
+  });
+});
+
+describe("the child's first message", () => {
+  // @doc docs/reference/errors.md#codes
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261210_082430-chassis-form.md#the-channel
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+  test.each([
+    ["another token", "wrong-token", "sent a wrong first message"],
+    ["no build", "no-build", "sent a wrong first message"],
+    [
+      "another build",
+      "other-build",
+      "is of build racku@0.0.0/protocol@0/bun@other, not the rack's ",
+    ],
+    ["none, as the child exits first", "exit", "exited with code 1 before its first message"],
+  ])(
+    "a first message with %s fails the start with RACK_MANIFEST, naming it",
+    async (_label, fault, detail) => {
+      setSeams({ command: testHost(fault) });
+      const error = await errorOf(
+        startRack({ slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } }),
+      );
+      expect(error.code).toBe("RACK_MANIFEST");
+      expect(error.message).toMatch(
+        new RegExp(`nat: instance process \\d+ ${RegExp.escape(detail)}`),
+      );
+      if (fault === "other-build") expect(error.message).toEndWith(`not the rack's ${bunBuild()}`);
+    },
+  );
+
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+  test("a first message with a field beside its token and its build passes", async () => {
+    setSeams({ command: testHost("extra-field") });
+    const { running } = await startRack({
+      slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) },
+    });
+    expect(await running.call("nat.native", "echo", "through")).toBe("through");
+  });
+
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#bounds
+  test("a child that sends no first message fails the start at hookTimeout", async () => {
+    setSeams({ command: testHost("silent") });
+    const error = await errorOf(
+      startRack(
+        { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+        { hookTimeout: 1_000 },
+      ),
+    );
+    expect(error.code).toBe("RACK_MANIFEST");
+    expect(error.message).toEndWith("nat: boot timed out after 1000 ms");
+  });
+});
+
+describe("what the bridge checks of its host", () => {
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+  test("a control message of the bridge's own kind from the child is dropped with the bridge's warning, once, and the rack acts on none", async () => {
+    setSeams({ command: testHost("forge") });
+    const { running, rec } = await startRack({
+      slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) },
+    });
+    expect(await running.call("nat.native", "echo", "serves")).toBe("serves");
+    const pid = running.status()[0]?.pid;
+    expect(pid).toBe((await whoami(running, "nat")).pid);
+    expect(pid).not.toBe(1);
+    expect(running.status()[0]).toMatchObject({ state: "online", crashes: 0 });
+    expect(entries(rec, /control port/)).toEqual([
+      {
+        time: expect.any(Number),
+        level: "warn",
+        device: "nat",
+        message: "dropped a message on the device's control port that its Worker host doesn't send",
+        data: { relay: "bridge" },
+      },
+    ]);
+  });
+
+  // @doc docs/reference/errors.md#codes
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test("an envelope that fails the bridge's check crashes only its instance, which resets", async () => {
+    setSeams({ command: testHost("malformed") });
+    const { running, rec } = await startRack({
+      slots: {
+        1: slot("./devices/probe.ts"),
+        3: slot(NATIVE, { name: "nat", form: "chassis" }),
+      },
+    });
+    const pid = running.status()[1]?.pid as number;
+    expect(await codeOf(running.call("nat.native", "echo", "malformed"))).toBe("RACK_DEVICE_FAULT");
+    await waitFor(() => rec.events.filter(poweredOn).length === 1);
+    expect(entries(rec, /^nat crashed: /).map((e) => e.message)).toEqual([
+      `nat crashed: process ${pid} failed: its host sent a malformed message`,
+    ]);
+    expect(await running.call("nat.native", "echo", "again")).toBe("again");
+    expect(await running.call("probe.probe", "echo", "on")).toBe("on");
+  });
+});
+
+describe("stuck instances", () => {
+  /**
+   * Runs `body` with racku's bridge in the fixture bridge, which holds back the end of its work
+   * while a file exists, and the file, which it removes when `body` ends.
+   */
+  async function holding(body: (held: string) => Promise<void>): Promise<void> {
+    const dir = await mkdtemp(join(tmpdir(), "racku-held-"));
+    const held = join(dir, "held");
+    await Bun.write(held, "held");
+    process.env.RACKU_TEST_HOLD_ENDED = held;
+    setSeams({ bridgeUrl: pathToFileURL(join(FIXTURES, "chassis", "bridge.ts")).href });
+    try {
+      await body(held);
+    } finally {
+      delete process.env.RACKU_TEST_HOLD_ENDED;
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/reference/errors.md#codes
+  // @doc docs/reference/reports.md#status
+  // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
+  test("a crashed chassis instance whose end outlasts hookTimeout is stuck, with its process id, and its device starts again only once it ends", async () => {
+    await holding(async (held) => {
+      const { running, rec } = await startRack(
+        { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+        { faultInjection: true, hookTimeout: 1_000 },
+      );
+      const pid = running.status()[0]?.pid as number;
+      const firmware = running.status()[0]?.firmware as string;
+      await running.injectFault("nat", "crash");
+      await waitFor(() => running.status()[0]?.state === "faulted");
+      const status = running.status()[0];
+      expect(status).toMatchObject({ form: "chassis", stuck: [{ firmware, pid, listeners: [] }] });
+      expect(status?.stuck[0]?.since).toBeGreaterThan(0);
+      expect(status !== undefined && "pid" in status).toBe(false);
+      const stuck = `nat: process ${pid} of firmware ${firmware}, or a process of its group, did not end within 1000 ms of the end of its instance; it is stuck`;
+      expect(entries(rec, /it is stuck/)).toEqual([
+        {
+          time: expect.any(Number),
+          level: "error",
+          message: `${stuck}. No other instance of nat starts until it ends; ending the process by its id, or a restart of the rack, ends it.`,
+          data: { pid },
+        },
+      ]);
+      const since = new Date(status?.stuck[0]?.since as number).toISOString();
+      const blocked = `nat: process ${pid} of firmware ${firmware} has been stuck since ${since}; nothing of it starts until that process and its group end, or the rack restarts`;
+      expect(entries(rec, /faulted instead of resetting/).map((e) => e.message)).toEqual([
+        `nat faulted instead of resetting: ${blocked}`,
+      ]);
+      expect(status?.error).toMatchObject({ code: "RACK_DEVICE_FAULT", message: blocked });
+      const refused = await errorOf(running.swap("nat"));
+      expect([refused.code, refused.message]).toEqual(["RACK_SWAP_REJECTED", blocked]);
+
+      await rm(held);
+      await waitFor(() => running.status()[0]?.stuck.length === 0);
+      // The swap's inspection of the firmware ran in a child too, which the fixture held as well.
+      expect(entries(rec, /^nat: the stuck process/)).toEqual([
+        {
+          time: expect.any(Number),
+          level: "info",
+          message: `nat: the stuck process of firmware ${firmware} ended`,
+          data: { pid, stuckMs: expect.any(Number) },
+        },
+      ]);
+      await running.swap("nat");
+      expect(running.status()[0]).toMatchObject({ state: "online", form: "chassis" });
+      expect(running.status()[0]?.pid).not.toBe(pid);
+    });
+  });
+
+  // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+  // @decision .agents/decisions/261117_062959-watchdog.md#biting
+  test("a chassis instance whose end outlasts hookTimeout after a bite faults its slot, naming its process", async () => {
+    await holding(async (held) => {
+      const { running, rec } = await startRack(
+        { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+        { faultInjection: true, hookTimeout: 1_000, watchdog: 1_000 },
+      );
+      const pid = running.status()[0]?.pid as number;
+      await running.injectFault("nat", "hang");
+      await waitFor(() => running.status()[0]?.state === "faulted", 10_000);
+      expect(entries(rec, /^nat faulted: /)).toEqual([
+        {
+          time: expect.any(Number),
+          level: "error",
+          message:
+            "nat faulted: its process did not end within 1000 ms of the watchdog, so it is stuck. A swap or a restart brings the device back once the process and its group end.",
+          data: { pid },
+        },
+      ]);
+      expect(running.status()[0]?.stuck).toEqual([
+        expect.objectContaining({ pid, firmware: expect.any(String) }),
+      ]);
+      await rm(held);
+      await waitFor(() => running.status()[0]?.stuck.length === 0);
+    });
+  }, 20_000);
+});
+
+describe("log entries across a process", () => {
+  /** A device's log entries whose message starts with `start`, as each receiver got them. */
+  function logged(
+    rec: Recorder,
+    seen: RackEvent[],
+    running: RackHandle,
+    device: string,
+    start: string,
+  ) {
+    const pick = (entry: { device?: string; message: string; data?: unknown; cut?: true }) =>
+      entry.device === device && entry.message.startsWith(start);
+    const shape = ({ message, data, cut }: { message: string; data?: unknown; cut?: true }) => ({
+      message,
+      data,
+      cut,
+    });
+    return {
+      logger: rec.logs.filter(pick).map(shape),
+      listener: seen.flatMap((event) =>
+        event.type === "log" && pick(event) ? [shape(event)] : [],
+      ),
+      feed: running
+        .events()
+        .flatMap((record) => (record.type === "log" && pick(record) ? [shape(record)] : [])),
+    };
+  }
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261212_043208-chassis-log-data.md#tests
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#tests
+  test("a chassis device's entries carry what a sled device's carry: its data as JSON writes it, and its message cut to 16,384 characters", async () => {
+    const { running, rec } = await startRack({
+      slots: {
+        1: slot(NATIVE, { name: "nat", form: "chassis" }),
+        3: slot(NATIVE, { name: "sledded" }),
+      },
+    });
+    const seen: RackEvent[] = [];
+    running.subscribe((event) => {
+      seen.push(event);
+    });
+    for (const name of ["nat", "sledded"]) {
+      await running.call(`${name}.native`, "logKinds", undefined);
+      await running.call(`${name}.native`, "log", { length: 64 * 1024 * 1024, char: "a" });
+      await running.call(`${name}.native`, "log", { length: 16_384, char: "b" });
+    }
+    await waitFor(() => logged(rec, seen, running, "nat", "b").logger.length === 1);
+    const kinds = logged(rec, seen, running, "nat", "kind ");
+    expect(kinds).toEqual(logged(rec, seen, running, "sledded", "kind "));
+    expect(kinds.logger).toHaveLength(10);
+    for (const receiver of [kinds.logger, kinds.listener, kinds.feed]) {
+      expect(receiver.filter((entry) => entry.message.endsWith(" with x"))).toEqual(
+        receiver
+          .filter((entry) => entry.message.endsWith(" with x"))
+          .map((entry) => ({ ...entry, data: { x: 1 }, cut: undefined })),
+      );
+      expect(receiver.filter((entry) => !entry.message.endsWith(" with x"))).toEqual(
+        receiver
+          .filter((entry) => !entry.message.endsWith(" with x"))
+          .map((entry) => ({ ...entry, data: {}, cut: undefined })),
+      );
+    }
+    const long = logged(rec, seen, running, "nat", "a").logger;
+    expect(long.map((entry) => [entry.message.length, entry.message.at(-1)])).toEqual([
+      [16_384, "…"],
+    ]);
+    expect(long).toEqual(logged(rec, seen, running, "sledded", "a").logger);
+    const whole = logged(rec, seen, running, "nat", "b").logger;
+    expect(whole).toEqual([{ message: "b".repeat(16_384), data: undefined, cut: undefined }]);
+    expect(whole).toEqual(logged(rec, seen, running, "sledded", "b").logger);
+  });
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
+  // @decision .agents/decisions/261212_043208-chassis-log-data.md#a-log-notice-that-cant-cross
+  test("a log notice whose message has 16,385 characters is dropped by a chassis device's host, with its warning, once, as the main thread drops it for a sled device", async () => {
+    const { running, rec } = await startRack({
+      slots: {
+        1: slot("./devices/forger.ts", { name: "cf", form: "chassis" }),
+        3: slot("./devices/forger.ts", { name: "sf" }),
+      },
+    });
+    const post = (device: string, message: string) =>
+      running.call(`${device}.forger`, "post", { op: "log", level: "info", message });
+    for (const device of ["cf", "sf"]) {
+      await post(device, "x".repeat(16_384));
+      await post(device, "y".repeat(16_385));
+      await post(device, "y".repeat(16_385));
+    }
+    await waitFor(() => entries(rec, /^dropped a message on/).length === 2);
+    expect(await running.call("cf.forger", "url", undefined)).toBeNull();
+    const warning =
+      "dropped a message on the device's control port that its Worker host doesn't send";
+    expect(entries(rec, /^dropped a message/)).toEqual([
+      {
+        time: expect.any(Number),
+        level: "warn",
+        device: "cf",
+        message: warning,
+        data: { relay: "host" },
+      },
+      { time: expect.any(Number), level: "warn", device: "sf", message: warning },
+    ]);
+    expect(rec.logs.filter((entry) => entry.message.startsWith("y"))).toEqual([]);
+    expect(rec.logs.filter((entry) => entry.message.startsWith("x")).map((e) => e.device)).toEqual([
+      "cf",
+      "sf",
+    ]);
+    expect(running.status().map((s) => [s.state, s.crashes])).toEqual([
+      ["online", 0],
+      ["online", 0],
+    ]);
+  });
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261212_043208-chassis-log-data.md#tests
+  test("a log notice whose data holds a SharedArrayBuffer is dropped by a chassis device's host, with its warning, once, as the main thread drops it for a sled device", async () => {
+    const { running, rec } = await startRack({
+      slots: {
+        1: slot("./devices/forger.ts", { name: "cf", form: "chassis" }),
+        3: slot("./devices/forger.ts", { name: "sf" }),
+      },
+    });
+    for (const device of ["cf", "sf"]) {
+      for (let n = 0; n < 2; n++) {
+        await running.call(`${device}.forger`, "post", {
+          op: "log",
+          level: "info",
+          message: "shared",
+          data: "<shared>",
+        });
+      }
+    }
+    await waitFor(() => entries(rec, /^dropped a message on/).length === 2);
+    expect(await running.call("cf.forger", "url", undefined)).toBeNull();
+    const warning =
+      "dropped a message on the device's control port that its Worker host doesn't send";
+    expect(entries(rec, /^dropped a message/)).toEqual([
+      {
+        time: expect.any(Number),
+        level: "warn",
+        device: "cf",
+        message: warning,
+        data: { relay: "host" },
+      },
+      { time: expect.any(Number), level: "warn", device: "sf", message: warning },
+    ]);
+    expect(entries(rec, /^shared$/)).toEqual([]);
+    expect(running.status().map((s) => [s.state, s.crashes])).toEqual([
+      ["online", 0],
+      ["online", 0],
+    ]);
+  });
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+  test("what a chassis device posts on its Worker's own channel is dropped by its host, with the main thread's warning, once", async () => {
+    const { running, rec } = await startRack({
+      slots: {
+        1: slot("./devices/poster.ts", { name: "cp", form: "chassis" }),
+        3: slot("./devices/poster.ts", { name: "sp" }),
+      },
+    });
+    for (const device of ["cp", "sp"]) {
+      await running.call(`${device}.counter`, "inc", undefined);
+      await running.call(`${device}.counter`, "slowInc", 0);
+    }
+    await waitFor(() => entries(rec, /^dropped a message that the device posted/).length === 2);
+    expect(await running.call("cp.counter", "inc", undefined)).toBe(3);
+    const warning = "dropped a message that the device posted on its Worker's channel";
+    expect(entries(rec, /^dropped a message/)).toEqual([
+      {
+        time: expect.any(Number),
+        level: "warn",
+        device: "cp",
+        message: warning,
+        data: { relay: "host" },
+      },
+      { time: expect.any(Number), level: "warn", device: "sp", message: warning },
+    ]);
+  });
+
+  // The host cuts its Worker's error before it reports the Worker's end, so the report crosses.
+  // @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
+  test("a chassis device whose Worker ends with an uncaught error of 2^28 characters crashes with the detail of its Worker's end, cut", async () => {
+    const { running, rec } = await startRack({
+      slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) },
+    });
+    await running.call("nat.native", "throwLong", { length: 2 ** 28 });
+    await waitFor(() => rec.events.filter(poweredOn).length === 1, 25_000);
+    const crashed = entries(rec, /^nat crashed: /);
+    expect(crashed).toHaveLength(1);
+    expect(crashed[0]?.message).toStartWith("nat crashed: exited with code 1: ");
+    expect(crashed[0]?.message).toEndWith("…");
+    expect(running.status()[0]?.error).toMatchObject({
+      code: "RACK_DEVICE_FAULT",
+      message: expect.stringMatching(/^nat: instance exited with code 1: /),
+    });
+    expect(await running.call("nat.native", "echo", "again")).toBe("again");
+  }, 30_000);
+});
+
+describe("values that can't cross", () => {
+  // @doc docs/reference/errors.md#codes
+  // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+  test("a call whose input, or a result whose value, holds a SharedArrayBuffer fails at once, and the chassis device serves on", async () => {
+    const { running } = await startRack({
+      slots: {
+        1: slot(NATIVE, { name: "nat", form: "chassis" }),
+        3: slot(NATIVE, { name: "sledded" }),
+      },
+    });
+    const input = await errorOf(
+      running.call("nat.native", "echo", { buffer: new SharedArrayBuffer(8) }),
+    );
+    expect([input.code, input.message]).toEqual([
+      "RACK_INVALID_INPUT",
+      "nat: the input holds a value that can't cross a process",
+    ]);
+    const output = await errorOf(running.call("nat.native", "shared", undefined));
+    expect([output.code, output.message]).toEqual([
+      "RACK_INVALID_OUTPUT",
+      "nat: the output holds a value that can't cross a process",
+    ]);
+    // Between threads of the rack's process, the buffer is shared.
+    expect(await running.call("sledded.native", "shared", undefined)).toEqual({
+      buffer: expect.any(SharedArrayBuffer),
+    });
+    expect(await running.call("nat.native", "echo", "on")).toBe("on");
+    expect(running.status()[0]).toMatchObject({ state: "online", crashes: 0 });
+  });
+
+  // @doc docs/reference/errors.md#codes
+  // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
+  test("a boot whose configuration holds a SharedArrayBuffer fails the start with RACK_INVALID_CONFIG", async () => {
+    const config = { buffer: new SharedArrayBuffer(8) };
+    const error = await errorOf(
+      startRack({ slots: { 1: slot(NATIVE, { name: "nat", form: "chassis", config }) } }),
+    );
+    expect([error.code, error.message]).toEqual([
+      "RACK_INVALID_CONFIG",
+      "nat: the boot request holds a value that can't cross a process",
+    ]);
+  });
+});
+
+describe("the counters", () => {
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+  test("a chassis device that idles is fed by its counters, which its child sends every 100 ms: its shortest watchdog doesn't bite", async () => {
+    const { running, rec } = await startRack(
+      { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+      { watchdog: 1_000 },
+    );
+    const fed = running.status()[0]?.watchdogs[0]?.lastFed as number;
+    await Bun.sleep(3_000);
+    expect(rec.events.filter((event) => event.type === "fault")).toEqual([]);
+    expect(running.status()[0]?.watchdogs[0]?.lastFed).toBeGreaterThan(fed);
+    expect(await running.call("nat.native", "echo", "awake")).toBe("awake");
+  });
+});

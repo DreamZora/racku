@@ -5,6 +5,7 @@
  * @decision .agents/decisions/261115_232410-p0-scope-and-toolchain-bun-1-4-4.md#p0-scope
  * @decision .agents/decisions/261115_222025-p0-api-details.md#standard-devices
  * @decision .agents/decisions/261118_071513-http-panel-device.md#the-device
+ * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
  */
 import { type SlotSpec, slot } from "../manifest.ts";
 
@@ -25,6 +26,13 @@ export {
 export interface StdDeviceOptions {
   /** Device name; defaults to the model name. */
   name?: string;
+  /**
+   * How the device's instances run: `"sled"`, the default, each in a Worker of the rack's process,
+   * or `"chassis"`, each in a child process of its own, as `slot()` takes it.
+   *
+   * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+   */
+  form?: "sled" | "chassis";
 }
 
 /** Configuration of the `sqlite` device. */
@@ -40,22 +48,28 @@ export interface SqliteConfig {
  * Mounts `memkv`, an in-memory `kv/v1` store whose entries survive swaps and hot reloads but
  * not crash resets or restarts.
  *
- * @param options Device name.
+ * @param options Device name and form.
  * @returns The mount description.
+ * @throws RackError `RACK_MANIFEST` when the name or the form is malformed.
  */
 export function memkv(options: StdDeviceOptions = {}): SlotSpec {
-  return slot(new URL("./memkv.ts", import.meta.url), { name: options.name });
+  return slot(new URL("./memkv.ts", import.meta.url), { name: options.name, form: options.form });
 }
 
 /**
  * Mounts `sqlite`, a `sql/v1` database on `bun:sqlite`.
  *
  * @param config The database path.
- * @param options Device name.
+ * @param options Device name and form.
  * @returns The mount description.
+ * @throws RackError `RACK_MANIFEST` when the name or the form is malformed.
  */
 export function sqlite(config: SqliteConfig, options: StdDeviceOptions = {}): SlotSpec {
-  return slot(new URL("./sqlite.ts", import.meta.url), { name: options.name, config });
+  return slot(new URL("./sqlite.ts", import.meta.url), {
+    name: options.name,
+    config,
+    form: options.form,
+  });
 }
 
 /** A certificate and its key for the HTTP panel: PEM files, relative to the base directory. */
@@ -118,10 +132,15 @@ export interface HttpPanelConfig {
  * routes to; in a scanned rack, list it in `roots`.
  *
  * @param config The address, the routes, the limits, and the certificates.
- * @param options Device name, for a rack with several panels.
+ * @param options Device name, for a rack with several panels, and form.
  * @returns The mount description.
+ * @throws RackError `RACK_MANIFEST` when the name or the form is malformed.
  * @decision .agents/decisions/261118_071513-http-panel-device.md#the-device
  */
 export function httpPanel(config: HttpPanelConfig, options: StdDeviceOptions = {}): SlotSpec {
-  return slot(new URL("./http-panel.ts", import.meta.url), { name: options.name, config });
+  return slot(new URL("./http-panel.ts", import.meta.url), {
+    name: options.name,
+    config,
+    form: options.form,
+  });
 }

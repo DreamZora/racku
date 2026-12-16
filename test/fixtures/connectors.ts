@@ -446,3 +446,39 @@ export const Located = connector("test.located/v1", {
     v.object({ device: ImportMetaPaths, helper: ImportMetaPaths, text: v.string() }),
   ),
 });
+
+/**
+ * A device of the tests of the `chassis` form, in `test/fixtures/chassis/`: it ends its process
+ * with `abort()`, tells where it runs, starts a process of its own, and logs.
+ *
+ * @decision .agents/decisions/261210_082430-chassis-form.md#tests
+ */
+export const Native = connector("test.native/v1", {
+  echo: rpc(v.unknown(), v.unknown()),
+  /** Ends the device's process with `process.abort()`, from a task once the call has answered. */
+  abort: rpc(v.undefined(), v.undefined()),
+  /** The device's process id, working directory, and environment. */
+  whoami: rpc(
+    v.undefined(),
+    v.object({ pid: v.number(), cwd: v.string(), env: v.record(v.string(), v.string()) }),
+  ),
+  /** Starts a program that runs a minute, without `detached`, and gives its process id. */
+  spawn: rpc(v.undefined(), v.number()),
+  /** Logs at `info` a message of `length` characters, all `char`, with `data` when given. */
+  log: rpc(
+    v.object({ length: v.number(), char: v.optional(v.string()), data: v.optional(v.unknown()) }),
+    v.undefined(),
+  ),
+  /**
+   * Logs, at `info`, an entry `kind <name>` for each of five values that can't cross a process, a
+   * `SharedArrayBuffer`, a `Blob`, a `File`, a `WebAssembly.Module`, and a shared
+   * `WebAssembly.Memory`, alone as its data, and `kind <name> with x` with a field `x: 1` of its own.
+   */
+  logKinds: rpc(v.undefined(), v.undefined()),
+  /** Returns `{ buffer }`, a `SharedArrayBuffer` of 8 bytes. */
+  shared: rpc(v.undefined(), v.unknown()),
+  /** Throws, from a task, an uncaught error whose message has `length` characters. */
+  throwLong: rpc(v.object({ length: v.number() }), v.undefined()),
+  ping: rpc(v.object({ n: v.number() }), v.undefined()),
+  pinged: event(v.object({ n: v.number() })),
+});

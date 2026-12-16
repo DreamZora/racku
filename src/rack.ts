@@ -29,13 +29,17 @@
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+ * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+ * @decision .agents/decisions/261210_082430-chassis-form.md#observation
+ * @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Dirent } from "node:fs";
 import { readdir, rename, stat, unlink } from "node:fs/promises";
 import { basename, join, relative, resolve as resolvePath, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { Backplane, type EveryWiring, type Slot } from "./backplane.ts";
+import { Backplane, type Slot as BaseSlot, type EveryWiring } from "./backplane.ts";
+import { processId } from "./chassis/entries.ts";
 import { type ConnectorInfo, isConnectorId } from "./connector.ts";
 import { alive, type Control, openControl } from "./control.ts";
 import type { CallOptions } from "./device.ts";
@@ -56,7 +60,7 @@ import {
   type PackagedBuild,
   sweepFirmware,
 } from "./firmware.ts";
-import { Instance, type InstanceHost, timedOut, type Wire } from "./instance.ts";
+import { type Form, Instance, type InstanceHost, timedOut, type Wire } from "./instance.ts";
 import { consoleLogger, type LogEntry, type Logger } from "./log.ts";
 import {
   checkDeviceName,
@@ -424,6 +428,16 @@ export async function start(
 
 type Phase = "starting" | "running" | "stopping" | "stopped";
 
+/**
+ * One occupied slot of the rack, as the backplane knows it, with the form of the instance that it
+ * runs or ran last, in which every new instance of its device starts.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+ */
+interface Slot extends BaseSlot {
+  form: Form;
+}
+
 interface Layout {
   name: string;
   u: number;
@@ -533,6 +547,8 @@ class Rack implements InstanceHost {
   readonly #outsideFrus = new Map<string, { fru: Fru; config: unknown; hash: string }>();
   /** Keys of the warnings that #warnOnce gave. */
   readonly #warned = new Set<string>();
+  /** The warning that the rack runs as process 1 was given, at its first chassis child. */
+  #warnedProcessOne = false;
   /** The models that `devices` gave at the last scan, for reloads of hot-plug devices alone. */
   #fixedModels: Map<string, ModelSource> | undefined;
   /** The instances of the last layout with hot-plug devices, fixed ones at their new slots. */
@@ -809,6 +825,11 @@ class Rack implements InstanceHost {
       message,
     );
     if (deliberate) return;
+    // The rack waits for what ends after the crash, as for the thread of an instance that it ends,
+    // before the device starts again: a chassis child's process group, which its bridge reports
+    // after the exit. A sled Worker's thread has stopped already.
+    // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
+    if (instance.fru !== undefined) void this.#end(instance, instance.fru.name);
     this.#log("error", `${instance.slot} crashed: ${detail}`, {
       firmware: instance.firmware.hash,
     });
@@ -894,6 +915,15 @@ class Rack implements InstanceHost {
         error,
         reset: false,
       });
+      if (instance.form === "chassis") {
+        // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+        this.#log(
+          "error",
+          `${slot.name} faulted: its process did not end within ${this.#hookTimeout} ms of the watchdog, so it is stuck. A swap or a restart brings the device back once the process and its group end.`,
+          instance.pid === undefined ? undefined : { pid: instance.pid },
+        );
+        return;
+      }
       this.#log(
         "error",
         `${slot.name} faulted: its Worker did not stop within ${this.#hookTimeout} ms of the watchdog, so its thread is stuck in native code. A swap or a restart brings the device back once the thread stops; only a restart of the rack reclaims a thread that never stops.`,
@@ -1239,6 +1269,7 @@ class Rack implements InstanceHost {
           entry.u,
           entry.spec.config,
           "RACK_MANIFEST",
+          entry.spec.form ?? "sled",
         ).catch((error: unknown) => {
           throw this.#outsideFailure(firmware, error);
         });
@@ -1755,8 +1786,9 @@ class Rack implements InstanceHost {
    * @decision .agents/decisions/261117_185131-ending-instances.md#inspecting-firmware
    * @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
    */
-  async #describe(firmware: Firmware, config?: unknown): Promise<Fru> {
-    // Firmware whose needs don't come from the configuration describes the same for any.
+  async #describe(firmware: Firmware, config?: unknown, form: Form = "sled"): Promise<Fru> {
+    // Firmware whose needs don't come from the configuration describes the same for any, in
+    // either form.
     const plain = this.#described.get(firmware.hash);
     if (plain !== undefined && !plain.computedNeeds) return plain;
     const key = describedKey(firmware, config);
@@ -1766,7 +1798,8 @@ class Rack implements InstanceHost {
     if (stuck !== undefined) {
       throw new RackError("RACK_MANIFEST", this.#stuckMessage(firmware.source, stuck));
     }
-    const instance = new Instance(firmware, firmware.source, this);
+    this.#noteForm(form);
+    const instance = new Instance(firmware, firmware.source, this, form);
     try {
       const fru = await instance.describe(this.#hookTimeout, this.#baseDir, config);
       const keep = fru.computedNeeds ? key : firmware.hash;
@@ -2126,6 +2159,23 @@ class Rack implements InstanceHost {
     await Promise.all(work);
   }
 
+  /**
+   * Warns once for the start of the rack, at its first `chassis` child, when the rack runs as
+   * process 1, such as a container's first process without an init: it receives the processes of
+   * the groups that it kills, which Bun doesn't reap, so each stays a zombie until the rack ends.
+   *
+   * @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
+   * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+   */
+  #noteForm(form: Form): void {
+    if (form !== "chassis" || this.#warnedProcessOne || processId() !== 1) return;
+    this.#warnedProcessOne = true;
+    this.#log(
+      "warn",
+      "the rack runs as process 1, so the processes of chassis devices that it ends stay zombies until it ends; run it under an init, such as docker run --init",
+    );
+  }
+
   /** Logs a warning once per key, for the life of the rack. */
   #warnOnce(key: string, message: string): void {
     if (this.#warned.has(key)) return;
@@ -2414,7 +2464,9 @@ class Rack implements InstanceHost {
       const firmware = await build.catch((error: unknown) => {
         throw new RackError("RACK_SWAP_REJECTED", messageOf(error));
       });
-      const name = spec.name ?? (await this.#describeForSwap(firmware, spec.config)).model;
+      const name =
+        spec.name ??
+        (await this.#describeForSwap(firmware, spec.config, spec.form ?? "sled")).model;
       if (devices.has(name)) {
         throw new RackError(
           "RACK_SWAP_REJECTED",
@@ -2687,7 +2739,7 @@ class Rack implements InstanceHost {
     let members: Member[];
     let cold: boolean;
     try {
-      const fru = await this.#describeForSwap(firmware, slot.config);
+      const fru = await this.#describeForSwap(firmware, slot.config, slot.form);
       members = await this.#groupFor(slot, firmware, source, fru, builds);
       cold = members.length > 1 || slot.fru.swap === "cold" || fru.swap === "cold";
     } catch (error) {
@@ -2758,10 +2810,10 @@ class Rack implements InstanceHost {
     }
   }
 
-  /** Reads what a firmware declares, with the error code of a swap. */
-  async #describeForSwap(firmware: Firmware, config?: unknown): Promise<Fru> {
+  /** Reads what a firmware declares, in the device's form, with the error code of a swap. */
+  async #describeForSwap(firmware: Firmware, config: unknown, form: Form): Promise<Fru> {
     try {
-      return await this.#describe(firmware, config);
+      return await this.#describe(firmware, config, form);
     } catch (error) {
       throw new RackError("RACK_SWAP_REJECTED", asRackError(error).message);
     }
@@ -2823,7 +2875,7 @@ class Rack implements InstanceHost {
           );
         }
         members.push({ slot: consumer, firmware: next, source: consumer.source });
-        frus.set(consumer.name, await this.#describeForSwap(next, consumer.config));
+        frus.set(consumer.name, await this.#describeForSwap(next, consumer.config, consumer.form));
       }
     }
     return members;
@@ -2890,7 +2942,14 @@ class Rack implements InstanceHost {
       for (const m of ordered) {
         neos.set(
           m.slot,
-          await this.#boot(m.firmware, m.slot.name, m.slot.u, m.slot.config, "RACK_SWAP_REJECTED"),
+          await this.#boot(
+            m.firmware,
+            m.slot.name,
+            m.slot.u,
+            m.slot.config,
+            "RACK_SWAP_REJECTED",
+            m.slot.form,
+          ),
         );
       }
       const frus = new Map(
@@ -2937,10 +2996,16 @@ class Rack implements InstanceHost {
     // @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
     const jammed = ordered.find((m) => this.#stuckDevice(m.slot.name) !== undefined);
     if (jammed !== undefined) {
-      failure = new RackError(
-        "RACK_DEVICE_FAULT",
-        `${jammed.slot.name}: the old instance's thread did not stop within ${this.#hookTimeout} ms; it is stuck in native code`,
-      );
+      failure =
+        this.#stuckDevice(jammed.slot.name)?.form === "chassis"
+          ? new RackError(
+              "RACK_DEVICE_FAULT",
+              `${jammed.slot.name}: the old instance's process did not end within ${this.#hookTimeout} ms; it is stuck`,
+            )
+          : new RackError(
+              "RACK_DEVICE_FAULT",
+              `${jammed.slot.name}: the old instance's thread did not stop within ${this.#hookTimeout} ms; it is stuck in native code`,
+            );
     } else {
       for (const m of ordered) {
         const neo = neos.get(m.slot) as Instance;
@@ -3048,6 +3113,7 @@ class Rack implements InstanceHost {
     outcome: { state: "online" | "degraded"; error?: string } = { state: "online" },
   ): Promise<void> {
     slot.installed = instance;
+    slot.form = instance.form;
     slot.firmware = firmware;
     slot.fru = instance.fru as Fru;
     slot.model = slot.fru.model;
@@ -3097,6 +3163,7 @@ class Rack implements InstanceHost {
           m.slot.u,
           m.slot.config,
           "RACK_SWAP_REJECTED",
+          m.slot.form,
         );
         instance.wiring = was.fields.wiring;
         await this.#startReplacement(m.slot, instance, states.get(m.slot));
@@ -3136,7 +3203,7 @@ class Rack implements InstanceHost {
       const firmware = await build.catch((error: unknown) => {
         throw new RackError("RACK_SWAP_REJECTED", messageOf(error));
       });
-      const fru = await this.#describeForSwap(firmware, slot.config);
+      const fru = await this.#describeForSwap(firmware, slot.config, slot.form);
       members = await this.#groupFor(slot, firmware, slot.source, fru, builds);
     } catch (error) {
       throw this.#swapFailed(name, "swap", from, null, asRackError(error), slot, "restart");
@@ -3221,7 +3288,14 @@ class Rack implements InstanceHost {
       handover = { bound, stopped };
     };
     try {
-      neo = await this.#boot(firmware, slot.name, slot.u, slot.config, "RACK_SWAP_REJECTED");
+      neo = await this.#boot(
+        firmware,
+        slot.name,
+        slot.u,
+        slot.config,
+        "RACK_SWAP_REJECTED",
+        slot.form,
+      );
       const fru = neo.fru as Fru;
       if (fru.height !== slot.height) {
         this.#checkLayout(
@@ -3352,6 +3426,7 @@ class Rack implements InstanceHost {
     // Requests are make-before-break: the routes switch to the new instance in one step.
     // @decision .agents/decisions/261112_035943-hot-swap.md#the-swap-sequence
     slot.installed = neo;
+    slot.form = neo.form;
     slot.firmware = firmware;
     slot.fru = neo.fru as Fru;
     slot.model = slot.fru.model;
@@ -3446,7 +3521,14 @@ class Rack implements InstanceHost {
   ): Promise<void> {
     let instance: Instance | undefined;
     try {
-      instance = await this.#boot(firmware, spec.name, u, spec.config, "RACK_SWAP_REJECTED");
+      instance = await this.#boot(
+        firmware,
+        spec.name,
+        u,
+        spec.config,
+        "RACK_SWAP_REJECTED",
+        spec.form ?? "sled",
+      );
       const fru = instance.fru as Fru;
       checkDeviceName(fru.name);
       if (this.#slots.has(fru.name)) {
@@ -3601,7 +3683,7 @@ class Rack implements InstanceHost {
       if (firmware === undefined || !(await Bun.file(firmware.path).exists())) {
         throw reject(`firmware ${record.from} of ${record.device} is no longer kept`);
       }
-      const fru = await this.#describeForSwap(firmware, member.config);
+      const fru = await this.#describeForSwap(firmware, member.config, member.form);
       // A rollback restores code only: the plan, with every need and its wire, stays as it runs.
       // Connectors may differ, as when a group undoes a contract change; the replacement checks them.
       const needs = (info: Fru) => Object.keys(info.needs).sort().join(",");
@@ -3614,7 +3696,7 @@ class Rack implements InstanceHost {
     }
     const only = members[0] as Member;
     if (members.length === 1 && only.slot.fru.swap !== "cold") {
-      const fru = await this.#describeForSwap(only.firmware, only.slot.config);
+      const fru = await this.#describeForSwap(only.firmware, only.slot.config, only.slot.form);
       if (fru.swap !== "cold") {
         const from = only.slot.installed?.firmware.hash ?? null;
         await this.#swapSlot(only.slot, only.firmware, only.source);
@@ -3827,6 +3909,7 @@ class Rack implements InstanceHost {
     u: number,
     config: unknown,
     code: "RACK_MANIFEST" | "RACK_SWAP_REJECTED",
+    form: Form,
   ): Promise<Instance> {
     // @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
     if (name !== undefined) await this.#stopping(name);
@@ -3836,7 +3919,8 @@ class Rack implements InstanceHost {
     if (stuck !== undefined) {
       throw new RackError("RACK_SWAP_REJECTED", this.#stuckMessage(name ?? firmware.source, stuck));
     }
-    const instance = new Instance(firmware, name ?? firmware.source, this);
+    this.#noteForm(form);
+    const instance = new Instance(firmware, name ?? firmware.source, this, form);
     this.#instances.add(instance);
     try {
       await instance.boot({
@@ -3995,26 +4079,52 @@ class Rack implements InstanceHost {
   #addStuck(instance: Instance, device: string | undefined): void {
     const stuck: Stuck = {
       device,
+      form: instance.form,
       firmware: instance.firmware.hash,
       since: instance.terminatedAt ?? Date.now(),
     };
+    if (instance.pid !== undefined) stuck.pid = instance.pid;
     this.#stuck.set(instance, stuck);
     const what = device ?? instance.firmware.source;
-    const message = `${what}: the thread of firmware ${stuck.firmware} did not stop within ${this.#hookTimeout} ms of its termination; it is stuck in native code`;
-    const blocks =
-      device === undefined
-        ? "The rack doesn't load this firmware again until the thread stops"
-        : `No other instance of ${device} starts until the thread stops`;
-    this.#log(
-      "error",
-      `${message}. ${blocks}; only a restart of the rack reclaims a thread that never stops.`,
-    );
+    let message: string;
+    if (stuck.form === "chassis") {
+      // A chassis instance's child, or a process of its group, outlived its kill; the entry names
+      // its id, by which an operator ends it.
+      // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+      message = `${what}: ${processOf(stuck)} of firmware ${stuck.firmware}, or a process of its group, did not end within ${this.#hookTimeout} ms of the end of its instance; it is stuck`;
+      const blocks =
+        device === undefined
+          ? "The rack doesn't load this firmware again until it ends"
+          : `No other instance of ${device} starts until it ends`;
+      this.#log(
+        "error",
+        `${message}. ${blocks}; ending the process by its id, or a restart of the rack, ends it.`,
+        stuck.pid === undefined ? undefined : { pid: stuck.pid },
+      );
+    } else {
+      message = `${what}: the thread of firmware ${stuck.firmware} did not stop within ${this.#hookTimeout} ms of its termination; it is stuck in native code`;
+      const blocks =
+        device === undefined
+          ? "The rack doesn't load this firmware again until the thread stops"
+          : `No other instance of ${device} starts until the thread stops`;
+      this.#log(
+        "error",
+        `${message}. ${blocks}; only a restart of the rack reclaims a thread that never stops.`,
+      );
+    }
     if (device !== undefined) {
       const error = reportedOf(new RackError("RACK_DEVICE_FAULT", message));
       this.#emit({ type: "fault", device, firmware: stuck.firmware, error, reset: false });
     }
     void instance.closed.then(() => {
       if (!this.#stuck.delete(instance)) return;
+      if (stuck.form === "chassis") {
+        this.#log("info", `${what}: the stuck process of firmware ${stuck.firmware} ended`, {
+          ...(stuck.pid === undefined ? {} : { pid: stuck.pid }),
+          stuckMs: Date.now() - stuck.since,
+        });
+        return;
+      }
       this.#log("info", `${what}: the stuck thread of firmware ${stuck.firmware} stopped`, {
         stuckMs: Date.now() - stuck.since,
       });
@@ -4038,6 +4148,10 @@ class Rack implements InstanceHost {
   /** Why nothing of `what` starts while `stuck` runs. */
   #stuckMessage(what: string, stuck: Stuck): string {
     const since = new Date(stuck.since).toISOString();
+    if (stuck.form === "chassis") {
+      // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+      return `${what}: ${processOf(stuck)} of firmware ${stuck.firmware} has been stuck since ${since}; nothing of it starts until that process and its group end, or the rack restarts`;
+    }
     return `${what}: a thread of firmware ${stuck.firmware} has been stuck in native code since ${since}; nothing of it starts until that thread stops, or the rack restarts`;
   }
 
@@ -4144,6 +4258,7 @@ class Rack implements InstanceHost {
             slot.u,
             slot.config,
             "RACK_MANIFEST",
+            slot.form,
           );
           instance.wiring = slot.wiring;
           await this.#backplane.connect(instance);
@@ -4153,6 +4268,7 @@ class Rack implements InstanceHost {
             return;
           }
           slot.installed = instance;
+          slot.form = instance.form;
           slot.fru = instance.fru as Fru;
           // The state is final before the install awaits, so status() never shows a fallback
           // online in between.
@@ -4202,13 +4318,22 @@ class Rack implements InstanceHost {
         watchdogs: slot.installed?.watchdogs ?? [],
         stuck: [...this.#stuck]
           .filter(([, stuck]) => stuck.device === slot.name)
-          .map(([instance, { firmware, since }]) => ({
+          .map(([instance, { firmware, since, pid }]) => ({
             firmware,
             since,
+            ...(pid === undefined ? {} : { pid }),
             listeners: this.#listenerStatus(instance, true),
           })),
         listeners: this.#listenerStatus(slot.installed),
       };
+      // The form of a chassis device, and its installed instance's process id; neither for sled.
+      // @decision .agents/decisions/261210_082430-chassis-form.md#observation
+      // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+      if (slot.form === "chassis") {
+        status.form = "chassis";
+        const pid = slot.installed?.pid;
+        if (pid !== undefined) status.pid = pid;
+      }
       const owner = owners.get(slot.name);
       if (owner !== undefined) status.owner = owner;
       if (slot.hotplug) status.hotplug = true;
@@ -4661,10 +4786,15 @@ interface Address extends Omit<InheritedListener, "held"> {
   device: string;
 }
 
-/** A stuck thread: the instance's {@link StuckThread} status, and the device it belongs to. */
+/**
+ * A stuck thread: the instance's {@link StuckThread} status, and the device it belongs to. For a
+ * `chassis` instance, its child or a process of its group, which `pid` names when the bridge
+ * reported it.
+ */
 interface Stuck extends Omit<StuckThread, "listeners"> {
   /** As in {@link Ending}; a stuck thread without a device keeps its firmware from loading. */
   device: string | undefined;
+  form: Form;
 }
 
 interface Booted {
@@ -4749,14 +4879,19 @@ interface Member {
 interface SlotRecord {
   /** It had an instance, alive or not, to start again. */
   running: boolean;
-  fields: Pick<Slot, "firmware" | "fru" | "model" | "height" | "wiring" | "source">;
+  fields: Pick<Slot, "firmware" | "fru" | "model" | "height" | "wiring" | "source" | "form">;
+}
+
+/** A stuck `chassis` child, as the rack's messages name it: by its process id, when known. */
+function processOf(stuck: Stuck): string {
+  return stuck.pid === undefined ? "the bridge" : `process ${stuck.pid}`;
 }
 
 function snapshotOf(slot: Slot): SlotRecord {
-  const { firmware, fru, model, height, wiring, source } = slot;
+  const { firmware, fru, model, height, wiring, source, form } = slot;
   return {
     running: slot.installed !== null,
-    fields: { firmware, fru, model, height, wiring, source },
+    fields: { firmware, fru, model, height, wiring, source, form },
   };
 }
 
@@ -4949,6 +5084,7 @@ function refuse(where: string, input: unknown, options: CallOptions): Promise<ne
 function newSlot({ u, config, firmware, instance, hotplug = false }: Booted): Slot {
   const fru = instance.fru as Fru;
   return {
+    form: instance.form,
     name: fru.name,
     u,
     height: fru.height,

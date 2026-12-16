@@ -6,8 +6,8 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { slot } from "racku";
-import { Kv, memkv, Sql, sqlite } from "racku/std";
+import { RackError, slot } from "racku";
+import { httpPanel, Kv, memkv, Sql, sqlite } from "racku/std";
 import { describeConnector } from "../src/connector.ts";
 import { buildFirmware } from "../src/firmware.ts";
 import { errorOf, FIXTURES, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
@@ -38,6 +38,30 @@ describe("standard connectors", () => {
       name: "db",
       config: { path: "x.db" },
     });
+  });
+
+  // @doc docs/reference/api.md#standard-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  test("the factories take the form of the device, and refuse any other than sled and chassis", () => {
+    expect(memkv({ form: "chassis" }).form).toBe("chassis");
+    expect(sqlite({ path: "x.db" }, { form: "chassis" })).toMatchObject({
+      form: "chassis",
+      config: { path: "x.db" },
+    });
+    expect(httpPanel({ port: 0, routes: {} }, { name: "web", form: "sled" })).toMatchObject({
+      name: "web",
+      form: "sled",
+    });
+    expect(memkv().form).toBeUndefined();
+    for (const make of [
+      () => memkv({ form: "worker" as never }),
+      () => sqlite({ path: "x.db" }, { form: "worker" as never }),
+      () => httpPanel({ port: 0, routes: {} }, { form: "worker" as never }),
+    ]) {
+      expect(make).toThrow(
+        new RackError("RACK_MANIFEST", 'form must be "sled" or "chassis", not "worker"'),
+      );
+    }
   });
 
   // @decision .agents/decisions/261115_232410-p0-scope-and-toolchain-bun-1-4-4.md#firmware-build

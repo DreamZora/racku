@@ -663,6 +663,21 @@ export function forgedControl(side: RelaySide): LogNotice {
 }
 
 /**
+ * The warning of the host that dropped a message that its device's code, or a library through
+ * `parentPort`, posted on its Worker's own channel, which racku uses for nothing but the Worker's
+ * first message, with the text of the rack's main thread's warning for a `sled` device, which the
+ * host logs once for the instance. The host does for the device's Worker in the child what the
+ * main thread does for a `sled` Worker, and passes the warning to the rack.
+ *
+ * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
+ */
+export function foreignPost(): LogNotice {
+  return relayEntry("warn", "dropped a message that the device posted on its Worker's channel", {
+    relay: "host",
+  });
+}
+
+/**
  * The error of the bridge that dropped a message that the rack sent on the device's control port,
  * whose fields that the bridge reads fail, or which can't cross a process and which the bridge
  * can't refuse, as it refuses a request: such as an answer that succeeded. Only a defect of

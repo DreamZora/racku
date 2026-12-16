@@ -86,6 +86,60 @@ describe("rack", () => {
   });
 });
 
+// @doc docs/reference/api.md#manifests
+// @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+// @decision .agents/decisions/261211_025602-chassis-details.md#placed-racks
+describe("the form of a device", () => {
+  test("slot() keeps the form that its options give, sled or chassis, and none when they give none", () => {
+    expect(slot("./a.ts", { form: "chassis" }).form).toBe("chassis");
+    expect(slot("./a.ts", { form: "sled" }).form).toBe("sled");
+    expect(slot("./a.ts").form).toBeUndefined();
+    const manifest = rack("r", { slots: { 1: slot("./a.ts", { form: "chassis" }) } });
+    expect(manifest.slots[0]?.spec.form).toBe("chassis");
+  });
+
+  test.each([
+    ["a string other than sled and chassis", "process"],
+    ["the wrong case", "Chassis"],
+    ["a boolean", true],
+    ["null", null],
+  ])("slot() rejects %s as a form with RACK_MANIFEST", (_label, form) => {
+    expect(() => slot("./a.ts", { form: form as never })).toThrow(
+      new RackError(
+        "RACK_MANIFEST",
+        `form must be "sled" or "chassis", not ${typeof form === "string" ? JSON.stringify(form) : `a ${typeof form}`}`,
+      ),
+    );
+  });
+
+  // Any object can carry the brand of a spec, which is Symbol.for("racku.slot").
+  test("rack() checks the form of each slot's spec again, as a spec that carries the brand can be forged", () => {
+    const forged = {
+      [Symbol.for("racku.slot")]: true,
+      source: "./a.ts",
+      name: undefined,
+      config: undefined,
+      form: "process",
+    } as never;
+    expect(() => rack("r", { slots: { 3: forged } })).toThrow(
+      new RackError(
+        "RACK_MANIFEST",
+        'rack r: slot 3: form must be "sled" or "chassis", not "process"',
+      ),
+    );
+  });
+
+  test("a placed rack with chassis paths fails with RACK_MANIFEST, which says that a slot's spec takes the form", () => {
+    const placed = { slots: { 1: slot("./a.ts") }, chassis: ["devices"] } as never;
+    expect(() => rack("r", placed)).toThrow(
+      new RackError(
+        "RACK_MANIFEST",
+        'rack r: chassis paths are for a scanned rack; in a placed rack, a slot\'s spec takes the form of its device, as slot(source, { form: "chassis" })',
+      ),
+    );
+  });
+});
+
 describe("scanned manifests", () => {
   // @decision .agents/decisions/261116_233919-automatic-assembly.md#scanned-manifests
   test("keeps devices, roots, use, and config, and has no slots or patches", () => {

@@ -308,8 +308,10 @@ src/                 framework source
                      through, at any length, and the queue of the timeouts of a device's calls
   listeners.ts       the listeners that devices open with ctx.serve, in the Worker host
   firmware.ts        per-device Bun.build with content hashes
-  chassis/           the blocks of the chassis form's bridge and host, which the rack doesn't use
-                     yet: wire.ts, their envelopes, the walk that finds what can't cross a process,
+  chassis/           the chassis form, which runs each instance of a device in a child process:
+                     bridge.ts, which a chassis instance's Worker runs in the rack's process, and
+                     host.ts, which the child runs on its main thread, from host-entry.ts under
+                     bun; wire.ts, their envelopes, the walk that finds what can't cross a process,
                      and the ports that a request hands over; relay.ts, what the relays do with
                      what can't cross, and their counts of a link's events; group.ts, the process
                      groups of children; child.ts, a child's environment; entries.ts, its command
@@ -328,6 +330,8 @@ src/                 framework source
 test/                bun:test tests, named *.test.ts
   fixtures/          test devices, connectors, and helpers, such as browser.ts, which drives
                      headless Chrome for the page's tests; no tests
+    chassis/         the devices, test host, and test bridge of the chassis tests, which no test
+                     scans; those that abort refuse to in the test runner's own process
 examples/shop-api/   the example app
 examples/net-tool/   a TCP and UDP tool: its rack, devices, and connector, which the suite checks
   app/               the window, Vue 3 and Quasar with its own package.json, src-tauri/, the

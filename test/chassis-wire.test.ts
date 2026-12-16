@@ -29,6 +29,7 @@ import {
   type CrossingRequest,
   CUT_LOG_MESSAGE_MAX,
   crossing,
+  exitCodeText,
   HOST_ARGUMENT,
   inputError,
   isHello,
@@ -941,5 +942,18 @@ describe("the cut of a message too long to cross a process", () => {
   test("keeps 1,024 characters at most, and ends with the note", () => {
     expect(CUT_LOG_MESSAGE_MAX).toBe(1_024);
     expect(MESSAGE_CUT).toBe(" (message cut: too long to cross a process)");
+  });
+});
+
+// @doc docs/reference/reports.md#the-log
+// @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+describe("exit codes in crash details", () => {
+  test("a code from 0 to 255 is written in decimal, and any other in hexadecimal as an unsigned 32-bit value, whether given signed or not", () => {
+    expect([0, 1, 134, 255].map(exitCodeText)).toEqual(["0", "1", "134", "255"]);
+    // An access violation, as Windows gives it unsigned, and as a signed 32-bit value.
+    expect(exitCodeText(0xc0000005)).toBe("0xC0000005");
+    expect(exitCodeText(-1073741819)).toBe("0xC0000005");
+    expect(exitCodeText(256)).toBe("0x00000100");
+    expect(exitCodeText(-1)).toBe("0xFFFFFFFF");
   });
 });

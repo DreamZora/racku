@@ -5,8 +5,9 @@
  * it refuses them, and a message whose objects and keys, which it counts, reach the count from
  * which it refuses them, the ports and counters that a control request hands over, the errors with
  * which a relay refuses what can't cross, the most characters of each name that a relay words into
- * those errors and its own warnings, and the most characters of a message cut because it is too
- * long to cross, an error's message that a refusal cuts, with the note that ends it.
+ * those errors and its own warnings, the most characters of a message cut because it is too
+ * long to cross, an error's message that a refusal cuts, with the note that ends it, and how the
+ * detail of a crash writes a process's exit code.
  *
  * ```text
  * rack process                                     child process, one per instance
@@ -24,6 +25,7 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+ * @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
@@ -775,6 +777,19 @@ export const CUT_LOG_MESSAGE_MAX = 1_024;
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-message-too-long-to-cross
  */
 export const MESSAGE_CUT = " (message cut: too long to cross a process)";
+
+/**
+ * A process's exit code as the detail of a crash, and the log's entry of a child's exit, write
+ * it: a code from 0 to 255 in decimal, and any other, which Windows gives for a crash, such as
+ * `0xC0000005` for an access violation, in hexadecimal as an unsigned 32-bit value, as Windows
+ * documents such codes, whether Bun gives it signed or not.
+ *
+ * @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+ */
+export function exitCodeText(code: number): string {
+  if (Number.isInteger(code) && code >= 0 && code <= 255) return String(code);
+  return `0x${(code >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
+}
 
 /** Whether `value` is an object, not an array, whose fields can be read. */
 function isRecord(value: unknown): value is Record<string, unknown> {
