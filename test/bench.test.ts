@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { type LogEntry, RackError, type RackHandle, type SlotStatus } from "racku";
 import { bench, stub } from "racku/bench";
 import { Kv } from "racku/std";
+import { resetSeams, setSeams } from "../src/chassis/entries.ts";
 import { codeOf, errorOf, FIXTURES, useTimerWarnings, WINDOWS, waitFor } from "./fixtures/app.ts";
 import { Blobs } from "./fixtures/connectors.ts";
 import { processState } from "./fixtures/processes.ts";
@@ -736,6 +737,26 @@ describe("a chassis device on the bench", () => {
     },
     20_000,
   );
+
+  // The bench reads the device's file before it starts its rack, which warns at the device's boot,
+  // as a rack does once at each start, through the seam of the process id that it takes as its own.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
+  test("a bench in a test process that runs as process 1 warns of it once", async () => {
+    setSeams({ processId: 1 });
+    try {
+      await using running = await orders();
+      expect(
+        running.logs
+          .filter((entry) => entry.message.startsWith("the rack runs as process 1,"))
+          .map((entry) => [entry.level, entry.device ?? null]),
+      ).toEqual([["warn", null]]);
+      expect(started(running.logs, "debug", ORDERS_FILE)).toHaveLength(1);
+    } finally {
+      resetSeams();
+    }
+  });
 
   test("await using ends the device's child process, and leaves no child of the bench's", async () => {
     let pid = 0;

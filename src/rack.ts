@@ -1236,15 +1236,20 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Builds a device file and reads what it declares, as planning does, without starting a rack.
+   * Builds a device file and reads what it declares, as planning does, without starting a rack,
+   * and so without the warning that the rack runs as process 1, which a rack gives once for each
+   * of its starts, as one that its caller starts next does.
    *
    * @param source The device file: a path relative to the base directory, or a `file:` URL.
    * @param config The configuration that needs computed from the configuration come from.
    * @param form The form to load the file in, as everything that loads a device's code does.
    * @throws RackError `RACK_MANIFEST` when the file doesn't build or load as a device.
    * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+   * @decision .agents/decisions/261211_025602-chassis-details.md#the-log
    */
   async describeFile(source: string | URL, config: unknown, form: Form = "sled"): Promise<Fru> {
+    // As if it had warned already, so that a chassis reading doesn't.
+    this.#warnedProcessOne = true;
     try {
       const firmware = await this.#build(resolveSource(source, this.#baseDir)).catch(
         (error: unknown) => {
@@ -5231,7 +5236,9 @@ export async function planRack(
 /**
  * Builds a device file and reads what it declares, its model, height, needs, and ports, without
  * starting a rack: the firmware loads once, in the form that `form` gives, in a Worker, or in a
- * child process of its own, which ends after. Not exported from `racku`; the bench uses it.
+ * child process of its own, which ends after. Not exported from `racku`; the bench uses it, and
+ * then starts the device's rack, which warns that it runs as process 1 at the device's boot, so
+ * this reading doesn't, and a bench warns once, as a rack does at each start.
  *
  * @param source The device file: a path relative to `options.baseDir`, or a `file:` URL.
  * @param config The configuration that needs computed from the configuration come from.
