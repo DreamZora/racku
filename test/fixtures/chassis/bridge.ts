@@ -21,13 +21,19 @@
  *   bridge's kill of its child's process group ends the child alone, so that the group's other
  *   processes run on, as one that a kill doesn't end at once, such as one in uninterruptible sleep,
  *   would; the bridge then waits for them, as for any process of its group, until the test ends
- *   them.
+ *   them;
+ * - `RACKU_TEST_EARLY_EXIT`, set to an exit code, without a file: its `Bun.spawn()` calls the
+ *   bridge's `onExit` with that code before it returns, as Bun's types say that it may, while the
+ *   child still runs, which racku's bridge then ends; the child's own exit, later, goes nowhere.
  *
  * The bridges of a rack's later instances find no file once one of them has removed it, and add no
- * fault. Without any of the variables, it adds none.
+ * fault. Without any of the variables, it adds none. The last two, and the kill that goes nowhere
+ * in `RACKU_TEST_BRIDGE_EXIT_REPORTED`, are among the faults that the decision on the tests' faults
+ * adds to the details decision's list.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
  * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+ * @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
  */
 import "../../../src/chassis/bridge.ts";
 import { existsSync, unlinkSync } from "node:fs";
@@ -39,6 +45,7 @@ const holdEnd = process.env.RACKU_TEST_HOLD_END;
 const exitAtOnce = process.env.RACKU_TEST_BRIDGE_EXIT;
 const exitReported = process.env.RACKU_TEST_BRIDGE_EXIT_REPORTED;
 const killChildAlone = process.env.RACKU_TEST_KILL_CHILD_ALONE;
+const earlyExit = process.env.RACKU_TEST_EARLY_EXIT;
 
 const post = MessagePort.prototype.postMessage;
 const listen = MessagePort.prototype.addEventListener;
@@ -49,6 +56,19 @@ if (killChildAlone !== undefined && !WINDOWS) {
   // group, with signal 0, stay as they are.
   process.kill = ((target: number, signal?: string | number) =>
     kill(target < 0 && signal === "SIGKILL" ? -target : target, signal)) as typeof process.kill;
+}
+
+if (earlyExit !== undefined) {
+  type Exit = (child: Bun.Subprocess, code: number | null, signal: number | null) => void;
+  type Spawn = (cmd: string[], options: { onExit?: Exit }) => Bun.Subprocess;
+  const spawn = Bun.spawn.bind(Bun) as unknown as Spawn;
+  // The exit comes while `Bun.spawn()` hasn't returned to racku's bridge, which keeps the child
+  // only once it has; the child's own exit, which Bun would report later, is left out.
+  (Bun as unknown as { spawn: Spawn }).spawn = (cmd, options) => {
+    const child = spawn(cmd, { ...options, onExit: undefined });
+    options.onExit?.(child, Number(earlyExit), null);
+    return child;
+  };
 }
 
 /** The child's process id, from the bridge's report that it started the child. */

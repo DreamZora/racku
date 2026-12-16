@@ -451,6 +451,7 @@ describe("a process of an instance's group that holds a port", () => {
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
   // @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
+  // @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
   test.skipIf(WINDOWS)(
     "on Linux and macOS, a cold restart whose old chassis instance's process holds a port starts the new instance, which takes the port, only once that process has ended: at once when the kill of the group ends it, and later when it outlives the kill",
     async () => {
@@ -492,6 +493,7 @@ describe("a process of an instance's group that holds a port", () => {
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
   // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
   // @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
+  // @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
   test.skipIf(WINDOWS)(
     "on Linux and macOS, a chassis instance whose group has a process that doesn't end within hookTimeout of its child's end is stuck, with the child's process id, which names the group, and its device starts again once that process ends",
     async () => {

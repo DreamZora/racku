@@ -32,7 +32,7 @@ import {
   codeOf,
   errorOf,
   FIXTURES,
-  type Recorder,
+  Recorder,
   ROOT,
   type TempApp,
   tempApp,
@@ -749,6 +749,7 @@ describe("crashes", () => {
   // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   // @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
+  // @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
   test("a chassis child whose channel closes before it exits, while calls to it flow, crashes with the detail of its own end, and the bridge's sends on the closed channel fail nothing", async () => {
     setSeams({ command: testHost("close-then-exit") });
     const { running, rec } = await startRack({
@@ -1084,6 +1085,7 @@ describe("the child's first message", () => {
   );
 
   // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+  // @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
   test("a first message with a field beside its token and its build passes", async () => {
     setSeams({ command: testHost("extra-field") });
     const { running } = await startRack({
@@ -1092,8 +1094,44 @@ describe("the child's first message", () => {
     expect(await running.call("nat.native", "echo", "through")).toBe("through");
   });
 
+  // The test bridge's `Bun.spawn()` calls `onExit` before it returns, as Bun's types say that it
+  // may, while its child still runs: the bridge takes the exit once it has kept the child and
+  // reported its process id, so the detail names the process, the log tells its start before its
+  // exit, and the bridge ends its group, and on Linux and macOS waits for it.
+  // @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
+  // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  test("a child's exit that Bun reports before spawn() returns fails the start naming the child's process, which the log starts before it ends, and the child no longer runs", async () => {
+    process.env.RACKU_TEST_EARLY_EXIT = "3";
+    setSeams({ bridgeUrl: pathToFileURL(join(FIXTURES, "chassis", "bridge.ts")).href });
+    const rec = new Recorder();
+    try {
+      const error = await errorOf(
+        startRack(
+          { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+          { logger: rec.logger },
+        ),
+      );
+      expect(error.code).toBe("RACK_MANIFEST");
+      const named = /nat: instance process (\d+) exited with code 3 before its first message/.exec(
+        error.message,
+      );
+      expect(named).not.toBeNull();
+      const pid = Number(named?.[1]);
+      const at = (pattern: RegExp) => rec.logs.findIndex((entry) => pattern.test(entry.message));
+      const started = at(new RegExp(`^process ${pid} started$`));
+      expect(started).toBeGreaterThanOrEqual(0);
+      expect(at(new RegExp(`^process ${pid} exited with code 3`))).toBeGreaterThan(started);
+      if (WINDOWS) await waitFor(() => !exists(pid), 10_000);
+      else expect([undefined, "Z"]).toContain(await stateOf(pid));
+    } finally {
+      delete process.env.RACKU_TEST_EARLY_EXIT;
+    }
+  });
+
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_082430-chassis-form.md#bounds
+  // @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
   test("a child that sends no first message fails the rack's start at hookTimeout with RACK_MANIFEST, and a restart with RACK_SWAP_REJECTED", async () => {
     setSeams({ command: testHost("silent") });
     const error = await errorOf(
@@ -1152,6 +1190,7 @@ describe("the child's first message", () => {
 describe("what the bridge checks of its host", () => {
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+  // @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
   test("a control message of the bridge's own kind from the child is dropped with the bridge's warning, once, and the rack acts on none", async () => {
     setSeams({ command: testHost("forge") });
     const { running, rec } = await startRack({
@@ -1782,6 +1821,7 @@ describe("a bridge that ends too soon", () => {
   // that such a kill doesn't end at once, which the fixture bridge stands for, runs on.
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+  // @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
   test.skipIf(WINDOWS)(
     "on Linux and macOS, once a chassis bridge's Worker ends after it reported its child's exit, before a process of the child's group ended, the rack kills nothing and warns, and the device starts again only once the group has ended",
     async () => {

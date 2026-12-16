@@ -1,7 +1,10 @@
 /**
  * A chassis host for the tests, which the command seam of `src/chassis/entries.ts` starts in place
  * of racku's: it runs racku's host, `src/chassis/host.ts`, with the Worker host of `src/worker.ts`,
- * and adds the one fault that its first argument names, which racku's own host never makes:
+ * and adds the one fault that its first argument names, which racku's own host never makes; with
+ * `silent` and `exit`, whose faults come before its first message, it stands in racku's host's
+ * place instead, and runs none of it. `extra-field`, `silent`, `forge`, and `close-then-exit` are
+ * among the faults that the decision on the tests' faults adds to the details decision's list:
  * - `wrong-token`: a first message with another token;
  * - `no-build`: a first message without its build;
  * - `extra-field`: a first message with a field beside its token and its build, which a later
@@ -25,6 +28,7 @@
  * with `ignore-close`.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
+ * @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
  */
 import { runChassisHost } from "../../../src/chassis/host.ts";
 import { bunBuild } from "../../../src/chassis/wire.ts";
