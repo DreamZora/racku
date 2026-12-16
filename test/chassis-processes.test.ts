@@ -284,6 +284,17 @@ describe("what ends with an instance", () => {
         await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
       },
     ],
+    // Without watchdogs, the bridge learns of the crash as it sees the child's exit, and the
+    // group's kill then ends the rest.
+    [
+      "the child's own exit, as by a crash in native code,",
+      { watchdog: 0 },
+      async (running, rec) => {
+        await running.call("spawner.spawner", "die", undefined);
+        await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+        expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1, stuck: [] });
+      },
+    ],
     ["the retirement after a hot swap", {}, (running) => running.swap("spawner")],
     ["a cold restart", {}, (running) => running.restart("spawner")],
     ["an unplug", {}, (running) => running.unplug("spawner")],
@@ -342,7 +353,7 @@ describe("what ends with an instance", () => {
   // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
   test("a fallback ends the processes of the group, or on Windows the job object, of the chassis instance on probation, and leaves those started detached, and on Linux and macOS one that called setsid", async () => {
     const app = await tempApp(
-      ["connectors.ts", "processes.ts", "idle.ts", "chassis/spawner.ts"],
+      ["connectors.ts", "processes.ts", "idle.ts", "chassis/spawner.ts", "chassis/guard.ts"],
       FIXTURES,
     );
     apps.push(app);
@@ -545,7 +556,7 @@ describe("the rack's end", () => {
   /** A temporary app with the spawner and what it imports. */
   async function spawnerApp(): Promise<TempApp> {
     const app = await tempApp(
-      ["connectors.ts", "processes.ts", "idle.ts", "chassis/spawner.ts"],
+      ["connectors.ts", "processes.ts", "idle.ts", "chassis/spawner.ts", "chassis/guard.ts"],
       FIXTURES,
     );
     apps.push(app);

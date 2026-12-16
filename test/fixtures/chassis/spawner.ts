@@ -4,7 +4,8 @@
  * on, or as its file loads, and appends a line of JSON for each such start to a report, so that a
  * test learns the ids of processes that no call returns. It logs each hook at `info`, as `hook`
  * with the hook's name, and blocks in native code, fails its `powerOn`, or takes long to
- * deactivate, when its configuration says so.
+ * deactivate, when its configuration says so. It ends its own process when asked, as a crash in
+ * native code would, and refuses to in the test runner's.
  *
  * With `RACKU_TEST_SPAWN_AT_LOAD` in its environment, naming a file, its top level starts a process
  * in every way, and appends `{ at: "load", device: null, pid, started, time }` to the file, before
@@ -30,6 +31,7 @@ import { device } from "racku";
 import * as v from "valibot";
 import { Spawner } from "../connectors.ts";
 import { isWay, LEAVING, STAYING, startIn, WAYS, WINDOWS } from "../processes.ts";
+import { killProcess } from "./guard.ts";
 
 const Config = v.optional(
   v.object({
@@ -97,6 +99,9 @@ export default device({
             }),
           ),
         pid: () => process.pid,
+        die() {
+          setTimeout(killProcess, 0);
+        },
       },
     };
   },

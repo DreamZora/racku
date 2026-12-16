@@ -506,6 +506,11 @@ export const Spawner = connector("test.spawner/v1", {
   start: rpc(v.array(v.string()), v.array(StartedProcess)),
   /** The id of the device's process: its child's for a `chassis` device. */
   pid: rpc(v.undefined(), v.number()),
+  /**
+   * Ends the device's process at once with SIGKILL, from a task once the call has answered, as a
+   * crash in native code would.
+   */
+  die: rpc(v.undefined(), v.undefined()),
 });
 
 /**

@@ -1,6 +1,7 @@
 /**
  * What keeps the fixtures of the `chassis` tests from ending the test runner's own process: a
- * fixture that aborts, or writes to the channel's descriptor, refuses to, by throwing, when it
+ * fixture that aborts, kills its process, or writes to the channel's descriptor, refuses to, by
+ * throwing, when it
  * runs in the process whose id `app.ts` puts in `RACKU_TEST_RUNNER_PID`, as it would if a test
  * mounted it as `sled`. In a `chassis` child, the process is the child's own.
  *
@@ -23,6 +24,18 @@ export function inTestRunner(): boolean {
 export function abortProcess(): void {
   if (inTestRunner()) throw new Error("a chassis fixture refuses to abort the test runner");
   process.abort();
+}
+
+/**
+ * Ends the process at once with SIGKILL, or on Windows `TerminateProcess`, as the system ends a
+ * process that crashed in native code, without the core dump that can hold back the exit of
+ * `abort()` for many seconds.
+ *
+ * @throws Error in the test runner's own process, which it leaves running.
+ */
+export function killProcess(): void {
+  if (inTestRunner()) throw new Error("a chassis fixture refuses to kill the test runner");
+  process.kill(process.pid, "SIGKILL");
 }
 
 /**
