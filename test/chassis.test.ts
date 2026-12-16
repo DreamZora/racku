@@ -31,6 +31,7 @@ import {
   FIXTURES,
   type Recorder,
   ROOT,
+  type TempApp,
   tempApp,
   useControlDir,
   useRacks,
@@ -536,6 +537,125 @@ describe("the device's environment", () => {
       expect(name in chassis.env).toBe(false);
     }
   });
+});
+
+describe("Bun's options in the child", () => {
+  const apps: TempApp[] = [];
+  const processes: Cli[] = [];
+
+  afterEach(async () => {
+    await Promise.all(processes.splice(0).map((cli) => cli.stop()));
+    await Promise.all(apps.splice(0).map((app) => app.remove()));
+  });
+
+  /** A port that nothing listens on, as far as this process can tell. */
+  function freePort(): number {
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = server.port as number;
+    server.stop(true);
+    return port;
+  }
+
+  /** A preload that appends its label and its process's id to `preloads.txt`. */
+  const preload = (label: string) =>
+    `import { appendFileSync } from "node:fs";\nappendFileSync(new URL("./preloads.txt", import.meta.url), "${label} " + process.pid + "\\n");\n`;
+
+  /** The lines that a device of the options fixture appended to its report. */
+  async function reports(app: TempApp, name: string) {
+    const text = await app.read(`reports/${name}.jsonl`).catch(() => "");
+    return text
+      .split("\n")
+      .filter((line) => line !== "")
+      .map(
+        (line) =>
+          JSON.parse(line) as {
+            pid: number;
+            env: Record<string, string | null>;
+            grandchild: Record<string, string | null> | null;
+          },
+      );
+  }
+
+  /** Runs `rack ctl` with its arguments in the app, and gives its output once it exited with 0. */
+  async function ctl(app: TempApp, ...args: string[]): Promise<string> {
+    const cli = new Cli(["ctl", ...args], app.dir);
+    expect(await cli.exited()).toBe(0);
+    return cli.output;
+  }
+
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#buns-options-in-the-child
+  test("under rack start, with a bunfig.toml that names a preload and a .env in the rack's working directory, and BUN_OPTIONS with --preload, --env-file, and --inspect and BUN_INSPECT_PRELOAD in its environment, a chassis device starts, no preload runs in its child, neither the child nor a Bun process that its device starts gets those options, and a variable added to the .env later reaches no instance that starts later", async () => {
+    const app = await tempApp(["chassis/options.ts"], FIXTURES);
+    apps.push(app);
+    await app.write(
+      "rack.ts",
+      `import { rack, slot } from "racku";
+
+export default rack("options", {
+  slots: {
+    1: slot("./chassis/options.ts", { name: "chassis", form: "chassis", config: { grandchild: true } }),
+    2: slot("./chassis/options.ts", { name: "sled" }),
+  },
+});
+`,
+    );
+    await app.write("bunfig.toml", 'preload = ["./bunfig-preload.ts"]\n');
+    await app.write(".env", "FROM_ENV_FILE=1\n");
+    for (const label of ["bunfig", "options", "inspect"]) {
+      await app.write(`${label}-preload.ts`, preload(label));
+    }
+    const options = `--preload=./options-preload.ts --env-file=.env --inspect=127.0.0.1:${freePort()}`;
+    const inspect = join(app.dir, "inspect-preload.ts");
+    const cli = new Cli(["start"], app.dir, {
+      BUN_OPTIONS: options,
+      BUN_INSPECT_PRELOAD: inspect,
+    });
+    processes.push(cli);
+    await cli.waitFor(/rack options started/, 30_000);
+    const status = JSON.parse(await ctl(app, "status")) as { name: string; pid?: number }[];
+    const child = status.find((slot) => slot.name === "chassis")?.pid as number;
+    expect(child).toBeGreaterThan(0);
+    const [chassis] = await reports(app, "chassis");
+    const [sled] = await reports(app, "sled");
+    expect(chassis).toEqual({
+      pid: child,
+      env: { BUN_OPTIONS: null, BUN_INSPECT_PRELOAD: null, FROM_ENV_FILE: "1", LATER: null },
+      grandchild: { BUN_OPTIONS: null, BUN_INSPECT_PRELOAD: null },
+    });
+    // A sled device gets the rack's environment, Bun's options included.
+    expect(sled?.env).toEqual({
+      BUN_OPTIONS: options,
+      BUN_INSPECT_PRELOAD: inspect,
+      FROM_ENV_FILE: "1",
+      LATER: null,
+    });
+    const preloads = (await app.read("preloads.txt")).split("\n").filter((line) => line !== "");
+    // The rack's own process, whose id the sled device reports, ran the preload of its working
+    // directory's bunfig.toml and the one of its options.
+    expect(preloads).toContain(`bunfig ${sled?.pid}`);
+    expect(preloads).toContain(`options ${sled?.pid}`);
+    expect(preloads.filter((line) => line.endsWith(` ${child}`))).toEqual([]);
+
+    // A variable added to the .env later reaches no instance that starts later, of either form.
+    await app.write(".env", "FROM_ENV_FILE=1\nLATER=1\n");
+    for (const name of ["chassis", "sled"]) await ctl(app, "restart", name);
+    await waitFor(
+      async () =>
+        (await reports(app, "chassis")).length === 2 && (await reports(app, "sled")).length === 2,
+    );
+    const [, restarted] = await reports(app, "chassis");
+    const [, sledAgain] = await reports(app, "sled");
+    expect(restarted?.pid).not.toBe(child);
+    expect([restarted?.env.LATER, sledAgain?.env.LATER]).toEqual([null, null]);
+    expect(
+      (await app.read("preloads.txt"))
+        .split("\n")
+        .filter((line) => line.endsWith(` ${restarted?.pid}`)),
+    ).toEqual([]);
+    await ctl(app, "stop");
+    expect(await cli.exited()).toBe(0);
+  }, 60_000);
 });
 
 describe("the child's first message", () => {
