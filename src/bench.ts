@@ -6,7 +6,12 @@
  * that records its events. Both import their code from this module, so it loads the rack runtime
  * only when a bench starts, which spares those devices' Workers from loading it.
  *
+ * The device runs in the form that the test gives it, a `chassis` device in a child process of
+ * its own; the stubs and the probe run `sled`, since the `BroadcastChannel` on which they reach
+ * the test's thread doesn't cross a process.
+ *
  * @decision .agents/decisions/261118_173457-device-test-bench.md
+ * @decision .agents/decisions/261210_082430-chassis-form.md#executables-and-the-bench
  */
 import { randomBytes } from "node:crypto";
 import { mkdir, rm, rmdir, writeFile } from "node:fs/promises";
@@ -31,7 +36,7 @@ import {
 } from "./device.ts";
 import { fromWireError, RackError, toWireError, type WireError } from "./errors.ts";
 import type { LogEntry } from "./log.ts";
-import { checkDeviceName, rack, type SlotSpec, slot } from "./manifest.ts";
+import { checkDeviceName, checkForm, rack, type SlotSpec, slot } from "./manifest.ts";
 import type { Fru } from "./protocol.ts";
 import type { RackHandle, ReloadResult, StartOptions } from "./rack.ts";
 import type { ReportedError } from "./reports.ts";
@@ -559,6 +564,14 @@ export interface BenchOptions<N extends BenchNeeds = BenchNeeds>
   config?: unknown;
   /** The device's name, as `slot()` takes it; by default its model. */
   name?: string;
+  /**
+   * How the device's instances run, as `slot()` takes it: `"sled"`, the default, each in a Worker
+   * of the rack's process, or `"chassis"`, each in a child process of its own. The bench reads the
+   * device's file in it too. Its stubs and its probe run `sled`.
+   *
+   * @decision .agents/decisions/261210_082430-chassis-form.md#executables-and-the-bench
+   */
+  form?: "sled" | "chassis";
 }
 
 /**
@@ -634,26 +647,34 @@ export interface Bench<N extends BenchNeeds = BenchNeeds> extends AsyncDisposabl
  *
  * The bench writes its stub and probe device files into one directory under `.rack/bench/` in
  * the base directory, and deletes it when it stops. `await using` stops it at the end of the
- * scope.
+ * scope, which ends a `chassis` device's child process with its instance.
  *
  * @param source The device file: a path relative to the base directory, or a `file:` URL.
- * @param options The stubs, the device's configuration and name, and the options of `start()`
- *   apart from `logger`, whose entries the bench records.
+ * @param options The stubs, the device's configuration, name, and form, and the options of
+ *   `start()` apart from `logger`, whose entries the bench records.
  * @returns The bench, once the device is online.
- * @throws RackError `RACK_MANIFEST` for a need without a stub, a stub of another connector or one
- *   that lacks members of the need, or a stub for a need the device doesn't have; and as
- *   `start()` does, `RACK_INVALID_CONFIG`, `RACK_HOOK_FAILED`, or `RACK_MANIFEST`.
+ * @throws RackError `RACK_MANIFEST` for a `form` other than `"sled"` and `"chassis"`, before
+ *   anything loads, a need without a stub, a stub of another connector or one that lacks members
+ *   of the need, or a stub for a need the device doesn't have; and as `start()` does,
+ *   `RACK_INVALID_CONFIG`, `RACK_HOOK_FAILED`, or `RACK_MANIFEST`.
  */
 export async function bench<N extends BenchNeeds = Record<never, Stub>>(
   source: string | URL,
   options: BenchOptions<N> = {},
 ): Promise<Bench<N>> {
-  const { needs = {} as N, config, name: chosen, ...startOptions } = options;
+  const { needs = {} as N, config, name: chosen, form, ...startOptions } = options;
+  // The form is known before any of the device's code loads, which loads in it.
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  try {
+    checkForm(form);
+  } catch (error) {
+    throw new RackError("RACK_MANIFEST", `bench: ${(error as Error).message}`);
+  }
   const baseDir = resolvePath(startOptions.baseDir ?? process.cwd());
   const logs = new Records<LogEntry>();
   const logger = (entry: LogEntry) => logs.push(entry);
   const { describeDevice, start } = await import("./rack.ts");
-  const fru = await describeDevice(source, config, { ...startOptions, baseDir, logger });
+  const fru = await describeDevice(source, config, { ...startOptions, baseDir, logger }, form);
   const name = chosen ?? fru.model;
   const stubs = stubsFor(name, fru, needs);
 
@@ -684,7 +705,7 @@ export async function bench<N extends BenchNeeds = Record<never, Stub>>(
 
   let running: RackHandle;
   try {
-    const manifest = await writeRack(dir, channelName, source, name, config, fru, stubs);
+    const manifest = await writeRack(dir, channelName, source, name, config, form, fru, stubs);
     // A bench exists for tests, so it lets them inject faults.
     // @decision .agents/decisions/261119_205416-injected-faults.md#who-may-inject
     running = await start(manifest, { ...startOptions, baseDir, logger, faultInjection: true });
@@ -808,7 +829,8 @@ function stubsFor(name: string, fru: Fru, needs: BenchNeeds): Map<string, BenchS
 
 /**
  * Writes the stub and probe device files, and returns the manifest of the bench's rack: the
- * stubs from slot 1 up, the device above them, and the probe above the device.
+ * stubs from slot 1 up, the device above them, in its form, and the probe above the device. The
+ * stubs and the probe run `sled`.
  */
 async function writeRack(
   dir: string,
@@ -816,6 +838,7 @@ async function writeRack(
   source: string | URL,
   name: string,
   config: unknown,
+  form: "sled" | "chassis" | undefined,
   fru: Fru,
   stubs: ReadonlyMap<string, BenchStub>,
 ) {
@@ -871,7 +894,10 @@ async function writeRack(
     slots[u++] = slot(file, { name: stubName });
     patch.push([`${name}.${need}`, `${stubName}.${need}`]);
   }
-  slots[u] = slot(source, { name, config });
+  // Only the device takes the form: a stub's or the probe's BroadcastChannel to the test's thread
+  // doesn't cross a process.
+  // @decision .agents/decisions/261210_082430-chassis-form.md#executables-and-the-bench
+  slots[u] = slot(source, { name, config, form });
   u += fru.height;
   const ports: ProbeDeviceSpec["ports"] = {};
   for (const [port, info] of Object.entries(fru.provides)) {

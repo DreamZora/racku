@@ -37,9 +37,12 @@ test("greeter greets and remembers the last name", async () => {
 |---|---|
 | `needs` | One `stub()` per need, by need name, `own` and `patched()` needs included. For an [every need](hotplug.md#every-needs), an object of stubs by the names of the devices that it reaches, such as `{ tools: { upper: stub(Tool, { … }) } }`. |
 | `config`, `name` | As `slot()` takes them. |
+| `form` | As `slot()` takes it: `"sled"`, the default, or `"chassis"`, which runs the device in a child process of its own, as [Racks](racks.md#placing-devices-by-hand) describes. The stubs and the probe run `sled`. |
 | Others | Those of `start()`, such as `baseDir`, `callTimeout`, and `watchdog`; the bench records the log itself. |
 
-A need without a stub, a stub of another connector, and a stub for a need the device doesn't have fail with `RACK_MANIFEST`. Otherwise `bench()` fails as `start()` does.
+A need without a stub, a stub of another connector, and a stub for a need the device doesn't have fail with `RACK_MANIFEST`, and so does a `form` other than `"sled"` and `"chassis"`, before anything loads. Otherwise `bench()` fails as `start()` does.
+
+With `form: "chassis"`, the bench reads the device's file in a child process, and runs each instance of the device in one, as a rack does. `status()` gives the device its `form` and its process's id, `pid`, and gives its stubs and its probe neither. A swap, a restart, and the reset after a crash or a hang start the device in a new process, and `stop()`, or the end of an `await using` scope, ends its process. So a test reaches a device that crashes in native code without ending its own process: a device that calls `abort()` as it loads fails `bench()` with `RACK_MANIFEST`, while the test's process runs on.
 
 A test that gives the bench a base directory of its own, such as for the files that the device writes, makes it inside the app, such as in a folder that git ignores: firmware imports racku and the app's packages from the base directory, and a base directory outside the app fails with `RACK_MANIFEST`, whose message says so.
 

@@ -1240,16 +1240,18 @@ class Rack implements InstanceHost {
    *
    * @param source The device file: a path relative to the base directory, or a `file:` URL.
    * @param config The configuration that needs computed from the configuration come from.
+   * @param form The form to load the file in, as everything that loads a device's code does.
    * @throws RackError `RACK_MANIFEST` when the file doesn't build or load as a device.
+   * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
    */
-  async describeFile(source: string | URL, config: unknown): Promise<Fru> {
+  async describeFile(source: string | URL, config: unknown, form: Form = "sled"): Promise<Fru> {
     try {
       const firmware = await this.#build(resolveSource(source, this.#baseDir)).catch(
         (error: unknown) => {
           throw new RackError("RACK_MANIFEST", messageOf(error));
         },
       );
-      return await this.#describe(firmware, config);
+      return await this.#describe(firmware, config, form);
     } finally {
       await this.#abortStart();
     }
@@ -5224,23 +5226,26 @@ export async function planRack(
 
 /**
  * Builds a device file and reads what it declares, its model, height, needs, and ports, without
- * starting a rack: the firmware loads once in a Worker that ends after. Not exported from
- * `racku`; the bench uses it.
+ * starting a rack: the firmware loads once, in the form that `form` gives, in a Worker, or in a
+ * child process of its own, which ends after. Not exported from `racku`; the bench uses it.
  *
  * @param source The device file: a path relative to `options.baseDir`, or a `file:` URL.
  * @param config The configuration that needs computed from the configuration come from.
  * @param options Start options; the base directory, logger, and `hookTimeout` apply.
+ * @param form The form of the device, which its code loads in.
  * @returns The device's FRU data.
  * @throws RackError `RACK_MANIFEST` when the file doesn't build or load as a device.
  * @decision .agents/decisions/261118_173457-device-test-bench.md#stubs
+ * @decision .agents/decisions/261210_082430-chassis-form.md#executables-and-the-bench
  */
 export async function describeDevice(
   source: string | URL,
   config: unknown,
   options: StartOptions = {},
+  form: Form = "sled",
 ): Promise<Fru> {
   const empty = rackManifest("describe", { slots: {} });
-  return new Rack(empty, { ...options, plan: false }).describeFile(source, config);
+  return new Rack(empty, { ...options, plan: false }).describeFile(source, config, form);
 }
 
 /** The wiring of a plan, as patches. */

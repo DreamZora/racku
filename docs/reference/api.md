@@ -256,7 +256,7 @@ The test bench, which runs one device in a rack of its own. See [Testing a devic
 | `bench(source, options)` | function | Builds a device file into firmware and runs it in a rack of its own, with a stub below it for each of its needs, and a probe above it that records its events. |
 | `stub(connector, implementation)` | function | Makes a stand-in for one need of a device on a bench. |
 | `Bench` | type | A device running on a bench, as `bench()` resolves with it. |
-| `BenchOptions` | type | The options of `bench()`: `needs`, `config`, `name`, and those of `start()`. |
+| `BenchOptions` | type | The options of `bench()`: `needs`, `config`, `name`, `form`, the device's form as `slot()` takes it, in which the bench reads and runs the device, while its stubs and its probe run `sled`, and those of `start()`. |
 | `BenchNeeds` | type | The stubs of `options.needs`: one per need, and for an every need, stubs by device name. |
 | `BenchEvent` | type | An event that the device on a bench emitted. |
 | `BenchFault` | type | A fault of the device on a bench: a crash, or a watchdog bite, with its error in its reported form. |

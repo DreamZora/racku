@@ -9,11 +9,12 @@ import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { RackError, type RackHandle } from "racku";
+import { type LogEntry, RackError, type RackHandle, type SlotStatus } from "racku";
 import { bench, stub } from "racku/bench";
 import { Kv } from "racku/std";
-import { codeOf, FIXTURES, useTimerWarnings, waitFor } from "./fixtures/app.ts";
+import { codeOf, errorOf, FIXTURES, useTimerWarnings, WINDOWS, waitFor } from "./fixtures/app.ts";
 import { Blobs } from "./fixtures/connectors.ts";
+import { processState } from "./fixtures/processes.ts";
 
 const timerWarnings = useTimerWarnings();
 
@@ -524,5 +525,178 @@ describe("injected faults", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+// The bench runs the device under test in the form that the test gives it, and its stubs and its
+// probe sled, whose channel to the test's thread doesn't cross a process.
+// @doc docs/guides/testing.md#the-bench
+// @doc docs/reference/api.md#the-bench
+// @decision .agents/decisions/261210_082430-chassis-form.md#executables-and-the-bench
+// @decision .agents/decisions/261210_082430-chassis-form.md#tests
+describe("a chassis device on the bench", () => {
+  const ORDERS_FILE = join(FIXTURES, "devices", "orders.ts");
+
+  /** A slot of the bench's rack, as `status()` reports it. */
+  const slotOf = (running: RackHandle, name = "orders") =>
+    running.status().find((slot) => slot.name === name) as SlotStatus;
+
+  /** The ids of the processes whose start the log tells at `level`, with `device`. */
+  const started = (logs: readonly LogEntry[], level: string, device: string) =>
+    logs
+      .filter(
+        (entry) =>
+          entry.level === level &&
+          entry.device === device &&
+          /^process \d+ started$/.test(entry.message),
+      )
+      .map((entry) => (entry.data as { pid: number }).pid);
+
+  const orders = (options: { watchdog?: number } = {}) =>
+    bench(ORDERS, {
+      baseDir: FIXTURES,
+      config: { currency: "EUR" },
+      needs: { kv: memoryKv().kv, blobs: memoryBlobs().blobs },
+      form: "chassis",
+      ...options,
+    });
+
+  test('form: "chassis" runs the device in a child process of its own, after reading its file in another, and status() gives it its form and its process\'s id, and neither to its stubs and its probe, which run sled', async () => {
+    const { store, kv } = memoryKv();
+    await using running = await bench(ORDERS, {
+      baseDir: FIXTURES,
+      config: { currency: "EUR" },
+      needs: { kv, blobs: memoryBlobs().blobs },
+      form: "chassis",
+    });
+    expect(
+      running.rack.status().map((slot) => [slot.name, slot.form ?? "sled", "pid" in slot]),
+    ).toEqual([
+      ["stub-kv", "sled", false],
+      ["stub-blobs", "sled", false],
+      ["orders", "chassis", true],
+      ["probe", "sled", false],
+    ]);
+    const pid = slotOf(running.rack).pid as number;
+    expect(pid).toBeGreaterThan(0);
+    expect(pid).not.toBe(process.pid);
+    expect(processState(pid)).toBe("running");
+    expect(started(running.logs, "info", "orders")).toEqual([pid]);
+    // The bench read the file in a child of its own, at debug, which ended before the rack started.
+    const read = started(running.logs, "debug", ORDERS_FILE);
+    expect(read).toHaveLength(1);
+    expect(read).not.toContain(pid);
+    expect(processState(read[0] as number)).toBe("gone");
+    // The device's calls reach its stubs, its events the probe, and a stub's events the device,
+    // across its process.
+    expect(await running.call("orders", "create", { item: "tea", quantity: 2 })).toEqual({
+      id: "1",
+    });
+    expect(JSON.parse(store.get("order:1") ?? "null")).toEqual({
+      item: "tea",
+      quantity: 2,
+      currency: "EUR",
+    });
+    await waitFor(() => running.events.length > 0);
+    expect(running.events).toEqual([
+      { port: "orders", event: "created", payload: { id: "1" }, at: expect.any(Number) },
+    ]);
+    await kv.emit.changed({ key: "order:1" });
+    await waitFor(
+      async () => (await running.call<string[]>("orders", "seen", undefined)).length > 0,
+    );
+    expect(await running.call("orders", "seen", undefined)).toEqual(["order:1"]);
+  });
+
+  // @doc docs/guides/testing.md#crashes-and-hangs
+  test("a swap, a restart, and the resets after an injected crash and an injected hang start the device in a child process of its own again", async () => {
+    await using running = await orders({ watchdog: 1_000 });
+    const pids = [slotOf(running.rack).pid as number];
+    /** Waits for the device to serve, after `faults` faults, in a process that none before ran. */
+    const again = async (faults: number) => {
+      const slot = await waitFor(() => {
+        const now = slotOf(running.rack);
+        const fresh = now.pid !== undefined && !pids.includes(now.pid);
+        return running.faults.length === faults && now.state === "online" && fresh && now;
+      }, 10_000);
+      expect(slot.form).toBe("chassis");
+      expect(processState(slot.pid as number)).toBe("running");
+      pids.push(slot.pid as number);
+    };
+    await running.call("orders", "create", { item: "tea", quantity: 1 });
+    await running.swap();
+    await again(0);
+    // The hot swap hands the count over from one process to the next.
+    expect(await running.call("orders", "count", undefined)).toBe(1);
+    await running.restart();
+    await again(0);
+    expect(await running.call("orders", "count", undefined)).toBe(0);
+    await running.injectFault("crash");
+    await again(1);
+    await running.injectFault("hang");
+    await again(2);
+    expect(running.faults.map(({ reset, error }) => [reset, error.code, error.data])).toEqual([
+      [true, "RACK_DEVICE_FAULT", undefined],
+      [true, "RACK_DEVICE_FAULT", { watchdog: "event loop", timeout: 1000 }],
+    ]);
+    expect(running.faults[0]?.error.message).toContain("injected crash");
+    expect(await running.call("orders", "count", undefined)).toBe(0);
+  }, 30_000);
+
+  // A file whose loading throws in the test runner's process, as the guard of the chassis
+  // fixtures has it, shows a reading by the error that it gives.
+  test("a form other than sled and chassis fails with RACK_MANIFEST before anything loads", async () => {
+    const source = "./chassis/aborts-at-load.ts";
+    const formOf = async (form: unknown) => {
+      const error = await errorOf(bench(source, { baseDir: FIXTURES, form: form as "sled" }));
+      return [error.code, error.message];
+    };
+    expect(await formOf("process")).toEqual([
+      "RACK_MANIFEST",
+      'bench: form must be "sled" or "chassis", not "process"',
+    ]);
+    expect(await formOf(1)).toEqual([
+      "RACK_MANIFEST",
+      'bench: form must be "sled" or "chassis", not a number',
+    ]);
+    const [code, message] = await formOf("sled");
+    expect(code).toBe("RACK_MANIFEST");
+    expect(message).toContain("a chassis fixture refuses to abort the test runner");
+    expect(existsSync(BENCHES)).toBe(false);
+  });
+
+  // A device that aborts its process as it loads, as a native extension that crashes would, aborts
+  // its child; read sled, it would end the test runner's process, which the fixture's guard
+  // refuses. A system that holds the exit back, as GitHub's Ubuntu runners do, fails the reading
+  // at its timeout, the default hookTimeout, which lets the late exit end the child before the
+  // test ends.
+  // @doc docs/reference/limits.md#chassis-devices
+  test("abort() while the bench reads a chassis device's file rejects bench() with RACK_MANIFEST, and the test runner runs on", async () => {
+    const error = await errorOf(
+      bench("./chassis/aborts-at-load.ts", { baseDir: FIXTURES, form: "chassis" }),
+    );
+    expect(error.code).toBe("RACK_MANIFEST");
+    const file = RegExp.escape(join(FIXTURES, "chassis", "aborts-at-load.ts"));
+    const aborted = WINDOWS ? "exited with code 134" : "ended by SIGABRT";
+    expect(error.message).toMatch(
+      new RegExp(
+        `^${file}: (?:instance process \\d+ ${aborted}|describe timed out after 30000 ms)$`,
+      ),
+    );
+    expect(existsSync(BENCHES)).toBe(false);
+  }, 120_000);
+
+  test("await using ends the device's child process, and leaves no child of the bench's", async () => {
+    let pid = 0;
+    let read = 0;
+    {
+      await using running = await orders();
+      pid = slotOf(running.rack).pid as number;
+      read = started(running.logs, "debug", ORDERS_FILE)[0] as number;
+      expect(processState(pid)).toBe("running");
+    }
+    expect(processState(pid)).toBe("gone");
+    expect(processState(read)).toBe("gone");
+    expect(existsSync(BENCHES)).toBe(false);
   });
 });
