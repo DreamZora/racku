@@ -165,7 +165,7 @@ test("room asks for a WebSocket, and sends each message to the sender's room", a
 
 ## Crashes and hangs
 
-A device crashes when its own code lets an exception or a rejection go uncaught, or calls `process.exit()`, and it hangs when its event loop stays blocked, as [Faults and overload](faults.md) describes; the bench records either in `faults`. A test makes the device do either on purpose with `injectFault()`, with no test code in the device:
+A device crashes when its own code lets an exception or a rejection go uncaught, or calls `process.exit()`, and it hangs when its event loop stays blocked, as [Faults and overload](faults.md) describes; the bench records either in `faults`. Under `bun test`, where the bench runs, a `sled` device's own `process.on("uncaughtException")` and `process.on("unhandledRejection")` don't run, so it crashes on an error that they take outside `bun test`, as [The log](../reference/reports.md#the-log) says, with the releases of Bun on which this was seen. A test makes the device crash or hang on purpose with `injectFault()`, with no test code in the device:
 
 ```ts
 await orders.injectFault("crash"); // an uncaught exception in its Worker: the rack resets it
