@@ -182,7 +182,13 @@ describe("passive fallback", () => {
     );
     expect(counterStatus(running)?.error?.code).toBe("RACK_DEVICE_FAULT");
     expect(await inc(running)).toEqual({ n: 1, version: "v1" });
-    expect(running.history("counter")[0]).toMatchObject({
+    // The slot reports the fallback once the known-good instance is installed, and the history
+    // records it once the fallback has finished, so the instance can answer a call before that.
+    const newest = await waitFor(() => {
+      const [record] = running.history("counter");
+      return record?.cause === "fallback" && record;
+    });
+    expect(newest).toMatchObject({
       cause: "fallback",
       mode: "restart",
       from: v2,
@@ -311,7 +317,13 @@ describe("passive fallback", () => {
     expect(await running.call("client.client", "seen", undefined)).toBe(
       await running.call("store.store", "id", undefined),
     );
-    const fallbacks = running.history().filter((record) => record.cause === "fallback");
+    // The slots report the fallback as the rack installs the known-good instances, and the
+    // history records the group's fallback once every member is installed, so the instances can
+    // answer calls before that.
+    const fallbacks = await waitFor(() => {
+      const records = running.history().filter((record) => record.cause === "fallback");
+      return records.length >= 2 && records;
+    });
     expect(fallbacks.map((record) => [record.device, record.ok])).toEqual([
       ["client", true],
       ["store", true],
