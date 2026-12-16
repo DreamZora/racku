@@ -1258,6 +1258,92 @@ describe("stuck instances", () => {
       await waitFor(() => running.status()[0]?.stuck.length === 0);
     });
   }, 20_000);
+
+  // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/reference/errors.md#codes
+  // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+  // @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
+  test("a cold restart whose old chassis instance doesn't end within hookTimeout fails with RACK_DEVICE_FAULT, naming its process, faults the slot, and the device starts again once it ends", async () => {
+    await holding(async (held) => {
+      const { running, rec } = await startRack(
+        { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+        { hookTimeout: 1_000 },
+      );
+      // Only the instance that runs holds back its end; the restart's inspection and its new
+      // instance don't.
+      delete process.env.RACKU_TEST_HOLD_ENDED;
+      const pid = running.status()[0]?.pid as number;
+      const firmware = running.status()[0]?.firmware as string;
+      const error = await errorOf(running.restart("nat"));
+      expect([error.code, error.message]).toEqual([
+        "RACK_DEVICE_FAULT",
+        "nat: the old instance's process did not end within 1000 ms; it is stuck",
+      ]);
+      const status = running.status()[0];
+      expect(status).toMatchObject({
+        state: "faulted",
+        firmware: null,
+        form: "chassis",
+        stuck: [{ firmware, pid, listeners: [] }],
+        error: { code: "RACK_DEVICE_FAULT" },
+      });
+      expect(entries(rec, /its group, did not end within/).map((entry) => entry.data)).toEqual([
+        { pid },
+      ]);
+      await rm(held);
+      await waitFor(() => running.status()[0]?.stuck.length === 0);
+      await running.restart("nat");
+      expect(running.status()[0]).toMatchObject({ state: "online", form: "chassis" });
+      expect(await running.call("nat.native", "echo", "again")).toBe("again");
+    });
+  });
+
+  // While the bridge's Worker runs, only it ends the child, so that one thread kills a group, once.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/reference/reports.md#status
+  // @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
+  // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+  test("a bridge that hasn't acted on the end of its instance within hookTimeout leaves the instance stuck, the rack kills nothing while the bridge runs, so its child runs on, and the device starts again once the bridge ends", async () => {
+    await withBridge("RACKU_TEST_HOLD_END", true, async (held) => {
+      const { running, rec } = await startRack(
+        { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+        { hookTimeout: 1_000 },
+      );
+      delete process.env.RACKU_TEST_HOLD_END;
+      const pid = running.status()[0]?.pid as number;
+      const firmware = running.status()[0]?.firmware as string;
+      // The swap installs its new instance, and the old one's end waits for its bridge.
+      await running.swap("nat");
+      const status = running.status()[0];
+      expect(status).toMatchObject({ state: "online", stuck: [{ firmware, pid }] });
+      expect(status?.pid).not.toBe(pid);
+      expect(entries(rec, /its group, did not end within/).map((entry) => entry.data)).toEqual([
+        { pid },
+      ]);
+      await Bun.sleep(500);
+      expect(exists(pid)).toBe(true);
+      if (!WINDOWS) expect(await stateOf(pid)).not.toBe("Z");
+      const since = new Date(status?.stuck[0]?.since as number).toISOString();
+      const refused = await errorOf(running.restart("nat"));
+      expect([refused.code, refused.message]).toEqual([
+        "RACK_SWAP_REJECTED",
+        `nat: process ${pid} of firmware ${firmware} has been stuck since ${since}; nothing of it starts until that process and its group end, or the rack restarts`,
+      ]);
+      await rm(held);
+      await waitFor(() => running.status()[0]?.stuck.length === 0);
+      await waitFor(() => !exists(pid));
+      expect(entries(rec, /^nat: the stuck process/)).toEqual([
+        {
+          time: expect.any(Number),
+          level: "info",
+          message: `nat: the stuck process of firmware ${firmware} ended`,
+          data: { pid, stuckMs: expect.any(Number) },
+        },
+      ]);
+      await running.restart("nat");
+      expect(running.status()[0]).toMatchObject({ state: "online", stuck: [] });
+    });
+  });
 });
 
 describe("a bridge that ends too soon", () => {

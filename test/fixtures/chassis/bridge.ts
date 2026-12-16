@@ -6,6 +6,8 @@
  * - `RACKU_TEST_HOLD_ENDED`: it holds back the bridge's report that no process of its child's
  *   group runs, while the file exists, as a bridge that doesn't end would, so that the instance is
  *   stuck until the test removes the file;
+ * - `RACKU_TEST_HOLD_END`: it holds back the rack's request to end the child, while the file
+ *   exists, as a bridge that doesn't end would, so that the child still runs past `hookTimeout`;
  * - `RACKU_TEST_BRIDGE_EXIT`: once the file exists, it removes the file, and its Worker ends at
  *   once, with code 7, before the bridge reported its child's exit, as a bridge that ends too soon
  *   by a defect of racku's would;
@@ -28,10 +30,12 @@ import { existsSync, unlinkSync } from "node:fs";
 const WINDOWS = process.platform === "win32";
 
 const holdEnded = process.env.RACKU_TEST_HOLD_ENDED;
+const holdEnd = process.env.RACKU_TEST_HOLD_END;
 const exitAtOnce = process.env.RACKU_TEST_BRIDGE_EXIT;
 const exitReported = process.env.RACKU_TEST_BRIDGE_EXIT_REPORTED;
 
 const post = MessagePort.prototype.postMessage;
+const listen = MessagePort.prototype.addEventListener;
 const kill = process.kill.bind(process);
 
 /** The child's process id, from the bridge's report that it started the child. */
@@ -74,6 +78,36 @@ MessagePort.prototype.postMessage = function (
   (post as (message: unknown, ...rest: unknown[]) => void).call(this, message, ...rest);
   if (endAfterReport && isNotice(message, "exited")) process.exit(7);
 };
+
+if (holdEnd !== undefined) {
+  // The bridge's listener on its control port gets the end request only once the file is gone.
+  MessagePort.prototype.addEventListener = function (
+    this: MessagePort,
+    type: string,
+    listener: unknown,
+    ...rest: unknown[]
+  ): void {
+    const add = listen as (type: string, listener: unknown, ...rest: unknown[]) => void;
+    if (type !== "message" || typeof listener !== "function") {
+      add.call(this, type, listener, ...rest);
+      return;
+    }
+    const call = listener as (this: MessagePort, event: MessageEvent<unknown>) => void;
+    add.call(
+      this,
+      type,
+      function (this: MessagePort, event: MessageEvent<unknown>) {
+        const data = event.data as { op?: unknown } | null;
+        if (typeof data === "object" && data?.op === "end") {
+          void whileExists(holdEnd).then(() => call.call(this, event));
+          return;
+        }
+        call.call(this, event);
+      },
+      ...rest,
+    );
+  };
+}
 
 if (exitAtOnce !== undefined || exitReported !== undefined) {
   setInterval(() => {
