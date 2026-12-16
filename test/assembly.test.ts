@@ -8,8 +8,9 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { realpathSync } from "node:fs";
-import { readdir, rm, stat, symlink } from "node:fs/promises";
+import { cp, readdir, rm, stat, symlink } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { type LogEntry, type RackHandle, rack, slot } from "racku";
 import { memkv } from "racku/std";
 import { planRack } from "../src/rack.ts";
@@ -825,6 +826,44 @@ describe("chassis files in scanned racks", () => {
     });
     await second.running.call("store.kv", "set", { key: "k", value: "v" });
     expect(await second.running.call("store.kv", "get", "k")).toBe("v");
+  });
+
+  // racku installed as a package manager installs it, its files in the base directory's
+  // node_modules, where the test's own racku is a link to the repository, whose real paths lie
+  // outside the base directory: the standard devices of that racku lie in node_modules.
+  test(". leaves the standard devices of a racku installed in the base directory's node_modules sled, unless a spec of their file gives chassis", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    const site = join(app.dir, "site");
+    const installed = join(site, "node_modules", "racku");
+    await cp(join(ROOT, "src"), join(installed, "src"), { recursive: true });
+    await cp(join(ROOT, "package.json"), join(installed, "package.json"));
+    await Bun.write(
+      join(site, "package.json"),
+      JSON.stringify({ name: "site", private: true, type: "module", dependencies: { racku: "*" } }),
+    );
+    await Bun.write(join(site, "devices", "x.ts"), plain("x"));
+    // The memkv() of that racku, whose spec names its own file, as a manifest that imports it gets.
+    const std: typeof import("racku/std") = await import(
+      pathToFileURL(join(installed, "src", "std", "index.ts")).href
+    );
+    expect(realpathSync(fileURLToPath(std.memkv().source as URL))).toBe(
+      realpathSync(join(installed, "src", "std", "memkv.ts")),
+    );
+    const spec = (form?: "chassis") => ({
+      devices: ["./devices", std.memkv({ name: "cache", form })],
+      roots: ["x", "cache"],
+      chassis: ["."],
+    });
+    const first = await startRack(spec(), { baseDir: site, plan: false });
+    expect(forms(first.running)).toEqual({ x: "chassis", cache: "sled" });
+    await first.running.call("cache.kv", "set", { key: "k", value: "v" });
+    expect(await first.running.call("cache.kv", "get", "k")).toBe("v");
+    await first.running.stop();
+    const second = await startRack(spec("chassis"), { baseDir: site, plan: false });
+    expect(forms(second.running)).toEqual({ x: "chassis", cache: "chassis" });
+    await second.running.call("cache.kv", "set", { key: "k", value: "w" });
+    expect(await second.running.call("cache.kv", "get", "k")).toBe("w");
   });
 
   // A symbolic link counts where it leads, as rack compile keys a file by its real path.
