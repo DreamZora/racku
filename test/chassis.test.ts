@@ -529,6 +529,7 @@ describe("crashes", () => {
   // event-loop watchdog first; Windows gives exit code 134.
   // @doc docs/reference/reports.md#the-log
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/reference/api.md#manifests
   // @decision .agents/decisions/261210_142909-chassis-processes.md#crashes-whose-exit-comes-late
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   test("abort() in a chassis device while it serves resets its slot, and the other devices serve on", async () => {
@@ -2075,6 +2076,7 @@ export default device({
   const BITE = { code: "RACK_DEVICE_FAULT", data: { watchdog: "event loop", timeout: 1000 } };
 
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/reference/api.md#manifests
   // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
   test("a chassis device blocked in native code is bitten, its process is killed, and its slot serves again, with no stuck instance", async () => {
