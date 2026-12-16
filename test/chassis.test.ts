@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type LogEntry, type RackEvent, type RackHandle, rack, slot } from "racku";
+import { httpPanel, memkv, sqlite } from "racku/std";
 import { bridgeUrl, chassisStart, resetSeams, setSeams } from "../src/chassis/entries.ts";
 import { bunBuild } from "../src/chassis/wire.ts";
 import { LOG_MESSAGE_MAX } from "../src/errors.ts";
@@ -564,6 +565,56 @@ describe("calls, events, and streams", () => {
     }
     expect(await running.call("counter.counter", "get", undefined)).toMatchObject({ n: 101 });
     expect(running.status()[1]?.pid).not.toBe(before);
+  });
+});
+
+describe("standard devices", () => {
+  // A hot swap of the panel hands its listener from one child's process to the next: on Linux and
+  // Windows the two share the port for a moment, and on macOS the new one takes every connection
+  // as it binds, as the probes of the decision on a chassis device's processes found.
+  // @doc docs/reference/api.md#standard-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  // @decision .agents/decisions/261118_070617-panels-as-devices.md#hot-swaps
+  test("the standard devices run chassis: the HTTP panel serves a device's routes and hands its listener over across a hot swap, memkv keeps its entries across one, and sqlite answers", async () => {
+    const { running, rec } = await startRack({
+      slots: {
+        1: slot("./devices/web.ts", { form: "chassis" }),
+        2: memkv({ form: "chassis" }),
+        3: sqlite({ path: ":memory:" }, { form: "chassis" }),
+        4: httpPanel({ port: 0, routes: { "/web/*": "web.http" } }, { form: "chassis" }),
+      },
+    });
+    expect(running.status().map((status) => [status.name, status.form])).toEqual([
+      ["web", "chassis"],
+      ["memkv", "chassis"],
+      ["sqlite", "chassis"],
+      ["http-panel", "chassis"],
+    ]);
+    const url = running.status()[3]?.listeners[0]?.url as string;
+    const greeting = async () => (await fetch(new URL("/web/greeting", url))).text();
+    expect(await greeting()).toBe("hello");
+    const panel = running.status()[3]?.pid;
+    await running.swap("http-panel");
+    expect(running.status()[3]?.pid).not.toBe(panel);
+    expect(running.status()[3]?.listeners[0]?.url).toBe(url);
+    expect(await greeting()).toBe("hello");
+    expect(entries(rec, /^listener handed over$/)).toEqual([
+      expect.objectContaining({
+        device: "http-panel",
+        data: { url, from: expect.any(String), to: expect.any(String) },
+      }),
+    ]);
+
+    await running.call("memkv.kv", "set", { key: "kept", value: "yes" });
+    const kv = running.status()[1]?.pid;
+    await running.swap("memkv");
+    expect(running.status()[1]?.pid).not.toBe(kv);
+    expect(await running.call("memkv.kv", "get", "kept")).toBe("yes");
+
+    const sql = (method: string, input: unknown) => running.call("sqlite.sql", method, input);
+    await sql("run", { sql: "CREATE TABLE t (name TEXT)" });
+    await sql("run", { sql: "INSERT INTO t (name) VALUES (?)", params: ["a"] });
+    expect(await sql("query", { sql: "SELECT name FROM t" })).toEqual([{ name: "a" }]);
   });
 });
 
