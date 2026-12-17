@@ -80,6 +80,9 @@ export interface WatchOptions {
    * it, or `undefined` for a file in none of them, whose change doesn't count. `node_modules` and
    * the names that start with a dot then keep a change from counting only below that directory, so
    * that one that lies in `node_modules`, or under a name that starts with a dot, is watched too.
+   * An empty string, for such a directory itself or a path on the way to it that comes, goes, or
+   * moves, counts as a change whatever `counts` says, as an event without a file name does, since
+   * all that it holds may have come or gone with it.
    */
   scope?: (path: string, event: string) => string | undefined;
   /** What the log says is watched, as `watching <what> for changes`; the base directory by default. */
@@ -214,6 +217,10 @@ export function watchAndReload(
       const relative = filename.toString();
       const below = options.scope === undefined ? relative : options.scope(relative, event);
       if (below === undefined) return;
+      if (below === "") {
+        changed();
+        return;
+      }
       if (below.split(/[\\/]/).some((part) => part === "node_modules" || part.startsWith("."))) {
         return;
       }

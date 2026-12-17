@@ -37,7 +37,7 @@ A program written in Bun can instead run a rack inside itself with `start()`, wi
 
 ## Hot-plug directories under rack start
 
-`rack start` watches the hot-plug directories of a scanned rack, as [Hot-plug devices](hotplug.md#when-changes-apply) describes, with the watcher of `rack dev`. A change of a device file or of JSON in them reloads the hot-plug devices alone: a new file's device is plugged in, a changed one is swapped, and a removed one is unplugged. The fixed devices change at `rack ctl reload`, and the log says `watching the hot-plug directories plugins/ for changes`.
+`rack start` watches the hot-plug directories of a scanned rack, as [Hot-plug devices](hotplug.md#when-changes-apply) describes, with the watcher of `rack dev`. A change of a device file or of JSON in them, or of a hot-plug directory itself, reloads the hot-plug devices alone: a new file's device is plugged in, a changed one is swapped, and a removed one is unplugged, as are the devices of a directory that goes. The fixed devices change at `rack ctl reload`, and the log says `watching the hot-plug directories plugins/ for changes`.
 
 ## Running a rack from code
 

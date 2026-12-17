@@ -676,8 +676,9 @@ export async function runRack(options: RunOptions): Promise<void> {
  *
  * @param dirs The hot-plug directories, relative to `baseDir`, with `/` separators.
  * @returns From a changed file's path relative to `baseDir`, and the watch's event, its path below
- *   the hot-plug directory that holds it, with `/` separators, or `undefined` for a file in none of
- *   them.
+ *   the hot-plug directory that holds it, with `/` separators; an empty string for a hot-plug
+ *   directory, the path where a link leads it, or a path on the way to either, that comes, goes, or
+ *   moves; or `undefined` for a file in none of them, and for another change of such a path.
  * @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
  */
 function hotplugScope(
@@ -718,8 +719,13 @@ function hotplugScope(
     ) {
       paths = read();
     }
+    // The directory itself, or a path on the way to it, that comes, goes, or moves takes all that
+    // it holds with it. A change of its own, such as of its time, which Windows reports at each
+    // change in it, brings nothing that the changes in it don't.
+    if (paths.some((dir) => dir === changed || dir.startsWith(`${changed}/`))) {
+      return event === "rename" ? "" : undefined;
+    }
     for (const dir of paths) {
-      if (changed === dir) return "";
       if (changed.startsWith(`${dir}/`)) return changed.slice(dir.length + 1);
     }
     return undefined;

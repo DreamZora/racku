@@ -9,7 +9,7 @@
  * @decision .agents/decisions/261121_065823-hot-plug-directories.md#failures
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, rm, stat, symlink } from "node:fs/promises";
+import { mkdir, rename, rm, stat, symlink, unlink } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { type RackHandle, type RackManifest, rack, slot, start } from "racku";
 import { memkv } from "racku/std";
@@ -1063,6 +1063,35 @@ describe("the rack command with hot-plug directories", () => {
     await Bun.sleep(500);
     await app.write("plugins/twice.ts", toolAt(1, "twice", "text + text"));
     await cli.waitFor(/twice plugged in at U/);
+    expect(cli.process.exitCode).toBeNull();
+  }, 60_000);
+
+  // A change that names a hot-plug directory itself, or the path where a link leads it, counted
+  // only with a device file's name, so a link made to a directory that holds device files, a link
+  // removed, and a directory moved away applied nothing until another change came.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#failures
+  test("rack start plugs the devices of a hot-plug directory that a link made after the start leads to, and unplugs those of one whose link is removed, or that is moved away", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write("connectors.ts", CONNECTORS);
+    await app.write("devices/host.ts", HOST);
+    await app.write("real-plugins/upper.ts", toolAt(1, "upper", "text.toUpperCase()"));
+    await app.write("other/lower.ts", toolAt(1, "lower", "text.toLowerCase()"));
+    await app.write("real-late/third.ts", toolAt(1, "third", "text"));
+    const link = (target: string, path: string) =>
+      symlink(join(app.dir, target), join(app.dir, path), WINDOWS ? "junction" : "dir");
+    await link("real-plugins", "plugins");
+    await manifest(app, { ...SPEC, hotplug: ["plugins", "late", "other"] });
+    const cli = new Cli(["start"], app.dir);
+    running.push(cli);
+    await cli.waitFor(/watching the hot-plug directories plugins\/, late\/, other\/ for changes/);
+    await link("real-late", "late");
+    await cli.waitFor(/third plugged in at U/);
+    await unlink(join(app.dir, "plugins"));
+    await cli.waitFor(/upper unplugged/);
+    await rename(join(app.dir, "other"), join(app.dir, "other.old"));
+    await cli.waitFor(/lower unplugged/);
     expect(cli.process.exitCode).toBeNull();
   }, 60_000);
 });
