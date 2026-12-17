@@ -58,6 +58,12 @@ process.env.RACKU_TEST_RUNNER_PID = String(process.pid);
 const CONSOLE_HOST = join(import.meta.dir, "console-host.ts");
 
 /**
+ * The variable that carries a hosted command's extra environment variables to the console host,
+ * as JSON, which the host gives to the command alone; `console-host.ts` names it too.
+ */
+const COMMAND_ENV = "RACKU_TEST_COMMAND_ENV";
+
+/**
  * Where {@link CONTROL_DIR} sits. Outside Windows it is `/tmp`: the temporary directory of macOS
  * is long enough to push a socket path past the 104-byte limit of its Unix sockets.
  */
@@ -254,7 +260,9 @@ export class Cli {
    *
    * @param args Command-line arguments, for example `["start", "rack.ts"]`.
    * @param cwd Working directory.
-   * @param env Extra environment variables.
+   * @param env Extra environment variables of the command. On Windows, the console host doesn't
+   *   take them: it is a Bun process too, in which Bun's options among them, such as `--inspect`
+   *   in `BUN_OPTIONS`, would act first, and it gives them to the command alone.
    * @param command Replaces the whole command line, for running the CLI another way.
    * @param input `"pipe"` runs the command directly with its standard input a pipe, as
    *   `--stop-on-stdin-close` does. `"console"` runs it on a console of its own on Windows, as
@@ -280,11 +288,12 @@ export class Cli {
       !piped &&
       (input === "console" || command.includes("start") || command.includes("dev"));
     this.#detached = detached && !WINDOWS;
+    const base = { ...process.env, XDG_RUNTIME_DIR: CONTROL_DIR };
     this.process = Bun.spawn(
       this.#hosted ? [process.execPath, CONSOLE_HOST, ...command] : command,
       {
         cwd,
-        env: { ...process.env, XDG_RUNTIME_DIR: CONTROL_DIR, ...env },
+        env: this.#hosted ? { ...base, [COMMAND_ENV]: JSON.stringify(env) } : { ...base, ...env },
         stdin: this.#hosted || piped ? "pipe" : "ignore",
         stdout: "pipe",
         stderr: "pipe",

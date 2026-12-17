@@ -4,10 +4,13 @@
  * a Windows process at once, without a signal it can handle. The processes of a CI job have no
  * console, and a console of its own keeps the events from reaching any other process.
  *
- * - `bun console-host.ts <command...>` runs the command. Each line on stdin names a signal:
- *   `SIGINT` sends Ctrl+C, and `SIGBREAK` sends Ctrl+Break, to the command's console. Any other
- *   signal ends the command at once, and so does the end of stdin. The command's output passes
- *   through, and this process exits with the command's exit code.
+ * - `bun console-host.ts <command...>` runs the command, with this process's environment and the
+ *   variables of `RACKU_TEST_COMMAND_ENV`, a JSON object, which this process doesn't take, so
+ *   that Bun's options among them, such as `--inspect` in `BUN_OPTIONS`, act in the command alone.
+ *   Each line on stdin names a signal: `SIGINT` sends Ctrl+C, and `SIGBREAK` sends Ctrl+Break, to
+ *   the command's console. Any other signal ends the command at once, and so does the end of
+ *   stdin. The command's output passes through, and this process exits with the command's exit
+ *   code.
  * - `bun console-host.ts --send <pid> <event>` joins the console of process `pid` and sends it
  *   `event`, 0 for Ctrl+C or 1 for Ctrl+Break.
  *
@@ -41,11 +44,17 @@ const user32 = dlopen("user32.dll", {
 }).symbols;
 const EVENTS: Record<string, number> = { SIGINT: 0, SIGBREAK: 1 };
 const SW_HIDE = 0;
+/** The variable that `Cli` in `app.ts` puts the command's own variables in. */
+const COMMAND_ENV = "RACKU_TEST_COMMAND_ENV";
+
+const commandEnv = JSON.parse(process.env[COMMAND_ENV] ?? "{}") as Record<string, string>;
+delete process.env[COMMAND_ENV];
 
 kernel32.FreeConsole();
 if (kernel32.AllocConsole() === 0) throw new Error("console-host: AllocConsole failed");
 user32.ShowWindow(kernel32.GetConsoleWindow(), SW_HIDE);
 const child = Bun.spawn(process.argv.slice(2), {
+  env: { ...process.env, ...commandEnv },
   stdin: "ignore",
   stdout: "pipe",
   stderr: "pipe",
