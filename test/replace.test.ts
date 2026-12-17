@@ -152,15 +152,25 @@ describe("cold swaps", () => {
       { baseDir: cold.dir },
     );
     await cold.write("devices/printer.ts", printer({ cold: true, version: "v2", extra: slow }));
-    const reload = running.reload();
+    // The calls go on until the reload resolves, so that some arrive while the slot is cold,
+    // however long the reload takes before it stops the old instance: it builds the firmware and
+    // reads it in the device's form, which for a chassis device starts a child. The last call
+    // arrives one sleep before the reload resolves, well after the stop, since the new instance's
+    // selfTest alone takes 150 ms.
+    let reloading = true;
+    const reload = running.reload().finally(() => {
+      reloading = false;
+    });
     const calls: Promise<unknown>[] = [];
-    for (let i = 0; i < 20; i++) {
+    while (reloading) {
       calls.push(running.call("printer.count", "inc", undefined));
       await Bun.sleep(10);
     }
     expect((await reload)[0]?.error).toBeUndefined();
     const counts = (await Promise.all(calls)) as Counted[];
-    expect(counts.map((count) => count.n)).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
+    expect(counts.map((count) => count.n)).toEqual(
+      Array.from({ length: calls.length }, (_, i) => i + 1),
+    );
     expect(counts.at(-1)?.version).toBe("v2");
   });
 
