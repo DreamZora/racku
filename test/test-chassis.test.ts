@@ -1,10 +1,12 @@
 /**
  * Tests of the parity run's script, `scripts/test-chassis.ts`: its arguments, the runs of
  * `bun test` that it makes, the check of its list of the tests left out, and its patterns of `-t`,
- * which a test runs with `bun test` on a fixture file.
+ * which a test runs with `bun test` on a fixture file; and of the steps of CI that run its passes,
+ * with the jobs' bounds, and of the script of `package.json` that runs it.
  *
  * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-script
  * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out
+ * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#ci
  * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#tests
  */
 import { afterEach, describe, expect, test } from "bun:test";
@@ -234,5 +236,78 @@ describe("the patterns", () => {
   test("a pattern of a describe that the file doesn't hold matches no test, which fails the run", async () => {
     const { code, ran } = await ranWith(describePattern(listed, "a group that went"));
     expect([code, ran]).toEqual([1, []]);
+  });
+});
+
+// @doc README.md#development
+describe("CI", () => {
+  interface Step {
+    id?: string;
+    if?: string;
+    run?: string;
+    uses?: string;
+  }
+  interface Job {
+    "timeout-minutes": number;
+    steps: Step[];
+  }
+
+  /** The condition of each pass's step, an expression of GitHub's. */
+  const PASS_CONDITION = `\${{ !cancelled() && steps.install.outcome == 'success' }}`;
+
+  test("each job runs its steps after the install, the passes once the install has succeeded, and ends after its bound", async () => {
+    const workflow = Bun.YAML.parse(
+      await readFile(join(ROOT, ".github", "workflows", "check.yml"), "utf8"),
+    ) as { jobs: Record<string, Job> };
+    const shape = (job: Job) => {
+      const install = job.steps.findIndex((step) => step.run === "bun install --frozen-lockfile");
+      return {
+        bound: job["timeout-minutes"],
+        install: job.steps[install],
+        after: job.steps.slice(install + 1),
+        before: job.steps.slice(0, install).every((step) => step.if === undefined),
+      };
+    };
+    const pass = (run: string): Step => ({ if: PASS_CONDITION, run });
+    const install = { id: "install", run: "bun install --frozen-lockfile" };
+    expect(
+      Object.fromEntries(Object.entries(workflow.jobs).map(([id, job]) => [id, shape(job)])),
+    ).toEqual({
+      linux: {
+        bound: 20,
+        install,
+        after: [
+          { run: "bun run check" },
+          pass("bun run test:chassis"),
+          pass("bun run test:chassis --alternate"),
+        ],
+        before: true,
+      },
+      macos: {
+        bound: 20,
+        install,
+        after: [{ run: "bun test" }, pass("bun run test:chassis")],
+        before: true,
+      },
+      windows: {
+        bound: 20,
+        install,
+        after: [{ run: "bun test" }, pass("bun run test:chassis")],
+        before: true,
+      },
+      "linux-latest": {
+        bound: 15,
+        install,
+        after: [{ run: "bun test" }, pass("bun run test:chassis")],
+        before: true,
+      },
+    });
+  });
+
+  test("bun run test:chassis runs the script", async () => {
+    const manifest = JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+    expect(manifest.scripts["test:chassis"]).toBe("bun scripts/test-chassis.ts");
   });
 });
