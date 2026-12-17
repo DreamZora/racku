@@ -2,6 +2,7 @@
  * Helpers for rack tests: fixture paths, temporary app directories, log capture, and waits.
  *
  * @decision .agents/decisions/261115_222025-p0-api-details.md#test-fixtures
+ * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-switch
  */
 import { afterAll, afterEach, beforeAll, beforeEach } from "bun:test";
 import { readdirSync, rmSync } from "node:fs";
@@ -18,6 +19,14 @@ import {
   type StartOptions,
   start,
 } from "racku";
+import { readTestForm, TEST_FORM_VARIABLE, type TestForm, useFormSwitch } from "./forms.ts";
+
+/**
+ * The pass of the suites that `RACKU_TEST_FORM` sets, read once as this module loads: `sled` when
+ * it is unset, as in `bun test`, or `chassis` or `alternate`, which `bun run test:chassis` sets.
+ * Any other value throws here, so that every file of the run fails.
+ */
+export const TEST_FORM: TestForm = readTestForm(process.env[TEST_FORM_VARIABLE]);
 
 /** The repository root. */
 export const ROOT = join(import.meta.dir, "..", "..");
@@ -215,20 +224,15 @@ export interface TestRack {
 /**
  * Returns a function that starts racks on the fixture devices and stops them after each test.
  * Call it at the top level of a test file.
+ *
+ * In a pass of `bun run test:chassis`, it starts each rack through the switch of `forms.ts`, which
+ * gives its devices the pass's forms, and checks each instance that powers on against them.
  */
 export function useRacks(): (spec: RackSpec, options?: StartOptions) => Promise<TestRack> {
-  const started: RackHandle[] = [];
-  afterEach(async () => {
-    await Promise.all(started.splice(0).map((running) => running.stop()));
-  });
+  const startRack = useFormSwitch(TEST_FORM, (spec, options) => start(rack("test", spec), options));
   return async (spec, options = {}) => {
     const rec = new Recorder();
-    const running = await start(rack("test", spec), {
-      baseDir: FIXTURES,
-      logger: rec.logger,
-      ...options,
-    });
-    started.push(running);
+    const running = await startRack(spec, { baseDir: FIXTURES, logger: rec.logger, ...options });
     rec.attach(running);
     return { running, rec };
   };
