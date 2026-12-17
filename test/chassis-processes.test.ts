@@ -146,12 +146,17 @@ function ownRecords(found: readonly Entry[]): void {
   }
 }
 
-/** The records of a report, in order. */
+/**
+ * The records of a report, in order, of its whole lines only: a read while a device appends a
+ * record can see that record in part, as reads on Windows often do, and the next read takes it
+ * whole.
+ */
 async function records(file: string): Promise<Entry[]> {
   const text = await Bun.file(file)
     .text()
     .catch(() => "");
   return text
+    .slice(0, text.lastIndexOf("\n") + 1)
     .split("\n")
     .filter((line) => line !== "")
     .map((line) => JSON.parse(line) as Entry);
