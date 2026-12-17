@@ -421,9 +421,14 @@ describe("an executable from rack compile", () => {
     }, 15_000);
     expect(hello.error?.message).toContain("outside crash");
     expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
-    const [record] = await ctl<UpdateRecord[]>(dir, "history", "hello");
-    expect([record?.cause, record?.to]).toEqual(["fallback", hello.firmware]);
-    expect(record?.from).not.toBe(hello.firmware);
+    // The slot reports the fallback once the packaged instance is installed, and the history
+    // records it once the fallback has finished, so the instance can answer before that.
+    const record = await waitFor(async () => {
+      const [newest] = await ctl<UpdateRecord[]>(dir, "history", "hello");
+      return newest?.cause === "fallback" && newest;
+    }, 15_000);
+    expect([record.cause, record.to]).toEqual(["fallback", hello.firmware]);
+    expect(record.from).not.toBe(hello.firmware);
   }, 30_000);
 
   test("falls back with the outside files wired to the one that crashes", async () => {
@@ -440,8 +445,13 @@ describe("an executable from rack compile", () => {
       return both.every((slot) => slot.packaged === true && slot.state !== "resetting");
     }, 15_000);
     expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
-    const records = await ctl<UpdateRecord[]>(dir, "history");
-    const fallbacks = records.filter((record) => record.cause === "fallback");
+    // The slots report the fallback as the rack installs the packaged instances, and the history
+    // records it once the fallback has finished, so the instances can answer before that.
+    const fallbacks = await waitFor(async () => {
+      const records = await ctl<UpdateRecord[]>(dir, "history");
+      const found = records.filter((record) => record.cause === "fallback");
+      return found.length >= 2 && found;
+    }, 15_000);
     expect(fallbacks.map((record) => record.device).sort()).toEqual(["hello", "store"]);
   }, 30_000);
 
