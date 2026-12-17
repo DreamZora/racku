@@ -599,8 +599,8 @@ function endFor(why: string): void {
 
 /**
  * Kills the child's process group with SIGKILL on Linux and macOS, once and at that moment, never
- * later, so that no process that has the id since is reached; on Windows, the child alone, whose
- * job object ends the rest, while it hasn't exited.
+ * later, so that no process that has the id since is reached; on Windows, the child alone, with
+ * SIGKILL too, whose job object ends the rest, while it hasn't exited.
  *
  * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
  */
@@ -608,7 +608,10 @@ function killOnce(): void {
   if (killed || child === undefined || pid === undefined) return;
   killed = true;
   if (WINDOWS) {
-    if (child.exitCode === null && child.signalCode === null) child.kill();
+    // Bun ends a Windows process with TerminateProcess whatever the signal, and reports the signal
+    // that it was given, so the log names SIGKILL here too; kill() alone would name SIGTERM.
+    // @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     return;
   }
   try {
