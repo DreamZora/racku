@@ -846,6 +846,38 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
     TEST_MS,
   );
 
+  // The events' device filter lists the names of the records, and the record of a chassis
+  // device's start, before its first boot answers, names the device's file by its path, which
+  // runs wider than a phone's screen.
+  // @decision .agents/decisions/261124_055114-rack-dashboard.md#the-page
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+  test(
+    "keeps the page within the screen's width on a phone 320 px wide while its events name a chassis device's file",
+    async () => {
+      const { url } = await rackWithDashboard(CHASSIS_SPEC);
+      const page = await newPage();
+      await page.send("Emulation.setDeviceMetricsOverride", {
+        width: 320,
+        height: 640,
+        deviceScaleFactor: 1,
+        mobile: true,
+      });
+      await page.navigate(url);
+      await page.waitFor(
+        "[...document.querySelectorAll('select[data-filter=\"device\"] option')].some((option) => option.value.endsWith('counter.ts'))",
+        SHOWN_MS,
+      );
+      const widths = "[document.documentElement.clientWidth, document.documentElement.scrollWidth]";
+      expect(await page.evaluate(widths)).toEqual([320, 320]);
+      // So do the chassis device's details, with its form and its process id.
+      await page.click('button[data-device="counter"]', SHOWN_MS);
+      await page.waitFor(`${fieldText("pid")} !== null`, SHOWN_MS);
+      expect(await page.evaluate(widths)).toEqual([320, 320]);
+      expect(page.messages).toEqual([]);
+    },
+    TEST_MS,
+  );
+
   // @doc docs/guides/managing.md#the-dashboard
   test(
     "shows nothing of the rack without the URL's fragment, and sends it no request",

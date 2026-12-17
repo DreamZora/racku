@@ -998,12 +998,23 @@ tr.failed td:first-child {
   align-items: center;
 }
 
+/*
+ * A filter takes the panel's width at most: the device filter lists the names of the records, and
+ * the records of a chassis device's start, before its first boot answers, name its file's path.
+ */
 .filters label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   color: var(--muted);
   font-size: 13px;
+}
+
+.filters select {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .event-list {
