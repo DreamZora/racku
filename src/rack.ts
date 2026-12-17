@@ -2545,12 +2545,18 @@ class Rack implements InstanceHost {
         }
       }
       const target = await this.#targetWithHotplug(this.#plan, this.#fixedModels, builds);
-      // They keep their form too, so that a change of form that failed is tried again only by a
-      // reload that compares the devices with the manifest.
+      // They keep their file, which the models of the last full scan may give otherwise, as after
+      // a rollback to the firmware of a file that the scan no longer finds; and their form, so that
+      // a change of form that failed is tried again only by a reload that compares the devices
+      // with the manifest.
+      // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
       // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
       for (const [name, device] of target.devices) {
         const slot = this.#slots.get(name);
-        if (device.hotplug !== true && slot !== undefined && !slot.removed) device.form = slot.form;
+        if (device.hotplug !== true && slot !== undefined && !slot.removed) {
+          device.source = slot.source;
+          device.form = slot.form;
+        }
       }
       return target;
     }

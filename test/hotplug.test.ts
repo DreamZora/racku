@@ -53,6 +53,72 @@ async function hotplugApp(): Promise<TempApp> {
 
 const names = (running: { status(): { name: string }[] }) => running.status().map((s) => s.name);
 
+/** aux, a fixed device of the hot-plug app whose answer names its version. */
+const aux = (version: string) => `import { device } from "racku";
+import { Aux } from "../connectors.ts";
+
+export default device({
+  model: "aux",
+  provides: { aux: Aux },
+  powerOn: () => ({ aux: { version: () => "${version}" } }),
+});
+`;
+
+const AUX_SPEC = { ...SPEC, roots: ["host", "aux"] };
+
+/** The hot-plug app with aux, at its first version, as a second root. */
+async function auxApp(): Promise<TempApp> {
+  const app = await hotplugApp();
+  await app.write(
+    "connectors.ts",
+    `${CONNECTORS}\nexport const Aux = connector("test.aux/v1", { version: rpc(v.undefined(), v.string()) });\n`,
+  );
+  await app.write("devices/aux.ts", aux("v1"));
+  return app;
+}
+
+/** Renames aux's file to devices/aux2.ts, with the code of a new version. */
+async function renameAux(app: TempApp): Promise<void> {
+  await rm(join(app.dir, "devices", "aux.ts"));
+  await app.write("devices/aux2.ts", aux("v2"));
+}
+
+/**
+ * Gives host a need of a new fixed model, extra, so that the fixed plan changes. Its connector
+ * goes in a file of its own, so that the firmware of the tools, which import connectors.ts, stays.
+ */
+async function needExtra(app: TempApp): Promise<void> {
+  await app.write(
+    "extra-connector.ts",
+    `import { connector, rpc } from "racku";
+import * as v from "valibot";
+
+export const Extra = connector("test.extra/v1", { ping: rpc(v.undefined(), v.string()) });
+`,
+  );
+  await app.write(
+    "devices/host.ts",
+    HOST.replace(
+      "needs: { tools: every(Tool) },",
+      "needs: { tools: every(Tool), extra: Extra },",
+    ).replace(
+      'import { Host, Tool } from "../connectors.ts";',
+      'import { Host, Tool } from "../connectors.ts";\nimport { Extra } from "../extra-connector.ts";',
+    ),
+  );
+  await app.write(
+    "devices/extra.ts",
+    `import { device } from "racku";
+import { Extra } from "../extra-connector.ts";
+export default device({ model: "extra", provides: { extra: Extra }, powerOn: () => ({ extra: { ping: () => "pong" } }) });
+`,
+  );
+}
+
+/** Each result of a reload as its device, its mode, and its error's code, or `null`. */
+const summary = (results: { device: string; mode: string; error?: { code: string } }[]) =>
+  results.map((result) => [result.device, result.mode, result.error?.code ?? null]);
+
 // @doc docs/guides/hotplug.md#hot-plug-directories
 // @doc docs/guides/hotplug.md#when-changes-apply
 // @doc docs/guides/hotplug.md#when-a-hot-plug-device-fails
@@ -338,6 +404,60 @@ export default device({ model: "extra", provides: { extra: Extra }, powerOn: () 
     await app.write("plugins/twice.ts", tool("twice", "text + text"));
     await reloadHotplug(running);
     expect(await host(running).names()).toEqual(["lower", "twice", "upper"]);
+  });
+
+  // The reload of hot-plug devices alone gives each fixed device its slot's file, as it gives it
+  // its slot's firmware and form. It took the file from the models of the last full scan, so it
+  // replaced a fixed device whose file differed from that model's: here after a full reload that
+  // the plan file refused, whose scan found aux in devices/aux2.ts.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("after a full reload that the plan file refuses, the reload of hot-plug devices alone replaces no fixed device whose file was renamed", async () => {
+    const app = await auxApp();
+    const { running } = await startRack(AUX_SPEC, { baseDir: app.dir, plan: true });
+    const auxStatus = () => running.status().find((s) => s.name === "aux");
+    const before = auxStatus();
+    await renameAux(app);
+    await needExtra(app);
+    const refused = await errorOf(running.reload());
+    expect([refused.code, refused.message]).toEqual([
+      "RACK_SWAP_REJECTED",
+      expect.stringContaining("test.plan no longer fits the devices"),
+    ]);
+    await app.write("plugins/twice.ts", tool("twice", "text + text"));
+    expect(summary(await reloadHotplug(running))).toEqual([["twice", "plug", null]]);
+    expect(await host(running).names()).toEqual(["lower", "twice", "upper"]);
+    expect([auxStatus()?.source, auxStatus()?.firmware]).toEqual([
+      before?.source,
+      before?.firmware,
+    ]);
+    expect(await running.call("aux.aux", "version", undefined)).toBe("v1");
+  });
+
+  // A rollback gives the slot the file of the firmware that it installs, which the reload of
+  // hot-plug devices alone keeps: from the models of the last full scan, it put back the file that
+  // the scan found, and undid the rollback.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("after a rollback to the firmware of a file that the scan no longer finds, the reload of hot-plug devices alone keeps the rollback", async () => {
+    const app = await auxApp();
+    const { running } = await startRack(AUX_SPEC, { baseDir: app.dir });
+    const auxStatus = () => running.status().find((s) => s.name === "aux");
+    const before = auxStatus();
+    await renameAux(app);
+    expect(summary(await running.reload())).toEqual([["aux", "hot", null]]);
+    expect(auxStatus()?.source).toBe(join(app.dir, "devices", "aux2.ts"));
+    expect(await running.call("aux.aux", "version", undefined)).toBe("v2");
+    await running.rollback("aux");
+    expect([auxStatus()?.source, auxStatus()?.firmware]).toEqual([
+      before?.source,
+      before?.firmware,
+    ]);
+    await app.write("plugins/twice.ts", tool("twice", "text + text"));
+    expect(summary(await reloadHotplug(running))).toEqual([["twice", "plug", null]]);
+    expect([auxStatus()?.source, auxStatus()?.firmware]).toEqual([
+      before?.source,
+      before?.firmware,
+    ]);
+    expect(await running.call("aux.aux", "version", undefined)).toBe("v1");
   });
 
   test("rack plan lists the hot-plug devices with their slots, and the files left out", async () => {
