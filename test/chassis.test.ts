@@ -1352,6 +1352,55 @@ describe("what the bridge checks of its host", () => {
     ]);
   });
 
+  // The counterpart of "a sled device that posts the notices of a chassis bridge on its control
+  // port is dropped as foreign, with one warning, and gets no process id, and nothing ends", which
+  // the parity run leaves out: a chassis slot reports its form and its child's process id, and the
+  // log tells the child's start, whatever the device's code posts.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+  // @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out
+  test("a chassis device whose code posts the notices of its bridge on its control port has them dropped, with one warning, keeps its child's process id, and nothing ends", async () => {
+    const { running, rec } = await startRack({
+      slots: { 1: slot("./devices/forger.ts", { form: "chassis" }) },
+    });
+    const pid = running.status()[0]?.pid as number;
+    const notices = [
+      { op: "chassis", kind: "spawned", pid: 1 },
+      { op: "chassis", kind: "exited", detail: "forged", code: 0, signal: null, group: "killed" },
+      { op: "chassis", kind: "ended" },
+    ];
+    for (const notice of notices) {
+      expect(await running.call("forger.forger", "post", notice)).toBeNull();
+    }
+    await waitFor(() => entries(rec, /^dropped a message/).length > 0);
+    await Bun.sleep(50);
+    expect(
+      entries(rec, /^dropped a message/).map(({ level, device, message, data }) => ({
+        level,
+        device,
+        message,
+        data,
+      })),
+    ).toEqual([
+      {
+        level: "warn",
+        device: "forger",
+        message: "dropped a message on the device's control port that its Worker host doesn't send",
+        data: { relay: "bridge" },
+      },
+    ]);
+    expect(running.status()[0]).toMatchObject({
+      state: "online",
+      crashes: 0,
+      form: "chassis",
+      pid,
+    });
+    expect(entries(rec, /^process \d+ /).map((entry) => entry.message)).toEqual([
+      `process ${pid} started`,
+    ]);
+    expect(await running.call("forger.forger", "url", undefined)).toBeNull();
+  });
+
   // @doc docs/reference/errors.md#codes
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
