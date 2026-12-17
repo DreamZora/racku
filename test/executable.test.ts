@@ -229,6 +229,29 @@ async function greet(url: string): Promise<{ text: string; from: string }> {
   return (await fetch(url).then((response) => response.json())) as { text: string; from: string };
 }
 
+/** The ways in which an outside copy of `hello` fails while the rack starts, with their codes. */
+const failures: [string, HelloChanges, string][] = [
+  ["fails to build", { imports: 'import "no-such-package-anywhere";' }, "RACK_SWAP_REJECTED"],
+  ["fails to load", { imports: 'throw new Error("no load");' }, "RACK_MANIFEST"],
+  ["fails to boot", { config: "v.object({ name: v.number() })" }, "RACK_INVALID_CONFIG"],
+  [
+    "fails to be wired",
+    {
+      imports: [
+        'import { connector, rpc } from "racku";',
+        'const Nothing = connector("nothing/v1", { get: rpc(v.string(), v.string()) });',
+      ].join("\n"),
+      needs: ", nothing: Nothing",
+    },
+    "RACK_MANIFEST",
+  ],
+  [
+    "fails its self-test",
+    { members: 'selfTest() { throw new Error("self-test failed"); },' },
+    "RACK_HOOK_FAILED",
+  ],
+];
+
 // @doc docs/guides/running.md#a-rack-in-one-executable
 // @doc docs/reference/cli.md#the-command-line-of-an-executable
 // @doc docs/reference/reports.md#status
@@ -309,27 +332,6 @@ describe("an executable from rack compile", () => {
     expect(existsSync(join(dir, ".rack", "firmware", `hello-${hello.firmware}.js`))).toBe(true);
   }, 30_000);
 
-  const failures: [string, HelloChanges, string][] = [
-    ["fails to build", { imports: 'import "no-such-package-anywhere";' }, "RACK_SWAP_REJECTED"],
-    ["fails to load", { imports: 'throw new Error("no load");' }, "RACK_MANIFEST"],
-    ["fails to boot", { config: "v.object({ name: v.number() })" }, "RACK_INVALID_CONFIG"],
-    [
-      "fails to be wired",
-      {
-        imports: [
-          'import { connector, rpc } from "racku";',
-          'const Nothing = connector("nothing/v1", { get: rpc(v.string(), v.string()) });',
-        ].join("\n"),
-        needs: ", nothing: Nothing",
-      },
-      "RACK_MANIFEST",
-    ],
-    [
-      "fails its self-test",
-      { members: 'selfTest() { throw new Error("self-test failed"); },' },
-      "RACK_HOOK_FAILED",
-    ],
-  ];
   test.each(failures)(
     "runs the packaged device when the file %s",
     async (_what, changes, code) => {
@@ -937,7 +939,7 @@ describe("a chassis device in an executable", () => {
 
   // @doc docs/reference/reports.md#status
   // @doc docs/reference/reports.md#the-log
-  test("runs each chassis device in a child process that it starts as itself, from its packaged firmware or its outside file, at its start and at a swap, and ends each as it stops", async () => {
+  test("runs each chassis device in a child process that it starts as itself, from its packaged firmware or its outside file, at its start, at a swap, and at a reload that takes it back to its packaged firmware, and ends each as it stops", async () => {
     const dir = await baseDir({ "devices/hello.ts": helloSource("outside") });
     const { cli, url } = await run(dir, { env: chassisEnv }, chassisExe);
     expect(await greet(url)).toEqual({ text: "Hello, world", from: "outside" });
@@ -986,6 +988,17 @@ describe("a chassis device in an executable", () => {
     const swapped = await statusOf(dir, "hello");
     expect([swapped.form, children.includes(swapped.pid as number)]).toEqual(["chassis", false]);
     children.push(swapped.pid as number);
+    // Without its outside file, a reload takes it back to its packaged firmware, in a new child.
+    await rm(join(dir, "devices", "hello.ts"));
+    await ctl(dir, "reload");
+    expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
+    const back = await statusOf(dir, "hello");
+    expect([back.form, back.packaged, children.includes(back.pid as number)]).toEqual([
+      "chassis",
+      true,
+      false,
+    ]);
+    children.push(back.pid as number);
     await ctl(dir, "stop");
     expect(await cli.exited()).toBe(0);
     const ended = WINDOWS ? "its job object ends the rest" : "its process group was killed";
@@ -1035,6 +1048,42 @@ describe("a chassis device in an executable", () => {
     expect(record.to).toBe(hello.firmware);
     await stopInOrder(dir, cli);
   }, 60_000);
+
+  // Everything that loads a device's code loads it in the device's form: a start whose wiring
+  // doesn't fit reads the packaged firmware of each outside file in that file's form, which for a
+  // chassis device is a child of its own, logged at debug with the file's path, before the
+  // packaged firmware takes the outside file's place. The other failures need no such reading.
+  // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
+  // @decision .agents/decisions/261120_011627-single-executables.md#falling-back
+  test.each(failures.filter(([, , code]) => code !== "RACK_SWAP_REJECTED"))(
+    "runs the packaged firmware of a chassis device in a child when its outside file %s, and reads it in a child where the wiring doesn't fit",
+    async (what, changes, code) => {
+      const dir = await baseDir({ "devices/hello.ts": helloSource("outside", changes) });
+      const { cli, url } = await run(dir, { env: chassisEnv }, chassisExe);
+      expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
+      expect(cli.output).toContain("hello runs its packaged firmware: ");
+      const hello = await statusOf(dir, "hello");
+      expect([hello.state, hello.packaged, hello.form, hello.error?.code]).toEqual([
+        "degraded",
+        true,
+        "chassis",
+        code,
+      ]);
+      expect(hello.pid).toBeGreaterThan(0);
+      expect(hello.pid).not.toBe(cli.process.pid);
+      const records = await ctl<UpdateRecord[]>(dir, "history", "hello");
+      expect(records.map(({ mode, cause, to, ok }) => ({ mode, cause, to, ok }))).toEqual([
+        { mode: "restart", cause: "fallback", to: hello.firmware, ok: true },
+      ]);
+      const file = RegExp.escape(join(dir, "devices", "hello.ts"));
+      const readings = cli.output.match(
+        new RegExp(`\\[${file}\\] debug process \\d+ started`, "g"),
+      );
+      expect([what, readings?.length ?? 0]).toEqual([what, what === "fails to be wired" ? 1 : 0]);
+      await stopInOrder(dir, cli);
+    },
+    60_000,
+  );
 
   // @doc docs/reference/cli.md#environment-variables
   test("a process that a chassis device starts from the executable's file without env, which the channel's token reaches, runs as the executable", async () => {
@@ -1215,10 +1264,9 @@ describe("a chassis device in an executable", () => {
     await stopInOrder(dir, cli);
   }, 60_000);
 
-  // Linux lets a file that runs be replaced by a rename, as an installer does; a copy whose bytes
-  // differ in their build alone stands for a new compile of the app, which the build tells apart.
-  // macOS would refuse to run such a copy, whose signature no longer holds, and Windows doesn't
-  // let a file that runs be replaced.
+  // The details decision has this test on Linux, which lets a rename replace a file that runs, as
+  // an installer does. A copy whose bytes differ in their build alone stands for a new compile of
+  // the app, which the build tells apart.
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
   test.skipIf(!LINUX)(
