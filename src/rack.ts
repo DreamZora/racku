@@ -2814,6 +2814,7 @@ class Rack implements InstanceHost {
       const users = this.#usersOf(slot.name);
       if (users.length > 0) {
         slot.removed = false;
+        this.#placeKept(slot);
         const message = `${slot.name} is still used by ${users.join(", ")}`;
         const failure = freshError(new RackError("RACK_SWAP_REJECTED", message));
         results.push({ device: slot.name, from, to: from, mode: "unplug", error: failure });
@@ -2846,6 +2847,36 @@ class Rack implements InstanceHost {
       }
     }
     return results;
+  }
+
+  /**
+   * Gives a device that a change was to unplug, and that stays since instances still use it, a
+   * slot that leaves a valid rack: its own, while that holds no other device, lies above the
+   * devices that it uses and below those that use it, and fits the rack; otherwise the slot of its
+   * lowest user, which moves up by the device's height with every device above it, as hot-plug
+   * devices move the fixed instances above them. Moving changes only slot numbers. When a device
+   * that it uses sits at or above its lowest user, or the rack has no room for the move, no such
+   * slot exists, and it keeps its own.
+   *
+   * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#applying-a-changed-plan
+   */
+  #placeKept(slot: Slot): void {
+    const size = this.#manifest.size;
+    const others = this.#ordered().filter((other) => !other.removed && other !== slot);
+    const top = (item: { u: number; height: number }) => item.u + item.height - 1;
+    const uses = (consumer: Slot, provider: Slot) =>
+      [...consumer.wiring.values()].some((wire) => wire.provider === provider.name);
+    const lowest = Math.min(...others.filter((other) => uses(other, slot)).map((user) => user.u));
+    const floor = Math.max(0, ...others.filter((other) => uses(slot, other)).map(top));
+    const fits = (u: number) =>
+      u > floor &&
+      u + slot.height <= Math.min(lowest, size + 1) &&
+      others.every((other) => top(other) < u || other.u >= u + slot.height);
+    if (fits(slot.u)) return;
+    const moving = others.filter((other) => other.u >= lowest);
+    if (floor >= lowest || Math.max(lowest - 1, ...moving.map(top)) + slot.height > size) return;
+    for (const other of moving) other.u += slot.height;
+    slot.u = lowest;
   }
 
   /** The plan a scanned rack actually runs, read from its slots. */

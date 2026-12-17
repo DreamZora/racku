@@ -7,7 +7,7 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { stat } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { type RackHandle, type RackSpec, rack, type SlotStatus, slot } from "racku";
 import { reloadHotplug } from "../src/rack.ts";
@@ -191,6 +191,65 @@ describe("changed plans", () => {
       (event) => event.type === "power" && "device" in event && event.device === "b",
     );
     expect(restartsOfB).toEqual([]);
+  });
+
+  // A device that a changed plan leaves out stays while a device whose replacement failed still
+  // uses it. It kept its slot, which the plan had given to a device that stays, so two devices sat
+  // in one slot, and the device that uses it sat in it, not above it.
+  test("a device that a changed plan leaves out, which a device that failed to replace still uses, stays at a slot of its own below that device, above what it uses", async () => {
+    const created = await app({
+      "devices/e.ts": counter("e", "E"),
+      "devices/d.ts": `import { device } from "racku";
+import { D, E } from "../connectors.ts";
+
+let n = 0;
+
+export default device({
+  model: "d",
+  needs: { e: E },
+  provides: { d: D },
+  powerOn: () => ({ d: { inc: () => ++n } }),
+});
+`,
+      "devices/x.ts": consumer("x", { d: "D" }),
+    });
+    const { running } = await startRack(
+      { devices: ["./devices"], roots: ["x"] },
+      { baseDir: created.dir, plan: false },
+    );
+    const slots = () => running.status().map((s) => [s.name, s.u]);
+    expect(slots()).toEqual([
+      ["e", 1],
+      ["d", 2],
+      ["x", 3],
+    ]);
+    // The new x needs nothing, and fails to start, so the old one runs on, wired to d, and d to e.
+    await rm(join(created.dir, "devices", "d.ts"));
+    await created.write(
+      "devices/x.ts",
+      `import { device } from "racku";
+import { Poke } from "../connectors.ts";
+
+export default device({
+  model: "x",
+  provides: { poke: Poke },
+  powerOn: () => {
+    throw new Error("the new x fails");
+  },
+});
+`,
+    );
+    expect(summary(await running.reload())).toEqual([
+      ["x", "hot", "RACK_HOOK_FAILED"],
+      ["d", "unplug", "RACK_SWAP_REJECTED"],
+      ["e", "unplug", "RACK_SWAP_REJECTED"],
+    ]);
+    expect(slots()).toEqual([
+      ["e", 1],
+      ["d", 2],
+      ["x", 3],
+    ]);
+    expect(await running.call("x.poke", "inc", "d")).toBe(1);
   });
 });
 
