@@ -19,7 +19,16 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { type LogEntry, type RackEvent, type RackHandle, rack, slot } from "racku";
+import {
+  type CalledRpcMetrics,
+  type DeviceMetrics,
+  type LogEntry,
+  type RackEvent,
+  type RackHandle,
+  rack,
+  type ServedRpcMetrics,
+  slot,
+} from "racku";
 import { httpPanel, memkv, sqlite } from "racku/std";
 import { bridgeUrl, chassisStart, resetSeams, setSeams } from "../src/chassis/entries.ts";
 import { bunBuild } from "../src/chassis/wire.ts";
@@ -2473,6 +2482,122 @@ describe("values that can't cross", () => {
 });
 
 describe("the counters", () => {
+  /** The metrics of one device. */
+  async function metricsOf(running: RackHandle, name: string): Promise<DeviceMetrics> {
+    const found = (await running.metrics()).devices.find((entry) => entry.device === name);
+    if (found === undefined) throw new Error(`no metrics for ${name}`);
+    return found;
+  }
+
+  /** Each device's calls in flight, as `status()` counts them. */
+  const inFlight = (running: RackHandle) =>
+    running.status().map((status): [string, number] => [status.name, status.inFlight]);
+
+  // The counterpart of "active and pending count calls in flight, which status() counts as well",
+  // which the parity run leaves out: the counters that status() reads lag by up to 100 ms, plus the
+  // time that the messages before them take to cross.
+  // @doc docs/reference/reports.md#metrics
+  // @decision .agents/decisions/261211_025602-chassis-details.md#bounds
+  // @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out
+  test("active and pending count a chassis device's calls in flight, which status() counts as well once the counters' lag has passed", async () => {
+    const { running } = await startRack({
+      slots: {
+        1: slot("./devices/probe.ts", { form: "chassis" }),
+        3: slot("./devices/relay.ts", { form: "chassis" }),
+      },
+    });
+    const pending = running.call("relay.relay", "call", { member: "wait", input: { ms: 1_000 } });
+    const probe = await waitFor(async () => {
+      const found = await metricsOf(running, "probe");
+      const wait = found.provides.probe?.wait;
+      return wait?.kind === "rpc" && wait.active === 1 && found;
+    });
+    expect(probe.provides.probe?.wait).toMatchObject({ calls: 1, active: 1 });
+    expect((await metricsOf(running, "relay")).needs.target?.wait).toMatchObject({ pending: 1 });
+    // The probe serves a call from another device, the relay one from outside the rack.
+    await waitFor(() => JSON.stringify(inFlight(running)) === '[["probe",1],["relay",1]]');
+    await pending;
+    expect((await metricsOf(running, "probe")).provides.probe?.wait).toMatchObject({
+      active: 0,
+      ok: 1,
+    });
+    await waitFor(() => inFlight(running).every(([, calls]) => calls === 0));
+    expect(running.status().map((status) => status.form)).toEqual(["chassis", "chassis"]);
+  });
+
+  // The counterpart of "the streams counters, and active and pending while a stream is open",
+  // which the parity run leaves out: status() reads counters that wait behind the stream's chunks.
+  // @doc docs/reference/reports.md#metrics
+  // @decision .agents/decisions/261211_025602-chassis-details.md#bounds
+  // @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out
+  test("the streams counters of chassis devices, and active and pending while a stream is open, which status() counts once the counters' lag has passed", async () => {
+    const KiB = 1024;
+    const MiB = 1024 * KiB;
+    const WINDOW = 256 * KiB;
+    const { running } = await startRack({
+      slots: {
+        1: slot("./devices/streamer.ts", { form: "chassis" }),
+        3: slot("./devices/stream-client.ts", { form: "chassis" }),
+      },
+    });
+    const opened = await running.call("stream-client.client", "open", {
+      args: { size: MiB, chunk: 64 * KiB },
+    });
+    await Bun.sleep(100);
+    const called = () =>
+      metricsOf(running, "stream-client").then((m) => m.needs.streams?.produce as CalledRpcMetrics);
+    const servedOf = () =>
+      metricsOf(running, "streamer").then((m) => m.provides.streams?.produce as ServedRpcMetrics);
+    expect(await called()).toMatchObject({
+      calls: 1,
+      ok: 1,
+      pending: 1,
+      streams: { opened: 1, open: 1 },
+    });
+    expect(await servedOf()).toMatchObject({
+      calls: 1,
+      ok: 1,
+      active: 1,
+      streams: { opened: 1, open: 1 },
+    });
+    // The call has its result, so status() counts it no more once the counters' lag has passed.
+    await waitFor(() => running.status().find((s) => s.name === "streamer")?.inFlight === 0);
+    await running.call("stream-client.client", "read", { id: opened, cancelAt: 4 });
+    await waitFor(async () => (await servedOf()).active === 0);
+    const after = await called();
+    expect(after).toMatchObject({
+      pending: 0,
+      streams: { opened: 1, open: 0, bytesSent: 0, errors: { RACK_CANCELLED: 1 } },
+    });
+    expect(after.streams?.bytesReceived).toBeGreaterThanOrEqual(4 * 64 * KiB);
+    expect(after.streams?.bytesReceived).toBeLessThanOrEqual(4 * 64 * KiB + WINDOW);
+    const served = await servedOf();
+    expect(served.streams).toMatchObject({
+      opened: 1,
+      open: 0,
+      bytesReceived: 0,
+      errors: { RACK_CANCELLED: 1 },
+    });
+    expect(served.streams?.bytesSent).toBeGreaterThanOrEqual(4 * 64 * KiB);
+    expect(served.streams?.bytesSent).toBeLessThanOrEqual(4 * 64 * KiB + WINDOW);
+    // Calls from outside the rack count their streams too.
+    const { bytes } = (await running.call("streamer.streams", "produce", {
+      size: MiB,
+      chunk: 64 * KiB,
+    })) as { bytes: ReadableStream<Uint8Array> };
+    const outside = () =>
+      running.metrics().then((m) => m.outside.ports["streamer.streams"]?.produce);
+    expect(await outside()).toMatchObject({ pending: 1, streams: { opened: 1, open: 1 } });
+    let received = 0;
+    for await (const chunk of bytes) received += chunk.byteLength;
+    expect(received).toBe(MiB);
+    expect(await outside()).toMatchObject({
+      pending: 0,
+      streams: { opened: 1, open: 0, bytesReceived: MiB, bytesSent: 0 },
+    });
+    expect(running.status().map((status) => status.form)).toEqual(["chassis", "chassis"]);
+  });
+
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
   test("a chassis device that idles is fed by its counters, which its child sends every 100 ms: its shortest watchdog doesn't bite", async () => {
@@ -2590,6 +2715,48 @@ export default device({
     expect(await running.call("jam.jam", "inc", undefined)).toBe(1);
   }, 15_000);
 
+  // The counterpart of "a thread stuck in native code keeps its port, and status() lists its
+  // listeners", which the parity run leaves out: the bite kills the child, which frees the port.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
+  // @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out
+  test("a chassis device blocked in native code is bitten, and its next instance listens on its port again", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "racku-test-"));
+    const pipe = await blockingPipe(dir);
+    try {
+      process.env.RACKU_TEST_LISTENER = JSON.stringify({ jam: pipe.path });
+      const { running, rec } = await startRack(
+        { slots: { 1: slot("./devices/listener.ts", { form: "chassis" }) } },
+        { watchdog: 1_000, hookTimeout: 1_000 },
+      );
+      const url = new URL((await running.call("listener.control", "url", undefined)) as string);
+      const pid = running.status()[0]?.pid as number;
+      const listeners = running.status()[0]?.listeners;
+      expect(listeners?.map((listener) => listener.url)).toEqual([url.href]);
+      void fetch(new URL("/jam", url)).catch(() => undefined);
+      await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+      delete process.env.RACKU_TEST_LISTENER;
+      expect(running.status()[0]).toMatchObject({
+        state: "online",
+        form: "chassis",
+        crashes: 1,
+        stuck: [],
+        error: BITE,
+      });
+      expect(running.status()[0]?.pid).not.toBe(pid);
+      expect(exists(pid)).toBe(false);
+      // Nothing reads the pipe any more: the process that blocked on it ended.
+      expect(await pipe.release()).toBe(false);
+      const who = await fetch(new URL("/who", url));
+      expect(await who.text()).toMatch(/^v1:/);
+      expect(running.status()[0]?.listeners.map((listener) => listener.url)).toEqual([url.href]);
+    } finally {
+      delete process.env.RACKU_TEST_LISTENER;
+      await pipe.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
   // @decision .agents/decisions/261117_185131-ending-instances.md#failed-hot-swaps
   test("a hot swap whose new chassis instance blocks in native code in activate fails, the old instance serves on, and the next swap isn't refused", async () => {
@@ -2648,6 +2815,44 @@ export default device({
     ).toBe(true);
     expect(await running.call("jam.jam", "version", undefined)).toBe("v1");
   }, 60_000);
+
+  // The counterpart of "an update stuck in native code on probation doesn't become known-good
+  // while the rack waits for it", which the parity run leaves out: the bite kills the child, and
+  // the crash on probation falls back.
+  // @doc docs/guides/updates.md#fallback
+  // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
+  // @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out
+  test("an update on probation whose chassis instance blocks in native code is bitten, and the device falls back to the firmware before it", async () => {
+    const app = await jamApp();
+    const pipe = await pipeIn(app);
+    const { running } = await startRack(JAM, {
+      baseDir: app.dir,
+      watchdog: 1_000,
+      hookTimeout: 1_000,
+    });
+    const good = running.status()[0]?.firmware as string;
+    await app.write(
+      "devices/jam.ts",
+      jam({
+        version: "v2",
+        activate: `scope.after(50, () => readFileSync(${JSON.stringify(pipe.path)}));`,
+      }),
+    );
+    const [result] = await running.reload();
+    expect(result?.error).toBeUndefined();
+    await waitFor(() => running.history("jam")[0]?.cause === "fallback", 10_000);
+    expect(running.status()[0]).toMatchObject({
+      state: "degraded",
+      form: "chassis",
+      firmware: good,
+      knownGood: good,
+      stuck: [],
+      error: BITE,
+    });
+    // Nothing reads the pipe any more: the process that blocked on it ended.
+    expect(await pipe.release()).toBe(false);
+    expect(await running.call("jam.jam", "version", undefined)).toBe("v1");
+  }, 15_000);
 
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
   // @decision .agents/decisions/261119_205416-injected-faults.md#injectfault
