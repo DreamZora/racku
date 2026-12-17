@@ -70,6 +70,13 @@ export default device({
 });
 `;
 
+/** aux at `version`, without needs, whose instances fail to power on. */
+const failingAux = (version: string) =>
+  aux(version).replace(
+    `powerOn: () => ({ aux: { version: () => "${version}" } }),`,
+    `powerOn: () => {\n    throw new Error("aux ${version} fails");\n  },`,
+  );
+
 const STORE = `import { device } from "racku";
 import { Store } from "../connectors.ts";
 
@@ -558,6 +565,62 @@ export default device({ model: "extra", provides: { extra: Extra }, powerOn: () 
     expect(summary(await reloadHotplug(running))).toEqual([["twice", "plug", null]]);
     expect([copy()?.source, copy()?.firmware]).toEqual([before?.source, before?.firmware]);
     expect(await host(running).run("keeper", "!")).toBe("v1!");
+  });
+
+  // A full reload that adopted its plan in part, here since the new aux failed to start, recorded
+  // as the fixed plan every instance that ran, hot-plug devices too, at the slots that hot-plug
+  // devices move them to. So the reload of hot-plug devices alone left out those that ran, as
+  // taking the names of other instances, and failed with a TypeError, without a code, once the
+  // file of one was gone.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("after a full reload that adopts its plan in part, the reload of hot-plug devices alone plugs and unplugs them, and leaves out none that runs", async () => {
+    const app = await auxApp();
+    const { running, rec } = await startRack(AUX_SPEC, { baseDir: app.dir });
+    const leftOut = () => rec.logs.filter((entry) => entry.message.includes(" left out: "));
+    await app.write("devices/aux.ts", failingAux("v2"));
+    expect(summary(await running.reload())).toEqual([["aux", "hot", "RACK_HOOK_FAILED"]]);
+    await app.write("plugins/twice.ts", tool("twice", "text + text"));
+    expect(summary(await reloadHotplug(running))).toEqual([["twice", "plug", null]]);
+    await rm(join(app.dir, "plugins", "upper.ts"));
+    expect(summary(await reloadHotplug(running))).toEqual([["upper", "unplug", null]]);
+    expect(await host(running).names()).toEqual(["lower", "twice"]);
+    expect(leftOut()).toEqual([]);
+    expect(await running.call("aux.aux", "version", undefined)).toBe("v1");
+  });
+
+  // A device that the full reload was to unplug stays while aux, whose replacement failed, still
+  // uses it, so the plan that runs holds an instance whose file the scan no longer finds. The
+  // reload of hot-plug devices alone placed them with the models of that scan alone, and failed
+  // with a TypeError, without a code.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("after a full reload that adopts its plan in part and keeps a device whose file is gone, the reload of hot-plug devices alone plugs and unplugs them", async () => {
+    const app = await auxApp();
+    await app.write("devices/aux.ts", aux("v1", true));
+    await app.write("devices/store.ts", STORE);
+    const { running, rec } = await startRack(AUX_SPEC, { baseDir: app.dir, plan: false });
+    await rm(join(app.dir, "devices", "store.ts"));
+    await app.write("devices/aux.ts", failingAux("v2"));
+    expect(summary(await running.reload())).toEqual([
+      ["aux", "hot", "RACK_HOOK_FAILED"],
+      ["store", "unplug", "RACK_SWAP_REJECTED"],
+    ]);
+    await rm(join(app.dir, "plugins", "upper.ts"));
+    await app.write("plugins/twice.ts", tool("twice", "text + text"));
+    expect(summary(await reloadHotplug(running))).toEqual([
+      ["twice", "plug", null],
+      ["upper", "unplug", null],
+    ]);
+    expect(await host(running).names()).toEqual(["lower", "twice"]);
+    expect(rec.logs.filter((entry) => entry.message.includes(" left out: "))).toEqual([]);
+    expect(running.status().map((s) => [s.name, s.u])).toEqual([
+      ["store", 1],
+      ["aux", 2],
+      ["lower", 3],
+      ["twice", 4],
+      ["host", 5],
+    ]);
+    expect(await running.call("aux.aux", "version", undefined)).toBe("v1");
+    expect(await running.call("store.store", "id", undefined)).toBe("store");
   });
 
   // A reload of hot-plug devices alone compared every instance of a fixed file with one build of

@@ -567,8 +567,9 @@ class Rack implements InstanceHost {
   /** The warning that the rack runs as process 1 was given, at its first chassis child. */
   #warnedProcessOne = false;
   /**
-   * The models that `devices` gave at the last scan whose layout the rack adopted, for reloads of
-   * hot-plug devices alone, which place the hot-plug devices around the plan that runs.
+   * The models that `devices` gave at the last scan whose layout the rack adopted, with those of
+   * the instances that it left running when it adopted the layout in part, for reloads of hot-plug
+   * devices alone, which place the hot-plug devices around the plan that runs.
    */
   #fixedModels: Map<string, ModelSource> | undefined;
   /** The instances of the last layout with hot-plug devices, fixed ones at their new slots. */
@@ -2484,12 +2485,7 @@ class Rack implements InstanceHost {
     const builds = new Map<string, Promise<Firmware>>();
     let change: Change | undefined;
     if (this.#manifest.scan !== undefined) {
-      const target = await this.#replan(builds, hotplugOnly);
-      change = await this.#beginChange(target, builds);
-      // A full scan's models count once the rack adopts its layout: a reload that fails before,
-      // such as one that the plan file refuses, leaves the models of the plan that runs.
-      // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
-      if (target.models !== undefined) this.#fixedModels = target.models;
+      change = await this.#beginChange(await this.#replan(builds, hotplugOnly), builds);
     } else if (manifest !== undefined) {
       change = await this.#beginChange(await this.#targetOf(manifest, builds), builds);
     }
@@ -2836,14 +2832,26 @@ class Rack implements InstanceHost {
         (result) =>
           result.error === undefined || change.target.devices.get(result.device)?.hotplug === true,
       );
-      if (complete) {
-        this.#plan = plan;
-        if (this.#planMode === "update") {
-          await this.#writePlanFile(formatPlan(this.#manifest.name, plan));
+      this.#plan = complete ? plan : this.#runningPlan(plan);
+      // A full scan's models count with the plan that the rack runs, which a reload of the
+      // hot-plug devices alone places them around: a reload that failed before it adopted its
+      // target, such as one that the plan file refused, left the models of the plan that runs; and
+      // the instances that a change adopted in part left running, which the scan may have lost,
+      // keep the models that they had.
+      // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+      const { models } = change.target;
+      if (models !== undefined) {
+        const known = new Map(models);
+        for (const { model } of this.#plan.instances) {
+          const kept = this.#fixedModels?.get(model);
+          if (!known.has(model) && kept !== undefined) known.set(model, kept);
         }
-      } else {
-        this.#plan = this.#runningPlan(plan);
+        this.#fixedModels = known;
+      }
+      if (!complete) {
         this.#log("warn", "the new plan was applied in part; the plan file is unchanged");
+      } else if (this.#planMode === "update") {
+        await this.#writePlanFile(formatPlan(this.#manifest.name, plan));
       }
     }
     return results;
@@ -2879,21 +2887,32 @@ class Rack implements InstanceHost {
     slot.u = lowest;
   }
 
-  /** The plan a scanned rack actually runs, read from its slots. */
+  /**
+   * The plan of the fixed instances that a scanned rack actually runs, read from its slots: at the
+   * slots that they take without the hot-plug devices, as a plan holds them, around which a reload
+   * of the hot-plug devices alone places those devices again.
+   *
+   * @decision .agents/decisions/261121_065823-hot-plug-directories.md#the-plan-file
+   */
   #runningPlan(target: Plan): Plan {
     const models = new Map<string, string>();
     for (const instance of [...(this.#plan?.instances ?? []), ...target.instances]) {
       models.set(instance.name, instance.model);
     }
     const owners = this.#owners();
-    const instances = this.#ordered()
-      .filter((slot) => !slot.removed)
+    const live = this.#ordered().filter((slot) => !slot.removed);
+    const hotplugBelow = (slot: Slot) =>
+      live
+        .filter((other) => other.hotplug && other.u < slot.u)
+        .reduce((sum, other) => sum + other.height, 0);
+    const instances = live
+      .filter((slot) => !slot.hotplug)
       .map(
         (slot): PlannedInstance => ({
           name: slot.name,
           model: models.get(slot.name) ?? slot.model,
           owner: owners.get(slot.name),
-          u: slot.u,
+          u: slot.u - hotplugBelow(slot),
           height: slot.height,
           wiring: Object.fromEntries(slot.wiring),
         }),
