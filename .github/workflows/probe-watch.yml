@@ -17,7 +17,7 @@ jobs:
   linux:
     name: Linux
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -29,22 +29,39 @@ jobs:
       - name: raw watch
         shell: bash
         run: bun probes/raw-watch.ts "$RUNNER_TEMP/raw"
-      - name: rack watch
+      - name: rack watch at the base
+        if: always()
         shell: bash
         run: |
-          for c in start-out dev-out start-hidden dev-hidden start-rackdir dev-rackdir; do
-            echo "::group::$c"
-            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/$c" "$c" || echo "$c exited with $?"
+          for c in start-out dev-out start-hidden dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+            echo "::group::base $c"
+            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/base-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
-      - name: rack start and rack dev tests of hot-plug directories
+      - name: tests of rack start and rack dev with hot-plug directories at the base
         if: always()
         run: bun test test/hotplug.test.ts -t "rack (start|dev) "
+      - name: prototype
+        if: always()
+        shell: bash
+        run: git apply probes/proto.patch && git diff --stat
+      - name: rack watch with the prototype
+        if: always()
+        shell: bash
+        run: |
+          for c in start-out dev-out start-lateout dev-lateout dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+            echo "::group::prototype $c"
+            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proto-$c" "$c" || echo "$c exited with $?"
+            echo "::endgroup::"
+          done
+      - name: tests with the prototype
+        if: always()
+        run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts
 
   macos:
     name: macOS
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,22 +73,39 @@ jobs:
       - name: raw watch
         shell: bash
         run: bun probes/raw-watch.ts "$RUNNER_TEMP/raw"
-      - name: rack watch
+      - name: rack watch at the base
+        if: always()
         shell: bash
         run: |
-          for c in start-out dev-out start-hidden dev-hidden start-rackdir dev-rackdir; do
-            echo "::group::$c"
-            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/$c" "$c" || echo "$c exited with $?"
+          for c in start-out dev-out start-hidden dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+            echo "::group::base $c"
+            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/base-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
-      - name: rack start and rack dev tests of hot-plug directories
+      - name: tests of rack start and rack dev with hot-plug directories at the base
         if: always()
         run: bun test test/hotplug.test.ts -t "rack (start|dev) "
+      - name: prototype
+        if: always()
+        shell: bash
+        run: git apply probes/proto.patch && git diff --stat
+      - name: rack watch with the prototype
+        if: always()
+        shell: bash
+        run: |
+          for c in start-out dev-out start-lateout dev-lateout dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+            echo "::group::prototype $c"
+            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proto-$c" "$c" || echo "$c exited with $?"
+            echo "::endgroup::"
+          done
+      - name: tests with the prototype
+        if: always()
+        run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts
 
   windows:
     name: Windows
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,14 +117,31 @@ jobs:
       - name: raw watch
         shell: bash
         run: bun probes/raw-watch.ts "$RUNNER_TEMP/raw"
-      - name: rack watch
+      - name: rack watch at the base
+        if: always()
         shell: bash
         run: |
-          for c in start-out dev-out start-hidden dev-hidden start-rackdir dev-rackdir; do
-            echo "::group::$c"
-            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/$c" "$c" || echo "$c exited with $?"
+          for c in start-out dev-out start-hidden dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+            echo "::group::base $c"
+            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/base-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
-      - name: rack start and rack dev tests of hot-plug directories
+      - name: tests of rack start and rack dev with hot-plug directories at the base
         if: always()
         run: bun test test/hotplug.test.ts -t "rack (start|dev) "
+      - name: prototype
+        if: always()
+        shell: bash
+        run: git apply probes/proto.patch && git diff --stat
+      - name: rack watch with the prototype
+        if: always()
+        shell: bash
+        run: |
+          for c in start-out dev-out start-lateout dev-lateout dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+            echo "::group::prototype $c"
+            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proto-$c" "$c" || echo "$c exited with $?"
+            echo "::endgroup::"
+          done
+      - name: tests with the prototype
+        if: always()
+        run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts

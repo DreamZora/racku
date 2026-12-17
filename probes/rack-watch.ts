@@ -115,6 +115,17 @@ try {
     report("twice plugged within 5 s of its write in far/", await waitFor(/twice plugged in at U/, 5_000));
     console.log(`${which}: rack ctl reload: ${await ctl("reload")}`);
     report("twice plugged after rack ctl reload", await waitFor(/twice plugged in at U/, 20_000));
+  } else if (which.endsWith("-lateout")) {
+    // far comes after the start, as a link out of the base directory.
+    const plugs = join(scratch, "outside", "plugs");
+    await mkdir(plugs, { recursive: true });
+    await writeFile(join(plugs, "upper.ts"), outsideTool("upper", "text.toUpperCase()"));
+    await manifest(["far"]);
+    child = run(command);
+    report("watching", await waitFor(/watching .* for changes/, 60_000));
+    await link(plugs, join(app, "far"));
+    report("upper plugged within 5 s of the link's making", await waitFor(/upper plugged in at U/, 5_000));
+    report("a warning names far/ within 5 s of the link's making", await waitFor(/hot-plug directory far\/ leads out/, 5_000));
   } else if (which.endsWith("-hidden")) {
     await manifest(["node_modules/acme/plugins", ".plugins", "linked"]);
     await mkdir(join(app, "node_modules", "acme", "plugins"), { recursive: true });
@@ -137,6 +148,28 @@ try {
         all && (await waitFor(/third plugged in at U/, 10_000)) && (await waitFor(/fourth plugged in at U/, 10_000)),
       );
     }
+  } else if (which.endsWith("-edited")) {
+    // rack dev, whose edited manifest adds a hot-plug directory under a dot name.
+    await manifest(["plugins"]);
+    await mkdir(join(app, "plugins"), { recursive: true });
+    await mkdir(join(app, ".plugins"), { recursive: true });
+    child = run(command);
+    report("watching", await waitFor(/watching .* for changes/, 60_000));
+    await manifest(["plugins", ".plugins"]);
+    report("the edited manifest applied", await waitFor(/the manifest changed; applying it/, 10_000));
+    await Bun.sleep(1_000);
+    await write(join(app, ".plugins", "third.ts"), toolAt(1, "third", "text"));
+    report(".plugins/third.ts plugged within 5 s", await waitFor(/third plugged in at U/, 5_000));
+  } else if (which.endsWith("-rackplugins")) {
+    // A hot-plug directory in .rack/ that the rack doesn't write itself.
+    await manifest([".rack/plugins"]);
+    await mkdir(join(app, ".rack", "plugins"), { recursive: true });
+    child = run(command);
+    report("watching", await waitFor(/watching .* for changes/, 60_000));
+    await write(join(app, ".rack", "plugins", "twice.ts"), toolAt(2, "twice", "text + text"));
+    report(".rack/plugins/twice.ts plugged within 5 s", await waitFor(/twice plugged in at U/, 5_000));
+    await Bun.sleep(3_000);
+    console.log(`${which}: reloads that replaced nothing in the 3 s after: ${output.split("\n").filter((l) => l.includes("reload: no firmware changed")).length}`);
   } else if (which.endsWith("-rackdir")) {
     await write(join(app, "plugins", "upper.ts"), toolAt(1, "upper", "text.toUpperCase()"));
     await manifest(["plugins", ".rack"]);

@@ -1,0 +1,116 @@
+diff --git a/src/commands.ts b/src/commands.ts
+index cdb1748..82d4b7b 100644
+--- a/src/commands.ts
++++ b/src/commands.ts
+@@ -643,7 +643,19 @@ export async function runRack(options: RunOptions): Promise<void> {
+     data: { address: control.address },
+   });
+   if (options.watch !== undefined) {
+-    unwatch = watchAndReload(running, { ...options.watch, baseDir, log: logger });
++    // PROTOTYPE: rack dev finds the hot-plug directories as rack start does.
++    const dirs = manifest.scan?.hotplug ?? [];
++    const scopeOf = (dirs: readonly string[]) =>
++      dirs.length > 0 ? hotplugScope(baseDir, dirs, logger) : undefined;
++    const scoped =
++      command === "dev"
++        ? {
++            ...(dirs.length > 0 ? { scope: scopeOf(dirs) } : {}),
++            rest: true,
++            rescope: (edited: RackManifest) => scopeOf(edited.scan?.hotplug ?? []),
++          }
++        : {};
++    unwatch = watchAndReload(running, { ...options.watch, ...scoped, baseDir, log: logger });
+   }
+   // rack start watches the hot-plug directories, and applies the hot-plug devices' changes
+   // alone; the fixed devices change at rack ctl reload. rack dev's watch applies them with the
+@@ -657,7 +669,7 @@ export async function runRack(options: RunOptions): Promise<void> {
+       {
+         baseDir,
+         log: logger,
+-        scope: hotplugScope(baseDir, hotplug),
++        scope: hotplugScope(baseDir, hotplug, logger),
+         counts: isDeviceFileOrJson,
+         what: `the hot-plug directories ${hotplug.map((dir) => `${dir}/`).join(", ")}`,
+       },
+@@ -684,10 +696,13 @@ export async function runRack(options: RunOptions): Promise<void> {
+ function hotplugScope(
+   baseDir: string,
+   dirs: readonly string[],
++  log?: (entry: LogEntry) => void,
+ ): (path: string, event: string) => string | undefined {
+   const realBase = realpathOr(baseDir);
+   /** Whether the real path of a hot-plug directory couldn't be read at the last reading. */
+   let unread = false;
++  /** PROTOTYPE: where each hot-plug directory that leads out of the base directory leads. */
++  const out = new Map<string, string>();
+   const read = () => {
+     const paths = new Set(dirs);
+     unread = false;
+@@ -698,11 +713,22 @@ function hotplugScope(
+       } catch {
+         // The directory, or where a link on the way leads, may come later.
+         unread = true;
++        out.delete(dir);
+         continue;
+       }
+       const led = relative(realBase, real).replaceAll("\\", "/");
+       // A link that leads out of the base directory, which the watch doesn't see, adds no path.
+-      if (led !== "" && led !== ".." && !led.startsWith("../") && !isAbsolute(led)) paths.add(led);
++      if (led !== "" && led !== ".." && !led.startsWith("../") && !isAbsolute(led)) {
++        paths.add(led);
++        out.delete(dir);
++      } else if (out.get(dir) !== real) {
++        out.set(dir, real);
++        log?.({
++          time: Date.now(),
++          level: "warn",
++          message: `hot-plug directory ${dir}/ leads out of the base directory, to ${real}, where the watch sees no change: its changes apply at the next reload, such as rack ctl reload`,
++        });
++      }
+     }
+     return [...paths];
+   };
+diff --git a/src/dev.ts b/src/dev.ts
+index 9e3d862..3f0d8f1 100644
+--- a/src/dev.ts
++++ b/src/dev.ts
+@@ -85,6 +85,10 @@ export interface WatchOptions {
+    * all that it holds may have come or gone with it.
+    */
+   scope?: (path: string, event: string) => string | undefined;
++  /** PROTOTYPE: with `scope`, a path that it finds in no directory counts by the whole-path rule. */
++  rest?: boolean;
++  /** PROTOTYPE: the scope of an edited manifest, which `rack dev` takes as it hands it to the rack. */
++  rescope?: (manifest: RackManifest) => ((path: string, event: string) => string | undefined) | undefined;
+   /** What the log says is watched, as `watching <what> for changes`; the base directory by default. */
+   what?: string;
+   /** Writes the watcher's own log entries. */
+@@ -118,6 +122,7 @@ export function watchAndReload(
+   const manifestPath =
+     options.manifestPath === undefined ? undefined : resolve(options.manifestPath);
+   const counts = options.counts ?? (() => true);
++  let scope = options.scope;
+   const log = (level: LogEntry["level"], message: string, data?: unknown) => {
+     const entry: LogEntry = { time: Date.now(), level, message };
+     if (data !== undefined) entry.data = data;
+@@ -170,6 +175,7 @@ export function watchAndReload(
+           manifestChanged = false;
+           manifest = await importManifest(manifestPath, baseDir);
+           log("info", "the manifest changed; applying it", { manifestPath });
++          if (options.rescope !== undefined) scope = options.rescope(manifest);
+         }
+         const results = await running.reload(manifest);
+         if (results.length === 0) log("info", "reload: no firmware changed");
+@@ -215,7 +221,11 @@ export function watchAndReload(
+         return;
+       }
+       const relative = filename.toString();
+-      const below = options.scope === undefined ? relative : options.scope(relative, event);
++      // PROTOTYPE: the rack's own writes start no reload.
++      const posixPath = relative.replaceAll("\\", "/");
++      if (process.env.PROTO_NO_RACK_RULE !== "1" && /^\.rack\/firmware(-[^/]*)?(\/|$)/.test(posixPath)) return;
++      const scoped = scope === undefined ? relative : scope(relative, event);
++      const below = scoped === undefined && options.rest === true ? relative : scoped;
+       if (below === undefined) return;
+       if (below === "") {
+         changed();
