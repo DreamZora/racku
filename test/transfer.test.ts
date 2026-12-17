@@ -136,9 +136,11 @@ describe("transfer", () => {
   // @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
   test("calls that wait while their provider is swapped take their buffers at once and deliver them after the switch", async () => {
     const { running } = await startRack(BYTES_RACK);
-    // A slow call keeps the old instance draining, so the hold lasts until it ends.
+    // A slow call keeps the old instance draining, so the hold lasts until it ends. The hold begins
+    // once the new instance has started, which a chassis instance on Windows can take longer than
+    // 300 ms to do, so the call outlasts that by far.
     const slow = running
-      .call("bytes.bytes", "write", { bytes: new Uint8Array(1), value: 1, ms: 300 })
+      .call("bytes.bytes", "write", { bytes: new Uint8Array(1), value: 1, ms: 1_000 })
       .then(() => Date.now());
     await Bun.sleep(20);
     const sent = running.call("bytes-client.client", "sends", {
