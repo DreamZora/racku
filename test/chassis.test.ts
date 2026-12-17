@@ -127,6 +127,69 @@ async function stateOf(pid: number): Promise<string | undefined> {
   return text === "" ? undefined : text.slice(0, 1);
 }
 
+/** The calls of `kernel32.dll` that {@link look} makes, loaded at its first call, on Windows. */
+let kernel32: ReturnType<typeof loadKernel32> | undefined;
+
+function loadKernel32() {
+  return dlopen("kernel32.dll", {
+    OpenProcess: { args: [FFIType.u32, FFIType.i32, FFIType.u32], returns: FFIType.u64 },
+    GetExitCodeProcess: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
+    GetProcessTimes: {
+      args: [FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+      returns: FFIType.i32,
+    },
+    CloseHandle: { args: [FFIType.u64], returns: FFIType.i32 },
+  }).symbols;
+}
+
+const QUERY_LIMITED_INFORMATION = 0x1000;
+const STILL_ACTIVE = 259;
+
+/**
+ * On Windows, what has the id `pid` of a chassis child: no process, an exited process that
+ * something holds, the child still running, or a process that started at `after` or later, which
+ * took the id. Windows keeps an exited process, and its id, while any handle to it is open, so
+ * `OpenProcess` finds the exited child only while something holds it.
+ */
+function look(pid: number, after: number): string {
+  kernel32 ??= loadKernel32();
+  const handle = kernel32.OpenProcess(QUERY_LIMITED_INFORMATION, 0, pid);
+  if (handle === 0n) return "no process";
+  try {
+    const code = new Uint32Array(1);
+    if (kernel32.GetExitCodeProcess(handle, code) === 0) return "a process it can't read";
+    if (code[0] !== STILL_ACTIVE) return `an exited process, code ${code[0]}, held`;
+    // FILETIMEs of its start, its exit, and its time in the kernel and in user mode.
+    const [created, exited, kernel, user] = [
+      new BigUint64Array(1),
+      new BigUint64Array(1),
+      new BigUint64Array(1),
+      new BigUint64Array(1),
+    ] as const;
+    if (kernel32.GetProcessTimes(handle, created, exited, kernel, user) === 0) {
+      return "a process it can't read";
+    }
+    // A FILETIME counts 100 ns from 1601.
+    const start = Number((created[0] ?? 0n) / 10_000n) - 11_644_473_600_000;
+    return start >= after ? "another process" : "the child, running";
+  } finally {
+    kernel32.CloseHandle(handle);
+  }
+}
+
+/**
+ * On Windows, what {@link look} finds at `pid` once nothing holds the child: it looks until no
+ * process has the id, or another process took it, for 5 s at most, and gives what it found last.
+ */
+async function released(pid: number, after: number): Promise<string> {
+  let seen = "";
+  await waitFor(() => {
+    seen = look(pid, after);
+    return seen === "no process" || seen === "another process";
+  }, 5_000).catch(() => undefined);
+  return seen;
+}
+
 /**
  * The command of the chassis children that the rack starts now, by which {@link endOwned} knows
  * them: racku's host's, or a test host's while the seam names one.
@@ -823,10 +886,13 @@ describe("crashes", () => {
   // Windows ends a process with a 32-bit exit code, such as an access violation's, 0xC0000005,
   // which the detail writes in hexadecimal; the child ends so through TerminateProcess, which no
   // handler of Bun's sees. Bun 1.4.4 and 1.4.5 give its low byte only, 5, so the bridge reads the
-  // whole code from Windows, which agrees with Bun's low byte, without a warning.
+  // whole code from Windows, which agrees with Bun's low byte, without a warning. The read closes
+  // its handle to the child, so once the device has powered on again, nothing in the rack's
+  // process holds the exited child.
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#the-childs-whole-exit-code-on-windows
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#bounds
   test.skipIf(!WINDOWS)(
     "on Windows, a chassis child that ends with the exit code 0xC0000005 crashes with that code in hexadecimal",
     async () => {
@@ -835,6 +901,7 @@ describe("crashes", () => {
         { watchdog: 0 },
       );
       const pid = running.status()[0]?.pid as number;
+      const ending = Date.now();
       await running.call("nat.native", "terminate", 0xc0000005);
       await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
       expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
@@ -852,6 +919,7 @@ describe("crashes", () => {
           data: { pid, code: 0xc0000005 },
         },
       ]);
+      expect(["no process", "another process"]).toContain(await released(pid, ending));
     },
     20_000,
   );
@@ -907,11 +975,14 @@ describe("crashes", () => {
   // The test bridge passes Bun's report of the child's exit on in the same task, while Bun still
   // holds its handle to the child, with 6 in place of Bun's 5, as a release of Bun whose code agrees
   // with neither the code that Windows gives nor its low byte would: the bridge keeps the code that
-  // it got, and warns with the code that Windows gave.
+  // it got, and warns with the code that Windows gave. The read closes its handle to the child on
+  // this path too, so once the device has powered on again, nothing in the rack's process holds
+  // the exited child.
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#the-childs-whole-exit-code-on-windows
   // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#observation
   // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#tests
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#bounds
   test.skipIf(!WINDOWS)(
     "on Windows, a chassis child's exit that reaches the bridge with a code that agrees with neither the code that Windows gives nor its low byte crashes with that code, after the bridge's warning with the code that Windows gave",
     async () => {
@@ -923,6 +994,7 @@ describe("crashes", () => {
           { watchdog: 0 },
         );
         const pid = running.status()[0]?.pid as number;
+        const ending = Date.now();
         await running.call("nat.native", "terminate", 0xc0000005);
         await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
         expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
@@ -942,6 +1014,7 @@ describe("crashes", () => {
             data: { pid, code: 6 },
           }),
         ]);
+        expect(["no process", "another process"]).toContain(await released(pid, ending));
       } finally {
         delete process.env.RACKU_TEST_OTHER_CODE;
       }
@@ -2120,56 +2193,13 @@ describe("a bridge that ends too soon", () => {
   test.skipIf(!WINDOWS)(
     "on Windows, nothing in the rack's process holds a chassis child's process once its bridge's Worker has ended before it saw the child's exit",
     async () => {
-      const { symbols: kernel32 } = dlopen("kernel32.dll", {
-        OpenProcess: { args: [FFIType.u32, FFIType.i32, FFIType.u32], returns: FFIType.u64 },
-        GetExitCodeProcess: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.i32 },
-        GetProcessTimes: {
-          args: [FFIType.u64, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
-          returns: FFIType.i32,
-        },
-        CloseHandle: { args: [FFIType.u64], returns: FFIType.i32 },
-      });
-      const QUERY_LIMITED_INFORMATION = 0x1000;
-      const STILL_ACTIVE = 259;
-      /**
-       * What has the id `pid`: no process, an exited process that something holds, the child
-       * still running, or a process that started at `after` or later, which took the id.
-       */
-      const look = (pid: number, after: number): string => {
-        const handle = kernel32.OpenProcess(QUERY_LIMITED_INFORMATION, 0, pid);
-        if (handle === 0n) return "no process";
-        try {
-          const code = new Uint32Array(1);
-          if (kernel32.GetExitCodeProcess(handle, code) === 0) return "a process it can't read";
-          if (code[0] !== STILL_ACTIVE) return `an exited process, code ${code[0]}, held`;
-          // FILETIMEs of its start, its exit, and its time in the kernel and in user mode.
-          const [created, exited, kernel, user] = [
-            new BigUint64Array(1),
-            new BigUint64Array(1),
-            new BigUint64Array(1),
-            new BigUint64Array(1),
-          ] as const;
-          if (kernel32.GetProcessTimes(handle, created, exited, kernel, user) === 0) {
-            return "a process it can't read";
-          }
-          // A FILETIME counts 100 ns from 1601.
-          const start = Number((created[0] ?? 0n) / 10_000n) - 11_644_473_600_000;
-          return start >= after ? "another process" : "the child, running";
-        } finally {
-          kernel32.CloseHandle(handle);
-        }
-      };
       await withBridge("RACKU_TEST_BRIDGE_EXIT", false, async (trigger) => {
         const { running, rec } = await startRack(NAT, { hookTimeout: 5_000, watchdog: 0 });
         const pid = running.status()[0]?.pid as number;
         const triggered = Date.now();
         await Bun.write(trigger, "");
         await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
-        let seen = "";
-        await waitFor(() => {
-          seen = look(pid, triggered);
-          return seen === "no process" || seen === "another process";
-        }, 5_000).catch(() => undefined);
+        const seen = await released(pid, triggered);
         if (seen === "the child, running") process.kill(pid);
         expect(["no process", "another process"]).toContain(seen);
       });
