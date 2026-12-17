@@ -53,6 +53,7 @@ Status: accepted
   - It runs on `push` to `main` and on `workflow_dispatch`.
   - Its concurrency group is `check-${{ github.ref }}`, with `cancel-in-progress`.
   - It pins `actions/checkout` v7.0.1 and `oven-sh/setup-bun` v2.2.0 by commit hash.
+- [CI runs the suites again with chassis devices](261211_024803-chassis-parity-in-ci.md#ci), which the user accepted on 2026-12-16, comes first where they differ, as built on 2026-12-17 on the local branch `impl/chassis-p4`, for `chassis-form`. Each job's install step has `id: install`. After `bun run check` or `bun test`, each job runs `bun run test:chassis`, and the Linux job `bun run test:chassis --alternate` too, each with `if: ${{ !cancelled() && steps.install.outcome == 'success' }}`, so that it runs after a step before it failed. The Linux, macOS, and Windows jobs end after 20 minutes. `test/test-chassis.test.ts` holds the steps, their order, the conditions, and the bounds.
 - `test/control.test.ts` skips the Unix socket tests and the file-mode check on Windows. Its test of the Windows defaults runs only on Windows.
 - `CONTROL_DIR` in `test/fixtures/app.ts` sits in `/tmp` outside Windows, which keeps the test sockets within the 103 characters that macOS allows.
 
