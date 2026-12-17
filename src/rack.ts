@@ -566,7 +566,10 @@ class Rack implements InstanceHost {
   readonly #warned = new Set<string>();
   /** The warning that the rack runs as process 1 was given, at its first chassis child. */
   #warnedProcessOne = false;
-  /** The models that `devices` gave at the last scan, for reloads of hot-plug devices alone. */
+  /**
+   * The models that `devices` gave at the last scan whose layout the rack adopted, for reloads of
+   * hot-plug devices alone, which place the hot-plug devices around the plan that runs.
+   */
   #fixedModels: Map<string, ModelSource> | undefined;
   /** The instances of the last layout with hot-plug devices, fixed ones at their new slots. */
   #running: RunningInstance[] | undefined;
@@ -2481,7 +2484,12 @@ class Rack implements InstanceHost {
     const builds = new Map<string, Promise<Firmware>>();
     let change: Change | undefined;
     if (this.#manifest.scan !== undefined) {
-      change = await this.#beginChange(await this.#replan(builds, hotplugOnly), builds);
+      const target = await this.#replan(builds, hotplugOnly);
+      change = await this.#beginChange(target, builds);
+      // A full scan's models count once the rack adopts its layout: a reload that fails before,
+      // such as one that the plan file refuses, leaves the models of the plan that runs.
+      // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+      if (target.models !== undefined) this.#fixedModels = target.models;
     } else if (manifest !== undefined) {
       change = await this.#beginChange(await this.#targetOf(manifest, builds), builds);
     }
@@ -2531,7 +2539,8 @@ class Rack implements InstanceHost {
    * Scans a running scanned rack again and picks the plan it should run now: the computed one,
    * or under `rack start` the plan file, which must fit the devices.
    *
-   * @returns The layout to move to.
+   * @returns The layout to move to, with the models of the scan unless it scanned the hot-plug
+   *   directories alone.
    * @throws RackError `RACK_SWAP_REJECTED` when the plan file no longer fits the devices.
    * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#applying-a-changed-plan
    */
@@ -2561,7 +2570,6 @@ class Rack implements InstanceHost {
       return target;
     }
     const models = await this.#scanModels(builds);
-    this.#fixedModels = models;
     const computed = this.#computePlan(models);
     let next = computed;
     if (this.#planMode === true) {
@@ -2584,7 +2592,7 @@ class Rack implements InstanceHost {
         next = fit.plan;
       }
     }
-    return this.#targetWithHotplug(next, models, builds);
+    return { ...(await this.#targetWithHotplug(next, models, builds)), models };
   }
 
   /** The layout of a fixed plan with the hot-plug devices placed around it. */
@@ -5171,6 +5179,8 @@ interface Target {
   patch: ReadonlyArray<readonly [string, string]>;
   /** The plan of a scanned rack that the layout comes from. */
   plan: Plan | undefined;
+  /** For a full scan of a scanned rack, the models that `devices` gave it. */
+  models?: Map<string, ModelSource>;
 }
 
 /** A change of layout in progress. */

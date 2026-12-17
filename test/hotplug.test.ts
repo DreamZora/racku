@@ -53,14 +53,41 @@ async function hotplugApp(): Promise<TempApp> {
 
 const names = (running: { status(): { name: string }[] }) => running.status().map((s) => s.name);
 
-/** aux, a fixed device of the hot-plug app whose answer names its version. */
-const aux = (version: string) => `import { device } from "racku";
-import { Aux } from "../connectors.ts";
+/**
+ * aux, a fixed device of the hot-plug app whose answer names its version; with `needsStore`, it
+ * needs store.
+ */
+const aux = (version: string, needsStore = false) => `import { device } from "racku";
+import { Aux${needsStore ? ", Store" : ""} } from "../connectors.ts";
 
 export default device({
-  model: "aux",
+  model: "aux",${needsStore ? "\n  needs: { store: Store }," : ""}
   provides: { aux: Aux },
   powerOn: () => ({ aux: { version: () => "${version}" } }),
+});
+`;
+
+const STORE = `import { device } from "racku";
+import { Store } from "../connectors.ts";
+
+export default device({
+  model: "store",
+  provides: { store: Store },
+  powerOn: () => ({ store: { id: () => "store" } }),
+});
+`;
+
+/** keeper, a hot-plug tool that owns a copy of aux, and answers with its version. */
+const KEEPER = `import { device, own } from "racku";
+import { Aux, Tool } from "../connectors.ts";
+
+export default device({
+  model: "keeper",
+  needs: { aux: own(Aux) },
+  provides: { tool: Tool },
+  powerOn: (ctx) => ({
+    tool: { run: async (text) => (await ctx.ports.aux.version(undefined)) + text },
+  }),
 });
 `;
 
@@ -71,7 +98,10 @@ async function auxApp(): Promise<TempApp> {
   const app = await hotplugApp();
   await app.write(
     "connectors.ts",
-    `${CONNECTORS}\nexport const Aux = connector("test.aux/v1", { version: rpc(v.undefined(), v.string()) });\n`,
+    `${CONNECTORS}
+export const Aux = connector("test.aux/v1", { version: rpc(v.undefined(), v.string()) });
+export const Store = connector("test.store/v1", { id: rpc(v.undefined(), v.string()) });
+`,
   );
   await app.write("devices/aux.ts", aux("v1"));
   return app;
@@ -458,6 +488,61 @@ export default device({ model: "extra", provides: { extra: Extra }, powerOn: () 
       before?.firmware,
     ]);
     expect(await running.call("aux.aux", "version", undefined)).toBe("v1");
+  });
+
+  // A full reload that failed before it adopted its target left the models of its scan to the
+  // reload of hot-plug devices alone, which placed the hot-plug devices around the running plan
+  // with them. When the scan had lost a model of that plan, that reload failed with a TypeError,
+  // without a code, and plugged nothing, so a changed fixed plan stopped the watch's reloads.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("after a full reload that the plan file refuses, whose scan lost a model of the running plan, the reload of hot-plug devices alone plugs, and leaves the fixed devices as they are", async () => {
+    const app = await auxApp();
+    await app.write("devices/aux.ts", aux("v1", true));
+    await app.write("devices/store.ts", STORE);
+    const { running } = await startRack(AUX_SPEC, { baseDir: app.dir, plan: true });
+    const fixed = () =>
+      running
+        .status()
+        .filter((s) => s.hotplug !== true)
+        .map((s) => [s.name, s.source, s.firmware]);
+    const before = fixed();
+    expect(before.map(([name]) => name).sort()).toEqual(["aux", "host", "store"]);
+    await rm(join(app.dir, "devices", "store.ts"));
+    await app.write("devices/aux.ts", aux("v2"));
+    const refused = await errorOf(running.reload());
+    expect([refused.code, refused.message]).toEqual([
+      "RACK_SWAP_REJECTED",
+      expect.stringContaining("test.plan no longer fits the devices: store is gone"),
+    ]);
+    await app.write("plugins/twice.ts", tool("twice", "text + text"));
+    expect(summary(await reloadHotplug(running))).toEqual([["twice", "plug", null]]);
+    expect(await host(running).names()).toEqual(["lower", "twice", "upper"]);
+    expect(fixed()).toEqual(before);
+    expect(await running.call("aux.aux", "version", undefined)).toBe("v1");
+    expect(await running.call("store.store", "id", undefined)).toBe("store");
+  });
+
+  // The copies of fixed models that hot-plug devices own are hot-plug instances, which the reload
+  // of hot-plug devices alone compares with the models of the last full scan: those of a full
+  // reload that the plan file refused gave keeper's copy of aux the renamed file, which it swapped
+  // in, while the fixed aux kept its own.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("after a full reload that the plan file refuses, the reload of hot-plug devices alone leaves a copy of a fixed model that a hot-plug device owns as it is", async () => {
+    const app = await auxApp();
+    await app.write("plugins/keeper.ts", KEEPER);
+    const { running } = await startRack(AUX_SPEC, { baseDir: app.dir, plan: true });
+    const copy = () => running.status().find((s) => s.name === "keeper-aux");
+    const before = copy();
+    expect(before?.hotplug).toBe(true);
+    expect(await host(running).run("keeper", "!")).toBe("v1!");
+    await renameAux(app);
+    await needExtra(app);
+    const refused = await errorOf(running.reload());
+    expect(refused.message).toContain("test.plan no longer fits the devices");
+    await app.write("plugins/twice.ts", tool("twice", "text + text"));
+    expect(summary(await reloadHotplug(running))).toEqual([["twice", "plug", null]]);
+    expect([copy()?.source, copy()?.firmware]).toEqual([before?.source, before?.firmware]);
+    expect(await host(running).run("keeper", "!")).toBe("v1!");
   });
 
   test("rack plan lists the hot-plug devices with their slots, and the files left out", async () => {
