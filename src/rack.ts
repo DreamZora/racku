@@ -2494,8 +2494,19 @@ class Rack implements InstanceHost {
       change = await this.#beginChange(await this.#targetOf(manifest, builds), builds);
     }
     const slots = this.#ordered();
+    // A reload of the hot-plug devices alone compares the devices of hot-plug files alone with
+    // their builds. The fixed instances, and the copies of fixed models that hot-plug devices own,
+    // keep the firmware that they run, which may differ from instance to instance of one file, as
+    // after a rollback; one whose change of form failed tries it again with that firmware.
+    // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+    // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+    const keeps = (slot: Slot) =>
+      change?.target.hotplugAlone === true &&
+      change.target.devices.get(slot.name)?.hotplugSource !== slot.source;
     for (const slot of slots) {
-      if (!builds.has(slot.source)) builds.set(slot.source, this.#build(slot.source));
+      if (!keeps(slot) && !builds.has(slot.source)) {
+        builds.set(slot.source, this.#build(slot.source));
+      }
     }
     await Promise.allSettled(builds.values());
     const results: ReloadResult[] = [...(change?.results ?? [])];
@@ -2505,7 +2516,7 @@ class Rack implements InstanceHost {
       const from = slot.installed?.firmware.hash ?? null;
       let firmware: Firmware;
       try {
-        firmware = (await builds.get(slot.source)) as Firmware;
+        firmware = keeps(slot) ? slot.firmware : ((await builds.get(slot.source)) as Firmware);
       } catch (error) {
         if (slot.installed !== null && !slot.busy) slot.state = "degraded";
         const failure = new RackError("RACK_SWAP_REJECTED", messageOf(error));
@@ -2546,7 +2557,8 @@ class Rack implements InstanceHost {
    */
   async #replan(builds: Map<string, Promise<Firmware>>, hotplugOnly = false): Promise<Target> {
     if (hotplugOnly && this.#fixedModels !== undefined && this.#plan !== undefined) {
-      // The fixed instances keep their plan and the firmware they run, whatever their files.
+      // The fixed instances keep their plan and the firmware they run, whatever their files, which
+      // the copies of fixed models that the reload plugs get too.
       // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
       for (const slot of this.#slots.values()) {
         if (!slot.hotplug && !slot.removed && !builds.has(slot.source)) {
@@ -2567,7 +2579,7 @@ class Rack implements InstanceHost {
           device.form = slot.form;
         }
       }
-      return target;
+      return { ...target, hotplugAlone: true };
     }
     const models = await this.#scanModels(builds);
     const computed = this.#computePlan(models);
@@ -5192,6 +5204,11 @@ interface Target {
   plan: Plan | undefined;
   /** For a full scan of a scanned rack, the models that `devices` gave it. */
   models?: Map<string, ModelSource>;
+  /**
+   * For a reload of a scanned rack's hot-plug devices alone, whose fixed instances, and copies of
+   * fixed models, keep the firmware that they run.
+   */
+  hotplugAlone?: boolean;
 }
 
 /** A change of layout in progress. */
