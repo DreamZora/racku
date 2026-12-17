@@ -338,8 +338,8 @@ export class Cli {
     const stdin = this.process.stdin;
     if (typeof stdin !== "object" || stdin === null) return;
     try {
-      stdin.write(`${signal}\n`);
-      stdin.flush();
+      ignoreFailure(stdin.write(`${signal}\n`));
+      ignoreFailure(stdin.flush());
     } catch {
       // The console host has exited, and with it the command: there is nothing left to signal.
     }
@@ -372,6 +372,20 @@ export class Cli {
   async stop(): Promise<void> {
     this.kill("SIGKILL");
     await this.process.exited;
+  }
+}
+
+/**
+ * Drops the failure of a write, or a flush, to the standard input of a console host that has
+ * exited before Bun saw its exit, such as one that `bun test` killed at a test's timeout while a
+ * cleanup held the event loop: Bun then gives a promise that rejects with `EPIPE`, which would fail
+ * the run as an unhandled error. As when the write throws, the command has ended with its host.
+ */
+function ignoreFailure(result: unknown): void {
+  if (result instanceof Promise) {
+    result.catch(() => {
+      // The console host has exited, and with it the command: there is nothing left to signal.
+    });
   }
 }
 
