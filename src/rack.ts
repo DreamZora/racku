@@ -3094,8 +3094,9 @@ class Rack implements InstanceHost {
    * When a start fails, the whole group starts again from its old firmware and snapshots, and
    * a device whose old firmware fails too is marked faulted.
    *
-   * @param crash For a group fallback, the device that crashed on probation and its crash: that
-   *   device is installed `degraded`, with the crash as its error.
+   * @param crash For a group fallback, the device that crashed on probation, its crash, and the
+   *   firmware that crashed: that device is installed `degraded`, with the crash as its error, and
+   *   its records name that firmware as `from`, as a single device's fallback does.
    * @throws RackError the first failure, after every member has been reported.
    * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#cold-swaps
    * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#restarts
@@ -3103,12 +3104,20 @@ class Rack implements InstanceHost {
   async #replaceCold(
     members: Member[],
     fresh: ReadonlySet<string>,
-    crash?: { device: string; error: string },
+    crash?: { device: string; error: string; from: string | null },
   ): Promise<void> {
     const ordered = [...members].sort((a, b) => a.slot.u - b.slot.u);
     const modeOf = (member: Member): ReloadMode =>
       fresh.has(member.slot.name) ? "restart" : "cold";
-    const fromOf = new Map(ordered.map((m) => [m.slot, m.slot.installed?.firmware.hash ?? null]));
+    // The crash took the crashed device's instance, whose firmware is still the one before the
+    // update: a record without it would leave the group's rollback nothing to go back to.
+    // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#update-history
+    const fromOf = new Map(
+      ordered.map((m) => [
+        m.slot,
+        crash?.device === m.slot.name ? crash.from : (m.slot.installed?.firmware.hash ?? null),
+      ]),
+    );
     // The records of a group replacement share a group, and its devices share their probation.
     const group: GroupKey | undefined =
       ordered.length > 1 ? { devices: ordered.map((m) => m.slot.name) } : undefined;
@@ -3989,10 +3998,12 @@ class Rack implements InstanceHost {
       if (slot === undefined || slot.removed || good === undefined) continue;
       members.push({ slot, firmware: good, source: good.source });
     }
+    // The firmware that crashed, as a single device's fallback names it.
+    const from = this.#slots.get(crashed)?.firmware.hash ?? null;
     try {
       const context = { cause: "fallback" as const, started: Date.now(), crash };
       await updates.run(context, () =>
-        this.#replaceCold(members, new Set([crashed]), { device: crashed, error: crash }),
+        this.#replaceCold(members, new Set([crashed]), { device: crashed, error: crash, from }),
       );
     } catch (error) {
       this.#log("error", "the group did not fall back to its known-good firmware", {

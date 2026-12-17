@@ -326,6 +326,7 @@ describe("passive fallback", () => {
     const before = Object.fromEntries(running.status().map((s) => [s.name, s.firmware]));
     await created.write("connectors.ts", CONNECTORS.replace("demo.store/v1", "demo.store/v2"));
     expect((await running.reload()).map((result) => result.mode)).toEqual(["cold", "cold"]);
+    const updated = Object.fromEntries(running.status().map((s) => [s.name, s.firmware]));
     await running.call("store.count", "crash", undefined);
     await waitFor(() =>
       running.status().every((s) => s.firmware === before[s.name] && s.state !== "resetting"),
@@ -335,14 +336,15 @@ describe("passive fallback", () => {
     );
     // The slots report the fallback as the rack installs the known-good instances, and the
     // history records the group's fallback once every member is installed, so the instances can
-    // answer calls before that.
+    // answer calls before that. Each record names the firmware that its device fell back from,
+    // the crashed device's too, whose instance the crash took.
     const fallbacks = await waitFor(() => {
       const records = running.history().filter((record) => record.cause === "fallback");
       return records.length >= 2 && records;
     });
-    expect(fallbacks.map((record) => [record.device, record.ok])).toEqual([
-      ["client", true],
-      ["store", true],
+    expect(fallbacks.map((record) => [record.device, record.from, record.to, record.ok])).toEqual([
+      ["client", updated.client ?? null, before.client ?? null, true],
+      ["store", updated.store ?? null, before.store ?? null, true],
     ]);
   });
 
@@ -411,15 +413,16 @@ describe("passive fallback", () => {
     const good = Object.fromEntries(running.status().map((s) => [s.name, s.firmware]));
     await created.write("connectors.ts", CONNECTORS.replace("demo.store/v1", "demo.store/v2"));
     expect((await running.reload()).map((result) => result.mode)).toEqual(["cold", "cold"]);
+    const updated = Object.fromEntries(running.status().map((s) => [s.name, s.firmware]));
     await created.write("devices/broken", "");
     await running.call("store.count", "crash", undefined);
     const fallbacks = await waitFor(() => {
       const records = running.history().filter((record) => record.cause === "fallback");
       return records.length >= 2 && records;
     }, 10_000);
-    expect(fallbacks.map((record) => [record.device, record.to, record.ok])).toEqual([
-      ["client", good.client ?? null, false],
-      ["store", good.store ?? null, false],
+    expect(fallbacks.map((record) => [record.device, record.from, record.to, record.ok])).toEqual([
+      ["client", updated.client ?? null, good.client ?? null, false],
+      ["store", updated.store ?? null, good.store ?? null, false],
     ]);
     for (const record of fallbacks) {
       expect(record.error?.message).toContain("store's resource is gone");
@@ -600,6 +603,36 @@ describe("active rollback", () => {
       ["client", "cold"],
     ]);
     expect(running.status().map((s) => s.firmware)).toEqual(before);
+    expect(await running.call("client.client", "seen", undefined)).toBe(
+      await running.call("store.store", "id", undefined),
+    );
+  });
+
+  // A group's fallback records the firmware that each device fell back from, the crashed device's
+  // too, as a single device's fallback does, so a rollback undoes it with its group. Its record of
+  // the crashed device had no from, so the rollback of either device failed.
+  // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#update-history
+  test("rolling back a device of a group that fell back takes the whole group back to the firmware that it fell back from", async () => {
+    const created = await app({ "devices/store.ts": STORE, "devices/client.ts": CLIENT });
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/store.ts"), 2: slot("./devices/client.ts") } },
+      { baseDir: created.dir },
+    );
+    const before = running.status().map((s) => s.firmware);
+    await created.write("connectors.ts", CONNECTORS.replace("demo.store/v1", "demo.store/v2"));
+    await running.reload();
+    const updated = running.status().map((s) => s.firmware);
+    await running.call("store.count", "crash", undefined);
+    await waitFor(
+      () => running.history().filter((record) => record.cause === "fallback").length >= 2,
+    );
+    expect(running.status().map((s) => s.firmware)).toEqual(before);
+    const results = await running.rollback("client");
+    expect(results.map((result) => [result.device, result.mode, result.to])).toEqual([
+      ["store", "cold", updated[0] ?? null],
+      ["client", "cold", updated[1] ?? null],
+    ]);
+    expect(running.status().map((s) => s.firmware)).toEqual(updated);
     expect(await running.call("client.client", "seen", undefined)).toBe(
       await running.call("store.store", "id", undefined),
     );
