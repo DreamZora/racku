@@ -20,6 +20,12 @@
  * order, and ends its process group, or on Windows its own process, as soon as its channel closes,
  * which happens when the rack's process ends, however it ends.
  *
+ * On Windows, it makes a job object of its own and joins it before its first message, so before
+ * any device code loads: the job holds every process that its device starts, whatever program
+ * starts it, detached ones included, and ends them as the child's process ends, however it ends.
+ * When it can't, it warns once, after its first message, and runs the device with Bun's job
+ * objects alone.
+ *
  * Importing this module does nothing: {@link runChassisHost} runs the host. It runs racku's code
  * only, and imports no device code.
  *
@@ -34,9 +40,11 @@
  * @decision .agents/decisions/261212_043208-chassis-log-data.md#a-log-notice-that-cant-cross
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
  * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#what-ends-with-a-chassis-instance-on-windows
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#a-host-whose-job-object-cant-be-made
  */
 import { cutMessage } from "../errors.ts";
-import type { ControlHandOver, ControlRequest } from "../protocol.ts";
+import type { ControlHandOver, ControlRequest, LogNotice } from "../protocol.ts";
 import { leadsOwnGroup } from "./group.ts";
 import {
   droppedEvent,
@@ -49,8 +57,10 @@ import {
   type Outcome,
   outbound,
   refusal,
+  relayEntry,
   sendFailure,
 } from "./relay.ts";
+import { type FailedCall, failedText, joinOwnJob, KERNEL32 } from "./windows.ts";
 import {
   COUNTERS_MS,
   type CrossingRequest,
@@ -62,12 +72,24 @@ import {
 
 const WINDOWS = process.platform === "win32";
 
-/** How {@link runChassisHost} runs: the Worker host that it starts, and the build that it names. */
+/**
+ * How {@link runChassisHost} runs: the Worker host that it starts, the build that it names, and on
+ * Windows the library through which it makes its job object.
+ */
 export interface HostOptions {
   /** The URL of the Worker host's module, which runs the device. */
   workerUrl: string;
   /** The build that the child's first message names, which must be the rack's. */
   build: string;
+  /**
+   * The library through which the host makes its job object on Windows: `kernel32.dll`, which
+   * racku's own callers leave it, unless a test host names one that doesn't exist, so that the
+   * host's own `dlopen` fails and its own fallback runs. Nothing of racku reads it from the
+   * environment, a file, or a command line.
+   *
+   * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#a-host-whose-job-object-cant-be-made
+   */
+  jobLibrary?: string;
 }
 
 /**
@@ -78,9 +100,15 @@ export interface HostOptions {
  * process has no IPC channel, no token in its environment, or on Linux and macOS doesn't lead a
  * process group of its own.
  *
- * @param options The Worker host's module, and the build.
+ * On Windows, it joins a job object of its own before its first message, and when it can't, logs
+ * a warning after it, once, with the call that failed and its error, and runs the device all the
+ * same.
+ *
+ * @param options The Worker host's module, the build, and the library of the job object.
  * @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
  * @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#what-ends-with-a-chassis-instance-on-windows
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#a-host-whose-job-object-cant-be-made
  */
 export function runChassisHost(options: HostOptions): void {
   const send = process.send?.bind(process);
@@ -111,8 +139,28 @@ export function runChassisHost(options: HostOptions): void {
     process.on(signal, ignore);
   }
   process.on("disconnect", endSelf);
+  const failed = WINDOWS ? joinOwnJob(options.jobLibrary ?? KERNEL32) : undefined;
   send({ token, build: options.build });
+  if (failed !== undefined) send({ k: "control", m: jobWarning(failed) } satisfies ToBridge);
   new Host(send as (message: unknown) => boolean, options.workerUrl);
+}
+
+/**
+ * The warning of a host whose job object couldn't be made, which the rack logs for the device:
+ * the processes that its device starts through other programs, and detached ones, can outlive the
+ * instance, since only Bun's job objects hold the processes that a Bun process starts without
+ * `detached`.
+ *
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#a-host-whose-job-object-cant-be-made
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#observation
+ */
+function jobWarning(failed: FailedCall): LogNotice {
+  const pid = process.pid;
+  return relayEntry(
+    "warn",
+    `process ${pid}: its job object couldn't be made, so the processes that its device starts through other programs, and those started detached, can outlive the instance: ${failedText(failed)}`,
+    { pid, call: failed.call, error: failed.error },
+  );
 }
 
 /** Prints one line on standard error and exits with code 1. */

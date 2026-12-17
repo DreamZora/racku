@@ -6,14 +6,18 @@
  *   it can't, it writes `error <message>` instead of its id, and exits with code 1;
  * - `setsid`, on Linux and macOS: it first moves itself to a session and a process group of its
  *   own through `bun:ffi`, as a daemon does; when it can't, it writes `error <message>` and exits
- *   with code 1.
+ *   with code 1;
+ * - `ready=<path>`: it also writes its process id, a line, to the file at `<path>`, as a process
+ *   without a standard output to read, such as one that broke away from a job object on Windows,
+ *   tells that it runs.
  *
  * It isn't a device.
  *
  * @decision .agents/decisions/261210_142909-chassis-processes.md#tests
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#tests
  */
 import { dlopen, FFIType } from "bun:ffi";
-import { writeSync } from "node:fs";
+import { writeFileSync, writeSync } from "node:fs";
 
 const args = process.argv.slice(2);
 
@@ -45,6 +49,15 @@ if (port !== undefined) {
     Bun.listen({ hostname: "127.0.0.1", port: Number(port), socket: { data() {} } });
   } catch (error) {
     fail(error instanceof Error ? error.message : String(error));
+  }
+}
+
+const ready = args.find((arg) => arg.startsWith("ready="))?.slice("ready=".length);
+if (ready !== undefined) {
+  try {
+    writeFileSync(ready, `${process.pid}\n`);
+  } catch {
+    // The directory is gone: no one waits for the file any more.
   }
 }
 

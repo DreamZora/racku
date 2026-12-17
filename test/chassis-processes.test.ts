@@ -1,10 +1,11 @@
 /**
  * Tests of the processes around a `chassis` child, as the decision on a chassis device's processes
  * has them: every way that an instance ends ends the processes of its child's process group, or on
- * Windows of its job object, and leaves those that left it; a cold restart waits for them; no child
- * outlives its rack, however the rack ends; the signals of a terminal and of a service manager; a
- * stopped host; a host that doesn't lead its group; Bun's no-orphans mode in the rack's
- * environment; and a rack that is a subreaper.
+ * Windows of the job object that its child makes for itself, and leaves those that left it; a cold
+ * restart waits for them; no child outlives its rack, however the rack ends; the signals of a
+ * terminal and of a service manager; a stopped host; a host that doesn't lead its group; a host
+ * whose job object can't be made, on Windows; Bun's no-orphans mode in the rack's environment; and
+ * a rack that is a subreaper.
  *
  * The device is `test/fixtures/chassis/spawner.ts`, which starts processes in the ways of
  * `test/fixtures/processes.ts`. Every process that a test starts lives a minute at most, and each
@@ -13,6 +14,7 @@
  * @decision .agents/decisions/261210_142909-chassis-processes.md#tests
  * @decision .agents/decisions/261210_082430-chassis-form.md#tests
  * @decision .agents/decisions/261211_025602-chassis-details.md#tests
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#tests
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -93,6 +95,12 @@ const SPAWNER = "./chassis/spawner.ts";
 const ALL: Way[] = [...STAYING, ...LEAVING];
 /** The ways of the tests of a rack's end: Bun's, another program's, and through a shell. */
 const SOME: Way[] = ["spawn", "non-bun", "shell"];
+/**
+ * The ways whose Bun processes leave a `chassis` child's group, or on Windows its job object, of
+ * which those of the device outlive its instance: those started detached, or on Windows one that
+ * breaks away from the job.
+ */
+const LEAVING_BUN: Way[] = WINDOWS ? ["breakaway"] : ["spawn+detached", "child_process+detached"];
 
 const poweredOn = (event: RackEvent) => event.type === "power" && event.state === "on";
 
@@ -231,8 +239,8 @@ function expectGroups(started: readonly Started[], child: number): void {
 /**
  * Expects the processes of `started` that stay in the instance's process group, or its job object,
  * to have ended, and those that left it to run. On Linux and macOS, the rack waited for the group
- * before the end that the test awaited was done; on Windows, the job objects end the processes a
- * moment after the child, and the rack doesn't wait for them.
+ * before the end that the test awaited was done; on Windows, the job object that the child made for
+ * itself ends the processes a moment after the child, and the rack doesn't wait for them.
  */
 async function expectEnded(started: readonly Started[]): Promise<void> {
   const staying = idsOf(started, STAYING);
@@ -308,13 +316,16 @@ describe("what ends with an instance", () => {
     ["an unplug", {}, (running) => running.unplug("spawner")],
   ];
 
+  // On Windows, those started detached end too, with the rest of the job object that the child
+  // made for itself, and one that the device created with CREATE_BREAKAWAY_FROM_JOB runs on.
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/reports.md#status
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
   // @decision .agents/decisions/261210_142909-chassis-processes.md#observation
   // @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#what-ends-with-a-chassis-instance-on-windows
   test.each(ENDS)(
-    "%s ends the processes of a chassis instance's group, or on Windows its job object: Bun's, another program's, and one started through a shell, and leaves those started detached, and on Linux and macOS one that called setsid",
+    "%s ends the processes of a chassis instance's group, or on Windows its job object: Bun's, another program's, one started through a shell, and on Windows those started detached; and leaves on Linux and macOS those started detached and one that called setsid, and on Windows one that broke away from the job",
     async (_label, options, end) => {
       const { running, rec } = await startRack(
         { slots: { 1: slot(SPAWNER, { form: "chassis" }) } },
@@ -333,7 +344,8 @@ describe("what ends with an instance", () => {
   // The rack's start fails at a device above the chassis device, which had powered on.
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
-  test("a failed start ends the processes of a chassis instance's group, or on Windows its job object, and leaves those started detached, and on Linux and macOS one that called setsid", async () => {
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#what-ends-with-a-chassis-instance-on-windows
+  test("a failed start ends the processes of a chassis instance's group, or on Windows its job object, those started detached among them there, and leaves on Linux and macOS those started detached and one that called setsid, and on Windows one that broke away from the job", async () => {
     const report = await newReport();
     const error = await errorOf(
       startRack(
@@ -359,7 +371,8 @@ describe("what ends with an instance", () => {
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
   // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
-  test("a fallback ends the processes of the group, or on Windows the job object, of the chassis instance on probation, and leaves those started detached, and on Linux and macOS one that called setsid", async () => {
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#what-ends-with-a-chassis-instance-on-windows
+  test("a fallback ends the processes of the group, or on Windows the job object, of the chassis instance on probation, those started detached among them there, and leaves on Linux and macOS those started detached and one that called setsid, and on Windows one that broke away from the job", async () => {
     const app = await tempApp(
       ["connectors.ts", "processes.ts", "idle.ts", "chassis/spawner.ts", "chassis/guard.ts"],
       FIXTURES,
@@ -391,7 +404,8 @@ describe("what ends with an instance", () => {
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
   // @decision .agents/decisions/261211_025602-chassis-details.md#the-log
-  test("the end of the inspection of a chassis device's file, whose top-level code starts processes, ends the processes of its child's group, or on Windows its job object, and leaves those started detached, and on Linux and macOS one that called setsid", async () => {
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#what-ends-with-a-chassis-instance-on-windows
+  test("the end of the inspection of a chassis device's file, whose top-level code starts processes, ends the processes of its child's group, or on Windows its job object, those started detached among them there, and leaves on Linux and macOS those started detached and one that called setsid, and on Windows one that broke away from the job", async () => {
     const { running, rec } = await startRack(
       { slots: { 1: slot(SPAWNER, { form: "chassis" }) } },
       { hookTimeout: HOOK_MS },
@@ -908,17 +922,85 @@ describe("a host that doesn't lead its process group", () => {
   );
 });
 
+describe("a host whose job object can't be made", () => {
+  /** The library that the test host's fault `no-job` names, which no system has. */
+  const NO_SUCH_LIBRARY = "racku-test-no-such-library.dll";
+
+  // The test host passes racku's host the name of a library that doesn't exist for its job object,
+  // so that racku's own dlopen fails, and its own fallback and warning run: the processes of the
+  // device then end as Bun's job objects end them, those that a Bun process started without
+  // detached, while the program that a shell started, and one started detached, run on, which the
+  // test's end ends.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#a-host-whose-job-object-cant-be-made
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#observation
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#tests
+  test.skipIf(!WINDOWS)(
+    "on Windows, a chassis host whose job object can't be made warns once, with the call that failed and its error, runs its device, and at the instance's end the processes that Bun processes started without detached end, while the program that a shell started and a process started detached run on",
+    async () => {
+      setSeams({
+        command: [
+          process.execPath,
+          "--no-env-file",
+          `--config=${join(ROOT, "src", "chassis", "empty-bunfig.toml")}`,
+          join(FIXTURES, "chassis", "host.ts"),
+          "no-job",
+        ],
+      });
+      const { running, rec } = await startRack(
+        { slots: { 1: slot(SPAWNER, { form: "chassis" }) } },
+        { hookTimeout: HOOK_MS },
+      );
+      const child = running.status()[0]?.pid as number;
+      expect(await running.call("spawner.spawner", "pid", undefined)).toBe(child);
+      const warnings = rec.logs.filter((entry) =>
+        entry.message.startsWith(`process ${child}: its job object`),
+      );
+      expect(warnings).toHaveLength(1);
+      const error = (warnings[0]?.data as { error?: unknown } | undefined)?.error;
+      expect(typeof error === "string" && error.includes(NO_SUCH_LIBRARY)).toBe(true);
+      // Before the boot answered, so under the path of the device's file.
+      expect(warnings[0]).toEqual({
+        time: expect.any(Number),
+        level: "warn",
+        device: join(FIXTURES, "chassis", "spawner.ts"),
+        message: `process ${child}: its job object couldn't be made, so the processes that its device starts through other programs, and those started detached, can outlive the instance: dlopen failed: ${error}`,
+        data: { pid: child, call: "dlopen", error },
+      });
+      const started = await startAll(running, ["spawn", "non-bun", "shell", "spawn+detached"]);
+      await running.stop();
+      expect(processState(child)).not.toBe("running");
+      const ending = idsOf(started, ["spawn", "non-bun", "shell"]).filter(
+        ({ what }) => what !== "shell's program",
+      );
+      // Bun's job objects end them a moment after the child, which the rack doesn't wait for.
+      await waitUntil(() => told(ending).every((line) => line.endsWith(" ended")), 10_000);
+      expect(told(idsOf(started, ["spawn", "non-bun", "shell", "spawn+detached"]))).toEqual([
+        "spawn ended",
+        "non-bun ended",
+        "shell ended",
+        "shell's program runs",
+        "spawn+detached runs",
+      ]);
+    },
+    30_000,
+  );
+});
+
 describe("Bun's no-orphans mode", () => {
   // In no-orphans mode, a Bun process that the device starts would carry the mode too, and end
-  // when its parent, the child, ends.
+  // when its parent, the child, ends. On Windows, such a process outlives its instance only when
+  // it broke away from the job object that the child made for itself.
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
   // @decision .agents/decisions/261211_025602-chassis-details.md#buns-options-in-the-child
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#tests
   test.each([
     ["BUN_FEATURE_FLAG_NO_ORPHANS", "1"],
     ["BUN_OPTIONS", "--no-orphans"],
   ])(
-    "a rack whose environment has %s=%s starts its chassis children without Bun's no-orphans mode: a Bun process that a device starts detached outlives its instance",
+    "a rack whose environment has %s=%s starts its chassis children without Bun's no-orphans mode: a Bun process that a device starts detached, or on Windows one that breaks away from the job, outlives its instance",
     async (name, value) => {
       process.env[name] = value;
       let started: Awaited<ReturnType<typeof startRack>>;
@@ -932,12 +1014,12 @@ describe("Bun's no-orphans mode", () => {
       }
       const { running } = started;
       const child = running.status()[0]?.pid as number;
-      const detached = await startAll(running, ["spawn+detached", "child_process+detached"]);
+      const leaving = await startAll(running, LEAVING_BUN);
       await running.restart("spawner");
       expect(processState(child)).not.toBe("running");
       // A process in the mode ends within milliseconds of its parent's end.
       await Bun.sleep(500);
-      const seen = idsOf(detached, ["spawn+detached", "child_process+detached"]);
+      const seen = idsOf(leaving, LEAVING_BUN);
       expect(told(seen)).toEqual(all(seen, "runs"));
     },
     30_000,

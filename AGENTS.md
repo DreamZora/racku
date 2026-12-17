@@ -320,7 +320,8 @@ src/                 framework source
                      and the ports that a request hands over; relay.ts, what the relays do with
                      what can't cross, and their counts of a link's events; group.ts, the process
                      groups of children; child.ts, a child's environment; entries.ts, its command
-                     and build, and the seams for tests; and empty-bunfig.toml
+                     and build, and the seams for tests; windows.ts, the calls of kernel32.dll
+                     through bun:ffi on Windows, the host's job object; and empty-bunfig.toml
   ai/                entry point of racku/ai, which the runtime never imports: common.ts, what the
                      forms share; msgpack.ts and container.ts, the container; sse.ts; http.ts, the
                      descriptions of HTTP messages; errors.ts; connectors.ts; vendors.ts, settings

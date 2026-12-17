@@ -22,19 +22,30 @@
  *   as a host whose main thread stops would send none;
  * - `close-then-exit`: once a call to `echo` whose input is `"close"` came, it closes its channel,
  *   and exits with code 3 100 ms later, without its own end on the close, as a child whose channel
- *   closes before its exit, which a crash can bring when Bun reports the close first.
+ *   closes before its exit, which a crash can bring when Bun reports the close first;
+ * - `no-job`: on Windows, it passes racku's host the name of a library that doesn't exist for its
+ *   job object, so that racku's own `dlopen` fails, and racku's own fallback and warning run, as
+ *   where `bun:ffi` can't load `kernel32.dll`; the decision on chassis children on Windows adds it
+ *   to the list.
  *
  * It runs only as a bridge's child, as racku's host does, and ends when its channel closes, but
  * with `ignore-close`.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
  * @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#where-it-comes-first
  */
 import { runChassisHost } from "../../../src/chassis/host.ts";
 import { bunBuild } from "../../../src/chassis/wire.ts";
 
 const fault = process.argv[2];
 const workerUrl = new URL("../../../src/worker.ts", import.meta.url).href;
+
+/**
+ * The library that `no-job` names for the job object, which no system has, and which the test of
+ * the fault expects in the host's warning.
+ */
+const NO_SUCH_LIBRARY = "racku-test-no-such-library.dll";
 
 type Send = (message: unknown) => boolean;
 
@@ -189,6 +200,9 @@ switch (fault) {
   case "close-then-exit":
     closeOnEcho();
     runChassisHost({ workerUrl, build: bunBuild() });
+    break;
+  case "no-job":
+    runChassisHost({ workerUrl, build: bunBuild(), jobLibrary: NO_SUCH_LIBRARY });
     break;
   default:
     console.error(`the test host has no fault ${fault}`);

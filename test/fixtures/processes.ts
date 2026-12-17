@@ -5,16 +5,20 @@
  * that an id that the system has given to another process since is never ended.
  *
  * Ported from the probes of the decision on a chassis device's processes, `probes/chassis/lib.ts`
- * of commit f235171 on the branch `chassis-probe`, with two ways that the probes didn't have:
- * through a shell, and a process that moves itself to a session of its own with `setsid`.
+ * of commit f235171 on the branch `chassis-probe`, with three ways that the probes didn't have:
+ * through a shell, a process that moves itself to a session of its own with `setsid`, and on
+ * Windows one that breaks away from the job objects of the process that starts it.
  *
  * Device code imports {@link startIn}; the tests import the rest. Every process that it starts
  * lives a minute at most, as `idle.ts` and {@link NON_BUN} do.
  *
  * @decision .agents/decisions/261210_142909-chassis-processes.md#tests
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#tests
  */
+import { dlopen, FFIType } from "bun:ffi";
 import { spawn as spawnChild } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable } from "node:stream";
 
@@ -48,7 +52,11 @@ export const END_OWNED_MS = 2 * TOOL_MS;
  * - `spawn+detached` and `child_process+detached`: the same as `spawn` and `child_process`, with
  *   `detached: true`;
  * - `setsid`, on Linux and macOS: `Bun.spawn` of a Bun process that moves itself to a session and a
- *   process group of its own, through `bun:ffi`, as a daemon does.
+ *   process group of its own, through `bun:ffi`, as a daemon does;
+ * - `breakaway`, on Windows: a Bun process that `CreateProcessW` of `kernel32.dll` creates, through
+ *   `bun:ffi`, with `CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW`, which breaks away from the job
+ *   objects of the process that starts it, as a device does that starts a process that is to
+ *   outlive its instance; it gets the calling process's environment and none of its handles.
  *
  * Every Bun process that they start runs `idle.ts`.
  */
@@ -61,19 +69,38 @@ export const WAYS = [
   "spawn+detached",
   "child_process+detached",
   "setsid",
+  "breakaway",
 ] as const;
 
 export type Way = (typeof WAYS)[number];
 
 /**
- * The ways whose processes stay in the process group, or the job object, of the process that
- * starts them.
+ * The ways whose processes stay in the process group, or the job object, of a `chassis` child that
+ * starts them: on Windows, those started detached too, since the job object that the child makes
+ * for itself holds every process that its device starts, but one that breaks away from it.
+ *
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#what-ends-with-a-chassis-instance-on-windows
  */
-export const STAYING: readonly Way[] = ["spawn+env", "spawn", "child_process", "non-bun", "shell"];
+export const STAYING: readonly Way[] = WINDOWS
+  ? [
+      "spawn+env",
+      "spawn",
+      "child_process",
+      "non-bun",
+      "shell",
+      "spawn+detached",
+      "child_process+detached",
+    ]
+  : ["spawn+env", "spawn", "child_process", "non-bun", "shell"];
 
-/** The ways whose processes leave it: `setsid` only on Linux and macOS, which have sessions. */
+/**
+ * The ways whose processes leave it: on Linux and macOS, those started detached, and `setsid`,
+ * which only they have; on Windows, `breakaway`, which only it has.
+ *
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#what-ends-with-a-chassis-instance-on-windows
+ */
 export const LEAVING: readonly Way[] = WINDOWS
-  ? ["spawn+detached", "child_process+detached"]
+  ? ["breakaway"]
   : ["spawn+detached", "child_process+detached", "setsid"];
 
 /** Whether `value` names a way. */
@@ -109,7 +136,8 @@ export interface StartOptions {
  * Starts a process in `way`, from the calling thread, as device code would, and waits until it
  * runs: until a Bun process wrote its id, which `idle.ts` does once its event loop runs, or at once
  * for {@link NON_BUN}. Its standard input is closed, and its standard output, but for
- * {@link NON_BUN}'s, is a pipe that only its first line is read from.
+ * {@link NON_BUN}'s, is a pipe that only its first line is read from; `breakaway`'s has none of
+ * the calling process's handles, and writes its id to a file instead, with `idle.ts`'s `ready=`.
  *
  * @throws Error when it can't start, when a Bun process writes something else than its id, such as
  *   when it can't take its port, or when it says nothing within 10 s.
@@ -117,6 +145,7 @@ export interface StartOptions {
 export async function startIn(way: Way, options: StartOptions = {}): Promise<Started> {
   const stderr = options.stderr ?? "inherit";
   const args = [IDLE, ...(options.listen === undefined ? [] : [`listen=${options.listen}`])];
+  if (way === "breakaway") return startBreakaway(args);
   if (way === "non-bun") {
     const proc = Bun.spawn(NON_BUN, { stdio: ["ignore", "ignore", stderr] });
     return { way, pid: proc.pid, command: NON_BUN };
@@ -155,6 +184,88 @@ export async function startIn(way: Way, options: StartOptions = {}): Promise<Sta
     ...(way === "spawn+detached" ? { detached: true } : {}),
   });
   return { way, pid: idOf(await firstLine(proc.stdout), way), command };
+}
+
+/**
+ * Starts a Bun process with `args` that breaks away from the calling process's job objects, as
+ * {@link WAYS} has `breakaway`, and waits until it has written its id to a file of a directory of
+ * its own, which it then removes.
+ */
+async function startBreakaway(args: readonly string[]): Promise<Started> {
+  const dir = mkdtempSync(join(tmpdir(), "racku-breakaway-"));
+  const file = join(dir, "ready");
+  const command = [process.execPath, ...args, `ready=${file}`];
+  try {
+    createBreakingAway(command);
+    // A whole line: the id, which the process writes in one piece, then its end.
+    const written = await waitUntil(() => textOf(file)?.includes("\n") === true, READY_MS);
+    const line = written === null ? undefined : textOf(file)?.split("\n")[0]?.trim();
+    return { way: "breakaway", pid: idOf(line, "breakaway"), command };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** A file's text, or `undefined` while it doesn't exist. */
+function textOf(file: string): string | undefined {
+  try {
+    return readFileSync(file, "utf8");
+  } catch {
+    // Not written yet.
+    return undefined;
+  }
+}
+
+/**
+ * Creates the process of `command` with `CreateProcessW` of `kernel32.dll`, and
+ * `CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW`: in none of the calling process's job objects, as
+ * long as they let a process break away, and with no console window. It inherits no handle, and
+ * closes the handles of the process and its thread that it gets.
+ *
+ * @throws Error when `CreateProcessW` fails, such as in a job object that doesn't let a process
+ *   break away, with the number that `GetLastError()` gave.
+ */
+function createBreakingAway(command: readonly string[]): void {
+  const kernel32 = dlopen("kernel32.dll", {
+    CreateProcessW: {
+      args: [
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.i32,
+        FFIType.u32,
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.ptr,
+      ],
+      returns: FFIType.i32,
+    },
+    CloseHandle: { args: [FFIType.u64], returns: FFIType.i32 },
+    GetLastError: { args: [], returns: FFIType.u32 },
+  });
+  try {
+    // A command line that CreateProcessW may write to, as it says, in UTF-16 with its end.
+    const line = Buffer.from(`${command.map((arg) => `"${arg}"`).join(" ")}\0`, "utf16le");
+    // STARTUPINFOW, of 104 bytes on 64-bit Windows, with only its size set.
+    const startup = new Uint8Array(104);
+    new DataView(startup.buffer).setUint32(0, startup.length, true);
+    // PROCESS_INFORMATION: the process's handle and its thread's, then their ids.
+    const info = new Uint8Array(24);
+    const CREATE_BREAKAWAY_FROM_JOB = 0x0100_0000;
+    const CREATE_NO_WINDOW = 0x0800_0000;
+    const flags = CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW;
+    const { symbols } = kernel32;
+    if (symbols.CreateProcessW(null, line, null, null, 0, flags, null, null, startup, info) === 0) {
+      throw new Error(`CreateProcessW failed with error ${symbols.GetLastError()}`);
+    }
+    const view = new DataView(info.buffer);
+    symbols.CloseHandle(view.getBigUint64(0, true));
+    symbols.CloseHandle(view.getBigUint64(8, true));
+  } finally {
+    kernel32.close();
+  }
 }
 
 /** The id that a Bun process wrote, or an error that says what it wrote instead. */
