@@ -112,8 +112,10 @@ describe("links", () => {
   // @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
   test("a held slot gets no call until the switch, and the queued calls then arrive in order", async () => {
     const { running } = await startRack(PUMP_RACK);
-    // A slow call keeps the old instance draining, so the hold lasts until it ends.
-    const slowMs = 300;
+    // A slow call keeps the old instance draining, so the hold lasts until it ends. The hold begins
+    // once the new instance has started, which a chassis instance on Windows can take longer than
+    // 300 ms to do, so the call outlasts that by far.
+    const slowMs = 1_000;
     const slowSentAt = performance.now();
     const slow = running.call("counter.counter", "slowInc", slowMs);
     await Bun.sleep(20);
