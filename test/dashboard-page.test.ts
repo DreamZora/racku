@@ -42,9 +42,13 @@ import {
   formatRate,
   formatTime,
   formatWhen,
+  formText,
   MISSING,
   marksOf,
+  processGroupNote,
+  processText,
   shortHash,
+  stuckText,
   unitsText,
   visibleText,
 } from "../src/dashboard/page/format.ts";
@@ -1402,6 +1406,34 @@ describe("formatting", () => {
     ]);
     expect(unitsText({ u: 3, height: 1 })).toBe("U3");
     expect(unitsText({ u: 3, height: 2 })).toBe("U3–U4");
+  });
+
+  // @doc docs/guides/managing.md#the-dashboard
+  // @decision .agents/decisions/261210_082430-chassis-form.md#observation
+  // @decision .agents/decisions/261211_025602-chassis-details.md#observation
+  test("a chassis device's form and process id, and a sled device's form without a process id", () => {
+    const chassis = status("store", "online", { form: "chassis", pid: 4242 });
+    const sled = status("cache", "online");
+    expect(formText(chassis.form)).toBe("chassis, each instance in a child process of its own");
+    expect(formText(sled.form)).toBe("sled, each instance in a Worker of the rack's process");
+    // A form that a rack of a later version of racku could report shows as it names it, as text.
+    expect(formText("remote\n")).toBe("remote\\n");
+    expect(processText(chassis)).toBe("4242");
+    // A faulted chassis slot has no installed instance, so no process id.
+    const faulted = status("store", "faulted", { form: "chassis", firmware: null });
+    expect(processText(faulted)).toBe("none, while no instance is installed");
+    expect(processText(sled)).toBeNull();
+    expect(processGroupNote(4242)).toBe(
+      "On Linux and macOS, also the id of its process group: pgrep -g 4242 lists the group's processes",
+    );
+  });
+
+  // @doc docs/guides/managing.md#the-dashboard
+  // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+  test("a stuck instance of a chassis device by its process id, and one of a sled device as a thread", () => {
+    const stuck = { firmware: "aaaa1111bbbb2222", since: 10_000, listeners: [] };
+    expect(stuckText({ ...stuck, pid: 4242 })).toBe("4242");
+    expect(stuckText(stuck)).toBe("a thread of the rack's process");
   });
 });
 

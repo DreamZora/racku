@@ -1,10 +1,13 @@
 /**
- * A device's details: everything `status()` reports for it; its counters per member of its ports
- * and needs; its event loop's delay, and a chart of its calls per second over the last 2 minutes;
- * its updates in the history; and the operations that act on it.
+ * A device's details: everything `status()` reports for it, its form among it, and for a `chassis`
+ * device the process id of its instance's child, and of each stuck instance's; its counters per
+ * member of its ports and needs; its event loop's delay, and a chart of its calls per second over
+ * the last 2 minutes; its updates in the history; and the operations that act on it.
  *
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-page
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#operations-from-the-page
+ * @decision .agents/decisions/261210_082430-chassis-form.md#observation
+ * @decision .agents/decisions/261211_025602-chassis-details.md#observation
  */
 import type { SlotStatus } from "../../reports.ts";
 import { button, type Child, el, reconcile, replace } from "./dom.ts";
@@ -17,8 +20,12 @@ import {
   formatMean,
   formatTime,
   formatWhen,
+  formText,
   marksOf,
+  processGroupNote,
+  processText,
   shortHash,
+  stuckText,
   unitsText,
   visibleText,
 } from "./format.ts";
@@ -204,10 +211,27 @@ export class DeviceView {
             device.knownGood === device.firmware ? ", the firmware it runs" : null,
           ];
     const error = device.error;
-    const fields: Array<[id: string, label: string, value: Child[], key: string]> = [
+    // Where the device runs: its form, and for a chassis device, its instance's child.
+    // @decision .agents/decisions/261211_025602-chassis-details.md#observation
+    const processId = processText(device);
+    const runs: Field[] = [["form", "Form", [formText(device.form)], String(device.form)]];
+    if (processId !== null) {
+      runs.push([
+        "pid",
+        "Process id",
+        [
+          device.pid === undefined
+            ? processId
+            : el("span", { class: "mono", title: processGroupNote(device.pid) }, processId),
+        ],
+        processId,
+      ]);
+    }
+    const fields: Field[] = [
       ["state", "State", [icon(device.state), ` ${device.state}`], device.state],
       ["model", "Model", [device.model], device.model],
       ["slot", "Slot", [`${unitsText(device)}, ${device.height}U`], `${device.u}:${device.height}`],
+      ...runs,
       [
         "firmware",
         "Firmware",
@@ -365,31 +389,43 @@ export class DeviceView {
               ),
         ),
     });
-    const stuck = device.stuck.map((thread) => ({
-      firmware: thread.firmware,
-      since: formatWhen(thread.since, now),
-      listeners: thread.listeners.map((listener) => listener.url).join(", ") || "none",
+    // A stuck instance of a sled device is a thread of the rack's process; one of a chassis device
+    // is its child, or a process of the child's group, which its pid names.
+    // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+    const stuck = device.stuck.map((instance) => ({
+      firmware: instance.firmware,
+      pid: instance.pid,
+      process: stuckText(instance),
+      since: formatWhen(instance.since, now),
+      listeners: instance.listeners.map((listener) => listener.url).join(", ") || "none",
     }));
     parts.push({
       id: "stuck",
       key: JSON.stringify(stuck),
       build: () =>
         section(
-          "Stuck threads",
+          "Stuck instances",
           stuck.length === 0
             ? el("p", { class: "empty-note" }, "None.")
             : tableOf(
-                [["Firmware"], ["Terminated"], ["Listeners it keeps"]],
+                [["Firmware"], ["Process"], ["Terminated"], ["Listeners it keeps"]],
                 el(
                   "tbody",
                   null,
-                  ...stuck.map((thread) =>
+                  ...stuck.map((instance) =>
                     el(
                       "tr",
                       { class: "failed" },
-                      el("td", null, hashCell(thread.firmware)),
-                      el("td", null, thread.since),
-                      el("td", { class: "mono" }, thread.listeners),
+                      el("td", null, hashCell(instance.firmware)),
+                      instance.pid === undefined
+                        ? el("td", null, instance.process)
+                        : el(
+                            "td",
+                            { class: "mono", title: processGroupNote(instance.pid) },
+                            instance.process,
+                          ),
+                      el("td", null, instance.since),
+                      el("td", { class: "mono" }, instance.listeners),
                     ),
                   ),
                 ),
@@ -458,6 +494,9 @@ export class DeviceView {
     replace(this.#counters, ...counterTables(counters, track.latest));
   }
 }
+
+/** A field of a device's details: its id, its label, what it shows, and what it shows as text. */
+type Field = [id: string, label: string, value: Child[], key: string];
 
 function section(title: string, content: Element): HTMLElement {
   return el("section", { class: "part" }, el("h3", null, title), content);

@@ -322,6 +322,35 @@ describe("forwarding to a running rack", () => {
     expect(printed.length).toBe(8);
   }, 30_000);
 
+  // @decision .agents/decisions/261210_082430-chassis-form.md#observation
+  // @decision .agents/decisions/261211_025602-chassis-details.md#observation
+  test("forwards the form and the process id of a chassis device as status() reports them, which rack ctl status prints too, and neither for a sled device", async () => {
+    const created = await app();
+    const { running } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/counter.ts", { form: "chassis" }),
+          3: slot("./devices/tall.ts"),
+        },
+      },
+      { baseDir: created.dir, control: true },
+    );
+    const pid = running.status()[0]?.pid;
+    expect(pid).toBeGreaterThan(0);
+    const d = await dashboard(["--dir", created.dir]);
+    const [code, body] = await answer(api(d, "status"));
+    expect([code, body]).toEqual([200, { ok: true, value: statusOf(running) }]);
+    const forwarded = (body as { value: SlotStatus[] }).value;
+    expect(forwarded.map((device) => [device.name, device.form, device.pid])).toEqual([
+      ["counter", "chassis", pid],
+      ["tall", undefined, undefined],
+    ]);
+    expect(forwarded.map((device) => "form" in device || "pid" in device)).toEqual([true, false]);
+    const ctl = run(["ctl", "status"], created.dir);
+    expect(await ctl.exited()).toBe(0);
+    expect(JSON.parse(ctl.stdout)).toEqual(statusOf(running));
+  }, 30_000);
+
   // @doc docs/guides/managing.md#the-dashboard
   test("refuses plug, unplug, a swap to another device file, and arguments that an operation doesn't take", async () => {
     const created = await app();

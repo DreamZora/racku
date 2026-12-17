@@ -4,17 +4,29 @@
  * happens. The page runs Restart, Swap, Reload, Roll back, and Stop once their dialogs are
  * confirmed, and nothing for a dialog that is cancelled; it keeps a device's details within a
  * phone's screen, and shows nothing of the rack without the URL's fragment, or in another page's
- * frame. The tests run where a browser is found; in CI, which has one on each system, a missing
- * browser fails them instead.
+ * frame. It shows the form of each device, and the process id of a `chassis` device's instance,
+ * and of its stuck instances. The tests run where a browser is found; in CI, which has one on each
+ * system, a missing browser fails them instead.
  *
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#tests
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-page
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#operations-from-the-page
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#who-can-use-the-dashboard
+ * @decision .agents/decisions/261210_082430-chassis-form.md#observation
+ * @decision .agents/decisions/261211_025602-chassis-details.md#observation
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { type RackHandle, slot } from "racku";
-import { CUT_ERROR, CUT_RECORD, shortHash } from "../src/dashboard/page/format.ts";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { type RackHandle, type RackSpec, type StartOptions, slot } from "racku";
+import { resetSeams, setSeams } from "../src/chassis/entries.ts";
+import {
+  CUT_ERROR,
+  CUT_RECORD,
+  processGroupNote,
+  shortHash,
+} from "../src/dashboard/page/format.ts";
 import {
   Cli,
   CONTROL_DIR,
@@ -72,10 +84,20 @@ afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.stop(true)));
   await Promise.all(processes.splice(0).map((cli) => cli.stop()));
   await Promise.all(apps.splice(0).map((app) => app.remove()));
+  delete process.env.RACKU_TEST_HOLD_ENDED;
+  resetSeams();
 }, CLOSE_HOOK_MS);
 
 /** A rack of two devices: the counter at U1, and a device three U high from U3 up. */
 const SPEC = { slots: { 1: slot("./devices/counter.ts"), 3: slot("./devices/tall.ts") } };
+
+/**
+ * The rack of {@link SPEC} with the counter `chassis`, each of its instances in a child process
+ * of its own, and the device three U high `sled`.
+ */
+const CHASSIS_SPEC = {
+  slots: { 1: slot("./devices/counter.ts", { form: "chassis" }), 3: slot("./devices/tall.ts") },
+};
 
 /** The line that `rack dashboard` prints first. */
 const URL_LINE = /^dashboard of .+ at (http:\/\/127\.0\.0\.1:(\d+)\/#token=[\w-]+)$/m;
@@ -92,14 +114,32 @@ const SHOWN_MS = 15_000;
  */
 const QUIET_MS = 1_500;
 
-/** Starts a rack in a new app, with its management endpoint, and `rack dashboard` for it. */
-async function rackWithDashboard() {
+/** A new app of the fixture devices, which the test's end removes. */
+async function fixtureApp(): Promise<TempApp> {
   const app = await tempApp(["connectors.ts", "devices"], FIXTURES);
   apps.push(app);
-  const { running } = await startRack(SPEC, {
+  return app;
+}
+
+/**
+ * Starts a rack in an app, by default a new one, with its management endpoint and fault injection,
+ * and `rack dashboard` for it.
+ *
+ * @param spec The rack's slots; {@link SPEC} by default.
+ * @param options Start options beside those.
+ * @param inApp The app; a new one by default.
+ */
+async function rackWithDashboard(
+  spec: RackSpec = SPEC,
+  options: StartOptions = {},
+  inApp?: TempApp,
+) {
+  const app = inApp ?? (await fixtureApp());
+  const { running } = await startRack(spec, {
     baseDir: app.dir,
     control: true,
     faultInjection: true,
+    ...options,
   });
   const cli = new Cli(["dashboard", "--dir", app.dir], FIXTURES);
   processes.push(cli);
@@ -596,6 +636,178 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
       );
       expect(await markOf(`${events}="1"]`)).toBe(CUT_RECORD);
       expect(await markOf(`${events}="2"]`)).toBeNull();
+      expect(page.messages).toEqual([]);
+    },
+    TEST_MS,
+  );
+
+  /**
+   * The text of a field of the selected device's details, or `null` without the field, in
+   * parentheses, so that a comparison after it compares the text.
+   */
+  const fieldText = (id: string) =>
+    `(document.querySelector('.device-view [data-field="${id}"] dd')?.textContent ?? null)`;
+
+  /** The cells of the first row of a part of the selected device's details, by its title, as text. */
+  const firstRow = (title: string) =>
+    `(() => {
+      const part = [...document.querySelectorAll('.device-view .part')].find(
+        (each) => each.querySelector('h3')?.textContent === ${JSON.stringify(title)},
+      );
+      const row = part?.querySelector('tbody tr');
+      return row ? [...row.children].map((cell) => cell.textContent) : null;
+    })()`;
+
+  // @doc docs/guides/managing.md#the-dashboard
+  // @decision .agents/decisions/261210_082430-chassis-form.md#observation
+  // @decision .agents/decisions/261211_025602-chassis-details.md#observation
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-log
+  test(
+    "gives each device's form in its details, and the process id of a chassis device's instance, which a restart from the page changes",
+    async () => {
+      const { running, cli, url } = await rackWithDashboard(CHASSIS_SPEC);
+      const pidOf = () => running.status().find((device) => device.name === "counter")?.pid;
+      const first = pidOf();
+      if (first === undefined) throw new Error("the chassis counter reports no process id");
+      const page = await newPage();
+      await page.navigate(url);
+
+      // The chassis device's details give its form, and the process id of its instance's child,
+      // whose tooltip names its process group.
+      await page.click('button[data-device="counter"]', SHOWN_MS);
+      await page.waitFor(`${fieldText("pid")} === ${JSON.stringify(String(first))}`, SHOWN_MS);
+      expect(
+        await page.evaluate(
+          `["form", "pid"].map((id) => [...document.querySelectorAll(\`.device-view [data-field="\${id}"] > *\`)].map((part) => part.textContent))`,
+        ),
+      ).toEqual([
+        ["Form", "chassis, each instance in a child process of its own"],
+        ["Process id", String(first)],
+      ]);
+      expect(
+        await page.evaluate(
+          "document.querySelector('.device-view [data-field=\"pid\"] dd span').title",
+        ),
+      ).toBe(processGroupNote(first));
+      // The events tell the child's start, with its process id: the record of a device's log
+      // entry names its file until its first boot answers, as the rack's log does.
+      const started = (pid: number) =>
+        `(() => {
+          const item = [...document.querySelectorAll('.event-list li')].find(
+            (each) => each.querySelector('.event-summary')?.textContent === ${JSON.stringify(`process ${pid} started`)},
+          );
+          return item && [item.querySelector('.event-device').textContent, item.querySelector('.data').textContent];
+        })()`;
+      const [named, data] = await page.waitFor<string[]>(started(first), SHOWN_MS);
+      expect(named).toEndWith("counter.ts");
+      expect(data).toBe(JSON.stringify({ pid: first }));
+
+      // A restart from the page starts a new instance in a new child, whose id the page shows.
+      await page.click('.device-head button[data-op="restart"]');
+      await dialogText(page);
+      await page.click("dialog.confirm-dialog [data-confirm]");
+      expect((await outcomeCard(page, "restart")).outcome).toBe("ok");
+      const second = pidOf();
+      if (second === undefined) throw new Error("the restarted counter reports no process id");
+      expect(second).not.toBe(first);
+      await page.waitFor(`${fieldText("pid")} === ${JSON.stringify(String(second))}`, SHOWN_MS);
+      expect(await page.waitFor(started(second), SHOWN_MS)).toEqual([
+        "counter",
+        JSON.stringify({ pid: second }),
+      ]);
+
+      // The sled device's details give its form, and no process id.
+      await page.click('button[data-device="tall"]');
+      await page.waitFor(
+        `${fieldText("form")} === "sled, each instance in a Worker of the rack's process"`,
+        SHOWN_MS,
+      );
+      expect(await page.evaluate(fieldText("pid"))).toBeNull();
+      expect(operationLines(cli.stdout)).toEqual(["restart counter: ok"]);
+      expect(page.messages).toEqual([]);
+    },
+    TEST_MS,
+  );
+
+  // The fixture bridge holds back the report that its child's group has ended while the file
+  // that its variable names exists, so that the instance that crashes is stuck past hookTimeout,
+  // and its slot faults instead of resetting. A child's start counts toward hookTimeout, which
+  // leaves a slow runner time for it.
+  // @doc docs/guides/managing.md#the-dashboard
+  // @decision .agents/decisions/261211_025602-chassis-details.md#observation
+  // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+  test(
+    "shows a stuck instance of a chassis device with its process id while the faulted slot has none, and the new instance's once a restart from the page starts the device again",
+    async () => {
+      const app = await fixtureApp();
+      const held = join(app.dir, "held");
+      await Bun.write(held, "held");
+      process.env.RACKU_TEST_HOLD_ENDED = held;
+      setSeams({ bridgeUrl: pathToFileURL(join(FIXTURES, "chassis", "bridge.ts")).href });
+      let started: Awaited<ReturnType<typeof rackWithDashboard>>;
+      try {
+        started = await rackWithDashboard(CHASSIS_SPEC, { hookTimeout: 5_000 }, app);
+      } finally {
+        // The bridges of later instances hold nothing back.
+        delete process.env.RACKU_TEST_HOLD_ENDED;
+      }
+      const { running, cli, url } = started;
+      const counter = () => running.status().find((device) => device.name === "counter");
+      const first = counter()?.pid;
+      const firmware = counter()?.firmware;
+      if (first === undefined || typeof firmware !== "string") {
+        throw new Error("the chassis counter reports no process id or firmware");
+      }
+      const page = await newPage();
+      await page.navigate(url);
+      await page.click('button[data-device="counter"]', SHOWN_MS);
+      await page.waitFor(`${fieldText("pid")} === ${JSON.stringify(String(first))}`, SHOWN_MS);
+      expect(await page.evaluate(firstRow("Stuck instances"))).toBeNull();
+
+      await running.injectFault("counter", "crash");
+      await waitFor(() => counter()?.state === "faulted", SHOWN_MS);
+      expect(counter()?.stuck).toEqual([
+        { firmware, pid: first, since: expect.any(Number), listeners: [] },
+      ]);
+      // The faulted slot has no instance, and the stuck one keeps its process id, in its row.
+      await page.waitFor(
+        `${fieldText("pid")} === "none, while no instance is installed"`,
+        SHOWN_MS,
+      );
+      expect(await page.waitFor(firstRow("Stuck instances"), SHOWN_MS)).toEqual([
+        shortHash(firmware),
+        String(first),
+        expect.stringMatching(/ ago$/),
+        "none",
+      ]);
+      expect(
+        await page.evaluate(
+          `[...document.querySelectorAll('.device-view .part')].find((each) => each.querySelector('h3')?.textContent === 'Stuck instances').querySelector('tbody td.mono').title`,
+        ),
+      ).toBe(processGroupNote(first));
+      expect(
+        await page.evaluate(
+          "document.querySelector('button[data-device=\"counter\"]').dataset.state",
+        ),
+      ).toBe("faulted");
+
+      // Once the stuck process's group has ended, a restart from the page starts the device
+      // again, in a new child, whose id the page shows.
+      await rm(held);
+      await waitFor(() => counter()?.stuck.length === 0, SHOWN_MS);
+      await page.waitFor(
+        `[...document.querySelectorAll('.device-view .part')].find((each) => each.querySelector('h3')?.textContent === 'Stuck instances')?.querySelector('.empty-note') != null`,
+        SHOWN_MS,
+      );
+      await page.click('.device-head button[data-op="restart"]');
+      await dialogText(page);
+      await page.click("dialog.confirm-dialog [data-confirm]");
+      expect((await outcomeCard(page, "restart")).outcome).toBe("ok");
+      const second = counter()?.pid;
+      expect(second).toBeGreaterThan(0);
+      expect(second).not.toBe(first);
+      await page.waitFor(`${fieldText("pid")} === ${JSON.stringify(String(second))}`, SHOWN_MS);
+      expect(operationLines(cli.stdout)).toEqual(["restart counter: ok"]);
       expect(page.messages).toEqual([]);
     },
     TEST_MS,

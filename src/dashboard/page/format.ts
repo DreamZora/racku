@@ -4,7 +4,7 @@
  *
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#how-the-page-is-built
  */
-import type { SlotStatus } from "../../reports.ts";
+import type { SlotStatus, StuckThread } from "../../reports.ts";
 
 /** What the page shows for a value it doesn't have, such as a rate over an interval in which the counters restarted. */
 export const MISSING = "—";
@@ -257,6 +257,64 @@ export function marksOf(device: Pick<SlotStatus, "hotplug" | "owner" | "packaged
     });
   }
   return marks;
+}
+
+/**
+ * Writes a device's form, as its details show it: `chassis`, whose instances each run in a child
+ * process of its own, or `sled`, for a status without `form`, whose instances run in Workers of
+ * the rack's process. A form that the page doesn't know, such as one that a rack of a later version
+ * of racku could report, shows as the rack names it, as text.
+ *
+ * @param form The device's `form`, as `status()` reports it.
+ * @returns The text.
+ * @decision .agents/decisions/261210_082430-chassis-form.md#observation
+ */
+export function formText(form: string | undefined): string {
+  if (form === undefined) return "sled, each instance in a Worker of the rack's process";
+  if (form === "chassis") return "chassis, each instance in a child process of its own";
+  return visibleText(String(form));
+}
+
+/**
+ * Writes the process id of a device's installed instance, as its details show it: the id of the
+ * child of a `chassis` device's instance, or that none is installed, such as while the slot is
+ * `faulted`. A `sled` device has no process of its own, and its details show none.
+ *
+ * @param device The device's `form` and `pid`, as `status()` reports them.
+ * @returns The text, or `null` for a device that reports no process id and isn't `chassis`.
+ * @decision .agents/decisions/261211_025602-chassis-details.md#observation
+ * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+ */
+export function processText(device: { form?: string; pid?: number }): string | null {
+  if (device.pid !== undefined) return String(device.pid);
+  return device.form === "chassis" ? "none, while no instance is installed" : null;
+}
+
+/**
+ * Writes what a stuck instance of a device is, as its row in the device's details shows it: the
+ * process id of a `chassis` instance's child, or for an instance of a `sled` device, which reports
+ * no process id, a thread of the rack's process.
+ *
+ * @param instance The stuck instance, as `status()` reports it in `stuck`.
+ * @returns The text.
+ * @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+ */
+export function stuckText(instance: StuckThread): string {
+  return instance.pid === undefined ? "a thread of the rack's process" : String(instance.pid);
+}
+
+/**
+ * What the page says of the process id of a `chassis` instance's child, in its tooltip: on Linux
+ * and macOS, it is also the id of the child's process group, by which an operator lists, and
+ * ends, what runs in it.
+ *
+ * @param pid The process id.
+ * @returns The text.
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#observation
+ * @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+ */
+export function processGroupNote(pid: number): string {
+  return `On Linux and macOS, also the id of its process group: pgrep -g ${pid} lists the group's processes`;
 }
 
 /**
