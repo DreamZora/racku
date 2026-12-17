@@ -76,12 +76,12 @@ export interface WatchOptions {
   counts?: (path: string) => boolean;
   /**
    * For a watch of some directories of `baseDir` alone: from a changed file's path relative to
-   * `baseDir`, its path below the directory that holds it, or `undefined` for a file in none of
-   * them, whose change doesn't count. `node_modules` and the names that start with a dot then keep
-   * a change from counting only below that directory, so that one that lies in `node_modules`, or
-   * under a name that starts with a dot, is watched too.
+   * `baseDir`, and the watch's event, `rename` or `change`, its path below the directory that holds
+   * it, or `undefined` for a file in none of them, whose change doesn't count. `node_modules` and
+   * the names that start with a dot then keep a change from counting only below that directory, so
+   * that one that lies in `node_modules`, or under a name that starts with a dot, is watched too.
    */
-  scope?: (path: string) => string | undefined;
+  scope?: (path: string, event: string) => string | undefined;
   /** What the log says is watched, as `watching <what> for changes`; the base directory by default. */
   what?: string;
   /** Writes the watcher's own log entries. */
@@ -203,7 +203,7 @@ export function watchAndReload(
   };
 
   try {
-    watcher = watch(baseDir, { recursive: true }, (_event, filename) => {
+    watcher = watch(baseDir, { recursive: true }, (event, filename) => {
       if (closed) return;
       // No name, as for the watched directory itself or for events the system dropped: anything
       // may have changed.
@@ -212,7 +212,7 @@ export function watchAndReload(
         return;
       }
       const relative = filename.toString();
-      const below = options.scope === undefined ? relative : options.scope(relative);
+      const below = options.scope === undefined ? relative : options.scope(relative, event);
       if (below === undefined) return;
       if (below.split(/[\\/]/).some((part) => part === "node_modules" || part.startsWith("."))) {
         return;

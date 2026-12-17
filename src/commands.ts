@@ -670,31 +670,54 @@ export async function runRack(options: RunOptions): Promise<void> {
  * path that the manifest gives the directory, or by the path where a symbolic link on the way, or
  * a junction on Windows, leads within the base directory, by which the watch reports a change
  * there. Those paths are read again when a change names a hot-plug directory's path or one on the
- * way to it, as when a link is made there after the start.
+ * way to it, as when a link is made there after the start; and, while the real path of a hot-plug
+ * directory can't be read, at each file or directory that comes or goes in a path that none of
+ * them holds, as when the directory is made after the start below a link, or where a link leads.
  *
  * @param dirs The hot-plug directories, relative to `baseDir`, with `/` separators.
- * @returns From a changed file's path relative to `baseDir`, its path below the hot-plug directory
- *   that holds it, with `/` separators, or `undefined` for a file in none of them.
+ * @returns From a changed file's path relative to `baseDir`, and the watch's event, its path below
+ *   the hot-plug directory that holds it, with `/` separators, or `undefined` for a file in none of
+ *   them.
  * @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
  */
 function hotplugScope(
   baseDir: string,
   dirs: readonly string[],
-): (path: string) => string | undefined {
+): (path: string, event: string) => string | undefined {
   const realBase = realpathOr(baseDir);
+  /** Whether the real path of a hot-plug directory couldn't be read at the last reading. */
+  let unread = false;
   const read = () => {
     const paths = new Set(dirs);
+    unread = false;
     for (const dir of dirs) {
-      const led = relative(realBase, realpathOr(join(baseDir, dir))).replaceAll("\\", "/");
+      let real: string;
+      try {
+        real = realpathSync(join(baseDir, dir));
+      } catch {
+        // The directory, or where a link on the way leads, may come later.
+        unread = true;
+        continue;
+      }
+      const led = relative(realBase, real).replaceAll("\\", "/");
       // A link that leads out of the base directory, which the watch doesn't see, adds no path.
       if (led !== "" && led !== ".." && !led.startsWith("../") && !isAbsolute(led)) paths.add(led);
     }
     return [...paths];
   };
   let paths = read();
-  return (path) => {
+  const inside = (changed: string) =>
+    paths.some((dir) => changed === dir || changed.startsWith(`${dir}/`));
+  return (path, event) => {
     const changed = path.replaceAll("\\", "/");
-    if (dirs.some((dir) => dir === changed || dir.startsWith(`${changed}/`))) paths = read();
+    // A change on the way to a hot-plug directory may move where it leads. A path that comes or
+    // goes elsewhere, which Bun reports as a rename, may be where an unread one leads now.
+    if (
+      dirs.some((dir) => dir === changed || dir.startsWith(`${changed}/`)) ||
+      (unread && event === "rename" && !inside(changed))
+    ) {
+      paths = read();
+    }
     for (const dir of paths) {
       if (changed === dir) return "";
       if (changed.startsWith(`${dir}/`)) return changed.slice(dir.length + 1);
@@ -703,12 +726,12 @@ function hotplugScope(
   };
 }
 
-/** The real path of `path`, or `path` itself while it can't be read, such as before it exists. */
+/** The real path of `path`, or `path` itself while it can't be read. */
 function realpathOr(path: string): string {
   try {
     return realpathSync(path);
   } catch {
-    // A hot-plug directory may come later; until then, its own path is the one to watch.
+    // The base directory that the rack runs in is there; one that is gone is the watch's to report.
     return path;
   }
 }

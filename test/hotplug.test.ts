@@ -1034,6 +1034,37 @@ describe("the rack command with hot-plug directories", () => {
     await cli.waitFor(/fourth plugged in at U/);
     expect(cli.process.exitCode).toBeNull();
   }, 60_000);
+
+  // While the real path of a hot-plug directory can't be read, the watch knows the directory by
+  // the manifest's path alone, and Bun reports the changes in it by the path where a link leads.
+  // The watch read that path again only at a change on the way to the manifest's path, which the
+  // directory made after the start below a link, or where a link leads, never brings.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("rack start watches a hot-plug directory made after the start below a link, or where a link leads", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write("connectors.ts", CONNECTORS);
+    await app.write("devices/host.ts", HOST);
+    await mkdir(join(app.dir, "vendor"));
+    const link = (target: string, path: string) =>
+      symlink(join(app.dir, target), join(app.dir, path), WINDOWS ? "junction" : "dir");
+    await link("vendor", "ext");
+    // plugins leads to real-plugins, which comes later.
+    await link("real-plugins", "plugins");
+    await manifest(app, { ...SPEC, hotplug: ["plugins", "ext/plugins"] });
+    const cli = new Cli(["start"], app.dir);
+    running.push(cli);
+    await cli.waitFor(/watching the hot-plug directories plugins\/, ext\/plugins\/ for changes/);
+    await mkdir(join(app.dir, "ext", "plugins"));
+    await Bun.sleep(500);
+    await app.write("ext/plugins/third.ts", toolAt(2, "third", "text"));
+    await cli.waitFor(/third plugged in at U/);
+    await mkdir(join(app.dir, "real-plugins"));
+    await Bun.sleep(500);
+    await app.write("plugins/twice.ts", toolAt(1, "twice", "text + text"));
+    await cli.waitFor(/twice plugged in at U/);
+    expect(cli.process.exitCode).toBeNull();
+  }, 60_000);
 });
 
 // @doc docs/guides/hotplug.md#extension-points
