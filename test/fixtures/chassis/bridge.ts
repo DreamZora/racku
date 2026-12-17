@@ -38,7 +38,8 @@
  * fault. Without any of the variables, it adds none. `RACKU_TEST_KILL_CHILD_ALONE`,
  * `RACKU_TEST_EARLY_EXIT`, and the kill that goes nowhere in `RACKU_TEST_BRIDGE_EXIT_REPORTED` are
  * among the faults that the decision on the tests' faults adds to the details decision's list, and
- * the last two among those that the decision on chassis children on Windows adds to it.
+ * `RACKU_TEST_LATE_EXIT` and `RACKU_TEST_OTHER_CODE` among those that the decision on chassis
+ * children on Windows adds to it.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
  * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
