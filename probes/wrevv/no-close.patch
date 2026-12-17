@@ -1,0 +1,13 @@
+diff --git a/src/chassis/windows.ts b/src/chassis/windows.ts
+index 77547e0..fc6a769 100644
+--- a/src/chassis/windows.ts
++++ b/src/chassis/windows.ts
+@@ -173,7 +173,7 @@ export function readExitCode(pid: number, code: number): ExitCodeRead {
+       const agrees = code >>> 0 === whole || code === (whole & 0xff);
+       return agrees ? { kind: "whole", code: whole } : { kind: "disagrees", whole };
+     } finally {
+-      k.CloseHandle(handle);
++      // PROBE-BREAK: the read leaves its handle to the child open.
+     }
+   } finally {
+     lib.close();

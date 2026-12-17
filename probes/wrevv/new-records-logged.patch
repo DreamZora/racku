@@ -1,0 +1,24 @@
+diff --git a/test/chassis-processes.test.ts b/test/chassis-processes.test.ts
+index 91d487b..0e1fbc8 100644
+--- a/test/chassis-processes.test.ts
++++ b/test/chassis-processes.test.ts
+@@ -155,6 +155,9 @@ async function records(file: string): Promise<Entry[]> {
+   const text = await Bun.file(file)
+     .text()
+     .catch(() => "");
++  if (text !== "" && !text.endsWith("\n")) {
++    console.log(`PROBE-PARTIAL-DROPPED by the new parse: ${JSON.stringify(text.slice(text.lastIndexOf("\n") + 1))}`);
++  }
+   return text
+     .slice(0, text.lastIndexOf("\n") + 1)
+     .split("\n")
+@@ -173,7 +176,8 @@ async function recordsOf(
+   await waitFor(async () => {
+     found = (await records(file)).filter(match);
+     return found.length >= count;
+-  }, ms).catch(() => {
++  }, ms).catch((error) => {
++    console.log(`PROBE-RECORDS-ERROR ${error}`);
+     throw new Error(`fewer than ${count} matching records in ${file}: ${JSON.stringify(found)}`);
+   });
+   return found;

@@ -1,0 +1,127 @@
+# Scratch workflow of the verification of fix/windows-review at 7613eb5; it lives on
+# probe/windows-review only, and goes with that branch.
+name: probe-wrev
+
+on:
+  push:
+    branches: ['probe/windows-review']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-files-and-handle:
+    name: Windows, the changed files at 7613eb5, the reads of a report, and the read's handle with and without its close (1.4.4)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - name: The files that the change touches, and the other file of the test bridge, as the head is
+        run: bun test test/chassis-processes.test.ts test/chassis.test.ts test/chassis-child.test.ts
+      - name: Reads of a report while three processes append to it, parsed before and after the fix
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: for i in 1 2 3 4 5; do bun probes/wrevv/partial.ts; done
+      - name: The tests of the read and of a bridge that ends too soon, as the head is
+        if: ${{ !cancelled() }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          bun test test/chassis.test.ts -t "0xC0000005 crashes with that code|agrees with neither|once Bun has closed its handle|before spawn\(\) returns|once its bridge's Worker has ended" *> out.txt
+          $code = $LASTEXITCODE
+          Get-Content out.txt
+          Write-Output "PROBE-RESULT the read's tests as the head is: exit $code"
+          exit 0
+      - name: The same tests without the CloseHandle of the read
+        if: ${{ !cancelled() }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          git apply probes/wrevv/no-close.patch
+          git diff --stat
+          bun test test/chassis.test.ts -t "0xC0000005 crashes with that code|agrees with neither|once Bun has closed its handle|before spawn\(\) returns|once its bridge's Worker has ended" *> out.txt
+          $code = $LASTEXITCODE
+          Get-Content out.txt
+          Write-Output "PROBE-RESULT the read's tests without its CloseHandle: exit $code"
+          git checkout -- src/chassis/windows.ts
+          git status --short
+          exit 0
+
+  windows-records:
+    name: Windows, the processes tests twelve times with the new records() and twelve with the old (1.4.4)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - name: Twelve rounds with records() as the head has it, telling each partial line that it leaves
+        run: |
+          $ErrorActionPreference = 'Continue'
+          git apply probes/wrevv/new-records-logged.patch
+          git diff --stat
+          for ($i = 1; $i -le 12; $i++) {
+            bun test test/chassis-processes.test.ts *> out.txt
+            $code = $LASTEXITCODE
+            Select-String -Path out.txt -Pattern 'PROBE-|\(fail\)|^\s*\d+ (pass|fail|skip)$|Ran \d+ tests|error:'
+            Write-Output "PROBE-RESULT new records(), round ${i}: exit $code"
+          }
+          git checkout -- test/chassis-processes.test.ts
+          git status --short
+          exit 0
+      - name: Twelve rounds with records() as before the fix, telling each partial line that it parses
+        if: ${{ !cancelled() }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          git apply probes/wrevv/old-records.patch
+          git diff --stat
+          for ($i = 1; $i -le 12; $i++) {
+            bun test test/chassis-processes.test.ts *> out.txt
+            $code = $LASTEXITCODE
+            Select-String -Path out.txt -Pattern 'PROBE-|\(fail\)|^\s*\d+ (pass|fail|skip)$|Ran \d+ tests|error:'
+            Write-Output "PROBE-RESULT old records(), round ${i}: exit $code"
+          }
+          git checkout -- test/chassis-processes.test.ts
+          git status --short
+          exit 0
+
+  windows-suite:
+    name: Windows, the whole suite at 7613eb5 (1.4.4)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: Remove-Item -Recurse -Force probes
+      - run: bun test
+
+  macos-files:
+    name: macOS, the changed files at 7613eb5, and the other file of the test bridge (1.4.4)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun test test/chassis-processes.test.ts test/chassis.test.ts test/chassis-child.test.ts
