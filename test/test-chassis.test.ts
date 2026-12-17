@@ -20,6 +20,7 @@ import {
   escapeTitle,
   filesPattern,
   HUNG,
+  isCaseOf,
   LEFT_OUT,
   type LeftOut,
   parseArguments,
@@ -102,8 +103,8 @@ describe("the runs of bun test", () => {
     ).toEqual([["./test/links.test.ts"]]);
   });
 
-  test("the list leaves out ten tests, the same in both runs", () => {
-    expect(LEFT_OUT.length).toBe(10);
+  test("the list leaves out twenty-two tests, the same in both runs", () => {
+    expect(LEFT_OUT.length).toBe(22);
     const runs = runsOf({ pass: "chassis", files: [...SET], ending: true });
     for (const run of runs) {
       for (const title of titles) expect(run.pattern).toContain(escapeTitle(title));
@@ -165,6 +166,40 @@ describe("the check of the list", () => {
     expect(checkList([entry], sources({ "test/chassis.test.ts": "" }))).toEqual([
       `${named}: its counterpart "what chassis does instead" isn't in test/chassis.test.ts`,
     ]);
+  });
+
+  test("an entry of a case of test.each is found by the title as its source writes it, of which its title must be a case", () => {
+    const each = "a %s test that differs by %d (%#) at 100%%";
+    const of = (title: string): LeftOut => ({ ...entry, title, each });
+    const written = sources({ "test/links.test.ts": `test.each(cases)(${JSON.stringify(each)})` });
+    expect(checkList([of("a hot test that differs by 3 (0) at 100%")], written)).toEqual([]);
+    expect(checkList([of("a hot test that differs by 3 (0) at 100%")], sources())).toEqual([
+      `"a hot test that differs by 3 (0) at 100%" of test/links.test.ts: the title appears 0 times in the file, not once`,
+    ]);
+    expect(checkList([of("a hot test that differs at 100%")], written)).toEqual([
+      `"a hot test that differs at 100%" of test/links.test.ts: the title isn't a case of "${each}"`,
+    ]);
+    expect(
+      checkList(
+        [of("a hot test that differs by 3 (0) at 100%")],
+        sources({
+          "test/links.test.ts": `test.each(cases)(${JSON.stringify(each)})`,
+          "test/swap.test.ts": `test.each(cases)(${JSON.stringify(each)})`,
+        }),
+      ),
+    ).toEqual([
+      `"a hot test that differs by 3 (0) at 100%" of test/links.test.ts: the title appears in test/swap.test.ts too`,
+    ]);
+  });
+
+  test("a case of test.each fills each placeholder with some text, and %% with %", () => {
+    expect(isCaseOf("by an uncaught exception, code 0", "by %s, code %d")).toBe(true);
+    expect(isCaseOf("by a (rejection), code 0", "by %s, code %d")).toBe(true);
+    expect(isCaseOf("by , code 0", "by %s, code %d")).toBe(false);
+    expect(isCaseOf("by an exception, kode 0", "by %s, code %d")).toBe(false);
+    expect(isCaseOf("so by an exception, code 0", "by %s, code %d")).toBe(false);
+    expect(isCaseOf("at 100%", "at 100%%")).toBe(true);
+    expect(isCaseOf("at 100x", "at 100%%")).toBe(false);
   });
 
   test("the script's own list holds against the repository", async () => {
