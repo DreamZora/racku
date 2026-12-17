@@ -675,6 +675,30 @@ export default device({ model: "extra", provides: { extra: Extra }, powerOn: () 
     expect(await running.call("aux.aux", "version", undefined)).toBe("v1");
   });
 
+  // A copy of a fixed model that a hot-plug device owns keeps its file with its firmware at a
+  // reload of hot-plug devices alone: that reload gave it the file of its model at the last full
+  // scan, which a later restart of the copy would build.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("after a rollback of a copy of a fixed model that a hot-plug device owns, the reload of hot-plug devices alone keeps its file and its firmware", async () => {
+    const app = await auxApp();
+    await app.write("plugins/keeper.ts", KEEPER);
+    const { running } = await startRack(AUX_SPEC, { baseDir: app.dir });
+    const copy = () => status(running, "keeper-aux");
+    const before = copy();
+    await renameAux(app);
+    expect(summary(await running.reload())).toEqual([
+      ["aux", "hot", null],
+      ["keeper-aux", "hot", null],
+    ]);
+    expect(copy()?.source).toBe(join(app.dir, "devices", "aux2.ts"));
+    await running.rollback("keeper-aux");
+    expect([copy()?.source, copy()?.firmware]).toEqual([before?.source, before?.firmware]);
+    await app.write("plugins/twice.ts", tool("twice", "text + text"));
+    expect(summary(await reloadHotplug(running))).toEqual([["twice", "plug", null]]);
+    expect([copy()?.source, copy()?.firmware]).toEqual([before?.source, before?.firmware]);
+    expect(await host(running).run("keeper", "!")).toBe("v1!");
+  });
+
   test("rack plan lists the hot-plug devices with their slots, and the files left out", async () => {
     const app = await hotplugApp();
     await app.write("plugins/broken.ts", "export default device({");
