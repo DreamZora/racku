@@ -100,7 +100,7 @@ Status: accepted
 
 ## Implementation
 
-- `.github/workflows/check.yml` names the minimum once, as `BUN_MINIMUM`, for the Linux, macOS, and Windows jobs, and the job `linux-latest`, "Linux, latest Bun", runs `bun test` on the latest Bun release.
+- `.github/workflows/check.yml` names the minimum once, as `BUN_MINIMUM`, for the Linux, macOS, and Windows jobs, and the job `linux-latest`, "Linux, latest Bun", runs `bun test` on the latest Bun release, then the chassis pass, `bun run test:chassis`, which [CI runs the suites again with chassis devices](261211_024803-chassis-parity-in-ci.md#ci) adds, and ends after 15 minutes.
 - `test/bun-version.test.ts` checks that `engines.bun`, `@types/bun`, the workflow, the README's Requirements, and `AGENTS.md` name the same minimum, and which Bun each job installs.
 - The README's Requirements say what CI tests, and its status says that any version before the first formal release may break the API.
 - `AGENTS.md` holds the rules in its section "Versions", and "Current state" points there.
