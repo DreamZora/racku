@@ -16,8 +16,8 @@
  * @decision .agents/decisions/261210_222701-error-data-in-reports.md#rack-ctl-and-the-dashboards-server
  * @decision .agents/decisions/261211_073412-device-log-data.md#what-rack-ctl-prints
  */
-import { existsSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { alive, type Control, type ControlFile, controlPaths, openControl } from "./control.ts";
 import { isDeviceFileOrJson, type WatchOptions, watchAndReload } from "./dev.ts";
 import { RackError } from "./errors.ts";
@@ -652,18 +652,63 @@ export async function runRack(options: RunOptions): Promise<void> {
   const hotplug = manifest.scan?.hotplug ?? [];
   if (command === "start" && options.watch === undefined && hotplug.length > 0) {
     const handle = running;
-    const inside = (path: string) => {
-      const relative = path.replaceAll("\\", "/");
-      return hotplug.some((dir) => relative === dir || relative.startsWith(`${dir}/`));
-    };
     unwatch = watchAndReload(
       { reload: () => reloadHotplug(handle) },
       {
         baseDir,
         log: logger,
-        counts: (path) => inside(path) && isDeviceFileOrJson(path),
+        scope: hotplugScope(baseDir, hotplug),
+        counts: isDeviceFileOrJson,
         what: `the hot-plug directories ${hotplug.map((dir) => `${dir}/`).join(", ")}`,
       },
     );
+  }
+}
+
+/**
+ * Finds the hot-plug directory that holds a changed file, for the watch of `rack start`: by the
+ * path that the manifest gives the directory, or by the path where a symbolic link on the way, or
+ * a junction on Windows, leads within the base directory, by which the watch reports a change
+ * there. Those paths are read again when a change names a hot-plug directory's path or one on the
+ * way to it, as when a link is made there after the start.
+ *
+ * @param dirs The hot-plug directories, relative to `baseDir`, with `/` separators.
+ * @returns From a changed file's path relative to `baseDir`, its path below the hot-plug directory
+ *   that holds it, with `/` separators, or `undefined` for a file in none of them.
+ * @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+ */
+function hotplugScope(
+  baseDir: string,
+  dirs: readonly string[],
+): (path: string) => string | undefined {
+  const realBase = realpathOr(baseDir);
+  const read = () => {
+    const paths = new Set(dirs);
+    for (const dir of dirs) {
+      const led = relative(realBase, realpathOr(join(baseDir, dir))).replaceAll("\\", "/");
+      // A link that leads out of the base directory, which the watch doesn't see, adds no path.
+      if (led !== "" && led !== ".." && !led.startsWith("../") && !isAbsolute(led)) paths.add(led);
+    }
+    return [...paths];
+  };
+  let paths = read();
+  return (path) => {
+    const changed = path.replaceAll("\\", "/");
+    if (dirs.some((dir) => dir === changed || dir.startsWith(`${changed}/`))) paths = read();
+    for (const dir of paths) {
+      if (changed === dir) return "";
+      if (changed.startsWith(`${dir}/`)) return changed.slice(dir.length + 1);
+    }
+    return undefined;
+  };
+}
+
+/** The real path of `path`, or `path` itself while it can't be read, such as before it exists. */
+function realpathOr(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    // A hot-plug directory may come later; until then, its own path is the one to watch.
+    return path;
   }
 }

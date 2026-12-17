@@ -105,7 +105,7 @@ None.
 ## Implementation
 
 - `src/dev.ts`:
-  - `watchAndReload()` takes the rack's `reload`, `rack dev`'s manifest file when there is one, and `counts`, which decides by a file's path whether its change counts; files in `node_modules`, and paths with a part whose name starts with a dot, never count.
+  - `watchAndReload()` takes the rack's `reload`, `rack dev`'s manifest file when there is one, and `counts`, which decides by a file's path whether its change counts; files in `node_modules`, and paths with a part whose name starts with a dot, never count. A watch of some directories alone, such as the watch of the hot-plug directories under `rack start`, gives `scope` too, below whose directory alone those parts keep a change from counting.
   - A reload starts `DEBOUNCE_MS`, 100 ms, after the last change, and at most `MAX_WAIT_MS`, 1 s, after the first. An event without a file name counts as a change, since anything may have changed.
   - When a reload is due, a base directory that is gone, or no longer a directory, stops watching, with `it was removed`; so does an `error` event of the watch, with its message. A watch that can't start logs `cannot watch <dir>: <reason>`, and returns.
   - `isDeviceFileOrJson()` is what an executable counts.

@@ -833,6 +833,77 @@ describe("the rack command with hot-plug directories", () => {
     await cli.waitFor(/upper unplugged/);
     expect(cli.process.exitCode).toBeNull();
   }, 30_000);
+  /** Writes the app's manifest, a scanned rack with `spec`. */
+  const manifest = (app: TempApp, spec: object) =>
+    app.write(
+      "rack.ts",
+      `import { rack } from "racku";\n\nexport default rack("app", ${JSON.stringify(spec)});\n`,
+    );
+  /** A tool's file `depth` directories below the app, where it imports the app's connectors. */
+  const toolAt = (depth: number, model: string, expression: string) =>
+    tool(model, expression).replace('"../connectors.ts"', `"${"../".repeat(depth)}connectors.ts"`);
+
+  // The watch passed over every path with a part named node_modules, or that starts with a dot,
+  // before it asked whether the path lay in a hot-plug directory, so it saw no change in one that
+  // lies in node_modules, or under such a name. Below a hot-plug directory, such parts keep a
+  // change from counting, as for rack dev.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("rack start watches a hot-plug directory that lies in node_modules, or under a name that starts with a dot", async () => {
+    const app = await hotplugApp();
+    await manifest(app, { ...SPEC, hotplug: ["node_modules/acme/plugins", ".plugins"] });
+    // The directories are there before the watch starts, as installed ones are.
+    await app.write("node_modules/acme/plugins/README.md", "Plugins of acme.\n");
+    await app.write("node_modules/acme/plugins/node_modules/dep/README.md", "A dependency.\n");
+    await app.write("node_modules/acme/plugins/.cache/README.md", "A cache.\n");
+    await app.write(".plugins/README.md", "More plugins.\n");
+    const cli = new Cli(["start"], app.dir);
+    running.push(cli);
+    await cli.waitFor(
+      /watching the hot-plug directories node_modules\/acme\/plugins\/, \.plugins\/ for changes/,
+    );
+    await app.write("node_modules/acme/plugins/node_modules/dep/index.js", "export {};\n");
+    await app.write("node_modules/acme/plugins/.cache/state.json", "{}\n");
+    await Bun.sleep(500);
+    await app.write("node_modules/acme/plugins/twice.ts", toolAt(3, "twice", "text + text"));
+    await cli.waitFor(/twice plugged in at U/);
+    await app.write(".plugins/third.ts", toolAt(1, "third", "text"));
+    await cli.waitFor(/third plugged in at U/);
+    // The changes below the hot-plug directory started no reload of their own.
+    expect(cli.output).not.toContain("reload: no firmware changed");
+    expect(cli.process.exitCode).toBeNull();
+  }, 30_000);
+
+  // Bun's recursive watch reports a change in a directory that a symbolic link leads to by the
+  // path where the link leads, which the watch didn't count.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("rack start watches a hot-plug directory that is, or lies under, a symbolic link, or a junction on Windows, that leads within the base directory, a link made after the start too", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write("connectors.ts", CONNECTORS);
+    await app.write("devices/host.ts", HOST);
+    await app.write("real-plugins/upper.ts", toolAt(1, "upper", "text.toUpperCase()"));
+    await app.write("vendor/plugins/lower.ts", toolAt(2, "lower", "text.toLowerCase()"));
+    const link = (target: string, path: string) =>
+      symlink(join(app.dir, target), join(app.dir, path), WINDOWS ? "junction" : "dir");
+    await link("real-plugins", "plugins");
+    await link("vendor", "ext");
+    await manifest(app, { ...SPEC, hotplug: ["plugins", "ext/plugins", "late"] });
+    const cli = new Cli(["start"], app.dir);
+    running.push(cli);
+    await cli.waitFor(
+      /watching the hot-plug directories plugins\/, ext\/plugins\/, late\/ for changes/,
+    );
+    await app.write("plugins/twice.ts", toolAt(1, "twice", "text + text"));
+    await cli.waitFor(/twice plugged in at U/);
+    await app.write("ext/plugins/third.ts", toolAt(2, "third", "text"));
+    await cli.waitFor(/third plugged in at U/);
+    await mkdir(join(app.dir, "real-late"));
+    await link("real-late", "late");
+    await Bun.sleep(500);
+    await app.write("late/fourth.ts", toolAt(1, "fourth", "text"));
+    await cli.waitFor(/fourth plugged in at U/);
+    expect(cli.process.exitCode).toBeNull();
+  }, 60_000);
 });
 
 // @doc docs/guides/hotplug.md#extension-points
