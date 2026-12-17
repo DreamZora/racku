@@ -130,6 +130,13 @@ export interface StartOptions {
   stderr?: "inherit" | "ignore";
   /** A TCP port of 127.0.0.1 that a Bun process takes before it says that it runs, and holds. */
   listen?: number;
+  /**
+   * The Bun that a Bun process runs, and the `idle.ts` that it runs: by default the calling
+   * process's executable and the `idle.ts` beside this module. A device in an executable that
+   * `rack compile` made, whose `process.execPath` is that executable, and whose packaged code names
+   * no file beside its source, gives the test's.
+   */
+  program?: readonly [bun: string, idle: string];
 }
 
 /**
@@ -144,26 +151,27 @@ export interface StartOptions {
  */
 export async function startIn(way: Way, options: StartOptions = {}): Promise<Started> {
   const stderr = options.stderr ?? "inherit";
-  const args = [IDLE, ...(options.listen === undefined ? [] : [`listen=${options.listen}`])];
-  if (way === "breakaway") return startBreakaway(args);
+  const [bun, idle] = options.program ?? [process.execPath, IDLE];
+  const args = [idle, ...(options.listen === undefined ? [] : [`listen=${options.listen}`])];
+  if (way === "breakaway") return startBreakaway(bun, args);
   if (way === "non-bun") {
     const proc = Bun.spawn(NON_BUN, { stdio: ["ignore", "ignore", stderr] });
     return { way, pid: proc.pid, command: NON_BUN };
   }
   if (way === "child_process" || way === "child_process+detached") {
-    const child = spawnChild(process.execPath, args, {
+    const child = spawnChild(bun, args, {
       stdio: ["ignore", "pipe", stderr],
       ...(way === "child_process+detached" ? { detached: true } : {}),
     });
     const pid = idOf(await firstLine(child.stdout), way);
-    return { way, pid, command: [process.execPath, ...args] };
+    return { way, pid, command: [bun, ...args] };
   }
   if (way === "shell") {
     // The shell stays as the program's parent: `; exit $?` keeps it from running the program in its
     // own place, and `cmd.exe /c` waits for it.
     const line = WINDOWS
-      ? [process.execPath, ...args].map((arg) => `"${arg}"`).join(" ")
-      : `${[process.execPath, ...args].map((arg) => `'${arg}'`).join(" ")}; exit $?`;
+      ? [bun, ...args].map((arg) => `"${arg}"`).join(" ")
+      : `${[bun, ...args].map((arg) => `'${arg}'`).join(" ")}; exit $?`;
     const child = spawnChild(line, { shell: true, stdio: ["ignore", "pipe", stderr] });
     const program = idOf(await firstLine(child.stdout), way);
     const shell = WINDOWS
@@ -173,10 +181,10 @@ export async function startIn(way: Way, options: StartOptions = {}): Promise<Sta
       way,
       pid: child.pid ?? 0,
       command: shell,
-      program: { pid: program, command: [process.execPath, ...args] },
+      program: { pid: program, command: [bun, ...args] },
     };
   }
-  const command = [process.execPath, ...args, ...(way === "setsid" ? ["setsid"] : [])];
+  const command = [bun, ...args, ...(way === "setsid" ? ["setsid"] : [])];
   const proc = Bun.spawn(command, {
     // Without the key for `spawn`, as device code that passes no env writes it.
     ...(way === "spawn+env" ? { env: { ...process.env } } : {}),
@@ -187,14 +195,14 @@ export async function startIn(way: Way, options: StartOptions = {}): Promise<Sta
 }
 
 /**
- * Starts a Bun process with `args` that breaks away from the calling process's job objects, as
- * {@link WAYS} has `breakaway`, and waits until it has written its id to a file of a directory of
- * its own, which it then removes.
+ * Starts the Bun `bun` with `args`, a process that breaks away from the calling process's job
+ * objects, as {@link WAYS} has `breakaway`, and waits until it has written its id to a file of a
+ * directory of its own, which it then removes.
  */
-async function startBreakaway(args: readonly string[]): Promise<Started> {
+async function startBreakaway(bun: string, args: readonly string[]): Promise<Started> {
   const dir = mkdtempSync(join(tmpdir(), "racku-breakaway-"));
   const file = join(dir, "ready");
-  const command = [process.execPath, ...args, `ready=${file}`];
+  const command = [bun, ...args, `ready=${file}`];
   try {
     createBreakingAway(command);
     // A whole line: the id, which the process writes in one piece, then its end.

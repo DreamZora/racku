@@ -8,12 +8,21 @@
  * host, and `import.meta` paths are the executable's, which the same plugin gives the manifest
  * and the modules of racku in the executable; see `packaged.ts`.
  *
+ * The executable also packages the chassis bridge and host, and starts itself as each `chassis`
+ * child: its main entry runs the host packaged inside it when its first argument is exactly the
+ * host's, before it reads its command line or loads its manifest, and names the build that
+ * `rack compile` wrote into it.
+ *
  * @decision .agents/decisions/261120_011627-single-executables.md#compiling-a-rack
+ * @decision .agents/decisions/261210_082430-chassis-form.md#executables-and-the-bench
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
  */
 import { realpathSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { compiledBuild, HOST_ARGUMENT } from "./chassis/wire.ts";
 import { RackError } from "./errors.ts";
 import {
   buildFirmware,
@@ -142,13 +151,18 @@ export async function compileRack(
     const table: PackagedTable = {
       rack: manifest.name,
       worker: "worker.js",
+      bridge: "bridge.js",
+      // Each compile gives its executable a build of its own, which its chassis children name: a
+      // file that replaces the executable while its rack runs starts children of another build.
+      // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+      build: compiledBuild(crypto.randomUUID()),
       devices,
       carried,
       scans,
       plans,
     };
     const src = (file: string) => JSON.stringify(slashes(join(PACKAGE_DIR, "src", file)));
-    // The prelude runs first in both entries: packaged modules call what it installs for their
+    // The prelude runs first in every entry: packaged modules call what it installs for their
     // import.meta paths as they load.
     await Bun.write(
       join(work, "prelude.ts"),
@@ -159,14 +173,31 @@ export async function compileRack(
         "",
       ].join("\n"),
     );
+    // The executable runs the chassis host when its first argument is exactly the host's, before
+    // it reads its command line or loads its manifest, and takes nothing else from its command
+    // line. Both branches import their modules when they run, so a child loads neither the
+    // command line's, the rack's, nor the dashboard's.
+    // @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
     await Bun.write(
       join(work, "main.ts"),
       [
         'import "./prelude.ts";',
-        `import { runExecutable } from ${src("executable.ts")};`,
-        `await runExecutable(${JSON.stringify(table)}, () => import(${JSON.stringify(slashes(manifestPath))}));`,
+        `import { entryUrl } from ${src("packaged.ts")};`,
+        `const table = ${JSON.stringify(table)};`,
+        `if (process.argv[2] === ${JSON.stringify(HOST_ARGUMENT)}) {`,
+        `  const { runChassisHost } = await import(${src("chassis/host.ts")});`,
+        "  runChassisHost({ workerUrl: entryUrl(table.worker), build: table.build });",
+        "} else {",
+        `  const { runExecutable } = await import(${src("executable.ts")});`,
+        `  await runExecutable(table, () => import(${JSON.stringify(slashes(manifestPath))}));`,
+        "}",
         "",
       ].join("\n"),
+    );
+    // The chassis bridge, which the Worker of a chassis instance runs in place of the Worker host.
+    await Bun.write(
+      join(work, "bridge.ts"),
+      ['import "./prelude.ts";', `import ${src("chassis/bridge.ts")};`, ""].join("\n"),
     );
     await Bun.write(
       join(work, "worker.ts"),
@@ -195,6 +226,7 @@ export async function compileRack(
         entrypoints: [
           join(work, "main.ts"),
           join(work, "worker.ts"),
+          join(work, "bridge.ts"),
           ...firmwareFiles,
           ...carriedFiles,
         ],

@@ -5,11 +5,17 @@
  * that it runs for the same base directory, as `rack ctl` does; with `dashboard`, it serves the
  * dashboard of that rack, as `rack dashboard` does.
  *
+ * The argument that makes the executable run as a chassis host, which only its first argument
+ * can be, is a usage error anywhere else, and the usage doesn't list it: the main entry that
+ * `rack compile` writes runs the host instead of this command line when it comes first.
+ *
  * @decision .agents/decisions/261120_011627-single-executables.md#running-an-executable
  * @decision .agents/decisions/261120_221450-watching-outside-files.md#on-command-or-as-files-change
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#rack-dashboard
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
  */
 import { basename, dirname, resolve } from "node:path";
+import { HOST_ARGUMENT } from "./chassis/wire.ts";
 import { fail, parseArgs, runRack, sendOperation, setProgram } from "./commands.ts";
 import { runDashboard } from "./dashboard/server.ts";
 import { isDeviceFileOrJson } from "./dev.ts";
@@ -72,7 +78,11 @@ export async function runExecutable(
     );
     process.exit(2);
   };
-  const { positional, flags } = parseArgs(process.argv.slice(2), VALUE_FLAGS, usage);
+  const args = process.argv.slice(2);
+  // Anywhere but first, such as after a command or as a flag's value, or with a value of its own.
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
+  if (args.some((arg) => arg === HOST_ARGUMENT || arg.startsWith(`${HOST_ARGUMENT}=`))) usage();
+  const { positional, flags } = parseArgs(args, VALUE_FLAGS, usage);
   const command = positional[0] === "ctl" || positional[0] === "dashboard" ? positional[0] : "";
   const known =
     command === "ctl" ? CTL_FLAGS : command === "dashboard" ? DASHBOARD_FLAGS : START_FLAGS;

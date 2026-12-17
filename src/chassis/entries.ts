@@ -4,19 +4,25 @@
  * name, and the process id that the rack takes as its own; and the seams through which a test
  * replaces each of them.
  *
+ * In an executable that `rack compile` made, the bridge is the one packaged inside it, and the
+ * child is the executable itself, with the argument that makes it run the host packaged inside it,
+ * and with the build that `rack compile` wrote into it.
+ *
  * The seams are settings of this module on the rack's main thread, which a test sets and then
  * resets. No entry point exports them, and nothing reads them from the environment, a file, or a
  * command line. Device code can't reach them: it runs in Workers and children, each with its own
  * copy of racku's modules.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+ * @decision .agents/decisions/261210_082430-chassis-form.md#executables-and-the-bench
  * @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
  * @decision .agents/decisions/261211_025602-chassis-details.md#buns-options-in-the-child
  * @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
  */
 import { fileURLToPath } from "node:url";
-import { bunBuild } from "./wire.ts";
+import { packaged } from "../packaged.ts";
+import { bunBuild, HOST_ARGUMENT } from "./wire.ts";
 
 /** The bridge's module, which an instance's Worker runs in place of the Worker host. */
 const BRIDGE_URL = new URL("./bridge.ts", import.meta.url).href;
@@ -84,9 +90,12 @@ export function resetSeams(): void {
   seams = {};
 }
 
-/** The URL of the module that a chassis instance's Worker runs: the bridge, or a test's. */
+/**
+ * The URL of the module that a chassis instance's Worker runs: the bridge, the one packaged inside
+ * an executable, or a test's.
+ */
 export function bridgeUrl(): string {
-  return seams.bridgeUrl ?? BRIDGE_URL;
+  return seams.bridgeUrl ?? packaged()?.bridgeUrl ?? BRIDGE_URL;
 }
 
 /**
@@ -96,19 +105,28 @@ export function bridgeUrl(): string {
  * with `--no-env-file`, and with `--config` naming an empty file of racku's, so that it reads
  * neither the `.env` nor the `bunfig.toml` of the rack's working directory, and it gets none of
  * the Bun options of the rack's command line. Its build names racku's version, the protocol, and
- * Bun's revision. A test's command replaces the program and its arguments, not the build.
+ * Bun's revision.
+ *
+ * In an executable, the child is the file at the executable's path, `process.execPath`, with
+ * {@link HOST_ARGUMENT} as its only argument, which makes it run the host packaged inside it before
+ * it reads its command line or loads its manifest. An executable reads neither file where it
+ * starts. Its build is the one that `rack compile` wrote into it, so a child of a file that
+ * replaced the executable while its rack runs names another.
+ *
+ * A test's command replaces the program and its arguments, not the build.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#buns-options-in-the-child
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
  */
 export function chassisStart(): ChassisStart {
-  const argv = seams.command ?? [
-    process.execPath,
-    "--no-env-file",
-    `--config=${EMPTY_BUNFIG}`,
-    HOST_ENTRY,
-  ];
-  return { argv: [...argv], build: bunBuild() };
+  const exe = packaged();
+  const argv =
+    seams.command ??
+    (exe === undefined
+      ? [process.execPath, "--no-env-file", `--config=${EMPTY_BUNFIG}`, HOST_ENTRY]
+      : [process.execPath, HOST_ARGUMENT]);
+  return { argv: [...argv], build: exe?.table.build ?? bunBuild() };
 }
 
 /**

@@ -28,6 +28,7 @@ import {
   type CrossingBounds,
   type CrossingRequest,
   CUT_LOG_MESSAGE_MAX,
+  compiledBuild,
   crossing,
   exitCodeText,
   HOST_ARGUMENT,
@@ -702,6 +703,14 @@ describe("the child's first message and its token", () => {
     const { version } = (await Bun.file(join(ROOT, "package.json")).json()) as { version: string };
     expect(bunBuild()).toBe(`racku@${version}/protocol@${PROTOCOL}/bun@${Bun.revision}`);
     expect(Bun.revision).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+  test("the build of an executable names racku's version, the protocol, and the id of its compile", async () => {
+    const { version } = (await Bun.file(join(ROOT, "package.json")).json()) as { version: string };
+    const id = crypto.randomUUID();
+    expect(compiledBuild(id)).toBe(`racku@${version}/protocol@${PROTOCOL}/compile@${id}`);
+    expect(compiledBuild(id)).not.toBe(bunBuild());
   });
 
   test("the constants are the decisions' own", () => {

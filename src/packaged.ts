@@ -16,7 +16,12 @@
  * Packaged code gets its `import.meta` paths from {@link installImportMeta}'s function, by key, so
  * the manifest and the devices name the paths that the executable gives their files.
  *
+ * The executable also carries the chassis bridge, which the Worker of a `chassis` instance runs,
+ * and its build, which the child that it starts as itself must name.
+ *
  * @decision .agents/decisions/261120_011627-single-executables.md
+ * @decision .agents/decisions/261210_082430-chassis-form.md#executables-and-the-bench
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
  */
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,6 +32,16 @@ export interface PackagedTable {
   rack: string;
   /** The Worker host's entry: a path from the executable's root, with `/`. */
   worker: string;
+  /**
+   * The chassis bridge's entry, which the Worker of a `chassis` instance runs in place of the
+   * Worker host: a path from the executable's root, with `/`.
+   */
+  bridge: string;
+  /**
+   * The executable's build, an id that `rack compile` writes, which the first message of each
+   * chassis child that the executable starts as itself must name.
+   */
+  build: string;
   /** Each packaged firmware, by the key of its device file: its path from the root, and hash. */
   devices: Record<string, { file: string; hash: string }>;
   /**
@@ -49,6 +64,8 @@ export interface Packaged {
   baseDir: string;
   /** The `file:` URL of the Worker host inside the executable. */
   workerUrl: string;
+  /** The `file:` URL of the chassis bridge inside the executable. */
+  bridgeUrl: string;
 }
 
 /** The symbol under which the Worker host of an executable puts the modules that firmware imports. */
@@ -73,16 +90,33 @@ let installedRoot: string | undefined;
  * @throws Error when {@link installImportMeta} hasn't run in this thread.
  */
 export function setPackaged(table: PackagedTable, baseDir: string): Packaged {
-  if (installedRoot === undefined) throw new Error("the executable's root is unknown");
-  const root = installedRoot;
+  const root = rootInside();
   setBaseDir(baseDir);
   current = {
     table,
     root,
     baseDir,
-    workerUrl: pathToFileURL(join(root, ...table.worker.split("/"))).href,
+    workerUrl: entryUrl(table.worker),
+    bridgeUrl: entryUrl(table.bridge),
   };
   return current;
+}
+
+/**
+ * The `file:` URL of an entry inside the executable, such as the Worker host's, from the root that
+ * {@link installImportMeta} installed in this thread.
+ *
+ * @param path The entry's path from the executable's root, with `/`, as the table gives it.
+ * @throws Error when {@link installImportMeta} hasn't run in this thread.
+ */
+export function entryUrl(path: string): string {
+  return pathToFileURL(join(rootInside(), ...path.split("/"))).href;
+}
+
+/** The executable's root inside, which {@link installImportMeta} installed in this thread. */
+function rootInside(): string {
+  if (installedRoot === undefined) throw new Error("the executable's root is unknown");
+  return installedRoot;
 }
 
 /** The executable's packaged rack, or `undefined` outside an executable. */
