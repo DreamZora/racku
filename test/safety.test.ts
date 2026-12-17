@@ -130,6 +130,22 @@ export default device({
 });
 `;
 
+/**
+ * A device's text whose `powerOn` fails once a file named `broken` lies beside the device file,
+ * as one whose resource is gone: firmware built from it no longer starts then.
+ */
+function fragile(text: string, model: string): string {
+  const powerOn = "powerOn: () => ({";
+  if (!text.includes(powerOn)) throw new Error(`no ${powerOn} in the device's text`);
+  return `import { existsSync } from "node:fs";
+import { join } from "node:path";
+
+function refuseIfBroken(): void {
+  if (existsSync(join(import.meta.dir, "broken"))) throw new Error("${model}'s resource is gone");
+}
+${text.replace(powerOn, "powerOn: () => (refuseIfBroken(), {")}`;
+}
+
 async function app(files: Record<string, string>): Promise<TempApp> {
   const created = await tempApp();
   apps.push(created);
@@ -348,6 +364,67 @@ describe("passive fallback", () => {
       error: { code: "RACK_DEVICE_FAULT" },
     });
   });
+
+  // The history covers every fallback, whether it succeeded or failed. A fallback whose
+  // known-good firmware failed to start left no record: the rack recorded one only when the slot
+  // had an instance afterward.
+  // @doc docs/guides/updates.md#history
+  test("a fallback whose known-good firmware no longer starts leaves a failed record, with the error", async () => {
+    const created = await app({
+      "devices/base.ts": BASE,
+      "devices/counter.ts": fragile(counter("v1"), "counter"),
+    });
+    const { running } = await startRack(COUNTER_RACK, { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware;
+    await created.write("devices/counter.ts", counter("v2"));
+    await running.reload();
+    const v2 = counterStatus(running)?.firmware;
+    await created.write("devices/broken", "");
+    await running.call("counter.count", "crash", undefined);
+    // The rack tries the known-good firmware up to the crash limit before the slot faults.
+    const newest = await waitFor(() => {
+      const [record] = running.history("counter");
+      return record?.cause === "fallback" && record;
+    }, 10_000);
+    expect(newest).toMatchObject({
+      cause: "fallback",
+      mode: "restart",
+      from: v2,
+      to: v1,
+      ok: false,
+    });
+    expect(newest.error?.message).toContain("counter's resource is gone");
+    expect(counterStatus(running)).toMatchObject({ state: "faulted", firmware: null });
+    expect(counterStatus(running)?.error).toEqual(newest.error);
+  }, 15_000);
+
+  // @doc docs/guides/updates.md#history
+  test("a group fallback whose known-good firmware no longer starts leaves a failed record for each device of the group, with the error", async () => {
+    const created = await app({
+      "devices/store.ts": fragile(STORE, "store"),
+      "devices/client.ts": CLIENT,
+    });
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/store.ts"), 2: slot("./devices/client.ts") } },
+      { baseDir: created.dir },
+    );
+    const good = Object.fromEntries(running.status().map((s) => [s.name, s.firmware]));
+    await created.write("connectors.ts", CONNECTORS.replace("demo.store/v1", "demo.store/v2"));
+    expect((await running.reload()).map((result) => result.mode)).toEqual(["cold", "cold"]);
+    await created.write("devices/broken", "");
+    await running.call("store.count", "crash", undefined);
+    const fallbacks = await waitFor(() => {
+      const records = running.history().filter((record) => record.cause === "fallback");
+      return records.length >= 2 && records;
+    }, 10_000);
+    expect(fallbacks.map((record) => [record.device, record.to, record.ok])).toEqual([
+      ["client", good.client ?? null, false],
+      ["store", good.store ?? null, false],
+    ]);
+    for (const record of fallbacks) {
+      expect(record.error?.message).toContain("store's resource is gone");
+    }
+  }, 15_000);
 });
 
 // @doc docs/guides/updates.md#rollback

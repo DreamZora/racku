@@ -3935,9 +3935,9 @@ class Rack implements InstanceHost {
     );
     slot.firmware = good;
     slot.source = good.source;
-    await this.#reset(slot, crash);
+    const installed = await this.#reset(slot, crash);
     await this.#syncEvery();
-    if (slot.installed !== null) {
+    if (installed) {
       this.#emit({
         type: "swap",
         device: slot.name,
@@ -3946,7 +3946,21 @@ class Rack implements InstanceHost {
         from,
         to: good.hash,
       });
+      return;
     }
+    // A fallback whose known-good firmware didn't start fails, and its record says why, as the
+    // slot does. One that the rack's stop or the device's leaving cut short leaves none.
+    // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#update-history
+    if (this.#phase !== "running" || slot.removed) return;
+    this.#emit({
+      type: "swap",
+      device: slot.name,
+      action: "swap",
+      mode: "restart",
+      from,
+      to: good.hash,
+      error: slot.error ?? crash,
+    });
   }
 
   /**
@@ -4437,8 +4451,10 @@ class Rack implements InstanceHost {
    * @param fallback For a fallback, the crash on probation that caused it, as the JSON text of its
    *   reported form: the slot reports `degraded`, with this error, from the moment the new instance
    *   is installed.
+   * @returns Whether it installed an instance; the slot's error then says why not, unless the rack
+   *   stopped or the device left meanwhile.
    */
-  async #reset(slot: Slot, fallback?: string): Promise<void> {
+  async #reset(slot: Slot, fallback?: string): Promise<boolean> {
     slot.busy = true;
     slot.state = "resetting";
     try {
@@ -4451,7 +4467,7 @@ class Rack implements InstanceHost {
           slot.state = "faulted";
           slot.error = reportedOf(failure);
           this.#log("error", `${slot.name} faulted instead of resetting: ${failure.message}`);
-          return;
+          return false;
         }
         this.#log("warn", `${slot.name} resetting`, { crashes: slot.crashes.length });
         let instance: Instance | undefined;
@@ -4469,7 +4485,7 @@ class Rack implements InstanceHost {
           await this.#powerOn(instance);
           if (this.#phase !== "running" || slot.removed) {
             await this.#end(instance, slot.name);
-            return;
+            return false;
           }
           slot.installed = instance;
           slot.form = instance.form;
@@ -4483,18 +4499,19 @@ class Rack implements InstanceHost {
             // It exited while it was being installed. onExit counted the crash and left the
             // reset to this loop, which was still running; at the crash limit it set the slot
             // faulted during the await, which narrowing on the assignment above cannot see.
-            if ((slot.state as SlotState) === "faulted") return;
+            if ((slot.state as SlotState) === "faulted") return false;
             slot.state = "resetting";
             continue;
           }
           this.#powered(instance);
-          return;
+          return true;
         } catch (error) {
           if (instance !== undefined) await this.#end(instance, slot.name);
-          if (this.#phase !== "running") return;
-          if (!this.#countCrash(slot, slot.firmware.hash, reportedOf(error))) return;
+          if (this.#phase !== "running") return false;
+          if (!this.#countCrash(slot, slot.firmware.hash, reportedOf(error))) return false;
         }
       }
+      return false;
     } finally {
       slot.busy = false;
     }
