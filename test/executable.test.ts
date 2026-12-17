@@ -1,18 +1,45 @@
 /**
  * Tests for a rack in one executable: `rack compile` packages a small app, whose executable runs
  * its packaged devices, runs devices from files in its base directory instead, and falls back to
- * the packaged devices when those files fail.
+ * the packaged devices when those files fail; and a second app, whose executable runs its
+ * `chassis` devices in child processes that it starts as itself.
  *
  * @decision .agents/decisions/261120_011627-single-executables.md#tests
  * @decision .agents/decisions/261120_221450-watching-outside-files.md#tests
+ * @decision .agents/decisions/261210_082430-chassis-form.md#tests
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#tests
+ * @decision .agents/decisions/261211_025602-chassis-details.md#tests
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, realpathSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { chmod, copyFile, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { EventRecord, SlotStatus, UpdateRecord } from "racku";
-import { Cli, type TempApp, tempApp, useControlDir, WINDOWS, waitFor } from "./fixtures/app.ts";
+import {
+  Cli,
+  FIXTURES,
+  ROOT,
+  type TempApp,
+  tempApp,
+  useControlDir,
+  WINDOWS,
+  waitFor,
+} from "./fixtures/app.ts";
+import {
+  END_OWNED_MS,
+  endOwned,
+  LEAVING,
+  LINUX,
+  MACOS,
+  type Owned,
+  own,
+  processStates,
+  STAYING,
+  type Started,
+  type Way,
+  waitUntil,
+} from "./fixtures/processes.ts";
 
 useControlDir();
 
@@ -679,6 +706,633 @@ describe("an executable's dashboard", () => {
       expect(cli.output).toContain("ctl events [--after <seq>]");
     }
   }, 30_000);
+});
+
+/**
+ * The manifest of the chassis app: `store`, `hello`, `probe`, and the HTTP panel run chassis, and
+ * `sled`, a second probe, sled. With `SET_BE_BUN`, it puts `BUN_BE_BUN`, which makes an executable
+ * run as Bun, in the environment that the instances get. The probes take the test's Bun and
+ * `idle.ts` from the environment.
+ */
+const CHASSIS_RACK = `import { rack, slot } from "racku";
+import { httpPanel } from "racku/std";
+
+if (process.env.SET_BE_BUN !== undefined) process.env.BUN_BE_BUN = "1";
+const probe = { bun: process.env.TEST_BUN ?? "", idle: process.env.TEST_IDLE ?? "" };
+
+export default rack("chassis", {
+  slots: {
+    1: slot("./devices/store.ts", { form: "chassis" }),
+    2: slot("./devices/hello.ts", { config: { name: "world" }, form: "chassis" }),
+    3: slot("./devices/probe.ts", { name: "probe", config: probe, form: "chassis" }),
+    4: slot("./devices/probe.ts", { name: "sled", config: probe }),
+    5: httpPanel(
+      { port: 0, routes: { "/probe/*": "probe.http", "/sled/*": "sled.http", "/*": "hello.http" } },
+      { form: "chassis" },
+    ),
+  },
+});
+`;
+
+/**
+ * The device of the chassis app's probes, which answers under `/<name>/`:
+ * - `env`: its process's id, and what its environment holds of Bun's options, of the `.env`, and of
+ *   `BUN_BE_BUN`; with `?grandchild`, also what a Bun process that it starts without `env` sees of
+ *   Bun's options and of the channel's token;
+ * - `self`: what the file at `process.execPath`, which is the executable, did when the device ran
+ *   it without `env`, with `ctl status` for its rack;
+ * - `start`: the processes that it started in each way of `test/fixtures/processes.ts` that
+ *   `STAYING` and `LEAVING` name, each Bun process with the test's Bun and `idle.ts`;
+ * - `crash`: it crashes, with an uncaught error;
+ * - anything else: its process's id, and `process.execPath`.
+ */
+function probeSource(): string {
+  return `import { device } from "racku";
+import { Http, httpHandler } from "racku/std";
+import * as v from "valibot";
+import { LEAVING, STAYING, startIn } from ${JSON.stringify(join(FIXTURES, "processes.ts"))};
+
+const NAMES = ["BUN_OPTIONS", "BUN_INSPECT_PRELOAD", "FROM_ENV_FILE", "LATER", "BUN_BE_BUN"];
+const SEEN = "process.stdout.write(JSON.stringify({ BUN_OPTIONS: process.env.BUN_OPTIONS ?? null, BUN_INSPECT_PRELOAD: process.env.BUN_INSPECT_PRELOAD ?? null, token: process.env.RACKU_CHASSIS_TOKEN !== undefined }))";
+
+/** Runs a command to its end without env, as device code that passes none does. */
+async function withoutEnv(command: string[]) {
+  const run = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" });
+  const [code, stdout, stderr] = await Promise.all([
+    run.exited,
+    new Response(run.stdout).text(),
+    new Response(run.stderr).text(),
+  ]);
+  return { code, stdout, stderr };
+}
+
+export default device({
+  model: "probe",
+  provides: { http: Http },
+  config: v.object({ bun: v.string(), idle: v.string() }),
+  powerOn(ctx) {
+    const { bun, idle } = ctx.config;
+    return {
+      http: httpHandler(async (request) => {
+        const url = new URL(request.url);
+        const what = url.pathname.split("/")[2];
+        if (what === "env") {
+          const env = Object.fromEntries(NAMES.map((name) => [name, process.env[name] ?? null]));
+          const grandchild = url.searchParams.has("grandchild")
+            ? JSON.parse((await withoutEnv([bun, "-e", SEEN])).stdout)
+            : null;
+          return Response.json({ pid: process.pid, env, grandchild });
+        }
+        if (what === "self") {
+          const ran = await withoutEnv([process.execPath, "ctl", "status", "--base-dir", ctx.baseDir]);
+          return Response.json({ execPath: process.execPath, ...ran });
+        }
+        if (what === "start") {
+          const ways = [...STAYING, ...LEAVING];
+          const started = await Promise.all(ways.map((way) => startIn(way, { program: [bun, idle] })));
+          return Response.json({ pid: process.pid, started });
+        }
+        if (what === "crash") {
+          setTimeout(() => {
+            throw new Error("asked to crash");
+          });
+          return new Response("crashing");
+        }
+        return Response.json({ pid: process.pid, execPath: process.execPath });
+      }),
+    };
+  },
+});
+`;
+}
+
+/**
+ * Whether two paths name one file, by its device and its number there: on Windows, the temporary
+ * directory's path can hold a short name, such as `RUNNER~1`, where `process.execPath` gives the
+ * long one, which `realpathSync()` doesn't give.
+ */
+function sameFile(a: string, b: string): boolean {
+  const [x, y] = [statSync(a, { bigint: true }), statSync(b, { bigint: true })];
+  return x.ino !== 0n && x.dev === y.dev && x.ino === y.ino;
+}
+
+/**
+ * Stops the rack that an executable runs for `dir` in order, and waits for its exit: its bridges
+ * wait for their children, whose working directory is the base directory's, so that the test's end
+ * can remove it on Windows.
+ */
+async function stopInOrder(dir: string, cli: Cli): Promise<void> {
+  await ctl(dir, "stop");
+  expect(await cli.exited()).toBe(0);
+}
+
+/** What the probe at `/<name>/env` answers. */
+interface ProbeEnv {
+  pid: number;
+  env: Record<string, string | null>;
+  grandchild: {
+    BUN_OPTIONS: string | null;
+    BUN_INSPECT_PRELOAD: string | null;
+    token: boolean;
+  } | null;
+}
+
+/** What a probe answers at `path`, under the panel at `url`. */
+async function probe<T>(url: string, path: string): Promise<T> {
+  const response = await fetch(new URL(path, url));
+  if (!response.ok) throw new Error(`${path}: ${response.status} ${await response.text()}`);
+  return (await response.json()) as T;
+}
+
+/** The processes that the running test started, which it ends at its end if they still run. */
+const owned: Owned = new Map();
+
+/**
+ * The processes of `started` whose ways are among `ways`, the program of a shell included, each
+ * with what it is, so that a failure names it.
+ */
+function idsOf(started: readonly Started[], ways: readonly Way[]): [string, number][] {
+  return started
+    .filter((one) => ways.includes(one.way))
+    .flatMap((one): [string, number][] =>
+      one.program === undefined
+        ? [[one.way, one.pid]]
+        : [
+            [one.way, one.pid],
+            [`${one.way}'s program`, one.program.pid],
+          ],
+    );
+}
+
+/** Whether each process runs, as `<what> runs` or `<what> ended`. */
+function told(seen: readonly [string, number][]): string[] {
+  const states = processStates(seen.map(([, pid]) => pid));
+  return seen.map(([what, pid]) => `${what} ${states.get(pid) === "running" ? "runs" : "ended"}`);
+}
+
+/** The builds that an executable holds, as `rack compile` writes them, in its bytes as text. */
+function buildsIn(text: string): string[] {
+  return [...new Set(text.match(/racku@[^/\s"]+\/protocol@\d+\/compile@[0-9a-f-]{36}/g) ?? [])];
+}
+
+/** The build that `rack compile` wrote into the executable at `file`, which holds only that one. */
+async function buildOf(file: string): Promise<string> {
+  const builds = buildsIn(Buffer.from(await Bun.file(file).arrayBuffer()).toString("latin1"));
+  expect(builds.length).toBe(1);
+  return builds[0] as string;
+}
+
+/**
+ * A copy of the executable at `file`, at `to`, whose build, which `rack compile` wrote into it, is
+ * another, as a new compile of the same app gives; the builds before and after.
+ */
+async function withAnotherBuild(file: string, to: string): Promise<{ from: string; to: string }> {
+  const bytes = Buffer.from(await Bun.file(file).arrayBuffer());
+  const text = bytes.toString("latin1");
+  const builds = buildsIn(text);
+  expect(builds.length).toBe(1);
+  const from = builds[0] as string;
+  const other = `${from.slice(0, -36)}${crypto.randomUUID()}`;
+  for (let at = text.indexOf(from); at !== -1; at = text.indexOf(from, at + 1)) {
+    bytes.write(other, at, "latin1");
+  }
+  await Bun.write(to, bytes);
+  await chmod(to, 0o755);
+  return { from, to: other };
+}
+
+// @doc docs/guides/running.md#a-rack-in-one-executable
+// @doc docs/reference/cli.md#the-command-line-of-an-executable
+// @doc docs/reference/limits.md#executables
+// @decision .agents/decisions/261210_082430-chassis-form.md#executables-and-the-bench
+// @decision .agents/decisions/261210_082430-chassis-form.md#tests
+// @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
+// @decision .agents/decisions/261210_142909-chassis-processes.md#tests
+// @decision .agents/decisions/261211_025602-chassis-details.md#tests
+describe("a chassis device in an executable", () => {
+  let chassisApp: TempApp;
+  let chassisExe: string;
+  /** The environment of the chassis app's executable: the test's Bun and `idle.ts`. */
+  const chassisEnv = { TEST_BUN: process.execPath, TEST_IDLE: join(FIXTURES, "idle.ts") };
+
+  beforeAll(async () => {
+    chassisApp = await tempApp();
+    await chassisApp.write("rack.ts", CHASSIS_RACK);
+    await chassisApp.write("devices/store.ts", storeSource());
+    await chassisApp.write("devices/hello.ts", helloSource("packaged"));
+    await chassisApp.write("devices/probe.ts", probeSource());
+    const compile = new Cli(["compile", "rack.ts", "--outfile", "chassis"], chassisApp.dir);
+    if ((await compile.exited()) !== 0) throw new Error(compile.output);
+    chassisExe = join(chassisApp.dir, WINDOWS ? "chassis.exe" : "chassis");
+  }, 120_000);
+
+  afterEach(async () => {
+    await stopRunning();
+    endOwned(owned);
+  }, END_OWNED_MS + 10_000);
+
+  afterAll(async () => {
+    await chassisApp?.remove();
+  });
+
+  // @doc docs/reference/reports.md#status
+  // @doc docs/reference/reports.md#the-log
+  test("runs each chassis device in a child process that it starts as itself, from its packaged firmware or its outside file, at its start and at a swap, and ends each as it stops", async () => {
+    const dir = await baseDir({ "devices/hello.ts": helloSource("outside") });
+    const { cli, url } = await run(dir, { env: chassisEnv }, chassisExe);
+    expect(await greet(url)).toEqual({ text: "Hello, world", from: "outside" });
+    const devices = await ctl<SlotStatus[]>(dir, "status");
+    expect(devices.map((slot) => [slot.name, slot.state, slot.form, slot.packaged])).toEqual([
+      ["store", "online", "chassis", true],
+      ["hello", "online", "chassis", undefined],
+      ["probe", "online", "chassis", true],
+      ["sled", "online", undefined, true],
+      ["http-panel", "online", "chassis", true],
+    ]);
+    const children = devices.flatMap((slot) => (slot.pid === undefined ? [] : [slot.pid]));
+    expect(new Set(children).size).toBe(4);
+    expect(children).not.toContain(cli.process.pid);
+    expect(devices[3]?.pid).toBeUndefined();
+    // The probe answers from its child, which is the executable's file, as is the sled probe's
+    // process, the executable's own.
+    const answer = await probe<{ pid: number; execPath: string }>(url, "/probe/pid");
+    expect(answer.pid).toBe(devices[2]?.pid as number);
+    expect([answer.execPath, sameFile(answer.execPath, chassisExe)]).toEqual([
+      answer.execPath,
+      true,
+    ]);
+    const rackOwn = await probe<{ pid: number; execPath: string }>(url, "/sled/pid");
+    expect(rackOwn.pid).toBe(cli.process.pid);
+    // Each child runs the host, with its argument alone; Windows gives another process's command
+    // line only through a query of PowerShell, which the tests of rack start need, not this one.
+    for (const pid of children) {
+      if (LINUX) {
+        const line = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").slice(0, -1);
+        expect([sameFile(line[0] ?? "", chassisExe), ...line.slice(1)]).toEqual([
+          true,
+          "--racku-chassis-host",
+        ]);
+      } else if (MACOS) {
+        const line = Bun.spawnSync(["ps", "-o", "args=", "-p", String(pid)]).stdout.toString();
+        const [program = "", ...args] = line.trim().split(" ");
+        expect([sameFile(program, chassisExe), ...args]).toEqual([true, "--racku-chassis-host"]);
+      }
+      expect(cli.output).toContain(`info process ${pid} started {"pid":${pid}}`);
+    }
+    // A swap starts the outside file's new firmware in a new child, and ends the old one.
+    await Bun.write(join(dir, "devices", "hello.ts"), helloSource("edited"));
+    await ctl(dir, "swap", "hello");
+    expect(await greet(url)).toEqual({ text: "Hello, world", from: "edited" });
+    const swapped = await statusOf(dir, "hello");
+    expect([swapped.form, children.includes(swapped.pid as number)]).toEqual(["chassis", false]);
+    children.push(swapped.pid as number);
+    await ctl(dir, "stop");
+    expect(await cli.exited()).toBe(0);
+    const ended = WINDOWS ? "its job object ends the rest" : "its process group was killed";
+    for (const pid of children) {
+      expect(cli.output).toContain(`info process ${pid} ended by SIGKILL; ${ended}`);
+    }
+    expect([...processStates(children).values()]).toEqual(children.map(() => "gone"));
+  }, 60_000);
+
+  // On a system whose core-dump handler holds a crash's exit back, as GitHub's Ubuntu runners do,
+  // the device's event-loop watchdog bites first, and the fallback follows the bite.
+  // @doc docs/guides/updates.md#fallback
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#crashes-whose-exit-comes-late
+  test("falls back to the packaged firmware, in a new child, when an outside file's chassis device aborts in native code on probation", async () => {
+    const dir = await baseDir({
+      "devices/hello.ts": helloSource("outside", {
+        activate: "setTimeout(() => process.abort(), 300);",
+      }),
+    });
+    const { cli, url } = await run(dir, { env: chassisEnv }, chassisExe);
+    const [, first = ""] = await cli.waitFor(
+      new RegExp(
+        `\\[${RegExp.escape(join(dir, "devices", "hello.ts"))}\\] info process (\\d+) started`,
+      ),
+    );
+    await cli.waitFor(
+      /hello crashed on probation; falling back to its known-good firmware/,
+      30_000,
+    );
+    const hello = await waitFor(async () => {
+      const slot = await statusOf(dir, "hello");
+      return slot.packaged === true && slot.state === "degraded" && slot;
+    }, 15_000);
+    expect(hello.form).toBe("chassis");
+    expect(hello.pid).toBeGreaterThan(0);
+    expect(hello.pid).not.toBe(Number(first));
+    expect(hello.error?.message).toMatch(
+      new RegExp(
+        `process ${first} (ended by SIGABRT|exited with code 134)|watchdog "event loop" was not fed`,
+      ),
+    );
+    expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
+    const record = await waitFor(async () => {
+      const [newest] = await ctl<UpdateRecord[]>(dir, "history", "hello");
+      return newest?.cause === "fallback" && newest;
+    }, 15_000);
+    expect(record.to).toBe(hello.firmware);
+    await stopInOrder(dir, cli);
+  }, 60_000);
+
+  // @doc docs/reference/cli.md#environment-variables
+  test("a process that a chassis device starts from the executable's file without env, which the channel's token reaches, runs as the executable", async () => {
+    const dir = await baseDir();
+    const { cli, url } = await run(dir, { env: chassisEnv }, chassisExe);
+    const self = await probe<{ execPath: string; code: number; stdout: string; stderr: string }>(
+      url,
+      "/probe/self",
+    );
+    expect([self.code, self.stderr]).toEqual([0, ""]);
+    expect([self.execPath, sameFile(self.execPath, chassisExe)]).toEqual([self.execPath, true]);
+    const listed = JSON.parse(self.stdout) as SlotStatus[];
+    expect(listed.map((slot) => slot.name)).toEqual([
+      "store",
+      "hello",
+      "probe",
+      "sled",
+      "http-panel",
+    ]);
+    // The token's variable reaches what the device starts without env, so it no longer makes an
+    // executable run as a host.
+    const seen = await probe<ProbeEnv>(url, "/probe/env?grandchild");
+    expect(seen.grandchild?.token).toBe(true);
+    await stopInOrder(dir, cli);
+  }, 60_000);
+
+  // Given by hand, without a channel, the host exits before it loads anything: the rack of the
+  // base directory that the rest of its command line names would have written its database there.
+  // @doc docs/reference/cli.md#exit-codes
+  // @doc docs/reference/cli.md#environment-variables
+  test("runs the host only for the argument first, exactly, which by hand exits with code 1 and one line, before it loads anything, and is a usage error anywhere else", async () => {
+    const where = await baseDir();
+    const refusal =
+      "racku: a chassis host runs only as the child of a chassis bridge, over its channel";
+    for (const env of [{}, { RACKU_CHASSIS_TOKEN: "f".repeat(64) }] as Record<string, string>[]) {
+      const host = new Cli([], where, env, [exe, "--racku-chassis-host", "--base-dir", where]);
+      running.push(host);
+      expect(await host.exited()).toBe(1);
+      await host.ended;
+      expect([host.stdout, host.output.trim()]).toEqual(["", refusal]);
+    }
+    // With a channel, as a bridge gives it, but without the token of that channel.
+    const env = { ...process.env };
+    delete env.RACKU_CHASSIS_TOKEN;
+    const tokenless = Bun.spawn([exe, "--racku-chassis-host", "--base-dir", where], {
+      cwd: where,
+      env,
+      ipc() {},
+      serialization: "advanced",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const [code, out, err] = await Promise.all([
+      tokenless.exited,
+      new Response(tokenless.stdout).text(),
+      new Response(tokenless.stderr).text(),
+    ]);
+    expect([code, out, err.trim()]).toEqual([
+      1,
+      "",
+      "racku: a chassis host runs only with the token of its bridge's channel",
+    ]);
+    expect(readdirSync(where)).toEqual([]);
+    const wrong = [
+      ["--racku-chassis-host=1"],
+      ["--base-dir", where, "--racku-chassis-host"],
+      ["--base-dir", "--racku-chassis-host"],
+      ["ctl", "status", "--racku-chassis-host"],
+      ["ctl", "swap", "--racku-chassis-host"],
+      ["dashboard", "--racku-chassis-host"],
+    ];
+    const runs = wrong.map((args) => new Cli([], where, {}, [exe, ...args]));
+    running.push(...runs);
+    for (const [index, cli] of runs.entries()) {
+      expect([wrong[index], await cli.exited()]).toEqual([wrong[index], 2]);
+      expect(cli.output).toContain("usage: ");
+      expect(cli.output).not.toContain("--racku-chassis-host");
+    }
+    expect(readdirSync(where)).toEqual([]);
+  }, 60_000);
+
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+  test("each compile writes into its executable a build of its own, after racku's version and the protocol's", async () => {
+    const { version } = (await Bun.file(join(ROOT, "package.json")).json()) as { version: string };
+    const shape = new RegExp(
+      `^racku@${RegExp.escape(version)}/protocol@\\d+/compile@[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`,
+    );
+    const builds = [await buildOf(exe), await buildOf(chassisExe)];
+    expect(builds.map((build) => shape.test(build))).toEqual([true, true]);
+    expect(builds[0]).not.toBe(builds[1]);
+  }, 60_000);
+
+  // The executable reads neither file where it starts, as bun would, and no .env for --env-file
+  // in BUN_OPTIONS: so no instance of either form sees the .env's variables.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#buns-options-in-the-child
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
+  test("with a bunfig.toml that names a preload and a .env where it starts, BUN_OPTIONS with --preload, --env-file, and --inspect and BUN_INSPECT_PRELOAD in its environment, and BUN_BE_BUN in the instances', its chassis devices start, no preload runs in their children, neither they nor a Bun process that a device starts gets those options, and a variable added to the .env later reaches no instance that starts later", async () => {
+    const started = await baseDir({
+      "bunfig.toml": 'preload = ["./bunfig-preload.ts"]\n',
+      ".env": "FROM_ENV_FILE=1\n",
+    });
+    for (const label of ["bunfig", "options", "inspect"]) {
+      await Bun.write(
+        join(started, `${label}-preload.ts`),
+        `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(join(started, "preloads.txt"))}, "${label} " + process.pid + "\\n");\n`,
+      );
+    }
+    const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const port = free.port as number;
+    await free.stop(true);
+    const options = `--preload=./options-preload.ts --env-file=.env --inspect=127.0.0.1:${port}`;
+    const inspect = join(started, "inspect-preload.ts");
+    const dir = await baseDir();
+    const { cli, url } = await run(
+      dir,
+      {
+        cwd: started,
+        env: { ...chassisEnv, BUN_OPTIONS: options, BUN_INSPECT_PRELOAD: inspect, SET_BE_BUN: "1" },
+      },
+      chassisExe,
+    );
+    const devices = await ctl<SlotStatus[]>(dir, "status");
+    expect(devices.map((slot) => [slot.name, slot.state, slot.form])).toEqual([
+      ["store", "online", "chassis"],
+      ["hello", "online", "chassis"],
+      ["probe", "online", "chassis"],
+      ["sled", "online", undefined],
+      ["http-panel", "online", "chassis"],
+    ]);
+    const chassis = await probe<ProbeEnv>(url, "/probe/env?grandchild");
+    const sled = await probe<ProbeEnv>(url, "/sled/env");
+    expect(chassis).toEqual({
+      pid: devices[2]?.pid as number,
+      env: {
+        BUN_OPTIONS: null,
+        BUN_INSPECT_PRELOAD: null,
+        FROM_ENV_FILE: null,
+        LATER: null,
+        BUN_BE_BUN: null,
+      },
+      grandchild: { BUN_OPTIONS: null, BUN_INSPECT_PRELOAD: null, token: true },
+    });
+    // A sled device gets the rack's environment, Bun's options included.
+    expect(sled).toEqual({
+      pid: cli.process.pid,
+      env: {
+        BUN_OPTIONS: options,
+        BUN_INSPECT_PRELOAD: inspect,
+        FROM_ENV_FILE: null,
+        LATER: null,
+        BUN_BE_BUN: "1",
+      },
+      grandchild: null,
+    });
+    const children = devices.flatMap((slot) => (slot.pid === undefined ? [] : [slot.pid]));
+    const preloads = async () =>
+      (
+        await Bun.file(join(started, "preloads.txt"))
+          .text()
+          .catch(() => "")
+      )
+        .split("\n")
+        .filter((line) => line !== "");
+    // The rack's own process ran the preload of BUN_OPTIONS, and none of its children ran one.
+    expect(await preloads()).toContain(`options ${cli.process.pid}`);
+    expect(
+      (await preloads()).filter((line) => children.some((pid) => line.endsWith(` ${pid}`))),
+    ).toEqual([]);
+
+    await Bun.write(join(started, ".env"), "FROM_ENV_FILE=1\nLATER=1\n");
+    for (const name of ["probe", "sled"]) await ctl(dir, "restart", name);
+    const restarted = await probe<ProbeEnv>(url, "/probe/env");
+    const sledAgain = await probe<ProbeEnv>(url, "/sled/env");
+    expect(restarted.pid).not.toBe(chassis.pid);
+    expect([restarted.env.LATER, sledAgain.env.LATER]).toEqual([null, null]);
+    expect((await preloads()).filter((line) => line.endsWith(` ${restarted.pid}`))).toEqual([]);
+    await stopInOrder(dir, cli);
+  }, 60_000);
+
+  // Linux lets a file that runs be replaced by a rename, as an installer does; a copy whose bytes
+  // differ in their build alone stands for a new compile of the app, which the build tells apart.
+  // macOS would refuse to run such a copy, whose signature no longer holds, and Windows doesn't
+  // let a file that runs be replaced.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+  test.skipIf(!LINUX)(
+    "once the executable's file is replaced by one of another build while its rack runs, a restart of a chassis device fails naming both builds, a crash leaves its slot faulted at the crash limit, and the instances that run, and sled devices, serve on",
+    async () => {
+      const dir = await baseDir();
+      const copy = join(dir, "bin", "chassis");
+      await mkdir(join(dir, "bin"));
+      await copyFile(chassisExe, copy);
+      await chmod(copy, 0o755);
+      const { url } = await run(dir, { env: chassisEnv }, copy);
+      const before = await probe<{ pid: number }>(url, "/probe/pid");
+      const builds = await withAnotherBuild(copy, `${copy}.new`);
+      await rename(`${copy}.new`, copy);
+      const other = `is of build ${builds.to}, not the rack's ${builds.from}`;
+      const restart = new Cli([], dir, {}, [exe, "ctl", "restart", "probe", "--base-dir", dir]);
+      expect(await restart.exited()).toBe(1);
+      expect(restart.output).toMatch(
+        new RegExp(`RACK_SWAP_REJECTED: .*instance process \\d+ ${RegExp.escape(other)}$`, "m"),
+      );
+      expect((await probe<{ pid: number }>(url, "/probe/pid")).pid).toBe(before.pid);
+      await probe<unknown>(url, "/probe/crash").catch(() => undefined);
+      const probed = await waitFor(async () => {
+        const slot = await statusOf(dir, "probe");
+        return slot.state === "faulted" && slot;
+      }, 30_000);
+      expect([probed.crashes, probed.form]).toEqual([4, "chassis"]);
+      expect(probed.error?.message).toEndWith(other);
+      expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
+      expect((await probe<{ pid: number }>(url, "/sled/pid")).pid).toBeGreaterThan(0);
+    },
+    60_000,
+  );
+
+  // On Linux and macOS the host kills its process group as its channel closes, and on Windows ends
+  // its own process, whose job object, which an executable's host makes too, ends the rest.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#what-ends-with-a-chassis-instance-on-windows
+  test("when the executable is killed, its chassis children end, with the processes of their groups, or on Windows their job objects, and those that left run on", async () => {
+    const dir = await baseDir();
+    // The processes that the device starts have its child's working directory, the executable's,
+    // which Windows doesn't let the test remove while one that left runs there.
+    const { cli, url } = await run(dir, { env: chassisEnv, cwd: tmpdir() }, chassisExe);
+    const { pid, started } = await probe<{ pid: number; started: Started[] }>(url, "/probe/start");
+    own(owned, started);
+    owned.set(pid, [chassisExe, "--racku-chassis-host"]);
+    expect(started.map((one) => one.way)).toEqual([...STAYING, ...LEAVING]);
+    const staying = idsOf(started, STAYING);
+    const leaving = idsOf(started, LEAVING);
+    expect(told(staying)).toEqual(staying.map(([what]) => `${what} runs`));
+    await cli.stop();
+    await waitUntil(
+      () => told([["child", pid], ...staying]).every((line) => line.endsWith(" ended")),
+      10_000,
+    );
+    expect(told([["child", pid], ...staying])).toEqual([
+      "child ended",
+      ...staying.map(([what]) => `${what} ended`),
+    ]);
+    expect(told(leaving)).toEqual(leaving.map(([what]) => `${what} runs`));
+  }, 60_000);
+
+  // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+  test("runs each device of a scanned rack in the form that its chassis paths give it under rack start, a standard device sled under .", async () => {
+    const scanned = await tempApp();
+    try {
+      await scanned.write(
+        "rack.ts",
+        `import { rack } from "racku";
+import { httpPanel } from "racku/std";
+
+export default rack("paths", {
+  devices: ["./devices", httpPanel({ port: 0, routes: { "/*": "hello.http" } })],
+  chassis: JSON.parse(process.env.CHASSIS_PATHS ?? "[]"),
+  roots: ["http-panel"],
+  config: { hello: { name: "world" } },
+});
+`,
+      );
+      await scanned.write("devices/store.ts", storeSource());
+      await scanned.write("devices/hello.ts", helloSource("packaged"));
+      const compile = new Cli(["compile", "rack.ts", "--outfile", "paths"], scanned.dir);
+      if ((await compile.exited()) !== 0) throw new Error(compile.output);
+      const executable = join(scanned.dir, WINDOWS ? "paths.exe" : "paths");
+      const formsOf = (devices: SlotStatus[]) =>
+        Object.fromEntries(devices.map((slot) => [slot.name, slot.form ?? "sled"]));
+      const cases: [string[], Record<string, string>][] = [
+        [["devices/hello.ts"], { store: "sled", hello: "chassis", "http-panel": "sled" }],
+        [["."], { store: "chassis", hello: "chassis", "http-panel": "sled" }],
+      ];
+      for (const [paths, forms] of cases) {
+        const env = { CHASSIS_PATHS: JSON.stringify(paths) };
+        const underBun = new Cli(["start"], scanned.dir, env);
+        running.push(underBun);
+        await underBun.waitFor(/rack paths started/, 30_000);
+        const status = new Cli(["ctl", "status"], scanned.dir);
+        expect(await status.exited()).toBe(0);
+        expect([paths, formsOf(JSON.parse(status.stdout) as SlotStatus[])]).toEqual([paths, forms]);
+        const stop = new Cli(["ctl", "stop"], scanned.dir);
+        expect(await stop.exited()).toBe(0);
+        expect(await underBun.exited()).toBe(0);
+
+        const dir = await baseDir();
+        await run(dir, { env }, executable);
+        expect([paths, formsOf(await ctl<SlotStatus[]>(dir, "status"))]).toEqual([paths, forms]);
+        await ctl(dir, "stop");
+      }
+    } finally {
+      // It runs from the app's directory, which goes with it.
+      await stopRunning();
+      await scanned.remove();
+    }
+  }, 120_000);
 });
 
 // @doc docs/reference/cli.md#commands

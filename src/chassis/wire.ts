@@ -88,12 +88,26 @@ export function sameToken(expected: string, given: string): boolean {
  * The build of racku under `bun`: its version, the version of the protocol between the bridge
  * and the host, and the revision of the Bun that runs it. A child that `bun upgrade` or a new
  * install started from other files names another build than the rack's, and fails its start.
- * An executable's build is an id that `rack compile` writes into it instead.
+ * An executable's build is an id that `rack compile` writes into it instead, {@link compiledBuild}.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
  */
 export function bunBuild(): string {
   return `racku@${racku.version}/protocol@${PROTOCOL}/bun@${Bun.revision}`;
+}
+
+/**
+ * The build of an executable that `rack compile` makes, which `rack compile` writes into it: an id
+ * of its own, `compile@<id>`, after racku's version and the version of the protocol between the
+ * bridge and the host, so that a child that an executable replaced under its running rack starts
+ * names another build than the rack's, though two compiles of the same app package their firmware
+ * under the same hashes.
+ *
+ * @param id An id that no other compile gives, such as a random UUID.
+ * @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
+ */
+export function compiledBuild(id: string): string {
+  return `racku@${racku.version}/protocol@${PROTOCOL}/compile@${id}`;
 }
 
 /**

@@ -16,7 +16,7 @@
 | Code | When |
 |---|---|
 | 0 | The rack shut down in order, or `rack dashboard` closed on a signal. |
-| 1 | The rack failed to start, or a second stop came during the shutdown and ended it at once. `rack dashboard` couldn't start, such as on a `--port` that is taken, or a `--token-file` that it can't read. |
+| 1 | The rack failed to start, or a second stop came during the shutdown and ended it at once. `rack dashboard` couldn't start, such as on a `--port` that is taken, or a `--token-file` that it can't read. An executable got `--racku-chassis-host` as its first argument without the channel, or the token, of its rack's chassis bridge, such as by hand, as [The command line of an executable](#the-command-line-of-an-executable) describes. |
 | 2 | The command line is wrong, such as an unknown command or flag, or a `--port` that isn't a port number. |
 
 ## Flags of rack start and rack dev
@@ -107,6 +107,8 @@ dashboard of /srv/shop-api at http://127.0.0.1:43117/#token=<token>
 
 An executable that `rack compile` made starts the rack it packaged, as `rack start` starts a manifest, with the same flags, signals, and exit codes, and two flags of its own, `--base-dir` and `--watch`. With `ctl`, it operates the rack that it runs for the same base directory, with the operations of `rack ctl` and its flags, `--base-dir` in place of `--dir`. With `dashboard`, it serves the dashboard of that rack, as `rack dashboard` does, with its flags, `--base-dir` in place of `--dir`; the executable holds the page. It reads neither a `.env` file nor a `bunfig.toml` in the directory where it starts, as `bun` would: its environment comes from the program that starts it.
 
+The executable also starts itself as the child process of each instance of a `chassis` device. With `--racku-chassis-host` as its first argument, exactly, it runs the chassis host packaged inside it, before it reads the rest of its command line, which it ignores, or loads its manifest. Started so by hand, without the channel of its rack's chassis bridge, or without the token of that channel, which [Environment variables](#environment-variables) names, it prints one line on standard error and exits with code 1, before it loads anything. Anywhere else on its command line, such as after `ctl` or as a flag's value, or as `--racku-chassis-host=<value>`, the argument is a wrong command line, with exit code 2, and the usage that it prints doesn't list it.
+
 ```sh
 ./app --base-dir /var/lib/app --log json   # start the rack
 ./app --base-dir /var/lib/app --watch      # start it, and apply outside files as they change
@@ -127,3 +129,4 @@ An executable that `rack compile` made starts the rack it packaged, as `rack sta
 | `XDG_RUNTIME_DIR` | On Linux and macOS, the management endpoint's socket and control file live in `$XDG_RUNTIME_DIR/racku/`. An empty or relative value counts as unset, as for the two below. |
 | `XDG_STATE_HOME` | Without `XDG_RUNTIME_DIR`, they live in `$XDG_STATE_HOME/racku/control/`, and without either in `~/.local/state/racku/control/`. |
 | `LOCALAPPDATA` | On Windows, the control file lives in `%LOCALAPPDATA%\racku\control\`. |
+| `RACKU_CHASSIS_TOKEN` | Set by the rack in the environment of each `chassis` device's process: the token that the process sends back first on its channel to the rack. An executable started with `--racku-chassis-host` without it, or without that channel, exits with code 1. The processes that a `chassis` device starts without `env` get it too; it makes none of them a chassis host, so an executable that a device starts so runs as the executable. |
