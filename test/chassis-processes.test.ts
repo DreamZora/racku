@@ -35,6 +35,7 @@ import {
 } from "./fixtures/app.ts";
 import { type BlockingPipe, blockingPipe } from "./fixtures/pipe.ts";
 import {
+  END_OWNED_MS,
   endOwned,
   groupsOf,
   LEAVING,
@@ -60,12 +61,19 @@ const pipes: BlockingPipe[] = [];
 /** The reports of the running test's devices, whose processes it ends too, if they still run. */
 const reports: string[] = [];
 
+/**
+ * The timeout of the hooks that end what a test left: the longest that `endOwned()` takes, past
+ * Bun's default of 5 s for a hook, and 10 s for the rest of their work, which takes well under a
+ * second.
+ */
+const ENDING_MS = END_OWNED_MS + 10_000;
+
 // Before the racks of useRacks() stop, which Bun runs after: a process of a chassis group that a
 // failed test left running would hold its instance's end, and the stop, for hookTimeout.
 afterEach(async () => {
   for (const file of reports.splice(0)) ownRecords(await records(file));
   endOwned(owned);
-});
+}, ENDING_MS);
 
 const startRack = useRacks();
 useControlDir();
@@ -78,7 +86,7 @@ afterEach(async () => {
   endOwned(owned);
   await Promise.all(apps.splice(0).map((app) => app.remove()));
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
-});
+}, ENDING_MS);
 
 const SPAWNER = "./chassis/spawner.ts";
 /** Every way in which the device starts a process on this system. */

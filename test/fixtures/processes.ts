@@ -30,6 +30,14 @@ const READY_MS = 10_000;
 const TOOL_MS = 30_000;
 
 /**
+ * The longest that {@link endOwned} takes: two runs of an external tool, on macOS `ps` for the
+ * states and again for the command lines, one of PowerShell on Windows, and none on Linux. A hook
+ * that calls it needs a timeout of its own above this, since Bun gives a hook 5 s by default, and
+ * PowerShell's first query of a run took 2.5 to 4.4 s on GitHub's Windows runners.
+ */
+export const END_OWNED_MS = 2 * TOOL_MS;
+
+/**
  * The ways in which device code starts a process:
  * - `spawn+env`: `Bun.spawn` with `env: { ...process.env }`, the calling thread's environment;
  * - `spawn`: `Bun.spawn` without `env`, which passes the process's own environment;
