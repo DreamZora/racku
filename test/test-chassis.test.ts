@@ -1,0 +1,238 @@
+/**
+ * Tests of the parity run's script, `scripts/test-chassis.ts`: its arguments, the runs of
+ * `bun test` that it makes, the check of its list of the tests left out, and its patterns of `-t`,
+ * which a test runs with `bun test` on a fixture file.
+ *
+ * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-script
+ * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out
+ * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#tests
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  checkList,
+  describePattern,
+  ENDING,
+  escapeTitle,
+  filesPattern,
+  HUNG,
+  LEFT_OUT,
+  type LeftOut,
+  parseArguments,
+  runsOf,
+  SET,
+} from "../scripts/test-chassis.ts";
+import { ROOT } from "./fixtures/app.ts";
+
+const dirs: string[] = [];
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+// @doc README.md#development
+describe("the script's arguments", () => {
+  test("no argument runs the chassis pass on the set and on the describe of a hung instance", () => {
+    expect(parseArguments([])).toEqual({ pass: "chassis", files: [...SET], ending: true });
+    expect(parseArguments(["--alternate"])).toEqual({
+      pass: "alternate",
+      files: [...SET],
+      ending: true,
+    });
+  });
+
+  test("paths of files of the set narrow a pass to them, with or without ./ and in any order, and test/ending.test.ts to its describe", () => {
+    expect(
+      parseArguments(["./test/metrics.test.ts", "--alternate", "test\\links.test.ts"]),
+    ).toEqual({
+      pass: "alternate",
+      files: ["test/links.test.ts", "test/metrics.test.ts"],
+      ending: false,
+    });
+    expect(parseArguments([ENDING])).toEqual({ pass: "chassis", files: [], ending: true });
+  });
+
+  test("any other argument is a usage error", () => {
+    for (const argument of ["--alternating", "streams", "test/rack.test.ts", "test/ending.ts"]) {
+      expect(parseArguments([argument])).toEqual({
+        error: `${argument} is neither --alternate, a file of the set, nor ${ENDING}`,
+      });
+    }
+  });
+
+  test("an argument that isn't --alternate, a file of the set, or test/ending.test.ts exits with code 2 before any run", async () => {
+    const run = Bun.spawn(
+      [process.execPath, join(ROOT, "scripts", "test-chassis.ts"), "test/links.test.ts", "-x"],
+      { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
+    );
+    const [code, stdout, stderr] = await Promise.all([
+      run.exited,
+      new Response(run.stdout).text(),
+      new Response(run.stderr).text(),
+    ]);
+    expect([code, stdout]).toEqual([2, ""]);
+    expect(stderr).toContain("-x is neither --alternate, a file of the set, nor");
+  });
+});
+
+describe("the runs of bun test", () => {
+  const titles = LEFT_OUT.map((entry) => entry.title);
+
+  test("a pass runs the set's files, each a path that starts with ./, then the describe of test/ending.test.ts in a run of its own", () => {
+    const runs = runsOf({ pass: "chassis", files: [...SET], ending: true });
+    expect(runs.map((run) => run.paths)).toEqual([SET.map((file) => `./${file}`), [`./${ENDING}`]]);
+    expect(runs.map((run) => run.pattern)).toEqual([
+      filesPattern(titles),
+      describePattern(titles, HUNG),
+    ]);
+    expect(runs[1]?.pattern.endsWith("a hung instance ")).toBe(true);
+  });
+
+  test("a pass that names no file of the set makes no run on files, and one that doesn't name test/ending.test.ts none on it", () => {
+    expect(runsOf({ pass: "alternate", files: [], ending: true }).map((run) => run.paths)).toEqual([
+      [`./${ENDING}`],
+    ]);
+    expect(
+      runsOf({ pass: "chassis", files: ["test/links.test.ts"], ending: false }).map(
+        (run) => run.paths,
+      ),
+    ).toEqual([["./test/links.test.ts"]]);
+  });
+
+  test("the list leaves out nine tests, the same in both runs", () => {
+    expect(LEFT_OUT.length).toBe(9);
+    const runs = runsOf({ pass: "chassis", files: [...SET], ending: true });
+    for (const run of runs) {
+      for (const title of titles) expect(run.pattern).toContain(escapeTitle(title));
+    }
+  });
+});
+
+describe("the check of the list", () => {
+  const entry: LeftOut = {
+    file: "test/links.test.ts",
+    title: "a test that differs",
+    why: ".agents/decisions/261210_082430-chassis-form.md#values-that-cross",
+    counterpart: { file: "test/chassis.test.ts", title: "what chassis does instead" },
+  };
+  const sources = (extra: Record<string, string> = {}) =>
+    new Map(
+      Object.entries({
+        "test/links.test.ts": 'test("a test that differs", () => {});',
+        "test/chassis.test.ts": 'test("what chassis does instead", () => {});',
+        ...extra,
+      }),
+    );
+  const named = `"a test that differs" of test/links.test.ts`;
+
+  test("an entry whose title appears once in its file, and whose counterpart exists, passes", () => {
+    expect(checkList([entry], sources())).toEqual([]);
+  });
+
+  test("a stale entry fails, naming it", () => {
+    expect(
+      checkList([entry], sources({ "test/links.test.ts": 'test("renamed", () => {});' })),
+    ).toEqual([`${named}: the title appears 0 times in the file, not once`]);
+  });
+
+  test("an entry found twice in its file, as when another title ends with it, fails", () => {
+    const twice =
+      'test("a test that differs", () => {});\ntest("not a test that differs", () => {});';
+    expect(checkList([entry], sources({ "test/links.test.ts": twice }))).toEqual([
+      `${named}: the title appears 2 times in the file, not once`,
+    ]);
+  });
+
+  test("an entry found in another file of the set, or in test/ending.test.ts, fails", () => {
+    expect(
+      checkList(
+        [entry],
+        sources({
+          "test/swap.test.ts": 'test("a test that differs", () => {});',
+          [ENDING]: "// a test that differs",
+        }),
+      ),
+    ).toEqual([
+      `${named}: the title appears in test/swap.test.ts too`,
+      `${named}: the title appears in ${ENDING} too`,
+    ]);
+  });
+
+  test("an entry whose counterpart doesn't exist fails", () => {
+    expect(checkList([entry], sources({ "test/chassis.test.ts": "" }))).toEqual([
+      `${named}: its counterpart "what chassis does instead" isn't in test/chassis.test.ts`,
+    ]);
+  });
+
+  test("the script's own list holds against the repository", async () => {
+    const files = new Set([
+      ...SET,
+      ENDING,
+      ...LEFT_OUT.flatMap((left) => [left.file, left.counterpart.file]),
+    ]);
+    const texts = new Map<string, string>();
+    for (const file of files) texts.set(file, await readFile(join(ROOT, file), "utf8"));
+    expect(checkList(LEFT_OUT, texts)).toEqual([]);
+  });
+});
+
+describe("the patterns", () => {
+  // The titles and the describe's label of `fixtures/pass-patterns.ts`, which this file doesn't
+  // import, since a file that imports it registers its tests.
+  const TITLES = {
+    listed: "status() lists the listeners of a device (twice)",
+    special: "a call [of] {two} parts costs $5 + tax? or 1.5 * 2 | 3 ^ 4 \\ 5",
+    plain: "a title without special characters",
+    near: "status lists the listeners of a device twice",
+    inside: "a test (kept) of the group",
+  };
+  const LABEL = "a group (of tests)";
+
+  /** Runs the fixture file with `-t pattern`, and returns the full names of the tests that ran. */
+  async function ranWith(pattern: string): Promise<{ code: number; ran: string[] }> {
+    const dir = await mkdtemp(join(tmpdir(), "racku-test-"));
+    dirs.push(dir);
+    const journal = join(dir, "ran");
+    const env: Record<string, string | undefined> = { ...process.env, RACKU_TEST_JOURNAL: journal };
+    delete env.RACKU_TEST_FORM;
+    const run = Bun.spawn(
+      [process.execPath, "test", "./test/fixtures/pass-patterns.ts", "-t", pattern],
+      { cwd: ROOT, env, stdout: "pipe", stderr: "pipe" },
+    );
+    const [code] = await Promise.all([
+      run.exited,
+      new Response(run.stdout).text(),
+      new Response(run.stderr).text(),
+    ]);
+    const text = await readFile(journal, "utf8").catch(() => "");
+    return {
+      code,
+      ran: text
+        .split("\n")
+        .filter((line) => line !== "")
+        .sort(),
+    };
+  }
+
+  const listed = [TITLES.listed, TITLES.special];
+
+  test("the pattern of the files leaves out exactly the tests whose names end with a listed title, special characters and all", async () => {
+    expect(await ranWith(filesPattern(listed))).toEqual({
+      code: 0,
+      ran: [TITLES.near, TITLES.plain, `${LABEL} ${TITLES.inside}`].sort(),
+    });
+  });
+
+  test("the pattern of a describe takes exactly the tests of the describe but the listed ones", async () => {
+    expect(await ranWith(describePattern(listed, LABEL))).toEqual({
+      code: 0,
+      ran: [`${LABEL} ${TITLES.inside}`],
+    });
+  });
+
+  test("a pattern of a describe that the file doesn't hold matches no test, which fails the run", async () => {
+    const { code, ran } = await ranWith(describePattern(listed, "a group that went"));
+    expect([code, ran]).toEqual([1, []]);
+  });
+});
