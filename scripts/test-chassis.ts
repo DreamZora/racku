@@ -64,6 +64,11 @@ export interface LeftOut {
   file: string;
   /** The test's title, which its full name ends with. */
   title: string;
+  /**
+   * For a case of `test.each`, whose title its source doesn't write out, the title as the source
+   * writes it, with the placeholders that the case fills in, such as `%s`.
+   */
+  each?: string;
   /** The section of an accepted decision that makes what it expects differ for `chassis`. */
   why: string;
   /** A test among the chassis tests that `bun test` runs, which checks what `chassis` does. */
@@ -89,6 +94,28 @@ const CANT_CROSS_FROM_OUTSIDE = {
   title:
     "a call whose input, or a result whose value, holds a SharedArrayBuffer fails at once, and the chassis device serves on",
 };
+const CHANGE_OF_FORM = ".agents/decisions/261211_025602-chassis-details.md#a-change-of-form";
+const FIFTH_BUN_BUG = ".agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does";
+
+/**
+ * A test of a change of form, whose rack states no form as it starts, and which a reload changes:
+ * in a pass, the device starts `chassis`, so the test's expectations of the `sled` instance before
+ * the change, such as its process id, aren't met, and the change that the reload asks for from
+ * `sled` isn't one, by the section that `why` names. It is one of the chassis tests itself, which
+ * `bun test` runs as its test wrote it, so it is its own counterpart.
+ */
+function changeOfForm(file: string, title: string, each?: string): LeftOut {
+  return {
+    file,
+    title,
+    ...(each === undefined ? {} : { each }),
+    why: CHANGE_OF_FORM,
+    counterpart: { file, title: each ?? title },
+  };
+}
+
+const CANT_START_IN_ITS_NEW_FORM =
+  "a change of form whose new instance can't start, by a %s swap, leaves the device serving in its form, which its swaps and resets keep, reload() reports the failure, and each reload that brings the manifest tries it again";
 
 /**
  * The list of the tests left out of both passes, and of both runs of `bun test`: only the tests
@@ -178,6 +205,66 @@ export const LEFT_OUT: readonly LeftOut[] = [
       file: "test/chassis.test.ts",
       title:
         "a chassis device whose code posts the notices of its bridge on its control port has them dropped, with one warning, keeps its child's process id, and nothing ends",
+    },
+  },
+  changeOfForm(
+    "test/changes.test.ts",
+    "an edited manifest that changes a device's form replaces it by a hot swap, from sled to chassis and back, with its state handed over and its firmware kept",
+  ),
+  changeOfForm(
+    "test/changes.test.ts",
+    'a device that declares swap: "cold" changes its form by a cold swap, with its state handed over',
+  ),
+  changeOfForm(
+    "test/changes.test.ts",
+    CANT_START_IN_ITS_NEW_FORM.replace("%s", "hot"),
+    CANT_START_IN_ITS_NEW_FORM,
+  ),
+  changeOfForm(
+    "test/changes.test.ts",
+    CANT_START_IN_ITS_NEW_FORM.replace("%s", "cold"),
+    CANT_START_IN_ITS_NEW_FORM,
+  ),
+  changeOfForm(
+    "test/changes.test.ts",
+    "a change of form reads the new firmware in the new form: a file whose loading aborts its process fails the change, naming the signal, and the device serves on in its form",
+  ),
+  changeOfForm(
+    "test/changes.test.ts",
+    "a change of form that fails, as for a configuration that holds a SharedArrayBuffer, is tried again by each reload of a scanned rack, and not by a reload of its hot-plug devices alone",
+  ),
+  changeOfForm(
+    "test/changes.test.ts",
+    "a scanned rack that gains a chassis path replaces only the instances that it covers, own copies included, and leaves the plan file as it is",
+  ),
+  changeOfForm(
+    "test/safety.test.ts",
+    "a change of form alone of a device on its known-good firmware starts no probation, a reload of its file starts the new firmware in the slot's form, and a change of form alone of a device on probation starts its probation again",
+  ),
+  changeOfForm(
+    "test/safety.test.ts",
+    "after a change of form alone, and after a restart, rollback without to starts the firmware that the device ran before its current one, in the slot's form",
+  ),
+  changeOfForm(
+    "test/safety.test.ts",
+    "after an update that changes a device's file and its form together, a crash on probation falls back to the earlier firmware in the new form",
+  ),
+  changeOfForm(
+    "test/listeners.test.ts",
+    "a change of form in an edited manifest hands the listener over, from the rack's process to the device's child and back, on its port",
+  ),
+  // A sled device's Worker runs in the test runner's process, which ends one that an uncaught
+  // exception ends with code 0, while a chassis device's Worker runs under bun in its own process,
+  // which gives code 1.
+  {
+    file: "test/reset.test.ts",
+    title:
+      "in a test's own process, a sled device's crash by an uncaught exception names exit code 0",
+    each: "in a test's own process, a sled device's crash by %s names exit code %d",
+    why: FIFTH_BUN_BUG,
+    counterpart: {
+      file: "test/chassis.test.ts",
+      title: "a crash by %s resets a chassis device, with the detail of a sled crash",
     },
   },
 ];
@@ -288,10 +375,23 @@ function count(text: string, part: string): number {
 }
 
 /**
+ * Whether `title` is a case of the `test.each` title `each`: the title with each placeholder that
+ * Bun fills in, such as `%s`, `%d`, or `%#`, filled with some text, and `%%` with `%`.
+ */
+export function isCaseOf(title: string, each: string): boolean {
+  const pattern = each
+    .split(/(%[sdifjop#%])/)
+    .map((part, i) => (i % 2 === 0 ? escapeTitle(part) : part === "%%" ? "%" : ".+?"))
+    .join("");
+  return new RegExp(`^${pattern}$`).test(title);
+}
+
+/**
  * Checks the list against the sources of the files: each entry's title appears in the source of
  * its file exactly once, as when no other test's title ends with it, and in no other file of the
  * set or {@link ENDING}; and its counterpart's title appears in the source of the counterpart's
- * file.
+ * file. For a case of `test.each`, the title as its source writes it takes the place of its title
+ * there, and the title must be a case of it.
  *
  * @param list The list.
  * @param sources The text of each file that the list names, and of each file of the set and
@@ -305,8 +405,12 @@ export function checkList(
   const problems: string[] = [];
   for (const entry of list) {
     const named = `"${entry.title}" of ${entry.file}`;
+    const written = entry.each ?? entry.title;
+    if (entry.each !== undefined && !isCaseOf(entry.title, entry.each)) {
+      problems.push(`${named}: the title isn't a case of "${entry.each}"`);
+    }
     const own = sources.get(entry.file);
-    const times = own === undefined ? 0 : count(own, entry.title);
+    const times = own === undefined ? 0 : count(own, written);
     if (times !== 1) {
       problems.push(
         own === undefined
@@ -317,7 +421,7 @@ export function checkList(
     for (const file of [...SET, ENDING]) {
       if (file === entry.file) continue;
       const text = sources.get(file);
-      if (text?.includes(entry.title)) {
+      if (text?.includes(written)) {
         problems.push(`${named}: the title appears in ${file} too`);
       }
     }
