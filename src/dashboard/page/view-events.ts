@@ -169,13 +169,15 @@ export class EventsView {
         formatTime(record.time, now),
       ),
       el("span", { class: "event-level" }, icon(level), level),
+      // The column cuts a long name, such as the path of a device's file, which names the device's
+      // records until its first boot answers, so the name's tooltip holds it whole.
       record.device === undefined
         ? el(
             "span",
             { class: "event-device rack-self", title: "An entry that the rack wrote itself" },
             "rack",
           )
-        : el("span", { class: "event-device" }, record.device),
+        : el("span", { class: "event-device", title: record.device }, record.device),
       el(
         "span",
         { class: "event-text" },

@@ -690,16 +690,19 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
         ),
       ).toBe(processGroupNote(first));
       // The events tell the child's start, with its process id: the record of a device's log
-      // entry names its file until its first boot answers, as the rack's log does.
+      // entry names its file until its first boot answers, as the rack's log does. The device's
+      // column cuts such a path, and its tooltip holds it whole.
       const started = (pid: number) =>
         `(() => {
           const item = [...document.querySelectorAll('.event-list li')].find(
             (each) => each.querySelector('.event-summary')?.textContent === ${JSON.stringify(`process ${pid} started`)},
           );
-          return item && [item.querySelector('.event-device').textContent, item.querySelector('.data').textContent];
+          const device = item?.querySelector('.event-device');
+          return item && [device.textContent, device.title, item.querySelector('.data').textContent];
         })()`;
-      const [named, data] = await page.waitFor<string[]>(started(first), SHOWN_MS);
+      const [named, title, data] = await page.waitFor<string[]>(started(first), SHOWN_MS);
       expect(named).toEndWith("counter.ts");
+      expect(title).toBe(named);
       expect(data).toBe(JSON.stringify({ pid: first }));
 
       // A restart from the page starts a new instance in a new child, whose id the page shows.
@@ -712,6 +715,7 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
       expect(second).not.toBe(first);
       await page.waitFor(`${fieldText("pid")} === ${JSON.stringify(String(second))}`, SHOWN_MS);
       expect(await page.waitFor(started(second), SHOWN_MS)).toEqual([
+        "counter",
         "counter",
         JSON.stringify({ pid: second }),
       ]);
