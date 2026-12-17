@@ -71,7 +71,7 @@ index cdb1748..82d4b7b 100644
      return [...paths];
    };
 diff --git a/src/dev.ts b/src/dev.ts
-index 9e3d862..3f0d8f1 100644
+index 9e3d862..87f3aa5 100644
 --- a/src/dev.ts
 +++ b/src/dev.ts
 @@ -85,6 +85,10 @@ export interface WatchOptions {
@@ -108,7 +108,7 @@ index 9e3d862..3f0d8f1 100644
 -      const below = options.scope === undefined ? relative : options.scope(relative, event);
 +      // PROTOTYPE: the rack's own writes start no reload.
 +      const posixPath = relative.replaceAll("\\", "/");
-+      if (process.env.PROTO_NO_RACK_RULE !== "1" && /^\.rack\/firmware(-[^/]*)?(\/|$)/.test(posixPath)) return;
++      if (process.env.PROTO_NO_RACK_RULE !== "1" && /^\.rack$|^\.rack\/firmware(-[^/]*)?(\/|$)/.test(posixPath)) return;
 +      const scoped = scope === undefined ? relative : scope(relative, event);
 +      const below = scoped === undefined && options.rest === true ? relative : scoped;
        if (below === undefined) return;

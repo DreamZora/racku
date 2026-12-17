@@ -26,21 +26,21 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - name: raw watch
+      - name: raw watch of a build's writes in .rack
         shell: bash
-        run: bun probes/raw-watch.ts "$RUNNER_TEMP/raw"
+        run: bun probes/raw-rack.ts "$RUNNER_TEMP/raw-rack"
       - name: rack watch at the base
         if: always()
         shell: bash
         run: |
-          for c in start-out dev-out start-hidden dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+          for c in start-rackplugins start-rackdir; do
             echo "::group::base $c"
             bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/base-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
-      - name: tests of rack start and rack dev with hot-plug directories at the base
+      - name: the test of a link made after the start, five times, at the base
         if: always()
-        run: bun test test/hotplug.test.ts -t "rack (start|dev) "
+        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
       - name: prototype
         if: always()
         shell: bash
@@ -49,11 +49,14 @@ jobs:
         if: always()
         shell: bash
         run: |
-          for c in start-out dev-out start-lateout dev-lateout dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+          for c in start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-hidden; do
             echo "::group::prototype $c"
             bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proto-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
+      - name: the test of a link made after the start, five times, with the prototype
+        if: always()
+        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
       - name: tests with the prototype
         if: always()
         run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts
@@ -70,21 +73,21 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - name: raw watch
+      - name: raw watch of a build's writes in .rack
         shell: bash
-        run: bun probes/raw-watch.ts "$RUNNER_TEMP/raw"
+        run: bun probes/raw-rack.ts "$RUNNER_TEMP/raw-rack"
       - name: rack watch at the base
         if: always()
         shell: bash
         run: |
-          for c in start-out dev-out start-hidden dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+          for c in start-rackplugins start-rackdir; do
             echo "::group::base $c"
             bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/base-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
-      - name: tests of rack start and rack dev with hot-plug directories at the base
+      - name: the test of a link made after the start, five times, at the base
         if: always()
-        run: bun test test/hotplug.test.ts -t "rack (start|dev) "
+        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
       - name: prototype
         if: always()
         shell: bash
@@ -93,11 +96,14 @@ jobs:
         if: always()
         shell: bash
         run: |
-          for c in start-out dev-out start-lateout dev-lateout dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+          for c in start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-hidden; do
             echo "::group::prototype $c"
             bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proto-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
+      - name: the test of a link made after the start, five times, with the prototype
+        if: always()
+        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
       - name: tests with the prototype
         if: always()
         run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts
@@ -114,21 +120,21 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - name: raw watch
+      - name: raw watch of a build's writes in .rack
         shell: bash
-        run: bun probes/raw-watch.ts "$RUNNER_TEMP/raw"
+        run: bun probes/raw-rack.ts "$RUNNER_TEMP/raw-rack"
       - name: rack watch at the base
         if: always()
         shell: bash
         run: |
-          for c in start-out dev-out start-hidden dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+          for c in start-rackplugins start-rackdir; do
             echo "::group::base $c"
             bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/base-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
-      - name: tests of rack start and rack dev with hot-plug directories at the base
+      - name: the test of a link made after the start, five times, at the base
         if: always()
-        run: bun test test/hotplug.test.ts -t "rack (start|dev) "
+        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
       - name: prototype
         if: always()
         shell: bash
@@ -137,11 +143,14 @@ jobs:
         if: always()
         shell: bash
         run: |
-          for c in start-out dev-out start-lateout dev-lateout dev-hidden start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-edited; do
+          for c in start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-hidden; do
             echo "::group::prototype $c"
             bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proto-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
+      - name: the test of a link made after the start, five times, with the prototype
+        if: always()
+        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
       - name: tests with the prototype
         if: always()
         run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts
