@@ -613,8 +613,9 @@ function killOnce(): void {
   if (killed || child === undefined || pid === undefined) return;
   killed = true;
   if (WINDOWS) {
-    // Bun ends a Windows process with TerminateProcess whatever the signal, and reports the signal
-    // that it was given, so the log names SIGKILL here too; kill() alone would name SIGTERM.
+    // Bun ends a Windows process with TerminateProcess for SIGINT, SIGTERM, SIGKILL, and SIGQUIT
+    // alike, and reports the signal that it was given, so the log names SIGKILL here too; kill()
+    // alone would name SIGTERM.
     // @decision .agents/decisions/261211_025602-chassis-details.md#the-log
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     return;
