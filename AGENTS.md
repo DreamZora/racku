@@ -162,7 +162,7 @@ Use the English identifiers in the table below consistently in code. Do not call
 | Listener | `listener` | An HTTP server, WebSocket included, that a device opens with `ctx.serve`, and that the rack hands over across swaps |
 | Firmware | `firmware` | The hashed bundle a device is packaged into |
 | FRU data | `fru` | The model, height, and `needs`/`provides` that a loaded device reports |
-| Form | `form` | `sled` (Worker), `chassis` (child process; on the branch `chassis-form`, not in executables yet) |
+| Form | `form` | `sled` (Worker), `chassis` (child process; on the branch `chassis-form`) |
 | Swap | `swap` | The process shared by insertion, removal, replacement, and hot reload |
 
 ### Hard constraints
