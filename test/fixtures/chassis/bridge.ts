@@ -24,16 +24,26 @@
  *   them;
  * - `RACKU_TEST_EARLY_EXIT`, set to an exit code, without a file: its `Bun.spawn()` calls the
  *   bridge's `onExit` with that code before it returns, as Bun's types say that it may, while the
- *   child still runs, which racku's bridge then ends; the child's own exit, later, goes nowhere.
+ *   child still runs, which racku's bridge then ends; the child's own exit, later, goes nowhere;
+ * - `RACKU_TEST_LATE_EXIT`, set to anything, without a file: its `Bun.spawn()` passes Bun's report
+ *   of the child's exit on to the bridge's `onExit` from a timer of 20 ms, once Bun has closed its
+ *   handle to the child, as a release of Bun that closed it before `onExit` would, so that on
+ *   Windows the bridge's read of the child's whole exit code fails, or finds another process;
+ * - `RACKU_TEST_OTHER_CODE`, set to an exit code, without a file: its `Bun.spawn()` passes Bun's
+ *   report of the child's exit on to the bridge's `onExit` in the same task, while Bun still holds
+ *   its handle to the child, with that code in place of the code that Bun reports, as a release of
+ *   Bun whose code agrees with neither the code that Windows gives nor its low byte would.
  *
  * The bridges of a rack's later instances find no file once one of them has removed it, and add no
- * fault. Without any of the variables, it adds none. The last two, and the kill that goes nowhere
- * in `RACKU_TEST_BRIDGE_EXIT_REPORTED`, are among the faults that the decision on the tests' faults
- * adds to the details decision's list.
+ * fault. Without any of the variables, it adds none. `RACKU_TEST_KILL_CHILD_ALONE`,
+ * `RACKU_TEST_EARLY_EXIT`, and the kill that goes nowhere in `RACKU_TEST_BRIDGE_EXIT_REPORTED` are
+ * among the faults that the decision on the tests' faults adds to the details decision's list, and
+ * the last two among those that the decision on chassis children on Windows adds to it.
  *
  * @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
  * @decision .agents/decisions/261211_025602-chassis-details.md#a-bridge-that-doesnt-end-or-ends-too-soon
  * @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#where-it-comes-first
  */
 import "../../../src/chassis/bridge.ts";
 import { existsSync, unlinkSync } from "node:fs";
@@ -46,6 +56,8 @@ const exitAtOnce = process.env.RACKU_TEST_BRIDGE_EXIT;
 const exitReported = process.env.RACKU_TEST_BRIDGE_EXIT_REPORTED;
 const killChildAlone = process.env.RACKU_TEST_KILL_CHILD_ALONE;
 const earlyExit = process.env.RACKU_TEST_EARLY_EXIT;
+const lateExit = process.env.RACKU_TEST_LATE_EXIT;
+const otherCode = process.env.RACKU_TEST_OTHER_CODE;
 
 const post = MessagePort.prototype.postMessage;
 const listen = MessagePort.prototype.addEventListener;
@@ -58,9 +70,10 @@ if (killChildAlone !== undefined && !WINDOWS) {
     kill(target < 0 && signal === "SIGKILL" ? -target : target, signal)) as typeof process.kill;
 }
 
+type Exit = (child: Bun.Subprocess, code: number | null, signal: number | null) => void;
+type Spawn = (cmd: string[], options: { onExit?: Exit }) => Bun.Subprocess;
+
 if (earlyExit !== undefined) {
-  type Exit = (child: Bun.Subprocess, code: number | null, signal: number | null) => void;
-  type Spawn = (cmd: string[], options: { onExit?: Exit }) => Bun.Subprocess;
   const spawn = Bun.spawn.bind(Bun) as unknown as Spawn;
   // The exit comes while `Bun.spawn()` hasn't returned to racku's bridge, which keeps the child
   // only once it has; the child's own exit, which Bun would report later, is left out.
@@ -69,6 +82,33 @@ if (earlyExit !== undefined) {
     options.onExit?.(child, Number(earlyExit), null);
     return child;
   };
+}
+
+/** Has racku's bridge get Bun's report of its child's exit through `pass`, in place of Bun's. */
+function passExit(
+  pass: (onExit: Exit, child: Bun.Subprocess, code: number | null, signal: number | null) => void,
+): void {
+  const spawn = Bun.spawn.bind(Bun) as unknown as Spawn;
+  (Bun as unknown as { spawn: Spawn }).spawn = (cmd, options) =>
+    spawn(cmd, {
+      ...options,
+      onExit: (child, code, signal) => {
+        if (options.onExit !== undefined) pass(options.onExit, child, code, signal);
+      },
+    });
+}
+
+if (lateExit !== undefined) {
+  // Bun closes its handle to the child once its onExit has returned, before a timer runs.
+  passExit((onExit, child, code, signal) => {
+    setTimeout(() => onExit(child, code, signal), 20);
+  });
+}
+
+if (otherCode !== undefined) {
+  passExit((onExit, child, code, signal) =>
+    onExit(child, signal === null && code !== null ? Number(otherCode) : code, signal),
+  );
 }
 
 /** The child's process id, from the bridge's report that it started the child. */

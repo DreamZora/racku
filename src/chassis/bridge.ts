@@ -12,7 +12,9 @@
  * - it ends the child when the rack asks, or for a cause of its own, by killing the child's
  *   process group on Linux and macOS, or the child on Windows, whose job object ends the rest;
  *   it reports the child's process id, its exit with the cause that names the crash, and when no
- *   process of its group runs any more.
+ *   process of its group runs any more. On Windows, it reads the whole exit code of a child that
+ *   exits with a code, which Bun gives as its low byte, and keeps Bun's code, with a warning, when
+ *   the read doesn't give it.
  *
  * Each channel stays first in, first out: the bridge forwards each message from its source's
  * handler at once, sends a request that hands over a port before it listens on the port, and holds
@@ -45,6 +47,7 @@
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#the-chassis-form
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-that-its-receiver-cant-take
  * @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#the-childs-whole-exit-code-on-windows
  */
 import { cutMessage, cutText } from "../errors.ts";
 import {
@@ -68,8 +71,10 @@ import {
   type Outcome,
   outbound,
   refusal,
+  relayEntry,
   sendFailure,
 } from "./relay.ts";
+import { type ExitCodeRead, failedText, readExitCode } from "./windows.ts";
 import {
   exitCodeText,
   type HeldEnds,
@@ -629,12 +634,20 @@ function killOnce(): void {
  * the exit, waits on Linux and macOS until no process of the group runs, which passes over those
  * that ended and that nothing reaped, and reports that its work is done.
  *
+ * On Windows, an exit that Bun reports with a code and no signal takes the child's whole code
+ * first, before the crash's detail, the kill, and the report, as {@link wholeCode} reads it.
+ *
  * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
  * @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#the-childs-whole-exit-code-on-windows
  */
-function childExited(code: number | null, signal: NodeJS.Signals | number | null): void {
+function childExited(reported: number | null, signal: NodeJS.Signals | number | null): void {
   if (exited) return;
   exited = true;
+  const code =
+    WINDOWS && signal === null && reported !== null && pid !== undefined
+      ? wholeCode(pid, reported)
+      : reported;
   const named = signal === null ? null : typeof signal === "number" ? `signal ${signal}` : signal;
   const own =
     named !== null
@@ -647,6 +660,57 @@ function childExited(code: number | null, signal: NodeJS.Signals | number | null
   killOnce();
   report(code, named, WINDOWS ? "job" : "killed");
   void settle();
+}
+
+/**
+ * The whole exit code of the Windows child `pid`, whose exit Bun reported with `code`: read in the
+ * same task as Bun's report, while Bun still holds its handle to the child, since Bun 1.4.4 and
+ * 1.4.5 give an exit code's low byte only, the sixth Bun bug under watch, so that `0xC0000005`
+ * would read as 5. When the read doesn't give it, the code stays Bun's, and the bridge warns
+ * first, before the entry of the child's exit, which follows its report.
+ *
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#the-childs-whole-exit-code-on-windows
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#a-sixth-bug-of-buns-under-watch
+ */
+function wholeCode(pid: number, code: number): number {
+  const read = readExitCode(pid, code);
+  if (read.kind === "whole") return read.code;
+  post(unreadWarning(pid, code, read));
+  return code;
+}
+
+/**
+ * The warning of a read of a child's whole exit code that didn't give it, which the rack logs for
+ * the device: the code is Bun's, which may be its low byte, and why.
+ *
+ * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#observation
+ */
+function unreadWarning(
+  pid: number,
+  code: number,
+  read: Exclude<ExitCodeRead, { kind: "whole" }>,
+): LogNotice {
+  let why: string;
+  let data: object;
+  switch (read.kind) {
+    case "failed":
+      why = failedText(read.failed);
+      data = { pid, code, call: read.failed.call, error: read.failed.error };
+      break;
+    case "running":
+      why = "a process with its id still runs";
+      data = { pid, code, running: true };
+      break;
+    case "disagrees":
+      why = `Windows gave ${exitCodeText(read.whole)}, which doesn't agree with it`;
+      data = { pid, code, whole: read.whole };
+      break;
+  }
+  return relayEntry(
+    "warn",
+    `process ${pid}: its whole exit code wasn't read, so its code is Bun's, ${exitCodeText(code)}, which may be its low byte: ${why}`,
+    data,
+  );
 }
 
 /** Waits until no process of the child's group runs, then reports that the bridge's work is done. */

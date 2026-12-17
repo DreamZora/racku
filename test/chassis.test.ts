@@ -822,10 +822,11 @@ describe("crashes", () => {
 
   // Windows ends a process with a 32-bit exit code, such as an access violation's, 0xC0000005,
   // which the detail writes in hexadecimal; the child ends so through TerminateProcess, which no
-  // handler of Bun's sees. It runs only in the Windows job of check.yml, which shows whether Bun
-  // gives such a code whole.
+  // handler of Bun's sees. Bun 1.4.4 and 1.4.5 give its low byte only, 5, so the bridge reads the
+  // whole code from Windows, which agrees with Bun's low byte, without a warning.
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#the-childs-whole-exit-code-on-windows
   test.skipIf(!WINDOWS)(
     "on Windows, a chassis child that ends with the exit code 0xC0000005 crashes with that code in hexadecimal",
     async () => {
@@ -840,8 +841,110 @@ describe("crashes", () => {
         `nat crashed: process ${pid} exited with code 0xC0000005`,
       ]);
       expect(
-        entries(rec, new RegExp(`^process ${pid} exited`)).map((entry) => entry.message),
-      ).toEqual([`process ${pid} exited with code 0xC0000005; its job object ends the rest`]);
+        entries(rec, new RegExp(`^process ${pid}( |:)`)).map(({ message, data }) => ({
+          message,
+          data,
+        })),
+      ).toEqual([
+        { message: `process ${pid} started`, data: { pid } },
+        {
+          message: `process ${pid} exited with code 0xC0000005; its job object ends the rest`,
+          data: { pid, code: 0xc0000005 },
+        },
+      ]);
+    },
+    20_000,
+  );
+
+  // The test bridge passes Bun's report of the child's exit on from a timer, once Bun has closed
+  // its handle to the child, as a release of Bun that closed it before onExit would: the bridge's
+  // read of the whole code fails, as OpenProcess finds no process with the id, or finds another
+  // one, should Windows have given the id to it, so the crash names Bun's code, the low byte of
+  // 0xC0000005, after the bridge's warning.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#the-childs-whole-exit-code-on-windows
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#observation
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#tests
+  test.skipIf(!WINDOWS)(
+    "on Windows, a chassis child's exit that reaches the bridge once Bun has closed its handle to the child crashes with Bun's code, after the bridge's warning that the code may be its low byte",
+    async () => {
+      process.env.RACKU_TEST_LATE_EXIT = "1";
+      setSeams({ bridgeUrl: pathToFileURL(join(FIXTURES, "chassis", "bridge.ts")).href });
+      try {
+        const { running, rec } = await startRack(
+          { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+          { watchdog: 0 },
+        );
+        const pid = running.status()[0]?.pid as number;
+        await running.call("nat.native", "terminate", 0xc0000005);
+        await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+        expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
+          `nat crashed: process ${pid} exited with code 5`,
+        ]);
+        const told = entries(rec, new RegExp(`^process ${pid}( |:)`));
+        expect(told.map((entry) => entry.message.replace(/error \d+$/, "error <n>"))).toEqual([
+          `process ${pid} started`,
+          expect.stringMatching(
+            new RegExp(
+              `^process ${pid}: its whole exit code wasn't read, so its code is Bun's, 5, which may be its low byte: (OpenProcess failed with error <n>|a process with its id still runs)$`,
+            ),
+          ),
+          `process ${pid} exited with code 5; its job object ends the rest`,
+        ]);
+        expect(told[1]).toMatchObject({ level: "warn", device: "nat" });
+        expect(told[1]?.data).toEqual(
+          told[1]?.message.endsWith("still runs")
+            ? { pid, code: 5, running: true }
+            : { pid, code: 5, call: "OpenProcess", error: expect.any(Number) },
+        );
+      } finally {
+        delete process.env.RACKU_TEST_LATE_EXIT;
+      }
+    },
+    20_000,
+  );
+
+  // The test bridge passes Bun's report of the child's exit on in the same task, while Bun still
+  // holds its handle to the child, with 6 in place of Bun's 5, as a release of Bun whose code agrees
+  // with neither the code that Windows gives nor its low byte would: the bridge keeps the code that
+  // it got, and warns with the code that Windows gave.
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#the-childs-whole-exit-code-on-windows
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#observation
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#tests
+  test.skipIf(!WINDOWS)(
+    "on Windows, a chassis child's exit that reaches the bridge with a code that agrees with neither the code that Windows gives nor its low byte crashes with that code, after the bridge's warning with the code that Windows gave",
+    async () => {
+      process.env.RACKU_TEST_OTHER_CODE = "6";
+      setSeams({ bridgeUrl: pathToFileURL(join(FIXTURES, "chassis", "bridge.ts")).href });
+      try {
+        const { running, rec } = await startRack(
+          { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) } },
+          { watchdog: 0 },
+        );
+        const pid = running.status()[0]?.pid as number;
+        await running.call("nat.native", "terminate", 0xc0000005);
+        await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
+        expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
+          `nat crashed: process ${pid} exited with code 6`,
+        ]);
+        expect(entries(rec, new RegExp(`^process ${pid}( |:)`))).toEqual([
+          expect.objectContaining({ message: `process ${pid} started` }),
+          {
+            time: expect.any(Number),
+            level: "warn",
+            device: "nat",
+            message: `process ${pid}: its whole exit code wasn't read, so its code is Bun's, 6, which may be its low byte: Windows gave 0xC0000005, which doesn't agree with it`,
+            data: { pid, code: 6, whole: 0xc0000005 },
+          },
+          expect.objectContaining({
+            message: `process ${pid} exited with code 6; its job object ends the rest`,
+            data: { pid, code: 6 },
+          }),
+        ]);
+      } finally {
+        delete process.env.RACKU_TEST_OTHER_CODE;
+      }
     },
     20_000,
   );
@@ -1110,10 +1213,13 @@ describe("the child's first message", () => {
   // The test bridge's `Bun.spawn()` calls `onExit` before it returns, as Bun's types say that it
   // may, while its child still runs: the bridge takes the exit once it has kept the child and
   // reported its process id, so the detail names the process, the log tells its start before its
-  // exit, and the bridge ends its group, and on Linux and macOS waits for it.
+  // exit, and the bridge ends its group, and on Linux and macOS waits for it. On Windows, the
+  // bridge's read of the child's whole exit code comes first, before its kill of the child, and
+  // finds the child running, so it warns, between the child's start and its exit.
   // @decision .agents/decisions/261216_002012-chassis-test-faults.md#decision
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
+  // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#tests
   test("a child's exit that Bun reports before spawn() returns fails the start naming the child's process, which the log starts before it ends, and the child no longer runs", async () => {
     process.env.RACKU_TEST_EARLY_EXIT = "3";
     setSeams({ bridgeUrl: pathToFileURL(join(FIXTURES, "chassis", "bridge.ts")).href });
@@ -1135,6 +1241,18 @@ describe("the child's first message", () => {
       const started = at(new RegExp(`^process ${pid} started$`));
       expect(started).toBeGreaterThanOrEqual(0);
       expect(at(new RegExp(`^process ${pid} exited with code 3`))).toBeGreaterThan(started);
+      if (WINDOWS) {
+        const warned = at(new RegExp(`^process ${pid}: `));
+        expect(rec.logs[warned]).toEqual({
+          time: expect.any(Number),
+          level: "warn",
+          device: "nat",
+          message: `process ${pid}: its whole exit code wasn't read, so its code is Bun's, 3, which may be its low byte: a process with its id still runs`,
+          data: { pid, code: 3, running: true },
+        });
+        expect(warned).toBeGreaterThan(started);
+        expect(at(new RegExp(`^process ${pid} exited with code 3`))).toBeGreaterThan(warned);
+      }
       if (WINDOWS) await waitFor(() => !exists(pid), 10_000);
       else expect([undefined, "Z"]).toContain(await stateOf(pid));
     } finally {
