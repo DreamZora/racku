@@ -1331,32 +1331,64 @@ describe("a chassis device in an executable", () => {
   }, 60_000);
 
   // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
-  test("runs each device of a scanned rack in the form that its chassis paths give it under rack start, a standard device sled under .", async () => {
+  test("runs each device of a scanned rack, own copies included, in the form that its chassis paths and specs give it under rack start, a standard device sled under . unless its spec gives chassis", async () => {
     const scanned = await tempApp();
     try {
       await scanned.write(
         "rack.ts",
         `import { rack } from "racku";
-import { httpPanel } from "racku/std";
+import { httpPanel, memkv } from "racku/std";
 
 export default rack("paths", {
-  devices: ["./devices", httpPanel({ port: 0, routes: { "/*": "hello.http" } })],
+  devices: [
+    "./devices",
+    httpPanel({ port: 0, routes: { "/*": "hello.http" } }),
+    memkv({ name: "cache", form: "chassis" }),
+  ],
   chassis: JSON.parse(process.env.CHASSIS_PATHS ?? "[]"),
-  roots: ["http-panel"],
+  roots: ["http-panel", "cache"],
+  use: { "kv/v1": "store" },
   config: { hello: { name: "world" } },
 });
 `,
       );
       await scanned.write("devices/store.ts", storeSource());
-      await scanned.write("devices/hello.ts", helloSource("packaged"));
+      // Beside the shared store, hello owns a copy of it.
+      await scanned.write(
+        "devices/hello.ts",
+        helloSource("packaged", {
+          imports: 'import { own } from "racku";',
+          needs: ", copy: own(Kv)",
+        }),
+      );
       const compile = new Cli(["compile", "rack.ts", "--outfile", "paths"], scanned.dir);
       if ((await compile.exited()) !== 0) throw new Error(compile.output);
       const executable = join(scanned.dir, WINDOWS ? "paths.exe" : "paths");
       const formsOf = (devices: SlotStatus[]) =>
         Object.fromEntries(devices.map((slot) => [slot.name, slot.form ?? "sled"]));
+      // The standard devices lie outside the app's files, which . covers: the panel runs sled, and
+      // the memkv() whose spec gives chassis runs chassis.
       const cases: [string[], Record<string, string>][] = [
-        [["devices/hello.ts"], { store: "sled", hello: "chassis", "http-panel": "sled" }],
-        [["."], { store: "chassis", hello: "chassis", "http-panel": "sled" }],
+        [
+          ["devices/hello.ts"],
+          {
+            store: "sled",
+            "hello-copy": "sled",
+            hello: "chassis",
+            "http-panel": "sled",
+            cache: "chassis",
+          },
+        ],
+        [
+          ["."],
+          {
+            store: "chassis",
+            "hello-copy": "chassis",
+            hello: "chassis",
+            "http-panel": "sled",
+            cache: "chassis",
+          },
+        ],
       ];
       for (const [paths, forms] of cases) {
         const env = { CHASSIS_PATHS: JSON.stringify(paths) };
