@@ -100,8 +100,8 @@ describe("the runs of bun test", () => {
     ).toEqual([["./test/links.test.ts"]]);
   });
 
-  test("the list leaves out nine tests, the same in both runs", () => {
-    expect(LEFT_OUT.length).toBe(9);
+  test("the list leaves out ten tests, the same in both runs", () => {
+    expect(LEFT_OUT.length).toBe(10);
     const runs = runsOf({ pass: "chassis", files: [...SET], ending: true });
     for (const run of runs) {
       for (const title of titles) expect(run.pattern).toContain(escapeTitle(title));

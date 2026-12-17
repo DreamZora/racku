@@ -71,6 +71,7 @@ export interface LeftOut {
 }
 
 const ENDING_AND_CRASHES = ".agents/decisions/261210_082430-chassis-form.md#ending-and-crashes";
+const OBSERVATION = ".agents/decisions/261210_082430-chassis-form.md#observation";
 const COUNTERS_LAG = ".agents/decisions/261211_025602-chassis-details.md#bounds";
 const VALUES_THAT_CROSS = ".agents/decisions/261210_082430-chassis-form.md#values-that-cross";
 const BLOCKED_AND_BITTEN = {
@@ -165,6 +166,19 @@ export const LEFT_OUT: readonly LeftOut[] = [
     title: "a SharedArrayBuffer in an event is shared with the subscribers",
     why: VALUES_THAT_CROSS,
     counterpart: CANT_CROSS_BETWEEN_DEVICES,
+  },
+  // A chassis slot reports its form and its child's process id, and the log tells the child's
+  // start, which the test of a sled device expects none of.
+  {
+    file: "test/control-channel.test.ts",
+    title:
+      "a sled device that posts the notices of a chassis bridge on its control port is dropped as foreign, with one warning, and gets no process id, and nothing ends",
+    why: OBSERVATION,
+    counterpart: {
+      file: "test/chassis.test.ts",
+      title:
+        "a chassis device whose code posts the notices of its bridge on its control port has them dropped, with one warning, keeps its child's process id, and nothing ends",
+    },
   },
 ];
 
