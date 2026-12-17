@@ -211,6 +211,7 @@ Read [Decision records](.agents/decisions/261112_035939-decision-records.md) and
 4. Put tests and implementation in the same change, using `bun:test`. See the global rules for how documented capabilities map to tests.
 5. Run the checks closest to the change first, then widen them with the scope; see [Commands](#commands). Report only commands that actually ran, with their results.
    - CI runs only for pushes to `main` and manual runs, so `bun run check` before each commit is what checks a branch. A change to platform behavior, such as paths, sockets, signals, or file modes, needs a manual run on its branch before it merges; ask the user to start one.
+   - Before a commit that changes `src/` other than `src/ai/` and `src/dashboard/`, `test/fixtures/`, a file of the set that `scripts/test-chassis.ts` lists, `test/ending.test.ts`, or `scripts/test-chassis.ts`, run `bun run test:chassis` after `bun run check`; before one that changes `src/chassis/`, run `bun run test:chassis --alternate` too, as [Locally](.agents/decisions/261211_024803-chassis-parity-in-ci.md#locally) decides. Never run a pass beside `bun test`, or beside another pass, in one checkout: `test/fixtures/app.ts` removes `test/fixtures/.rack` as it loads, under the other run's firmware.
    - The installer workflow, `net-tool.yml`, needs no asking: the Agent starts its runs by the rule of [When the workflow runs](.agents/decisions/261120_203926-net-tool-installers.md#when-the-workflow-runs), which the user left to it, and says why in its report.
 6. Finish by updating `## Implementation` in the affected decisions and the documentation they affect, in `README.md` and `docs/`. A test that confirms what a section of the documentation says names it as `@doc <document>#<anchor>`, and every section of `docs/guides/` and `docs/reference/` needs such a test, as [A README that explains racku, and complete documentation that tests hold to the code](.agents/decisions/261119_055008-documentation.md#tests-that-hold-the-documentation) decides; `bun run check:docs` checks it. Commits follow the global rules and list the relevant decisions in `Context:`.
 
@@ -242,6 +243,9 @@ Read [Decision records](.agents/decisions/261112_035939-decision-records.md) and
 | Check the documentation, its links, and the `@doc` references of tests | `bun run check:docs` |
 | Render the README's image from `docs/images/rack.html`, and write its hash into the README | `bun run render:images` |
 | Run the type check, lint, decision gate, documentation gate, and tests in order | `bun run check` |
+| Run the parity run's set again with every device `chassis`, the chassis pass | `bun run test:chassis` |
+| Run the set again with each rack's devices `chassis` and `sled` in turn, the alternating pass | `bun run test:chassis --alternate` |
+| Run a pass on some files of its set only | `bun run test:chassis [--alternate] test/links.test.ts` |
 | Run the example app | `bun src/cli.ts start examples/shop-api/rack.ts` |
 | Run the example app with hot reload | `bun src/cli.ts dev examples/shop-api/rack.ts` |
 | Serve the dashboard of the running example app | `bun src/cli.ts dashboard --dir examples/shop-api` |
@@ -350,10 +354,13 @@ skills/racku/        the skill for agents that build apps on racku, which apps c
                      node_modules; it names documents by their path in an app, such as
                      node_modules/racku/docs/concepts.md, which bun run check:docs checks
 scripts/             project scripts: check-decisions.ts, the decision gate; check-docs.ts, the
-                     documentation gate; markdown.ts, the headings and anchors both read; and
-                     render-images.ts, which renders the README's image
-.github/workflows/   check.yml, the CI jobs on Linux, macOS, and Windows; net-tool.yml, which
-                     builds net-tool's installers on the three and smoke-tests them
+                     documentation gate; markdown.ts, the headings and anchors both read;
+                     render-images.ts, which renders the README's image; and test-chassis.ts, the
+                     parity run, which runs its set of suites again through the switch of
+                     test/fixtures/forms.ts, with its list of the tests that it leaves out
+.github/workflows/   check.yml, the CI jobs on Linux, macOS, and Windows, with the parity run's
+                     passes; net-tool.yml, which builds net-tool's installers on the three and
+                     smoke-tests them
 .github/ISSUE_TEMPLATE/  the issue forms: trial, bug, documentation, and feature
 .agents/decisions/   decision records, stored flat as <YYMMDD>_<hhmmss>-<topic>.md
 .agents/trials/      trial apps that agents build from the skill and the documentation alone;
