@@ -18,6 +18,7 @@ import {
   ENDING,
   escapeTitle,
   filesPattern,
+  fillsOf,
   HUNG,
   isCaseOf,
   LEFT_OUT,
@@ -170,8 +171,10 @@ describe("the check of the list", () => {
   test("an entry of a case of test.each is found by the title as its source writes it, of which its title must be a case", () => {
     const each = "a %s test that differs by %d (%#) at 100%%";
     const of = (title: string): LeftOut => ({ ...entry, title, each });
-    const written = sources({ "test/links.test.ts": `test.each(cases)(${JSON.stringify(each)})` });
+    const call = `test.each([["hot", 3], ["cold", 4]] as const)(${JSON.stringify(each)}, () => {});`;
+    const written = sources({ "test/links.test.ts": call });
     expect(checkList([of("a hot test that differs by 3 (0) at 100%")], written)).toEqual([]);
+    expect(checkList([of("a cold test that differs by 4 (1) at 100%")], written)).toEqual([]);
     expect(checkList([of("a hot test that differs by 3 (0) at 100%")], sources())).toEqual([
       `"a hot test that differs by 3 (0) at 100%" of test/links.test.ts: the title appears 0 times in the file, not once`,
     ]);
@@ -181,13 +184,67 @@ describe("the check of the list", () => {
     expect(
       checkList(
         [of("a hot test that differs by 3 (0) at 100%")],
-        sources({
-          "test/links.test.ts": `test.each(cases)(${JSON.stringify(each)})`,
-          "test/swap.test.ts": `test.each(cases)(${JSON.stringify(each)})`,
-        }),
+        sources({ "test/links.test.ts": call, "test/swap.test.ts": call }),
       ),
     ).toEqual([
       `"a hot test that differs by 3 (0) at 100%" of test/links.test.ts: the title appears in test/swap.test.ts too`,
+    ]);
+  });
+
+  test("an entry of a case of test.each whose own title appears in another file of the set, in test/ending.test.ts, or written out in its file fails", () => {
+    const each = "a crash by %s names exit code %d";
+    const title = "a crash by an uncaught exception names exit code 0";
+    const listed: LeftOut = { ...entry, title, each };
+    const call = `test.each([["an uncaught exception", 0], ["a rejection", 0]] as const)(${JSON.stringify(each)}, () => {});`;
+    const named = `"${title}" of test/links.test.ts`;
+    // A test of another file whose title ends with the case's would be left out of the passes too.
+    expect(
+      checkList(
+        [listed],
+        sources({
+          "test/links.test.ts": call,
+          "test/swap.test.ts": `test("after a swap, ${title}", () => {});`,
+          [ENDING]: `// ${title}`,
+        }),
+      ),
+    ).toEqual([
+      `${named}: the title appears in test/swap.test.ts too`,
+      `${named}: the title appears in ${ENDING} too`,
+    ]);
+    expect(
+      checkList(
+        [listed],
+        sources({ "test/links.test.ts": `${call}\ntest("under rack start, ${title}", () => {});` }),
+      ),
+    ).toEqual([`${named}: the file writes the title out, besides its test.each`]);
+  });
+
+  test("an entry of a case of test.each whose table no longer holds the case is stale, as is one whose title no test.each writes", () => {
+    const each = "a change by a %s swap, with code %d";
+    const of = (title: string): LeftOut => ({ ...entry, title, each });
+    const call = (table: string) =>
+      sources({ "test/links.test.ts": `test.each(${table})(${JSON.stringify(each)}, () => {});` });
+    expect(checkList([of("a change by a hot swap, with code 0")], call('[["hot", 0]]'))).toEqual(
+      [],
+    );
+    expect(checkList([of("a change by a hot swap, with code 0")], call('[["cold", 0]]'))).toEqual([
+      `"a change by a hot swap, with code 0" of test/links.test.ts: the table of its test.each holds no case of "hot"`,
+    ]);
+    expect(checkList([of("a change by a hot swap, with code 1")], call('[["hot", 10]]'))).toEqual([
+      `"a change by a hot swap, with code 1" of test/links.test.ts: the table of its test.each holds no case of "1"`,
+    ]);
+    // A table that the call names by a variable lies elsewhere, so the check finds no case there.
+    expect(checkList([of("a change by a hot swap, with code 0")], call("CASES"))).toEqual([
+      `"a change by a hot swap, with code 0" of test/links.test.ts: the table of its test.each holds no case of "hot"`,
+      `"a change by a hot swap, with code 0" of test/links.test.ts: the table of its test.each holds no case of "0"`,
+    ]);
+    expect(
+      checkList(
+        [of("a change by a hot swap, with code 0")],
+        sources({ "test/links.test.ts": `test(${JSON.stringify(each)}, () => {});` }),
+      ),
+    ).toEqual([
+      `"a change by a hot swap, with code 0" of test/links.test.ts: no test.each in the file writes "${each}"`,
     ]);
   });
 
@@ -199,6 +256,14 @@ describe("the check of the list", () => {
     expect(isCaseOf("so by an exception, code 0", "by %s, code %d")).toBe(false);
     expect(isCaseOf("at 100%", "at 100%%")).toBe(true);
     expect(isCaseOf("at 100x", "at 100%%")).toBe(false);
+    expect(
+      fillsOf("by an uncaught exception, code 0 (2) at 100%", "by %s, code %d (%#) at 100%%"),
+    ).toEqual([
+      { placeholder: "%s", text: "an uncaught exception" },
+      { placeholder: "%d", text: "0" },
+      { placeholder: "%#", text: "2" },
+    ]);
+    expect(fillsOf("by an exception, kode 0", "by %s, code %d")).toBeUndefined();
   });
 
   test("the script's own list holds against the repository", async () => {

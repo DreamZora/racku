@@ -66,7 +66,8 @@ export interface LeftOut {
   title: string;
   /**
    * For a case of `test.each`, whose title its source doesn't write out, the title as the source
-   * writes it, with the placeholders that the case fills in, such as `%s`.
+   * writes it, with the placeholders that the case fills in, such as `%s`. The call writes its
+   * table before the title, where the check of the list finds the case.
    */
   each?: string;
   /** The section of an accepted decision that makes what it expects differ for `chassis`. */
@@ -374,29 +375,89 @@ function count(text: string, part: string): number {
   return found;
 }
 
+/** A placeholder that Bun fills in a title of `test.each`, or `%%`, which it gives as `%`. */
+const PLACEHOLDER = /(%[sdifjop#%])/;
+
+/**
+ * The placeholders whose fills a table of `test.each` writes as they read in a title: a string, as
+ * a literal, or a number. `%#` gives a case's index, and `%j`, `%o`, and `%p` format its value.
+ */
+const WRITTEN_FILLS: readonly string[] = ["%s", "%d", "%i", "%f"];
+
+/** One placeholder of a title of `test.each`, and the text that a case fills it with. */
+export interface Fill {
+  placeholder: string;
+  text: string;
+}
+
+/**
+ * The texts that `title` fills the placeholders of the `test.each` title `each` with: each
+ * placeholder that Bun fills in, such as `%s`, `%d`, or `%#`, with some text, and `%%` with `%`.
+ *
+ * @returns Each placeholder with its text, in order; `undefined` when `title` isn't a case of
+ *   `each`.
+ */
+export function fillsOf(title: string, each: string): Fill[] | undefined {
+  const placeholders: string[] = [];
+  const pattern = each
+    .split(PLACEHOLDER)
+    .map((part, i) => {
+      if (i % 2 === 0) return escapeTitle(part);
+      if (part === "%%") return "%";
+      placeholders.push(part);
+      return "(.+?)";
+    })
+    .join("");
+  const match = new RegExp(`^${pattern}$`).exec(title);
+  if (match === null) return undefined;
+  return placeholders.map((placeholder, i) => ({ placeholder, text: match[i + 1] ?? "" }));
+}
+
 /**
  * Whether `title` is a case of the `test.each` title `each`: the title with each placeholder that
  * Bun fills in, such as `%s`, `%d`, or `%#`, filled with some text, and `%%` with `%`.
  */
 export function isCaseOf(title: string, each: string): boolean {
-  const pattern = each
-    .split(/(%[sdifjop#%])/)
-    .map((part, i) => (i % 2 === 0 ? escapeTitle(part) : part === "%%" ? "%" : ".+?"))
-    .join("");
-  return new RegExp(`^${pattern}$`).test(title);
+  return fillsOf(title, each) !== undefined;
+}
+
+/**
+ * The source of the table of the `test.each` whose title `source` writes at `at`: from the last
+ * `.each(` before the title to the title. A table that the call names by a variable lies elsewhere,
+ * so none of its cases is found there.
+ */
+function tableBefore(source: string, at: number): string | undefined {
+  const start = source.lastIndexOf(".each(", at);
+  return start === -1 ? undefined : source.slice(start, at);
+}
+
+/** Whether a table's source writes a fill: as a string literal, or, for a number, as one. */
+function writesFill(table: string, text: string): boolean {
+  if ([`"${text}"`, `'${text}'`, `\`${text}\``].some((literal) => table.includes(literal))) {
+    return true;
+  }
+  return (
+    /^-?\d+(?:\.\d+)?$/.test(text) &&
+    new RegExp(`(?<![\\w.])${escapeTitle(text)}(?![\\w.])`).test(table)
+  );
 }
 
 /**
  * Checks the list against the sources of the files: each entry's title appears in the source of
  * its file exactly once, as when no other test's title ends with it, and in no other file of the
  * set or {@link ENDING}; and its counterpart's title appears in the source of the counterpart's
- * file. For a case of `test.each`, the title as its source writes it takes the place of its title
- * there, and the title must be a case of it.
+ * file.
+ *
+ * For a case of `test.each`, the title as its source writes it takes the place of its title there,
+ * and the title must be a case of it. The case's own title appears neither in its file, where
+ * another test's title could end with it, nor in another file of the set or {@link ENDING}, and
+ * the table of its `test.each`, written before its title, holds each text that the case fills a
+ * string or a number with, so that a case that the table no longer holds is stale.
  *
  * @param list The list.
  * @param sources The text of each file that the list names, and of each file of the set and
  *   {@link ENDING}, by its path from the root; a file that is missing has none.
- * @returns One problem for each entry that fails, naming it.
+ * @returns One problem for each failure of an entry, naming it.
  */
 export function checkList(
   list: readonly LeftOut[],
@@ -406,7 +467,8 @@ export function checkList(
   for (const entry of list) {
     const named = `"${entry.title}" of ${entry.file}`;
     const written = entry.each ?? entry.title;
-    if (entry.each !== undefined && !isCaseOf(entry.title, entry.each)) {
+    const fills = entry.each === undefined ? [] : fillsOf(entry.title, entry.each);
+    if (fills === undefined) {
       problems.push(`${named}: the title isn't a case of "${entry.each}"`);
     }
     const own = sources.get(entry.file);
@@ -417,11 +479,25 @@ export function checkList(
           ? `${named}: the file doesn't exist`
           : `${named}: the title appears ${times} times in the file, not once`,
       );
+    } else if (own !== undefined && entry.each !== undefined) {
+      if (own.includes(entry.title)) {
+        problems.push(`${named}: the file writes the title out, besides its test.each`);
+      }
+      const table = tableBefore(own, own.indexOf(written));
+      if (table === undefined) {
+        problems.push(`${named}: no test.each in the file writes "${entry.each}"`);
+      } else {
+        for (const fill of fills ?? []) {
+          if (WRITTEN_FILLS.includes(fill.placeholder) && !writesFill(table, fill.text)) {
+            problems.push(`${named}: the table of its test.each holds no case of "${fill.text}"`);
+          }
+        }
+      }
     }
     for (const file of [...SET, ENDING]) {
       if (file === entry.file) continue;
       const text = sources.get(file);
-      if (text?.includes(written)) {
+      if (text?.includes(written) || text?.includes(entry.title)) {
         problems.push(`${named}: the title appears in ${file} too`);
       }
     }
