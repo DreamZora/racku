@@ -1,0 +1,100 @@
+# A probe of P4's review fixes on the three systems: the tests of the switch and the script,
+# three times each, then a narrowed pass through runPass(), and the whole chassis pass, with the
+# alternating pass on Linux.
+name: probe-p4
+
+on:
+  push:
+    branches: ['probe/chassis-p4']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - name: the tests of the switch and the script, three times
+        shell: bash
+        run: |
+          code=0
+          for i in 1 2 3; do
+            bun test ./test/test-chassis.test.ts ./test/forms.test.ts > "$RUNNER_TEMP/out.txt" 2>&1 || code=1
+            grep -E "^\(fail\)|^ [0-9]+ (pass|fail)$|^Ran |error:" "$RUNNER_TEMP/out.txt" || true
+          done
+          exit $code
+      - name: a narrowed chassis pass
+        run: bun run test:chassis test/backlogs.test.ts test/ending.test.ts
+      - name: the chassis pass
+        if: ${{ !cancelled() }}
+        run: bun run test:chassis
+      - name: the alternating pass
+        if: ${{ !cancelled() }}
+        run: bun run test:chassis --alternate
+
+  macos:
+    name: macOS
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - name: the tests of the switch and the script, three times
+        shell: bash
+        run: |
+          code=0
+          for i in 1 2 3; do
+            bun test ./test/test-chassis.test.ts ./test/forms.test.ts > "$RUNNER_TEMP/out.txt" 2>&1 || code=1
+            grep -E "^\(fail\)|^ [0-9]+ (pass|fail)$|^Ran |error:" "$RUNNER_TEMP/out.txt" || true
+          done
+          exit $code
+      - name: a narrowed chassis pass
+        run: bun run test:chassis test/backlogs.test.ts test/ending.test.ts
+      - name: the chassis pass
+        if: ${{ !cancelled() }}
+        run: bun run test:chassis
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - name: the tests of the switch and the script, three times
+        shell: bash
+        run: |
+          code=0
+          for i in 1 2 3; do
+            bun test ./test/test-chassis.test.ts ./test/forms.test.ts > "$RUNNER_TEMP/out.txt" 2>&1 || code=1
+            grep -E "^\(fail\)|^ [0-9]+ (pass|fail)$|^Ran |error:" "$RUNNER_TEMP/out.txt" || true
+          done
+          exit $code
+      - name: a narrowed chassis pass
+        run: bun run test:chassis test/backlogs.test.ts test/ending.test.ts
+      - name: the chassis pass
+        if: ${{ !cancelled() }}
+        run: bun run test:chassis
