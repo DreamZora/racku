@@ -358,9 +358,8 @@ scripts/             project scripts: check-decisions.ts, the decision gate; che
                      render-images.ts, which renders the README's image; and test-chassis.ts, the
                      parity run, which runs its set of suites again through the switch of
                      test/fixtures/forms.ts, with its list of the tests that it leaves out
-.github/workflows/   check.yml, the CI jobs on Linux, macOS, and Windows, with the parity run's
-                     passes; net-tool.yml, which builds net-tool's installers on the three and
-                     smoke-tests them
+.github/workflows/   check.yml, the CI jobs on Linux, macOS, and Windows; net-tool.yml, which
+                     builds net-tool's installers on the three and smoke-tests them
 .github/ISSUE_TEMPLATE/  the issue forms: trial, bug, documentation, and feature
 .agents/decisions/   decision records, stored flat as <YYMMDD>_<hhmmss>-<topic>.md
 .agents/trials/      trial apps that agents build from the skill and the documentation alone;
