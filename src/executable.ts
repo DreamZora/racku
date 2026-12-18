@@ -49,6 +49,16 @@ const VALUE_FLAGS = new Set([
 ]);
 
 /**
+ * Whether an argument of the command line holds the argument that makes the executable run as a
+ * chassis host: whole, with a value of its own, or as the value of a flag after its `=`.
+ */
+function isHostArgument(arg: string): boolean {
+  if (arg === HOST_ARGUMENT || arg.startsWith(`${HOST_ARGUMENT}=`)) return true;
+  const equals = arg.indexOf("=");
+  return arg.startsWith("--") && equals !== -1 && arg.slice(equals + 1) === HOST_ARGUMENT;
+}
+
+/**
  * Runs the executable's command line. The executable's main module calls it, after the prelude
  * that `rack compile` writes installed the executable's `import.meta` paths.
  *
@@ -79,9 +89,10 @@ export async function runExecutable(
     process.exit(2);
   };
   const args = process.argv.slice(2);
-  // Anywhere but first, such as after a command or as a flag's value, or with a value of its own.
+  // Anywhere but first, such as after a command or as a flag's value, after the flag or after its
+  // `=`, or with a value of its own.
   // @decision .agents/decisions/261210_142909-chassis-processes.md#how-an-executable-runs-as-a-host
-  if (args.some((arg) => arg === HOST_ARGUMENT || arg.startsWith(`${HOST_ARGUMENT}=`))) usage();
+  if (args.some(isHostArgument)) usage();
   const { positional, flags } = parseArgs(args, VALUE_FLAGS, usage);
   const command = positional[0] === "ctl" || positional[0] === "dashboard" ? positional[0] : "";
   const known =

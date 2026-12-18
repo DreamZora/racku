@@ -1159,8 +1159,11 @@ describe("a chassis device in an executable", () => {
       ["--racku-chassis-host=1"],
       ["--base-dir", where, "--racku-chassis-host"],
       ["--base-dir", "--racku-chassis-host"],
+      ["--base-dir=--racku-chassis-host"],
       ["ctl", "status", "--racku-chassis-host"],
+      ["ctl", "status", "--base-dir=--racku-chassis-host"],
       ["ctl", "swap", "--racku-chassis-host"],
+      ["ctl", "rollback", "hello", "--to=--racku-chassis-host"],
       ["dashboard", "--racku-chassis-host"],
     ];
     const runs = wrong.map((args) => new Cli([], where, {}, [exe, ...args]));
