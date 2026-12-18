@@ -157,7 +157,7 @@ racku follows semantic versioning from 1.0.0: only a major version breaks the pu
 | Run them again with the devices of each rack `chassis` and `sled` in turn | `bun run test:chassis --alternate` |
 | Render the image of this README from `docs/images/rack.html` | `bun run render:images` |
 
-- **CI** runs `bun run check` on Linux, and `bun test` on macOS, on Windows, and on the latest Bun, for each push to `main`. Each job then runs `bun run test:chassis`, and the Linux job `bun run test:chassis --alternate` too, once the install has succeeded, also after a step before it failed. A failure of any step fails its job, and a failure of any job fails the run.
+- **CI** runs `bun run check` on Linux, and `bun test` on macOS, on Windows, and on the latest Bun, for each push to `main`. A failure of any job fails the run.
 - **`bun run test:chassis`** takes the paths of its files to run only those, such as `bun run test:chassis --alternate test/links.test.ts`. Don't run it beside `bun test`, or beside another run of it, in one checkout: each run removes the firmware of the test devices as it starts.
 - **A branch** is checked before it merges with `gh workflow run check.yml --ref <branch>`, or "Run workflow" on the Actions tab.
 - **How the project is run:** decisions live in [`.agents/decisions/`](.agents/decisions), and [`AGENTS.md`](AGENTS.md) explains the rest. Problems go in GitHub issues, through their forms, and [`.agents/trials/`](.agents/trials) holds the apps that agents build from the documentation alone.
