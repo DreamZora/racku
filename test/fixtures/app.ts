@@ -226,10 +226,25 @@ export interface TestRack {
  * Call it at the top level of a test file.
  *
  * In a pass of `bun run test:chassis`, it starts each rack through the switch of `forms.ts`, which
- * gives its devices the pass's forms, and checks each instance that powers on against them.
+ * gives its devices the pass's forms, and checks each instance that powers on against them: it is
+ * {@link racksIn} with the pass that `RACKU_TEST_FORM` sets.
  */
 export function useRacks(): (spec: RackSpec, options?: StartOptions) => Promise<TestRack> {
-  const startRack = useFormSwitch(TEST_FORM, (spec, options) => start(rack("test", spec), options));
+  return racksIn(TEST_FORM);
+}
+
+/**
+ * Returns a function that starts racks on the fixture devices through the switch of `forms.ts` in
+ * a pass, and stops them after each test: {@link useRacks} in the pass that `RACKU_TEST_FORM` sets,
+ * and the tests of the switch in each pass. Call it at the top level of a test file, or of a
+ * `describe`, whose tests its hooks then cover.
+ *
+ * @param form The pass: on `sled`, each rack starts as its test gives it.
+ */
+export function racksIn(
+  form: TestForm,
+): (spec: RackSpec, options?: StartOptions) => Promise<TestRack> {
+  const startRack = useFormSwitch(form, (spec, options) => start(rack("test", spec), options));
   return async (spec, options = {}) => {
     const rec = new Recorder();
     const running = await startRack(spec, { baseDir: FIXTURES, logger: rec.logger, ...options });

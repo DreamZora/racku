@@ -2,8 +2,9 @@
  * Tests of the switch of the parity run, `test/fixtures/forms.ts`, in the run's own process: the
  * values of `RACKU_TEST_FORM`, the forms that it gives the devices of a rack, of a plug, and of a
  * reload, its checks of `status()` after an operation and at the rack's `power` events, with a
- * stub of a rack's handle, and the order in which its hooks report what the checks find, which a
- * fixture file that `bun test` runs holds.
+ * stub of a rack's handle, the racks that `racksIn()` of `test/fixtures/app.ts` starts through it
+ * in each pass, and the order in which its hooks report what the checks find, which a fixture
+ * file that `bun test` runs holds.
  *
  * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-switch
  * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#tests
@@ -23,7 +24,7 @@ import {
   slot,
 } from "racku";
 import { httpPanel, memkv, sqlite } from "racku/std";
-import { ROOT } from "./fixtures/app.ts";
+import { ROOT, racksIn } from "./fixtures/app.ts";
 import {
   CheckedRack,
   checkAtEvent,
@@ -592,6 +593,55 @@ describe("the checks", () => {
     expect(wrapped.status).toBe(handle.status);
     expect(wrapped.plug).not.toBe(handle.plug);
     expect(Object.isFrozen(wrapped)).toBe(true);
+  });
+});
+
+// The racks that useRacks() starts in a pass, through racksIn() with the pass that RACKU_TEST_FORM
+// sets: real racks, whose devices run in the forms that the switch gives them.
+describe("racks that the switch starts", () => {
+  const inSled = racksIn("sled");
+  const inChassis = racksIn("chassis");
+  const inAlternate = racksIn("alternate");
+
+  /** Each slot's form as `status()` reports it, and whose process runs its instance. */
+  const formsRun = (running: RackHandle) =>
+    running
+      .status()
+      .map((status) => [
+        status.u,
+        status.form ?? "sled",
+        status.pid === undefined
+          ? "no pid"
+          : status.pid > 0 && status.pid !== process.pid
+            ? "a child"
+            : `pid ${status.pid}`,
+      ]);
+
+  test("racksIn() starts a rack's devices as its test gives them on sled, chassis in the chassis pass, and chassis and sled in turn in the alternating pass, and a call crosses each rack's link", async () => {
+    const pair: RackSpec = {
+      slots: { 1: slot("./devices/probe.ts"), 3: slot("./devices/relay.ts") },
+    };
+    const sled = await inSled(pair);
+    const chassis = await inChassis(pair);
+    const alternate = await inAlternate(pair);
+    expect(formsRun(sled.running)).toEqual([
+      [1, "sled", "no pid"],
+      [3, "sled", "no pid"],
+    ]);
+    expect(formsRun(chassis.running)).toEqual([
+      [1, "chassis", "a child"],
+      [3, "chassis", "a child"],
+    ]);
+    expect(formsRun(alternate.running)).toEqual([
+      [1, "chassis", "a child"],
+      [3, "sled", "no pid"],
+    ]);
+    for (const { running } of [sled, chassis, alternate]) {
+      expect(await running.call("relay.relay", "call", { member: "double", input: 21 })).toEqual({
+        ok: true,
+        value: 42,
+      });
+    }
   });
 });
 
