@@ -12,11 +12,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   type RackEvent,
   type RackHandle,
+  type RackManifest,
   type RackSpec,
   rack,
   type SlotSpec,
@@ -42,6 +43,9 @@ import {
 
 const BASE = join(ROOT, "test", "fixtures");
 const PASSES: Pass[] = ["chassis", "alternate"];
+
+/** A manifest that `rack()` makes, for the tests that name a checked rack `rack`. */
+const manifestOf = (spec: RackSpec): RackManifest => rack("test", spec);
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -86,13 +90,18 @@ function slotStatus(
 
 /**
  * A stub of a rack's handle: `status()` answers its slots, `plug()` mounts a slot in the form
- * that its spec gives, unless `plugAs` says otherwise, and emits its `power` event, and `emit()`
- * delivers an event to its listeners, dropping what they throw, as the rack does.
+ * that its spec gives, unless `plugAs` says otherwise, and emits its `power` event, `reload()`
+ * mounts a placed manifest's slots in the forms that their specs give, unless `reloadAs` says
+ * otherwise for a device, and emits a `power` event for each device that it adds or whose form it
+ * changes, and `emit()` delivers an event to its listeners, dropping what they throw, as the rack
+ * does. A device of a spec without a name takes the name of its file.
  */
 class Stub {
   slots: SlotStatus[];
   readonly plugged: Array<[number, SlotSpec]> = [];
   plugAs: "sled" | "chassis" | undefined;
+  readonly reloaded: Array<RackManifest | undefined> = [];
+  readonly reloadAs = new Map<string, "sled" | "chassis">();
   readonly #listeners = new Set<(event: RackEvent) => void>();
   readonly handle: RackHandle;
 
@@ -114,11 +123,27 @@ class Stub {
         );
         this.emit({ type: "power", device: name, firmware: "f9", state: "on" });
       },
+      reload: async (manifest) => {
+        this.reloaded.push(manifest);
+        // A reload without a manifest, or of a scanned rack, keeps the stub's slots.
+        if (manifest === undefined || manifest.scan !== undefined) return [];
+        const before = new Map(this.slots.map((status) => [status.name, status]));
+        this.slots = manifest.slots.map(({ u, spec }) => {
+          const name = spec.name ?? basename(String(spec.source), ".ts");
+          const form = this.reloadAs.get(name) ?? spec.form ?? "sled";
+          return slotStatus(u, name, form, { firmware: before.get(name)?.firmware ?? "f9" });
+        });
+        for (const status of this.slots) {
+          const was = before.get(status.name);
+          if (was !== undefined && was.form === status.form) continue;
+          this.emit({ type: "power", device: status.name, firmware: "f9", state: "on" });
+        }
+        return [];
+      },
       stop: async () => {
         this.slots = [];
       },
       call: refuse,
-      reload: refuse,
       restart: refuse,
       rollback: refuse,
       history: () => [],
@@ -580,6 +605,108 @@ describe("the checks", () => {
     stub.emit({ type: "power", device: "a", firmware: "f1", state: "on" });
     rack.checkAtEnd();
     expect(findings.empty).toBe(true);
+  });
+
+  /** The given of a placed rack of `p` in U1, `chassis`, unnamed, and `q` in U2, `sled`, named. */
+  const pq: Given = {
+    kind: "placed",
+    slots: new Map([
+      [1, { form: "chassis", source: join(BASE, "devices", "p.ts"), named: false }],
+      [2, { form: "sled", source: join(BASE, "devices", "q.ts"), named: true }],
+    ]),
+  };
+  const pqSlots = () => [slotStatus(1, "p", "chassis"), slotStatus(2, "q", "sled")];
+
+  test("in the alternating pass, a reload that moves a device that runs, adds one below it, keeps another by its name, and adds one above them records the forms of the new ones by their places, keeps the others', and checks every slot", async () => {
+    const { stub, findings, rack } = checked("alternate", pqSlots(), pq);
+    rack.started(pq);
+    await rack.handle.reload(
+      manifestOf({
+        slots: {
+          1: slot("./devices/n.ts"),
+          2: slot("./devices/p.ts"),
+          3: slot("./devices/q2.ts", { name: "q" }),
+          5: slot("./devices/m.ts"),
+        },
+      }),
+    );
+    expect(stub.reloaded[0]?.slots.map((entry) => [entry.u, entry.spec.form])).toEqual([
+      [1, "chassis"],
+      [2, "chassis"],
+      [3, "sled"],
+      [5, "sled"],
+    ]);
+    expect([...rack.records.entries()].map(([name, record]) => [name, record.form]).sort()).toEqual(
+      [
+        ["m", "sled"],
+        ["n", "chassis"],
+        ["p", "chassis"],
+        ["q", "sled"],
+      ],
+    );
+    expect(findings.empty).toBe(true);
+  });
+
+  test("a reload whose device runs in another form than the switch gave it throws after reload(manifest), naming the slot, and reload() without a manifest checks every slot too", async () => {
+    const wrong = checked("alternate", pqSlots(), pq);
+    wrong.rack.started(pq);
+    wrong.stub.reloadAs.set("n", "sled");
+    await expect(
+      wrong.rack.handle.reload(
+        manifestOf({
+          slots: {
+            1: slot("./devices/n.ts"),
+            2: slot("./devices/p.ts"),
+            3: slot("./devices/q.ts", { name: "q" }),
+          },
+        }),
+      ),
+    ).rejects.toThrow(
+      'the alternate pass: rack 1, after reload(manifest):\n  slot U1 "n" reports sled, where chassis is recorded',
+    );
+    const kept = checked("alternate", pqSlots(), pq);
+    kept.rack.started(pq);
+    await kept.rack.handle.reload();
+    expect(kept.stub.reloaded).toEqual([undefined]);
+    kept.stub.slots = [slotStatus(1, "p", "sled"), slotStatus(2, "q", "sled")];
+    await expect(kept.rack.handle.reload()).rejects.toThrow(
+      'the alternate pass: rack 1, after reload():\n  slot U1 "p" reports sled, where chassis is recorded',
+    );
+  });
+
+  test("a reload that states a form leaves the rack to its test, which the switch no longer checks, at events and when the test ends, a scanned rack included", async () => {
+    const placedRack = checked(
+      "chassis",
+      [slotStatus(1, "p", "chassis")],
+      placed([1, "chassis", "p"]),
+    );
+    placedRack.rack.started(placed([1, "chassis", "p"]));
+    const stated = manifestOf({ slots: { 1: slot("./devices/p.ts", { form: "sled" }) } });
+    await placedRack.rack.handle.reload(stated);
+    expect(placedRack.stub.reloaded).toEqual([stated]);
+    expect(placedRack.rack.unchecked).toBe(true);
+    expect(placedRack.stub.slots.map((status) => status.form ?? "sled")).toEqual(["sled"]);
+    placedRack.stub.emit({ type: "power", device: "p", firmware: "f1", state: "on" });
+    placedRack.rack.checkAtEnd();
+    expect(placedRack.findings.empty).toBe(true);
+
+    // In a scanned rack, every device is chassis to the switch, whatever it records.
+    const scanned = checked("chassis", [slotStatus(1, "x", "chassis")], { kind: "scanned" });
+    scanned.rack.started({ kind: "scanned" });
+    scanned.stub.slots = [slotStatus(1, "x", "sled")];
+    scanned.stub.emit({ type: "power", device: "x", firmware: "f1", state: "on" });
+    expect(scanned.findings.take()).toEqual([
+      'rack 1: at a power event, slot U1 "x" reports sled, where chassis is recorded',
+    ]);
+    scanned.stub.slots = [slotStatus(1, "x", "chassis")];
+    await scanned.rack.handle.reload(
+      manifestOf({ devices: ["./devices"], chassis: ["devices/x.ts"] }),
+    );
+    expect(scanned.rack.unchecked).toBe(true);
+    scanned.stub.slots = [slotStatus(1, "x", "sled")];
+    scanned.stub.emit({ type: "power", device: "x", firmware: "f1", state: "on" });
+    scanned.rack.checkAtEnd();
+    expect(scanned.findings.empty).toBe(true);
   });
 
   test("the handle keeps the rack's other members, those keyed by symbols included", () => {
