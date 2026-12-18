@@ -739,8 +739,8 @@ export default rack("chassis", {
 /**
  * The device of the chassis app's probes, which answers under `/<name>/`:
  * - `env`: its process's id, and what its environment holds of Bun's options, of the `.env`, and of
- *   `BUN_BE_BUN`; with `?grandchild`, also what a Bun process that it starts without `env` sees of
- *   Bun's options and of the channel's token;
+ *   `BUN_BE_BUN`; with `?grandchild`, also what a Bun process that it starts with `Bun.spawn`
+ *   without `env` sees of Bun's options and of the channel's token;
  * - `self`: what the file at `process.execPath`, which is the executable, did when the device ran
  *   it without `env`, with `ctl status` for its rack;
  * - `start`: the processes that it started in each way of `test/fixtures/processes.ts` that
@@ -1112,8 +1112,8 @@ describe("a chassis device in an executable", () => {
       "sled",
       "http-panel",
     ]);
-    // The token's variable reaches what the device starts without env, so it no longer makes an
-    // executable run as a host.
+    // The token's variable reaches what the device starts with Bun.spawn without env, so it no
+    // longer makes an executable run as a host.
     const seen = await probe<ProbeEnv>(url, "/probe/env?grandchild");
     expect(seen.grandchild?.token).toBe(true);
     await stopInOrder(dir, cli);
