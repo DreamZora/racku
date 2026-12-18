@@ -872,6 +872,11 @@ function told(seen: readonly [string, number][]): string[] {
   return seen.map(([what, pid]) => `${what} ${states.get(pid) === "running" ? "runs" : "ended"}`);
 }
 
+/** What `rack compile` printed of each device file that it packaged: its path and its hash. */
+function packagedLines(output: string): string[] {
+  return output.match(/^packaged .+ \S+$/gm) ?? [];
+}
+
 /** The builds that an executable holds, as `rack compile` writes them, in its bytes as text. */
 function buildsIn(text: string): string[] {
   return [...new Set(text.match(/racku@[^/\s"]+\/protocol@\d+\/compile@[0-9a-f-]{36}/g) ?? [])];
@@ -914,6 +919,8 @@ async function withAnotherBuild(file: string, to: string): Promise<{ from: strin
 describe("a chassis device in an executable", () => {
   let chassisApp: TempApp;
   let chassisExe: string;
+  /** What the compile of the chassis app printed of each device file that it packaged. */
+  let chassisPackaged: string[];
   /** The environment of the chassis app's executable: the test's Bun and `idle.ts`. */
   const chassisEnv = { TEST_BUN: process.execPath, TEST_IDLE: join(FIXTURES, "idle.ts") };
 
@@ -925,6 +932,8 @@ describe("a chassis device in an executable", () => {
     await chassisApp.write("devices/probe.ts", probeSource());
     const compile = new Cli(["compile", "rack.ts", "--outfile", "chassis"], chassisApp.dir);
     if ((await compile.exited()) !== 0) throw new Error(compile.output);
+    await compile.ended;
+    chassisPackaged = packagedLines(compile.output);
     chassisExe = join(chassisApp.dir, WINDOWS ? "chassis.exe" : "chassis");
   }, 120_000);
 
@@ -1164,17 +1173,35 @@ describe("a chassis device in an executable", () => {
     expect(readdirSync(where)).toEqual([]);
   }, 60_000);
 
+  // A second compile of the chassis app packages its firmware under the same hashes as the first:
+  // only the build tells its executable apart, as it tells apart a file that replaced the
+  // executable while its rack runs.
   // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
-  test("each compile writes into its executable a build of its own, after racku's version and the protocol's", async () => {
+  test("each compile writes into its executable a build of its own, after racku's version and the protocol's, also a compile of the same app whose firmware has the same hashes", async () => {
     const { version } = (await Bun.file(join(ROOT, "package.json")).json()) as { version: string };
     const shape = new RegExp(
       `^racku@${RegExp.escape(version)}/protocol@\\d+/compile@[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`,
     );
-    const builds = [await buildOf(exe), await buildOf(chassisExe)];
-    expect(builds.map((build) => shape.test(build))).toEqual([true, true]);
-    expect(builds[0]).not.toBe(builds[1]);
-  }, 60_000);
+    const again = join(chassisApp.dir, WINDOWS ? "again.exe" : "again");
+    try {
+      const compile = new Cli(["compile", "rack.ts", "--outfile", "again"], chassisApp.dir);
+      if ((await compile.exited()) !== 0) throw new Error(compile.output);
+      await compile.ended;
+      expect(chassisPackaged.map((line) => line.replace(/ \S+$/, ""))).toEqual([
+        "packaged devices/store.ts",
+        "packaged devices/hello.ts",
+        "packaged devices/probe.ts",
+        expect.stringMatching(/http-panel\.ts$/),
+      ]);
+      expect(packagedLines(compile.output)).toEqual(chassisPackaged);
+      const builds = [await buildOf(exe), await buildOf(chassisExe), await buildOf(again)];
+      expect(builds.map((build) => shape.test(build))).toEqual([true, true, true]);
+      expect(new Set(builds).size).toBe(3);
+    } finally {
+      await rm(again, { force: true });
+    }
+  }, 120_000);
 
   // The executable reads neither file where it starts, as bun would, and no .env for --env-file
   // in BUN_OPTIONS: so no instance of either form sees the .env's variables.
