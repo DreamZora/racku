@@ -643,7 +643,19 @@ export async function runRack(options: RunOptions): Promise<void> {
     data: { address: control.address },
   });
   if (options.watch !== undefined) {
-    unwatch = watchAndReload(running, { ...options.watch, baseDir, log: logger });
+    // PROTOTYPE: rack dev finds the hot-plug directories as rack start does.
+    const dirs = manifest.scan?.hotplug ?? [];
+    const scopeOf = (dirs: readonly string[]) =>
+      dirs.length > 0 ? hotplugScope(baseDir, dirs) : undefined;
+    const scoped =
+      command === "dev"
+        ? {
+            ...(dirs.length > 0 ? { scope: scopeOf(dirs) } : {}),
+            rest: true,
+            rescope: (edited: RackManifest) => scopeOf(edited.scan?.hotplug ?? []),
+          }
+        : {};
+    unwatch = watchAndReload(running, { ...options.watch, ...scoped, baseDir, log: logger });
   }
   // rack start watches the hot-plug directories, and applies the hot-plug devices' changes
   // alone; the fixed devices change at rack ctl reload. rack dev's watch applies them with the

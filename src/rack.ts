@@ -39,7 +39,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Dirent } from "node:fs";
 import { readdir, realpath, rename, stat, unlink } from "node:fs/promises";
-import { basename, join, relative, resolve as resolvePath, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Backplane, type Slot as BaseSlot, type EveryWiring } from "./backplane.ts";
 import { processId } from "./chassis/entries.ts";
@@ -582,6 +582,8 @@ class Rack implements InstanceHost {
   readonly #hotplugFiles = new Map<string, number | undefined>();
   /** Whether each chassis path of the manifest covered a device file at the last scan. */
   readonly #chassisCover = new Map<string, boolean>();
+  /** PROTOTYPE: where each hot-plug directory that led out of the base directory led at the last scan. */
+  readonly #hotplugOut = new Map<string, string>();
 
   constructor(manifest: RackManifest, options: StartOptions) {
     this.#manifest = manifest;
@@ -1458,6 +1460,7 @@ class Rack implements InstanceHost {
     const scan = this.#manifest.scan as ScanSpec;
     this.#leftOut = new Map();
     const found: string[] = [];
+    await this.#noteHotplugPlaces(scan.hotplug);
     for (const dir of scan.hotplug) {
       const path = resolvePath(this.#baseDir, dir);
       this.#checkHotplugDir(dir, path);
@@ -1535,6 +1538,36 @@ class Rack implements InstanceHost {
       }
     }
     return { models, keys };
+  }
+
+  /**
+   * PROTOTYPE: warns of each hot-plug directory whose real path lies outside the base directory's,
+   * at each scan that finds it leading to a place where the scan before didn't find it leading.
+   */
+  async #noteHotplugPlaces(dirs: readonly string[]): Promise<void> {
+    const realBase = await realpath(this.#baseDir).catch(() => this.#baseDir);
+    for (const dir of [...this.#hotplugOut.keys()]) {
+      if (!dirs.includes(dir)) this.#hotplugOut.delete(dir);
+    }
+    for (const dir of dirs) {
+      const place = await realpath(resolvePath(this.#baseDir, dir)).catch(() => undefined);
+      const led = place === undefined ? undefined : relative(realBase, place);
+      const out =
+        place !== undefined &&
+        led !== undefined &&
+        (led === ".." || led.startsWith(`..${sep}`) || isAbsolute(led));
+      if (!out) {
+        this.#hotplugOut.delete(dir);
+        continue;
+      }
+      if (this.#hotplugOut.get(dir) === place) continue;
+      this.#hotplugOut.set(dir, place as string);
+      this.#log(
+        "warn",
+        `hot-plug directory ${dir}/ leads out of the base directory, to ${place}, where no watch sees a change: its changes apply at the next reload, such as rack ctl reload`,
+        { dir, place },
+      );
+    }
   }
 
   /**

@@ -85,6 +85,10 @@ export interface WatchOptions {
    * all that it holds may have come or gone with it.
    */
   scope?: (path: string, event: string) => string | undefined;
+  /** PROTOTYPE: with `scope`, a path that it finds in no directory counts by the whole-path rule. */
+  rest?: boolean;
+  /** PROTOTYPE: the scope of an edited manifest, which `rack dev` takes as it hands it to the rack. */
+  rescope?: (manifest: RackManifest) => ((path: string, event: string) => string | undefined) | undefined;
   /** What the log says is watched, as `watching <what> for changes`; the base directory by default. */
   what?: string;
   /** Writes the watcher's own log entries. */
@@ -118,6 +122,7 @@ export function watchAndReload(
   const manifestPath =
     options.manifestPath === undefined ? undefined : resolve(options.manifestPath);
   const counts = options.counts ?? (() => true);
+  let scope = options.scope;
   const log = (level: LogEntry["level"], message: string, data?: unknown) => {
     const entry: LogEntry = { time: Date.now(), level, message };
     if (data !== undefined) entry.data = data;
@@ -170,6 +175,7 @@ export function watchAndReload(
           manifestChanged = false;
           manifest = await importManifest(manifestPath, baseDir);
           log("info", "the manifest changed; applying it", { manifestPath });
+          if (options.rescope !== undefined) scope = options.rescope(manifest);
         }
         const results = await running.reload(manifest);
         if (results.length === 0) log("info", "reload: no firmware changed");
@@ -215,7 +221,11 @@ export function watchAndReload(
         return;
       }
       const relative = filename.toString();
-      const below = options.scope === undefined ? relative : options.scope(relative, event);
+      // PROTOTYPE: the rack's own writes start no reload.
+      const posixPath = relative.replaceAll("\\", "/");
+      if (process.env.PROTO_NO_RACK_RULE !== "1" && /^\.rack$|^\.rack\/firmware(-[^/]*)?(\/|$)/.test(posixPath)) return;
+      const scoped = scope === undefined ? relative : scope(relative, event);
+      const below = scoped === undefined && options.rest === true ? relative : scoped;
       if (below === undefined) return;
       if (below === "") {
         changed();

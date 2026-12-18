@@ -1,5 +1,5 @@
-# A probe of what the watches of rack start and rack dev see of hot-plug directories, for the
-# draft of a decision; not a check of the repository.
+# A probe of a prototype in which the rack's scan warns of a hot-plug directory that leads out of
+# the base directory, for round 2 of a decision's review; not a check of the repository.
 name: probe-watch
 
 on:
@@ -17,7 +17,7 @@ jobs:
   linux:
     name: Linux
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,45 +26,22 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - name: raw watch of a build's writes in .rack
-        shell: bash
-        run: bun probes/raw-rack.ts "$RUNNER_TEMP/raw-rack"
-      - name: rack watch at the base
-        if: always()
+      - name: the scan's warning, with the prototype
         shell: bash
         run: |
-          for c in start-rackplugins start-rackdir; do
-            echo "::group::base $c"
-            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/base-$c" "$c" || echo "$c exited with $?"
+          for c in start-dangle dev-dangle chassis-dangle start-moved dev-moved start-lateout dev-lateout api; do
+            echo "::group::$c"
+            bun probes/scan-warn.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/scan-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
-      - name: the test of a link made after the start, five times, at the base
-        if: always()
-        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
-      - name: prototype
-        if: always()
-        shell: bash
-        run: git apply probes/proto.patch && git diff --stat
-      - name: rack watch with the prototype
-        if: always()
-        shell: bash
-        run: |
-          for c in start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-hidden; do
-            echo "::group::prototype $c"
-            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proto-$c" "$c" || echo "$c exited with $?"
-            echo "::endgroup::"
-          done
-      - name: the test of a link made after the start, five times, with the prototype
-        if: always()
-        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
       - name: tests with the prototype
         if: always()
-        run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts
+        run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts test/assembly.test.ts
 
   macos:
     name: macOS
     runs-on: macos-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,45 +50,22 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - name: raw watch of a build's writes in .rack
-        shell: bash
-        run: bun probes/raw-rack.ts "$RUNNER_TEMP/raw-rack"
-      - name: rack watch at the base
-        if: always()
+      - name: the scan's warning, with the prototype
         shell: bash
         run: |
-          for c in start-rackplugins start-rackdir; do
-            echo "::group::base $c"
-            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/base-$c" "$c" || echo "$c exited with $?"
+          for c in start-dangle dev-dangle chassis-dangle start-moved dev-moved start-lateout dev-lateout api; do
+            echo "::group::$c"
+            bun probes/scan-warn.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/scan-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
-      - name: the test of a link made after the start, five times, at the base
-        if: always()
-        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
-      - name: prototype
-        if: always()
-        shell: bash
-        run: git apply probes/proto.patch && git diff --stat
-      - name: rack watch with the prototype
-        if: always()
-        shell: bash
-        run: |
-          for c in start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-hidden; do
-            echo "::group::prototype $c"
-            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proto-$c" "$c" || echo "$c exited with $?"
-            echo "::endgroup::"
-          done
-      - name: the test of a link made after the start, five times, with the prototype
-        if: always()
-        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
       - name: tests with the prototype
         if: always()
-        run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts
+        run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts test/assembly.test.ts
 
   windows:
     name: Windows
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,37 +74,14 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - name: raw watch of a build's writes in .rack
-        shell: bash
-        run: bun probes/raw-rack.ts "$RUNNER_TEMP/raw-rack"
-      - name: rack watch at the base
-        if: always()
+      - name: the scan's warning, with the prototype
         shell: bash
         run: |
-          for c in start-rackplugins start-rackdir; do
-            echo "::group::base $c"
-            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/base-$c" "$c" || echo "$c exited with $?"
+          for c in start-dangle dev-dangle chassis-dangle start-moved dev-moved start-lateout dev-lateout api; do
+            echo "::group::$c"
+            bun probes/scan-warn.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/scan-$c" "$c" || echo "$c exited with $?"
             echo "::endgroup::"
           done
-      - name: the test of a link made after the start, five times, at the base
-        if: always()
-        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
-      - name: prototype
-        if: always()
-        shell: bash
-        run: git apply probes/proto.patch && git diff --stat
-      - name: rack watch with the prototype
-        if: always()
-        shell: bash
-        run: |
-          for c in start-rackdir dev-rackdir start-rackplugins dev-rackplugins dev-hidden; do
-            echo "::group::prototype $c"
-            bun probes/rack-watch.ts "$GITHUB_WORKSPACE" "$RUNNER_TEMP/proto-$c" "$c" || echo "$c exited with $?"
-            echo "::endgroup::"
-          done
-      - name: the test of a link made after the start, five times, with the prototype
-        if: always()
-        run: bun test test/hotplug.test.ts -t "a link made after the start leads to" --rerun-each 5
       - name: tests with the prototype
         if: always()
-        run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts
+        run: bun test test/watch.test.ts test/hotplug.test.ts test/cli.test.ts test/assembly.test.ts
