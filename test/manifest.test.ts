@@ -5,10 +5,10 @@
  * @decision .agents/decisions/261115_222025-p0-api-details.md#names
  */
 import { describe, expect, test } from "bun:test";
-import { join, resolve } from "node:path";
+import { join, parse, resolve } from "node:path";
 import { RackError, rack, slot } from "racku";
 import { isRackManifest, parseAddress } from "../src/manifest.ts";
-import { fileKey } from "../src/packaged.ts";
+import { fileKey, keyOfSource, type Packaged, sourceOfKey } from "../src/packaged.ts";
 import { formsOf } from "../src/rack.ts";
 
 function rejectionCode(define: () => unknown): string | undefined {
@@ -355,6 +355,33 @@ describe("the forms of a scanned rack's files", () => {
       "its specs in devices give it both forms",
     );
     expect(forms(["links"], { ...link, form: undefined })).toEqual(["sled"]);
+  });
+
+  // An executable finds a file's firmware by the key that rack compile packaged it under, and the
+  // chassis paths cover that key: its root, under which the files keyed with ~/ lie, can lie inside
+  // its base directory, as when the executable is at / in a container.
+  test("in an executable, a file's key is the one that it was packaged under, also when the executable's root lies inside its base directory", () => {
+    const root = process.platform === "win32" ? "B:\\~BUN\\root" : "/$bunfs/root";
+    const keys = [
+      "a.ts",
+      "devices/deep/b.ts",
+      "~/node_modules/racku/src/std/memkv.ts",
+      "~/devices/node_modules/pkg/c.ts",
+      "~/_up_/shared/d.ts",
+    ];
+    for (const baseDir of [parse(root).root, base]) {
+      // keyOfSource() and sourceOfKey() read only these two of the executable's packaged rack.
+      const exe = { root, baseDir } as Packaged;
+      const files = keys.map((key) => {
+        const source = sourceOfKey(key, exe);
+        return { source, key: keyOfSource(source, exe), form: undefined };
+      });
+      expect([baseDir, files.map((file) => file.key)]).toEqual([baseDir, keys]);
+      expect([baseDir, formsOf(files, ["."])]).toEqual([
+        baseDir,
+        ["chassis", "chassis", "sled", "sled", "sled"],
+      ]);
+    }
   });
 });
 
