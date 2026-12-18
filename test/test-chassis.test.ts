@@ -24,6 +24,8 @@ import {
   LEFT_OUT,
   type LeftOut,
   parseArguments,
+  type Run,
+  runPass,
   runsOf,
   SET,
 } from "../scripts/test-chassis.ts";
@@ -335,6 +337,92 @@ describe("the patterns", () => {
   test("a pattern of a describe that the file doesn't hold matches no test, which fails the run", async () => {
     const { code, ran } = await ranWith(describePattern(listed, "a group that went"));
     expect([code, ran]).toEqual([1, []]);
+  });
+});
+
+// @doc README.md#development
+describe("a pass", () => {
+  /** A run of `fixtures/pass-runs.ts`, whose one test writes its pass to the journal. */
+  const run = (pattern: string, what: string): Run => ({
+    paths: ["./test/fixtures/pass-runs.ts"],
+    pattern,
+    what,
+  });
+  const passing = run("^a run of a pass", "the test of the fixture");
+  const matchingNone = run("^a test that the fixture doesn't hold$", "no test of the fixture");
+  const stale: LeftOut = {
+    file: "test/links.test.ts",
+    title: "a test that went",
+    why: ".agents/decisions/261210_082430-chassis-form.md#values-that-cross",
+    counterpart: { file: "test/chassis.test.ts", title: "what chassis does instead" },
+  };
+
+  /**
+   * Runs a pass of `runs` in the run's own process, with the runs' output dropped, and returns its
+   * exit code, the passes that the fixture's runs wrote, and the lines that the pass printed.
+   */
+  async function passOf(
+    pass: "chassis" | "alternate",
+    runs: Run[],
+    list: readonly LeftOut[] = [],
+    sources: ReadonlyMap<string, string> = new Map(),
+  ): Promise<{ code: number; journal: string[]; lines: string[] }> {
+    const dir = await mkdtemp(join(tmpdir(), "racku-test-"));
+    dirs.push(dir);
+    const journal = join(dir, "journal");
+    const env: Record<string, string | undefined> = { ...process.env, RACKU_TEST_JOURNAL: journal };
+    delete env.RACKU_TEST_FORM;
+    const lines: string[] = [];
+    const code = await runPass(pass, runs, {
+      list,
+      sources,
+      cwd: ROOT,
+      env,
+      stdio: "ignore",
+      print: {
+        log: (line) => lines.push(`log: ${line}`),
+        error: (line) => lines.push(`error: ${line}`),
+      },
+    });
+    const text = await readFile(journal, "utf8").catch(() => "");
+    return { code, journal: text.split("\n").filter((line) => line !== ""), lines };
+  }
+
+  test("a pass makes its runs one after the other, each with the pass in RACKU_TEST_FORM, and exits with the first code that isn't 0", async () => {
+    // A pattern that matches no test fails its run with code 1, and the next run still runs.
+    expect(await passOf("alternate", [matchingNone, passing])).toEqual({
+      code: 1,
+      journal: ["alternate"],
+      lines: [
+        "log: test:chassis: the alternate pass, no test of the fixture; it leaves out ",
+        "log: test:chassis: the alternate pass, the test of the fixture; it leaves out ",
+      ],
+    });
+    expect(await passOf("chassis", [passing, matchingNone])).toMatchObject({
+      code: 1,
+      journal: ["chassis"],
+    });
+  });
+
+  test("a pass whose runs all exit with 0 exits with 0", async () => {
+    expect(await passOf("chassis", [passing, passing], [], new Map())).toMatchObject({
+      code: 0,
+      journal: ["chassis", "chassis"],
+    });
+  });
+
+  test("a pass whose list fails its check exits with 1 before any run, naming the entry", async () => {
+    const sources = new Map([
+      ["test/links.test.ts", 'test("a test that stays", () => {});'],
+      ["test/chassis.test.ts", 'test("what chassis does instead", () => {});'],
+    ]);
+    expect(await passOf("chassis", [passing], [stale], sources)).toEqual({
+      code: 1,
+      journal: [],
+      lines: [
+        'error: test:chassis: the list: "a test that went" of test/links.test.ts: the title appears 0 times in the file, not once',
+      ],
+    });
   });
 });
 

@@ -526,6 +526,65 @@ async function readSources(list: readonly LeftOut[]): Promise<Map<string, string
   return sources;
 }
 
+/** Where the script prints its lines: the line before each run, and the problems of the list. */
+export interface Printer {
+  log(line: string): void;
+  error(line: string): void;
+}
+
+/** What a pass's runs check first, where they start, what they get, and where their output goes. */
+export interface PassOptions {
+  /** The list of the tests left out, which {@link checkList} checks before any run. */
+  list: readonly LeftOut[];
+  /** The text of each file that {@link checkList} reads, by its path from the root. */
+  sources: ReadonlyMap<string, string>;
+  /** The directory in which each run of `bun test` starts: the repository's root. */
+  cwd: string;
+  /** The environment of each run, to which the pass adds `RACKU_TEST_FORM`. */
+  env: Readonly<Record<string, string | undefined>>;
+  /** Where each run's input and output go: the script's own, or nowhere, as in its tests. */
+  stdio: "inherit" | "ignore";
+  /** Where the script's own lines go. */
+  print: Printer;
+}
+
+/**
+ * Runs a pass: checks the list, then runs `bun test` once for each run, one after the other,
+ * since each run removes `test/fixtures/.rack` as it loads, each with the Bun that runs this
+ * process, `RACKU_TEST_FORM` set to the pass, and the run's files and pattern, after a line that
+ * names the pass, what the run takes, and the titles that it leaves out.
+ *
+ * @param pass The pass, which `RACKU_TEST_FORM` gives each run.
+ * @param runs The runs, as {@link runsOf} makes them.
+ * @param options The list and its sources, and where the runs start, with what, and print.
+ * @returns 1 when the list fails its check, before any run, with each problem printed; otherwise
+ *   0 when every run exits with 0, and the first exit code that isn't 0 when one doesn't.
+ */
+export async function runPass(
+  pass: Invocation["pass"],
+  runs: readonly Run[],
+  options: PassOptions,
+): Promise<number> {
+  const problems = checkList(options.list, options.sources);
+  if (problems.length > 0) {
+    for (const problem of problems) options.print.error(`test:chassis: the list: ${problem}`);
+    return 1;
+  }
+  const leftOut = options.list.map((entry) => `"${entry.title}"`).join(", ");
+  let exitCode = 0;
+  for (const run of runs) {
+    options.print.log(`test:chassis: the ${pass} pass, ${run.what}; it leaves out ${leftOut}`);
+    const child = Bun.spawn([process.execPath, "test", ...run.paths, "-t", run.pattern], {
+      cwd: options.cwd,
+      env: { ...options.env, RACKU_TEST_FORM: pass },
+      stdio: [options.stdio, options.stdio, options.stdio],
+    });
+    const code = await child.exited;
+    if (exitCode === 0 && code !== 0) exitCode = code;
+  }
+  return exitCode;
+}
+
 if (import.meta.main) {
   const invocation = parseArguments(process.argv.slice(2));
   if ("error" in invocation) {
@@ -533,22 +592,14 @@ if (import.meta.main) {
     console.error("usage: bun run test:chassis [--alternate] [test/<file>.test.ts ...]");
     process.exit(2);
   }
-  const problems = checkList(LEFT_OUT, await readSources(LEFT_OUT));
-  if (problems.length > 0) {
-    for (const problem of problems) console.error(`test:chassis: the list: ${problem}`);
-    process.exit(1);
-  }
-  const leftOut = LEFT_OUT.map((entry) => `"${entry.title}"`).join(", ");
-  let exitCode = 0;
-  for (const run of runsOf(invocation)) {
-    console.log(`test:chassis: the ${invocation.pass} pass, ${run.what}; it leaves out ${leftOut}`);
-    const child = Bun.spawn([process.execPath, "test", ...run.paths, "-t", run.pattern], {
+  process.exit(
+    await runPass(invocation.pass, runsOf(invocation), {
+      list: LEFT_OUT,
+      sources: await readSources(LEFT_OUT),
       cwd: ROOT,
-      env: { ...process.env, RACKU_TEST_FORM: invocation.pass },
-      stdio: ["inherit", "inherit", "inherit"],
-    });
-    const code = await child.exited;
-    if (exitCode === 0 && code !== 0) exitCode = code;
-  }
-  process.exit(exitCode);
+      env: process.env,
+      stdio: "inherit",
+      print: console,
+    }),
+  );
 }
