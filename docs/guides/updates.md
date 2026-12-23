@@ -55,7 +55,7 @@ When a scanned rack's plan changes, or `rack dev` sees the manifest change, the 
 3. Needs whose provider changed are rewired. The device keeps running, and only its calls switch to the new provider.
 4. Devices that left are unplugged, from the top down, once nothing uses them.
 
-- **Failures:** each step leaves a valid rack. A step that fails is reported in the results of `reload()`, and the rest of the rack keeps running.
+- **Failures:** each step leaves a valid rack. A step that fails is reported in the results of `reload()`, and the rest of the rack keeps running. An edited manifest that the rack refuses before the first step, such as for a device file that doesn't build, changes nothing: `reload()` rejects, and the rack keeps the manifest that it runs.
 - **A change of form,** which the edited manifest, or a scanned rack's `chassis` paths, make, replaces the device as any change does: by a hot swap, a cold swap, or with its group for a contract change, with its state and its [listeners](listeners.md) handed over.
   - Its firmware stays the same, so its result and its record in `history()` name the same firmware before and after, and a device that runs its known-good firmware starts no probation.
   - The device runs in its old form until its new instance serves. When the replacement fails, such as for a configuration that can't cross a process, the device serves on in its old form, `degraded`, and its swaps and resets start it in that form, while `reload()` reports the failure.

@@ -337,6 +337,34 @@ describe("edited manifests", () => {
     expect(running.status().map((s) => s.state)).toEqual(["online"]);
   });
 
+  test("a refused manifest leaves the rack the one that it runs: its size, and a scanned rack's roots", async () => {
+    const created = await app({ ...files(), ...scannedFiles() });
+    const placed = await startRack(
+      { slots: { 1: slot("./devices/d.ts") } },
+      { baseDir: created.dir },
+    );
+    const small = rack("test", {
+      size: 2,
+      slots: { 1: slot("./devices/d.ts"), 2: slot("./devices/later.ts") },
+    });
+    expect((await errorOf(placed.running.reload(small))).code).toBe("RACK_SWAP_REJECTED");
+    await placed.running.plug(9, slot("./devices/e.ts"));
+    expect(placed.running.status().map((s) => `U${s.u} ${s.name}`)).toEqual(["U1 d", "U9 e"]);
+
+    const { running } = await startRack(
+      { devices: ["./devices"], roots: ["b"] },
+      { baseDir: created.dir, plan: false },
+    );
+    const wider = rack("test", { devices: ["./devices"], roots: ["b", "c"] });
+    await created.write("devices/broken.ts", "export default {");
+    expect((await errorOf(running.reload(wider))).code).toBe("RACK_MANIFEST");
+    await rm(join(created.dir, "devices/broken.ts"));
+    expect(summary(await running.reload())).toEqual([]);
+    expect(running.status().some((s) => s.name === "c")).toBe(false);
+    await running.reload(wider);
+    expect(running.status().some((s) => s.name === "c")).toBe(true);
+  });
+
   test("a manifest edit that leaves a need without a provider is reported, and the rack keeps running", async () => {
     const created = await app(files());
     const { running } = await startRack(

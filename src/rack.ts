@@ -236,8 +236,12 @@ export interface RackHandle {
    * rewired, and unplugged as the plan says. With `manifest`, the rack takes over an edited
    * manifest the same way, as `rack dev` does when the manifest file changes.
    *
+   * A reload refused before its first step changes nothing, and the rack keeps the manifest that
+   * it runs, so a later reload has to bring the refused one again.
+   *
    * @throws RackError `RACK_SWAP_REJECTED` when the plan file of a rack run by `rack start` no
-   *   longer fits, or when the manifest changes the rack's name or kind.
+   *   longer fits, or when the manifest changes the rack's name or kind, or names a device file
+   *   that doesn't build.
    */
   reload(manifest?: RackManifest): Promise<ReloadResult[]>;
   /**
@@ -2489,13 +2493,20 @@ class Rack implements InstanceHost {
 
   async #reload(manifest?: RackManifest, hotplugOnly = false): Promise<ReloadResult[]> {
     this.#requireRunning();
+    const before = this.#manifest;
     if (manifest !== undefined) this.#adopt(manifest);
     const builds = new Map<string, Promise<Firmware>>();
     let change: Change | undefined;
-    if (this.#manifest.scan !== undefined) {
-      change = await this.#beginChange(await this.#replan(builds, hotplugOnly), builds);
-    } else if (manifest !== undefined) {
-      change = await this.#beginChange(await this.#targetOf(manifest, builds), builds);
+    try {
+      if (this.#manifest.scan !== undefined) {
+        change = await this.#beginChange(await this.#replan(builds, hotplugOnly), builds);
+      } else if (manifest !== undefined) {
+        change = await this.#beginChange(await this.#targetOf(manifest, builds), builds);
+      }
+    } catch (error) {
+      // Refused before its first step, so the rack keeps the manifest that it runs.
+      this.#manifest = before;
+      throw error;
     }
     const slots = this.#ordered();
     // A reload of the hot-plug devices alone compares the devices of hot-plug files alone with
