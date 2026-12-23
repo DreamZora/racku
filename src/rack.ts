@@ -1458,9 +1458,10 @@ class Rack implements InstanceHost {
       for (const file of held ?? []) files.add(file);
     }
     const found = [...files];
-    // Each file's form, before any of its code loads: a chassis path's, or the form of the file of
-    // a fixed model, which a spec in devices can give. A file is the one that its key names, so a
-    // spec that reaches it through a symbolic link gives it its form too.
+    // Each file's form, before any of its code loads: a chassis path's, or the one that a spec in
+    // devices gives it. A file is the one that its key names, so a spec that reaches it through a
+    // symbolic link gives it its form too; its key is read anew, since the link can lead elsewhere
+    // than at the last scan of devices.
     // @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
     // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
     const keys = await this.#fileKeys(found);
@@ -1468,8 +1469,15 @@ class Rack implements InstanceHost {
       found.map((source, i) => ({ source, key: keys[i] as string, form: undefined })),
       scan.chassis,
     );
-    const fixedForms = new Map([...fixed.values()].map((model) => [model.key, model.form]));
-    const forms = found.map((_, i) => fixedForms.get(keys[i] as string) ?? (covered[i] as Form));
+    const specs = scan.devices.flatMap((entry) =>
+      typeof entry !== "string" && entry.form === "chassis"
+        ? [resolveSource(entry.source, this.#baseDir)]
+        : [],
+    );
+    const given = new Set(await this.#fileKeys(specs));
+    const forms = found.map(
+      (_, i): Form => (given.has(keys[i] as string) ? "chassis" : (covered[i] as Form)),
+    );
     for (const source of found) {
       if (!builds.has(source)) builds.set(source, this.#build(source));
     }

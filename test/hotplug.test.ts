@@ -904,6 +904,44 @@ describe("hot-plug directories that a chassis path covers", () => {
     }
   });
 
+  // The spec names the file through the link too. The reload of hot-plug devices alone, which
+  // scans no devices, took the form of the file that the spec named at the last full scan, and so
+  // ran the file of the new release in the rack's process.
+  // @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
+  test("a hot-plug file that a spec in devices gives chassis stays chassis once the hot-plug directory is a symbolic link that leads to a new release, at the reload of hot-plug devices alone too", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write("connectors.ts", CONNECTORS);
+    await app.write("devices/host.ts", HOST);
+    const lead = async (release: number) => {
+      const upper = toolAt(2, "upper", `text + "${release}"`);
+      await app.write(`releases/${release}/upper.ts`, upper);
+      if (release > 1) await unlink(join(app.dir, "plugins"));
+      const to = join(app.dir, "releases", String(release));
+      await symlink(to, join(app.dir, "plugins"), WINDOWS ? "junction" : "dir");
+    };
+    await lead(1);
+    const { running } = await startRack(
+      {
+        ...SPEC,
+        devices: ["./devices", slot("./plugins/upper.ts", { name: "big", form: "chassis" })],
+        roots: ["host", "big"],
+      },
+      { baseDir: app.dir },
+    );
+    const both = { upper: "chassis", big: "chassis", host: "sled" };
+    expect(forms(running)).toEqual(both);
+    for (const [release, reload] of [
+      [2, () => reloadHotplug(running)],
+      [3, () => running.reload()],
+    ] as const) {
+      await lead(release);
+      await reload();
+      expect(await host(running).run("upper", "Hi")).toBe(`Hi${release}`);
+      expect([release, forms(running)]).toEqual([release, both]);
+    }
+  });
+
   // A chassis path covers a file by its real path, as rack compile keys it, so for a hot-plug
   // directory that is a symbolic link, the path where the link leads covers its files, and the
   // directory's own path covers none, without a warning, as for a hot-plug directory's path.
