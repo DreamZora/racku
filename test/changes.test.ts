@@ -1,7 +1,8 @@
 /**
  * Tests for applying a changed plan, or an edited manifest, to a running rack: devices are
  * plugged, moved, rewired, replaced, and unplugged while the rest keeps running, and replaced in
- * the form that the manifest changes them to.
+ * the form that the manifest changes them to. After a change that failed, the devices stay wired
+ * as they run.
  *
  * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#applying-a-changed-plan
  * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
@@ -67,6 +68,14 @@ export default device({
 });
 `;
 }
+
+/** A device's source with more in its definition, such as `COLD` or `FAILS`. */
+function plus(source: string, more: string): string {
+  return source.replace("  provides:", `  ${more},\n  provides:`);
+}
+
+const COLD = 'swap: "cold"';
+const FAILS = 'selfTest: () => {\n    throw new Error("fails on purpose");\n  }';
 
 /**
  * A counter that tells the process it runs in, and hands its count over through a snapshot. With
@@ -250,6 +259,127 @@ export default device({
       ["x", 3],
     ]);
     expect(await running.call("x.poke", "inc", "d")).toBe(1);
+  });
+});
+
+// A change that failed, or a fallback, leaves the plan with wires for firmware that doesn't run.
+// @doc docs/guides/updates.md#hot-swaps-cold-swaps-and-restarts
+// @doc docs/guides/updates.md#rollback
+// @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#restarts
+// @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#active-rollback
+describe.each(["hot", "cold"] as const)("wires after a change that failed, %s", (swap) => {
+  const x = (needs: Record<string, string>) =>
+    swap === "cold" ? plus(consumer("x", needs), COLD) : consumer("x", needs);
+  /** A new version of a device, which is the same but for its firmware's hash. */
+  const next = (source: string) => `${source}\nexport const version = 2;\n`;
+  /** The counter of `d`, with another port and another contract than `counter("d", "D")` has. */
+  const other = counter("e", "E").replace('model: "e"', 'model: "d"');
+
+  async function scanned(files: Record<string, string>, roots: string[]) {
+    const created = await app(files);
+    const { running } = await startRack(
+      { devices: ["./devices"], roots },
+      { baseDir: created.dir, plan: false, faultInjection: true },
+    );
+    return { created, running };
+  }
+
+  /** `x` and `y` share `d`, and a new `x` that has a copy of its own fails to start. */
+  async function withACopy() {
+    const { created, running } = await scanned(
+      {
+        "devices/d.ts": counter("d", "D"),
+        "devices/x.ts": x({ d: "D" }),
+        "devices/y.ts": consumer("y", { d: "D" }),
+      },
+      ["x", "y"],
+    );
+    await created.write("devices/x.ts", next(x({ d: "D" })));
+    expect(summary(await running.reload())).toEqual([["x", swap, null]]);
+    await created.write("devices/x.ts", plus(x({ d: "own(D)" }), FAILS));
+    expect(summary(await running.reload())).toEqual([
+      ["x-d", "plug", null],
+      ["x", swap, "RACK_HOOK_FAILED"],
+    ]);
+    return running;
+  }
+
+  /** `x` uses `d` and `f`, and a new `d` whose port has another name fails to start. */
+  async function withAnotherPort() {
+    const { created, running } = await scanned(
+      {
+        "devices/d.ts": counter("d", "D"),
+        "devices/f.ts": counter("f", "F"),
+        "devices/x.ts": x({ d: "D", f: "F" }),
+      },
+      ["x"],
+    );
+    await created.write("devices/x.ts", next(x({ d: "D", f: "F" })));
+    expect(summary(await running.reload())).toEqual([["x", swap, null]]);
+    await created.write("devices/d.ts", plus(other, FAILS));
+    await created.write("devices/x.ts", x({ d: "E", f: "F" }));
+    expect(summary(await running.reload())).toEqual([
+      ["d", "cold", "RACK_HOOK_FAILED"],
+      ["x", "cold", "RACK_HOOK_FAILED"],
+    ]);
+    return running;
+  }
+
+  test("a restart reloads a consumer against the provider that it uses, not against the copy of the version that failed", async () => {
+    const running = await withACopy();
+    expect(summary(await running.restart("d"))).toEqual([
+      ["d", "restart", null],
+      ["x", swap, null],
+      ["y", "hot", null],
+    ]);
+    expect(await running.call("x.poke", "inc", "d")).toBe(1);
+    expect(await running.call("y.poke", "inc", "d")).toBe(2);
+  });
+
+  test("a rollback leaves a device with the provider that it uses, not with the copy of the version that failed", async () => {
+    const running = await withACopy();
+    expect(summary(await running.rollback("x"))).toEqual([["x", swap, null]]);
+    expect(await running.call("x.poke", "inc", "d")).toBe(1);
+    expect(await running.call("y.poke", "inc", "d")).toBe(2);
+  });
+
+  test("a restart reloads a consumer whose other provider was to get a port of another name, and failed", async () => {
+    const running = await withAnotherPort();
+    expect(summary(await running.restart("f"))).toEqual([
+      ["f", "restart", null],
+      ["x", swap, null],
+    ]);
+    expect(await running.call("x.poke", "inc", "d")).toBe(1);
+  });
+
+  test("a rollback takes a device back whose provider was to get a port of another name, and failed", async () => {
+    const running = await withAnotherPort();
+    expect(summary(await running.rollback("x"))).toEqual([["x", swap, null]]);
+    expect(await running.call("x.poke", "inc", "d")).toBe(1);
+  });
+
+  test("a restart reloads a consumer that fell back to firmware whose other provider is gone", async () => {
+    const { created, running } = await scanned(
+      {
+        "devices/d.ts": counter("d", "D"),
+        "devices/f.ts": counter("f", "F"),
+        "devices/x.ts": x({ d: "D", f: "F" }),
+      },
+      ["x"],
+    );
+    await created.write("devices/x.ts", x({ f: "F" }));
+    expect(summary(await running.reload())).toEqual([
+      ["x", swap, null],
+      ["d", "unplug", null],
+    ]);
+    await running.injectFault("x", "crash");
+    await waitFor(() => running.history()[0]?.cause === "fallback");
+    expect(summary(await running.restart("f"))).toEqual([
+      ["f", "restart", null],
+      ["x", swap, null],
+    ]);
+    expect(await running.call("x.poke", "inc", "f")).toBe(1);
+    expect((await errorOf(running.call("x.poke", "inc", "d"))).code).toBe("RACK_LINK_DOWN");
   });
 });
 

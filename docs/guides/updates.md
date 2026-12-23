@@ -26,7 +26,7 @@ The sequence above is a **hot swap**, and `reload()`, `rack dev`, and `swap()` u
 | Used for | Every compatible change | Devices that declare `swap: "cold"`, and contract changes | `rack.restart(name)` |
 
 - **Cold swaps.** A device declares `swap: "cold"` when two of its instances must never run at the same time, for example because it holds a file lock or a serial port. The new instance starts only once the old instance's thread has stopped, even a thread blocked in native code, or, for a [`chassis` device](faults.md#faults-in-native-code), once its process has ended, as [Stuck threads](faults.md#stuck-threads) describes. Calls that arrive meanwhile wait for the new instance, up to their own timeouts. If the new instance fails to start, the old firmware starts again from its snapshot, and the slot reports `degraded`.
-- **Restarts.** `rack.restart(name)` rebuilds the device from its file and starts it from scratch, without its state. Its direct consumers then reload, keeping their state, so their `powerOn` runs again against the new instance. `{ cascade: false }` leaves the consumers running. If the restarted device fails to start, its old firmware starts again without state.
+- **Restarts.** `rack.restart(name)` rebuilds the device from its file and starts it from scratch, without its state. Its direct consumers then reload, keeping their state and the providers that they use, so their `powerOn` runs again against the new instance. `{ cascade: false }` leaves the consumers running. If the restarted device fails to start, its old firmware starts again without state.
 - **Contract changes.** A new firmware can change a port that consumers use, for example by moving a connector to `/v2`. When the consumers' new firmware matches the change, as it does when they share the edited connector file, the rack replaces the provider and those consumers together. Each device of the group stops before the ones that it uses, and starts after them, with its state carried over. When a consumer's firmware does not match, nothing stops, and the replacement fails with `RACK_SWAP_REJECTED`.
   - One edit can change the contracts of several providers. When a consumer's new firmware needs the new contracts of more than one, or one provider's new firmware needs another's, `reload()` replaces them all as one group.
   - A group holds only devices that already run. When a consumer's new firmware needs a device that the same edit adds, and that device needs the changed contract too, neither can go first, so make two edits: the changed contract first, then the new device.
@@ -82,7 +82,7 @@ An update can pass `selfTest` and still be defective. The rack guards against th
 
 - `rack.rollback(name)` goes back to the firmware before the current one, as a hot or cold swap, keeping the state. Undoing a group replacement takes the whole group back.
 - `rack.rollback(name, { to: hash })` goes back to any firmware the history still keeps.
-- A rollback restores code only. When the earlier firmware has other needs than the running plan, the rollback fails with `RACK_SWAP_REJECTED`, and nothing changes.
+- A rollback restores code only, and the device keeps the providers that it uses. When the earlier firmware has other needs than the running plan, the rollback fails with `RACK_SWAP_REJECTED`, and nothing changes.
 
 ## History
 
