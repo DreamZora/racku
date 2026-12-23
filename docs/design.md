@@ -41,6 +41,8 @@ Bun can't swap code inside one thread reliably: importing a module again runs on
 
 **Cost:** each device takes a Worker, measured at about 3 MB of memory and 4 ms to start, and a call between two Workers takes about 11 µs where a call inside one thread takes 1 µs. In-memory state can't follow a device to a new Worker by itself, so a device that keeps state in memory hands it over with `snapshot` and `restore`.
 
+**Processes instead:** a Worker doesn't contain the faults of native code. A crash there ends the whole process, and nothing but the end of the process stops a thread that is blocked there. So a manifest can give a device the form `chassis`, which runs each of its instances in a child process of its own. In a measurement, each instance then took about 10 MiB more memory and 20 ms more to start, and a call of 1 KiB about four times as long. So Workers stay the default, and a process is worth its cost for a device whose native code can crash or block, as [Faults in native code](guides/faults.md#faults-in-native-code) describes.
+
 ### The backplane as the only channel
 
 A device that imported another device, or held its objects, could not be replaced without the other. So devices know each other only by addresses and connectors, and the rack can swap, reset, or move any device while the rest keep their links.
@@ -51,7 +53,7 @@ A device that imported another device, or held its objects, could not be replace
 
 Calls first went through the rack's main thread, which cloned each input and each output twice. That doubled the time of a call, and capped the whole rack at about 61 000 calls per second of 765-byte orders, with the main thread 97% busy. Now the backplane sets up a channel from each consumer's Worker straight to its provider's, and only wires and rewires them: a round trip takes half the time, and the main thread stays free to supervise.
 
-**Cost:** every swap and reset moves links, which the backplane holds and switches in one step, so that no call is lost, as [Updates](guides/updates.md#the-swap-sequence) describes.
+**Cost:** every swap and reset moves links, which the backplane holds and switches in one step, so that no call is lost, as [Updates](guides/updates.md#the-swap-sequence) describes. A link to a `chassis` device takes a longer way: through a second Worker of the rack's process, which holds the channel to the child process, and through the child's main thread, to the device's Worker there. It still passes the rack's main thread by, but a call of 1 KiB took 62 µs there and back, where it took 16 µs between two Workers, and [a few kinds of values](guides/data.md#what-crosses-a-process) can't cross.
 
 ### Firmware with a content hash
 
@@ -91,7 +93,7 @@ External connections are held by devices, which open listeners that the rack han
 
 ### No devices on the main thread
 
-The main thread supervises the devices, routes the calls from outside the rack, and answers the management endpoint. A device on it could block its event loop where no watchdog can see it, end the whole rack with an uncaught exception, and keep its old code loaded for good. So every device runs off the main thread, and the main thread never imports device code.
+The main thread supervises the devices, routes the calls from outside the rack, and answers the management endpoint. A device on it could block its event loop where no watchdog can see it, end the whole rack with an uncaught exception, and keep its old code loaded for good. So every device runs off the main thread, and the main thread never imports device code. The main thread of a `chassis` device's process runs none either, only racku's code, so that the process ends with the rack even while its device is blocked.
 
 **Cost:** no device can save the hop between threads.
 
@@ -104,8 +106,9 @@ racku runs on Bun, which provides Workers, the bundler that builds firmware, HTT
 ## Limits
 
 - **JavaScript:** garbage collection pauses the code, each thread runs one event loop, types are checked only where schemas check them, and devices run third-party code. So racku gives no real-time guarantees. What it aims for is that every known failure mode has a detection, a bound, a recovery, and a test, and where a guarantee isn't possible, the documentation states the limit.
-- **Native code:** a thread blocked in native code, such as a long SQLite query, stops only when the call returns. Only a restart of the rack reclaims a thread whose call never returns, as [Faults and overload](guides/faults.md#stuck-threads) describes.
+- **Native code:** in a `sled` device, a crash in native code ends the rack's process, and a thread blocked there, such as in a long SQLite query, stops only when the call returns. Only a restart of the rack reclaims a thread whose call never returns, as [Faults and overload](guides/faults.md#stuck-threads) describes. A `chassis` device keeps both faults in a process of its own.
+- **Memory:** neither form limits the memory that a device takes, and a device that exhausts it can end the rack's process.
 - **State:** a crash or a restart loses a device's in-memory state. State that matters belongs in a storage device.
-- **One realm:** a device's code shares its Worker with racku's Worker host. That qualifies **Contained**: racku keeps a device's faults from the other devices and the rack, since each receiver checks what a device's thread sends, but code of a device that replaces the built-ins of its Worker reaches what its host holds, and racku is no sandbox for code that isn't trusted, as [A Worker shared with racku](guides/devices.md#a-worker-shared-with-racku) describes.
+- **One realm:** a device's code shares its Worker with racku's Worker host. That qualifies **Contained**: racku keeps a device's faults from the other devices and the rack, since each receiver checks what a device's thread sends, but code of a device that replaces the built-ins of its Worker reaches what its host holds, and racku is no sandbox for code that isn't trusted, in either form, as [A Worker shared with racku](guides/devices.md#a-worker-shared-with-racku) describes.
 - **Bun:** racku works around two bugs of Bun 1.4.4: an import or a build that Bun reports missing a file on disk is tried again, and a body of 15 KiB or more is sent in a form that Bun writes in one piece, as [`wholeResponse()`](guides/listeners.md#bodies-in-memory) does.
-- **Not built yet:** devices in child processes, and racks connected to each other, as the [README](../README.md#not-supported-yet) lists.
+- **Not built yet:** racks connected to each other, as the [README](../README.md#not-supported-yet) lists.

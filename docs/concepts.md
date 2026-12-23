@@ -4,9 +4,10 @@ racku names its parts after a server rack. The names make the parts easy to pict
 
 | Term | Meaning |
 |---|---|
-| Rack | One process. 42U by default; the size is configurable. |
+| Rack | One process, and the child processes of its `chassis` devices. 42U by default; the size is configurable. |
 | Slot | A position in the rack, numbered from 1 at the bottom. |
 | Device | A module in one file that occupies one or more U. Each device runs in its own Worker. |
+| Form | Where a device's instances run: `sled`, the default, in the rack's process, or `chassis`, each in a child process of its own. |
 | Connector | A named, versioned contract of RPC methods and events, such as `kv/v1`. |
 | Port | One connector on a device, addressed as `<device>.<port>`. |
 | Backplane | The only channel between devices. Devices never import each other. |
@@ -32,6 +33,8 @@ A device is a module in one file, and each device runs in a Worker of its own. I
 
 A device keeps its state in memory or hands it to a storage device; in-memory state moves to a new instance only through `snapshot` and `restore`. [Devices](guides/devices.md) shows how to write one.
 
+By default, that Worker belongs to the rack's process, the form `sled`. The manifest can give a device the form `chassis` instead, which runs each of its instances in a child process of its own, so that a crash or a hang in its native code ends only that process. The same device file runs in both forms, and [Faults in native code](guides/faults.md#faults-in-native-code) says when to use which.
+
 ## Connectors and ports
 
 A connector is a contract with a name and a major version, such as `kv/v1`: RPC methods with schemas for their input and output, and events with schemas for their payloads. Calls can also stream bytes. A port is one connector on a device, addressed as `<device>.<port>`.
@@ -42,7 +45,7 @@ The schemas come from any library that implements Standard Schema, such as valib
 
 The backplane is the only channel between devices: devices never import each other and never hold each other's objects. It wires each need to a port of a device below: by itself when exactly one device there provides the connector, and by a patch when several do.
 
-For each wired need, the backplane sets up a link, a channel from the consumer's Worker straight to the provider's. Calls and events travel on the link, so the rack's main thread stays out of their way. When a device is swapped or reset, the backplane moves its links to the new instance, and the other devices keep their own.
+For each wired need, the backplane sets up a link, a channel from the consumer's Worker straight to the provider's. Calls and events travel on the link, so the rack's main thread stays out of their way. When a device is swapped or reset, the backplane moves its links to the new instance, and the other devices keep their own. A link to or from a `chassis` device also crosses between its process and the rack's, so its calls take longer, and a few kinds of values can't cross, as [What crosses a process](guides/data.md#what-crosses-a-process) lists.
 
 Data that crosses the backplane is copied, unless a call moves or shares its buffers as [Binary data and streams](guides/data.md) describes, so devices share no objects. Errors cross as codes: a `RackError` keeps its code and data, and the rack's own codes start with `RACK_`, as the [error codes](reference/errors.md) list them.
 
@@ -81,6 +84,7 @@ The rack contains a fault to the device that has it, and recovers along a define
 - A device that **crashes** is reset from the same firmware. One that crashes more than 3 times within 60 seconds is marked `faulted`, until a swap succeeds.
 - A device that **hangs** is caught by a watchdog: the rack's own on its event loop, or one the device feeds from a work loop. A bite resets the device as a crash does.
 - A thread **stuck** in native code can't be stopped. The rack waits for it within bounds, and starts no second instance of the device meanwhile.
+- A **crash in native code** ends the rack's process, with every device. A `chassis` device keeps such a crash, and such a hang, in a child process of its own, which the rack can end at any moment.
 - **Overload** stays bounded: every queue between devices has a limit, and work beyond it fails at once with `RACK_OVERLOADED`.
 - An **update** that crashes or hangs while it is on probation falls back to the firmware that last worked, and `rollback()` undoes an update on request.
 

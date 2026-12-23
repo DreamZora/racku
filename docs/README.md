@@ -20,12 +20,12 @@ Each guide covers one part of racku. Together they build one small app, a greete
 - [Racks](guides/racks.md): manifests, scanned racks, shared instances and own copies, and the plan file.
 - [Hot-plug devices](guides/hotplug.md): directories of devices that come and go with their files, every needs that reach them, extension points, and commands that hosts discover.
 - [The HTTP panel](guides/http.md): routes, requests and a file store, WebSocket and a chat room, certificates, and the `http/v2` connector.
-- [Running a rack](guides/running.md): the `rack` command, running a rack from another program, `rack dev`, running a rack from code, a rack in one executable, and Windows.
+- [Running a rack](guides/running.md): the `rack` command, running a rack from another program, `rack dev`, running a rack from code, a rack in one executable, the processes of `chassis` devices, and Windows.
 - [Testing a device](guides/testing.md): the bench, its stubs, swaps, devices behind a panel, and crashes and hangs.
-- [Binary data and streams](guides/data.md): moving and sharing buffers, and streaming bytes in calls.
+- [Binary data and streams](guides/data.md): moving and sharing buffers, streaming bytes in calls, and what crosses the process of a `chassis` device.
 - [Listeners](guides/listeners.md): HTTP and WebSocket servers that devices open, which the rack hands over across swaps, and the bodies and files they answer with.
 - [Updates](guides/updates.md): swaps, reloads, changed plans, fallback, rollback, and history.
-- [Faults and overload](guides/faults.md): crashes, hangs and watchdogs, stuck threads, and bounded backlogs.
+- [Faults and overload](guides/faults.md): crashes, hangs and watchdogs, stuck threads, devices in child processes for faults in native code, and bounded backlogs.
 - [Managing a running rack](guides/managing.md): `rack ctl`, the dashboard, and the management endpoint.
 - [Storage devices](guides/storage.md): `memkv` and `sqlite`.
 - [AI formats](guides/ai.md): `racku/ai`, the forms of chat, generation, and decision APIs and their converters, the container, vendors and the AI device, the connectors, a gateway, and agents that call tools in turns.
