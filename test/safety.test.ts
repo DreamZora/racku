@@ -9,7 +9,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type RackHandle,
@@ -17,6 +17,7 @@ import {
   type ReloadResult,
   rack,
   type SlotStatus,
+  type StartOptions,
   slot,
   type UpdateCause,
   type UpdateRecord,
@@ -29,6 +30,7 @@ import {
   useTimerWarnings,
   waitFor,
 } from "./fixtures/app.ts";
+import { blockingPipe } from "./fixtures/pipe.ts";
 
 const startRack = useRacks();
 const timerWarnings = useTimerWarnings();
@@ -131,6 +133,40 @@ export default device({
 });
 `;
 
+/** The client with a port that makes it crash on demand, as the store's does. */
+const CRASHING_CLIENT = CLIENT.replace("{ Client, Store }", "{ Client, Count, Store }")
+  .replace("provides: { client: Client }", "provides: { client: Client, count: Count }")
+  .replace(
+    "return { client: { seen: () => seen } };",
+    `const crash = () => {
+      setTimeout(() => process.exit(3), 0);
+    };
+    const count = { inc: () => ({ n: 0, version: "client" }), crash };
+    return { client: { seen: () => seen }, count };`,
+  );
+
+/**
+ * Comes before the text of a device that awaits `held()`: it waits for as long as a file named
+ * `hold` lies beside the device file, and writes a file named `holds` there as it waits.
+ */
+const HELD = `import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+async function held(): Promise<void> {
+  while (existsSync(join(import.meta.dir, "hold"))) {
+    writeFileSync(join(import.meta.dir, "holds"), "");
+    await Bun.sleep(5);
+  }
+}
+`;
+
+/** A device's text whose `powerOn` awaits `held()` first. */
+function heldPowerOn(text: string): string {
+  const powerOn = "powerOn: () => ({";
+  if (!text.includes(powerOn)) throw new Error(`no ${powerOn} in the device's text`);
+  return `${HELD}${text.replace(powerOn, "powerOn: async () => (await held(), {")}`;
+}
+
 /**
  * A device's text whose `powerOn` fails once a file named `broken` lies beside the device file,
  * as one whose resource is gone: firmware built from it no longer starts then.
@@ -213,6 +249,66 @@ describe("passive fallback", () => {
       ok: true,
       error: { code: "RACK_DEVICE_FAULT" },
     });
+  });
+
+  // The crash comes while the update still waits for the old instance's powerOff. The rack reset
+  // the new firmware after it, and fell back only when that crashed again.
+  test("a new instance that crashes before its update has ended falls back without a reset", async () => {
+    const powerOff = "snapshot: () => ({ n }),";
+    const created = await app({
+      "devices/base.ts": BASE,
+      "devices/counter.ts": `${HELD}${counter("v1").replace(powerOff, `powerOff: held,\n  ${powerOff}`)}`,
+      "devices/hold": "",
+    });
+    const { running } = await startRack(COUNTER_RACK, { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware;
+    await created.write("devices/counter.ts", counter("v2"));
+    const reloading = running.reload();
+    await waitFor(() => existsSync(join(created.dir, "devices/holds")));
+    const v2 = counterStatus(running)?.firmware;
+    expect(v2).not.toBe(v1);
+    const seen = poweredOn(running, "counter");
+    await running.call("counter.count", "crash", undefined);
+    await waitFor(() => counterStatus(running)?.crashes === 1);
+    await rm(join(created.dir, "devices/hold"));
+    expect((await reloading).map(({ device, error }) => [device, error])).toEqual([
+      ["counter", undefined],
+    ]);
+    const newest = await waitFor(() => {
+      const [record] = running.history("counter");
+      return record?.cause === "fallback" && record;
+    });
+    expect(newest).toMatchObject({ from: v2, to: v1, ok: true });
+    expect(seen.map(({ firmware }) => firmware)).toEqual([v1 ?? null]);
+  });
+
+  test("an instance on probation that crashes during a swap that fails falls back", async () => {
+    const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
+    const { running } = await startRack(COUNTER_RACK, { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware;
+    await created.write("devices/counter.ts", counter("v2"));
+    await running.reload();
+    const v2 = counterStatus(running)?.firmware;
+    await created.write("devices/hold", "");
+    const failing = heldPowerOn(counter("v3")).replace("await held()", "await held(), refuse()");
+    await created.write(
+      "devices/counter.ts",
+      `${failing}\nfunction refuse() { throw new Error("no v3"); }\n`,
+    );
+    const swapping = errorOf(running.swap("counter"));
+    await waitFor(() => existsSync(join(created.dir, "devices/holds")));
+    const seen = poweredOn(running, "counter");
+    await running.call("counter.count", "crash", undefined);
+    await waitFor(() => counterStatus(running)?.crashes === 1);
+    await rm(join(created.dir, "devices/hold"));
+    expect((await swapping).message).toContain("no v3");
+    const newest = await waitFor(() => {
+      const [record] = running.history("counter");
+      return record?.cause === "fallback" && record;
+    });
+    expect(newest).toMatchObject({ from: v2, to: v1, ok: true });
+    expect(newest.error?.message).toContain("exited with code 3");
+    expect(seen.map(({ firmware }) => firmware)).toEqual([v1 ?? null]);
   });
 
   // The reload has built the file that the device ran as it started, and not the one that the
@@ -502,6 +598,271 @@ async function held() {
       expect(record.error?.message).toContain("store's resource is gone");
     }
   }, 15_000);
+});
+
+// @doc docs/guides/updates.md#fallback
+describe("devices on probation together", () => {
+  const SECOND_CONTRACT = CONNECTORS.replace("demo.store/v1", "demo.store/v2");
+
+  const firmwareOf = (running: RackHandle) =>
+    Object.fromEntries(running.status().map((s) => [s.name, s.firmware]));
+
+  const statusOf = (running: RackHandle, name: string) =>
+    running.status().find((s) => s.name === name);
+
+  /**
+   * Starts a base, a store, and the store's client, and changes the contract between the last
+   * two, so that the reload puts them on probation together.
+   *
+   * @param update The files that the change writes besides the connectors.
+   */
+  async function changedContract(
+    options: StartOptions = {},
+    files: Record<string, string> = {},
+    update: Record<string, string> = {},
+  ) {
+    const created = await app({
+      // The base imports connectors of its own, so that the change leaves it alone.
+      "base-connectors.ts": CONNECTORS,
+      "devices/base.ts": heldPowerOn(BASE.replace("../connectors.ts", "../base-connectors.ts")),
+      "devices/store.ts": STORE,
+      "devices/client.ts": CRASHING_CLIENT,
+      ...files,
+    });
+    const spec = {
+      slots: {
+        1: slot("./devices/base.ts"),
+        2: slot("./devices/store.ts"),
+        3: slot("./devices/client.ts"),
+      },
+    };
+    const { running } = await startRack(spec, { baseDir: created.dir, ...options });
+    const good = firmwareOf(running);
+    await created.write("connectors.ts", SECOND_CONTRACT);
+    for (const [path, content] of Object.entries(update)) await created.write(path, content);
+    return { created, running, good };
+  }
+
+  /** Reloads the store and its client for the changed contract. */
+  async function replaceBoth(running: RackHandle) {
+    const results = await running.reload();
+    expect(results.map(({ device, mode, error }) => [device, mode, error])).toEqual([
+      ["store", "cold", undefined],
+      ["client", "cold", undefined],
+    ]);
+    return firmwareOf(running);
+  }
+
+  /** Keeps the rack busy with a restart of the base, until the returned function lets it end. */
+  async function keepBusy(created: TempApp, running: RackHandle) {
+    await created.write("devices/hold", "");
+    const restarting = running.restart("base");
+    await waitFor(() => existsSync(join(created.dir, "devices/holds")));
+    return async () => {
+      await rm(join(created.dir, "devices/hold"));
+      await restarting;
+    };
+  }
+
+  /** Waits until the store and its client have fallen back together, and serve each other. */
+  async function fellBack(running: RackHandle, good: Record<string, string | null>) {
+    const records = await waitFor(() => {
+      const found = running.history().filter((record) => record.cause === "fallback");
+      return found.length >= 2 && found;
+    }, 10_000);
+    expect(records.map(({ device, to, ok }) => [device, to, ok])).toEqual([
+      ["client", good.client ?? null, true],
+      ["store", good.store ?? null, true],
+    ]);
+    expect(firmwareOf(running)).toEqual(good);
+    expect(await running.call("client.client", "seen", undefined)).toBe(
+      await running.call("store.store", "id", undefined),
+    );
+  }
+
+  // The fallback waits its turn among the rack's operations, and took back firmware that had
+  // come in the meantime.
+  test("an update that comes before their fallback, and brings the device that crashed other firmware, stays", async () => {
+    const { created, running } = await changedContract();
+    const updated = await replaceBoth(running);
+    const goOn = await keepBusy(created, running);
+    const fixed = STORE.replace('version: "store"', 'version: "fixed"');
+    await created.write("devices/store.ts", fixed);
+    const fixing = running.swap("store");
+    await running.call("store.count", "crash", undefined);
+    await waitFor(() => statusOf(running, "store")?.state === "resetting");
+    await goOn();
+    await fixing;
+    // An operation that comes after the fallback ends once the fallback has had its turn.
+    await running.restart("base");
+    expect(running.history().filter(({ cause }) => cause === "fallback")).toEqual([]);
+    expect(await running.call("store.count", "inc", undefined)).toEqual({ n: 0, version: "fixed" });
+    expect(statusOf(running, "client")).toMatchObject({
+      firmware: updated.client,
+      state: "online",
+      probationUntil: statusOf(running, "store")?.probationUntil,
+    });
+  });
+
+  // The update put only its own device on a new probation, so its crash took it back alone, to
+  // firmware of the contract before.
+  test.each(["store", "client"])(
+    "after another update of the store alone, a crash of the %s takes both back",
+    async (crashing) => {
+      const { created, running, good } = await changedContract();
+      await replaceBoth(running);
+      const again = STORE.replace('version: "store"', 'version: "again"');
+      await created.write("devices/store.ts", again);
+      expect((await running.reload()).map(({ device, mode }) => [device, mode])).toEqual([
+        ["store", "hot"],
+      ]);
+      await running.call(`${crashing}.count`, "crash", undefined);
+      await fellBack(running, good);
+    },
+  );
+
+  test("another update of one of them starts the probation of both again, and they become known-good together", async () => {
+    const { created, running } = await changedContract({ probation: 2_000 });
+    await replaceBoth(running);
+    const first = statusOf(running, "client")?.probationUntil ?? 0;
+    const again = STORE.replace('version: "store"', 'version: "again"');
+    await created.write("devices/store.ts", again);
+    await running.reload();
+    const both = ["store", "client"];
+    const [store = 0, client = 0] = both.map((name) => statusOf(running, name)?.probationUntil);
+    expect(store).toBeGreaterThan(first);
+    expect(client).toBe(store);
+    const updated = firmwareOf(running);
+    const proved = await waitFor(() => {
+      const found = both.filter((name) => statusOf(running, name)?.knownGood === updated[name]);
+      return found.length > 0 && found;
+    });
+    expect(proved).toEqual(both);
+    expect(both.map((name) => statusOf(running, name)?.probationUntil)).toEqual([
+      undefined,
+      undefined,
+    ]);
+  });
+
+  // The rack reset the store from its new firmware, whose client then ran on alone.
+  test("a crash of one while the other still starts takes both back without a reset", async () => {
+    const { created, running, good } = await changedContract(
+      {},
+      {},
+      {
+        "devices/store.ts": STORE.replace(
+          "id: () => id",
+          "id: () => { setTimeout(() => process.exit(3), 0); return id; }",
+        ),
+        "devices/client.ts": `${HELD}${CRASHING_CLIENT.replace("const crash", "await held();\n    const crash")}`,
+        "devices/hold": "",
+      },
+    );
+    const replacing = replaceBoth(running);
+    await waitFor(() => statusOf(running, "store")?.crashes === 1);
+    const seen = poweredOn(running, "store");
+    await rm(join(created.dir, "devices/hold"));
+    await replacing;
+    await fellBack(running, good);
+    expect(seen.map(({ firmware }) => firmware)).toEqual([good.store ?? null]);
+  });
+
+  test("two that crash while the rack is busy stay down until both fall back, also past the end of their probation", async () => {
+    const { created, running, good } = await changedContract({ probation: 2_000 });
+    await replaceBoth(running);
+    const until = statusOf(running, "client")?.probationUntil ?? 0;
+    const goOn = await keepBusy(created, running);
+    const seen = [poweredOn(running, "store"), poweredOn(running, "client")];
+    await running.call("store.count", "crash", undefined);
+    await running.call("client.count", "crash", undefined);
+    await waitFor(() => Date.now() > until + 100);
+    for (const name of ["store", "client"]) {
+      expect(statusOf(running, name)).toMatchObject({
+        firmware: null,
+        knownGood: good[name],
+        state: "resetting",
+      });
+    }
+    await goOn();
+    await fellBack(running, good);
+    expect(seen.map((statuses) => statuses.map(({ firmware }) => firmware))).toEqual([
+      [good.store ?? null],
+      [good.client ?? null],
+    ]);
+  });
+
+  // The store's thread still blocks as its client crashes on the call that the watchdog's bite
+  // failed, and the fallback failed as the store was resetting.
+  test("a hang of one that takes the other down takes both back once its thread has ended", async () => {
+    const pipes = await app({});
+    const pipe = await blockingPipe(pipes.dir);
+    try {
+      const { running, good } = await changedContract(
+        { watchdog: 1_000 },
+        {},
+        {
+          "devices/store.ts": `import { readFileSync } from "node:fs";
+${STORE.replace("id: () => id", `id: () => (asked++ > 0 ? readFileSync(${JSON.stringify(pipe.path)}, "utf8") : id)`)}
+let asked = 0;
+`,
+          // Nothing takes the failure of its second call.
+          "devices/client.ts": CRASHING_CLIENT.replace(
+            "seen: () => seen",
+            "seen: () => (void ctx.ports.store.id(undefined), seen)",
+          ),
+        },
+      );
+      await replaceBoth(running);
+      await running.call("client.client", "seen", undefined);
+      await waitFor(() => statusOf(running, "client")?.crashes === 1);
+      expect(running.history().filter(({ cause }) => cause === "fallback")).toEqual([]);
+      await pipe.release();
+      await fellBack(running, good);
+    } finally {
+      await pipe.close();
+    }
+  }, 15_000);
+
+  // The store runs its known-good firmware again, so its own crash resets it.
+  describe("a crash of one while another resets from its known-good firmware", () => {
+    async function crashBoth(options: StartOptions = {}) {
+      const { created, running, good } = await changedContract(options, {
+        "devices/store.ts": heldPowerOn(STORE),
+      });
+      await replaceBoth(running);
+      await created.write("connectors.ts", CONNECTORS);
+      const client = CRASHING_CLIENT.replace('version: "client"', 'version: "again"');
+      await created.write("devices/client.ts", client);
+      const updated = await replaceBoth(running);
+      expect(updated.store).toBe(good.store as string);
+      expect(statusOf(running, "store")?.probationUntil).toBeUndefined();
+      await created.write("devices/hold", "");
+      await running.call("store.count", "crash", undefined);
+      await waitFor(() => existsSync(join(created.dir, "devices/holds")));
+      await running.call("client.count", "crash", undefined);
+      await waitFor(() => statusOf(running, "client")?.crashes === 1);
+      return { created, running, good, updated };
+    }
+
+    test("takes both back once the reset has ended", async () => {
+      const { created, running, good } = await crashBoth();
+      await rm(join(created.dir, "devices/hold"));
+      await fellBack(running, good);
+    });
+
+    test("resets it alone when the reset lasts longer than hookTimeout", async () => {
+      const { created, running, updated } = await crashBoth({ hookTimeout: 1_000 });
+      const [newest] = await waitFor(() => {
+        const found = running.history("client").filter(({ cause }) => cause === "fallback");
+        return found.length > 0 && found;
+      });
+      expect(newest).toMatchObject({ ok: false, error: { code: "RACK_SWAP_REJECTED" } });
+      expect(newest?.error?.message).toContain("store is resetting");
+      await rm(join(created.dir, "devices/hold"));
+      await waitFor(() => running.status().every(({ state }) => state === "online"));
+      expect(firmwareOf(running)).toEqual(updated);
+    });
+  });
 });
 
 // @doc docs/guides/updates.md#rollback

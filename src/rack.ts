@@ -459,6 +459,10 @@ type Phase = "starting" | "running" | "stopping" | "stopped";
  */
 interface Slot extends BaseSlot {
   form: Form;
+  /** The last crash that was counted, as the JSON text of its reported form. */
+  crash?: string;
+  /** The last reset from the firmware that the device ran, which may still run. */
+  reset?: Promise<boolean>;
 }
 
 interface Layout {
@@ -507,11 +511,8 @@ class Rack implements InstanceHost {
   #feedSeq = 0;
   /** Each device's known-good firmware, by device name. */
   readonly #knownGood = new Map<string, Firmware>();
-  /** Devices on probation, by name, with the devices that fall back together with them. */
-  readonly #probation = new Map<
-    string,
-    { until: number; timer: LongTimer | undefined; group: readonly string[] }
-  >();
+  /** Devices on probation, by name. Those that fall back together share one probation. */
+  readonly #probation = new Map<string, Probation>();
   /** Bundles this rack built, by path; only these are ever deleted. */
   readonly #built = new Map<string, Firmware>();
   /** Every firmware this rack knows of, by hash, for rollbacks. */
@@ -931,9 +932,6 @@ class Rack implements InstanceHost {
     slot.busy = true;
     slot.state = "resetting";
     slot.error = error;
-    // While the rack waits, probation must not run out and make the firmware known-good.
-    const group = this.#probation.get(slot.name)?.group ?? [];
-    for (const name of group) this.#probation.get(name)?.timer?.clear();
     void stopped.then((closed) => {
       slot.busy = false;
       if (this.#phase !== "running" || slot.removed || slot.installed !== null) return;
@@ -941,7 +939,6 @@ class Rack implements InstanceHost {
         this.#crashed(slot, instance, error);
         return;
       }
-      for (const name of group) this.#endProbation(name);
       slot.state = "faulted";
       this.#emit({
         type: "fault",
@@ -967,34 +964,16 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Recovers a slot whose instance crashed or bit: counts the crash, then falls back while on
-   * probation, or resets from the same firmware within the crash limit.
+   * Counts the crash of a slot's instance, whose watchdog may have bitten, and recovers the slot.
    *
    * @param error The crash, as the JSON text of its reported form.
    */
   #crashed(slot: Slot, instance: Instance, error: string): void {
     slot.longestWatchdog = instance.longestWatchdog;
-    const reset = this.#countCrash(slot, instance.firmware.hash, error);
-    const probation = this.#probation.get(slot.name);
-    if (probation !== undefined) {
-      // A crash on probation falls back to the known-good firmware instead of resetting.
-      // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
-      for (const name of probation.group) this.#endProbation(name);
-      if (!reset || slot.busy) return;
-      if (probation.group.length > 1) {
-        slot.state = "resetting";
-        void this.#operate("fallback", () =>
-          this.#fallBackGroup(probation.group, slot.name, error),
-        );
-      } else {
-        const context = { cause: "fallback" as const, started: Date.now(), crash: error };
-        void updates.run(context, () => this.#fallBack(slot, error));
-      }
-      return;
-    }
-    // A running swap installs its new instance, or resets the slot when it fails.
+    this.#countCrash(slot, instance.firmware.hash, error);
+    // A running swap installs its new instance, or recovers the slot when it fails.
     // @decision .agents/decisions/261115_222025-p0-api-details.md#resets
-    if (reset && !slot.busy) void this.#reset(slot);
+    if (!slot.busy) this.#recover(slot);
   }
 
   // ---- Start and stop ----
@@ -4168,64 +4147,111 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Takes a group replaced together back to its known-good firmware after one of its devices
-   * crashed on probation, so the providers and consumers keep matching contracts.
+   * Takes the devices on probation together back to their known-good firmware after one of them
+   * crashed, so that providers and consumers keep matching contracts. The operations that were
+   * ahead of it come first: when one of them brought the crashed device other firmware, or took it
+   * out of the rack, there is nothing left to fall back from.
+   *
+   * @param from The hash of the firmware that crashed.
    */
-  async #fallBackGroup(names: readonly string[], crashed: string, crash: string): Promise<void> {
-    const members: Member[] = [];
-    for (const name of names) {
-      const slot = this.#slots.get(name);
-      const good = this.#knownGood.get(name);
-      if (slot === undefined || slot.removed || good === undefined) continue;
-      members.push({ slot, firmware: good, source: good.source });
+  async #fallBackGroup(slot: Slot, from: string, crash: string): Promise<void> {
+    // Another of them may still end after a watchdog's bite, or reset from its known-good firmware.
+    const settling = (this.#probationOf(slot)?.group ?? []).map(async (member) => {
+      await this.#stopping(member.name);
+      await member.reset;
+    });
+    await atMost(this.#hookTimeout, Promise.all(settling));
+    if (slot.removed) return;
+    const probation = this.#probationOf(slot);
+    if (probation === undefined) {
+      // The fallback after the crash of another of them came first, and failed.
+      if (slot.installed === null && !slot.busy) this.#recover(slot);
+      return;
     }
-    // The firmware that crashed, as a single device's fallback names it.
-    const from = this.#slots.get(crashed)?.firmware.hash ?? null;
+    if (slot.firmware.hash !== from) return;
+    this.#endProbation(probation);
+    const members: Member[] = [];
+    for (const member of probation.group) {
+      const good = this.#knownGood.get(member.name);
+      if (member.removed || good === undefined) continue;
+      members.push({ slot: member, firmware: good, source: good.source });
+    }
     try {
       const context = { cause: "fallback" as const, started: Date.now(), crash };
+      // Its record names the firmware that crashed, as a single device's fallback does.
       await updates.run(context, () =>
-        this.#replaceCold(members, new Set([crashed]), { device: crashed, error: crash, from }),
+        this.#replaceCold(members, new Set([slot.name]), { device: slot.name, error: crash, from }),
       );
     } catch (error) {
       this.#log("error", "the group did not fall back to its known-good firmware", {
         error: reportedError(error),
       });
-      const slot = this.#slots.get(crashed);
-      if (slot !== undefined && slot.installed === null && !slot.busy) this.#recover(slot);
+      if (slot.installed === null && !slot.busy) this.#recover(slot);
     }
   }
 
   /**
-   * Puts the devices of a successful update on probation. A device whose firmware is its
-   * known-good one needs none; with probation off, the new firmware is known-good at once.
+   * Puts the devices of a successful update on probation. Those that were on probation together
+   * with one of them start it again with them: devices that a contract change replaced together
+   * fall back together until all of them have proved themselves, also when one is updated again
+   * meanwhile. With probation off, their firmware is known-good at once.
+   *
+   * @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
    */
   #startProbation(names: readonly string[]): void {
+    const devices = new Set<Slot>();
     for (const name of names) {
       const slot = this.#slots.get(name);
-      if (slot === undefined || slot.removed) continue;
-      this.#endProbation(name);
-      if (this.#probationMs === 0) {
-        this.#knownGood.set(name, slot.firmware);
-        continue;
+      if (slot === undefined) continue;
+      const probation = this.#probation.get(name);
+      for (const device of [slot, ...(probation?.group ?? [])]) {
+        if (!device.removed) devices.add(device);
       }
-      if (this.#knownGood.get(name)?.hash === slot.firmware.hash) continue;
-      const firmware = slot.firmware;
-      // A probation longer than a timer can wait, such as 30 days, lasts its whole length.
-      // @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
-      const timer = armTimer(this.#probationMs, () => {
-        this.#probation.delete(name);
-        if (this.#slots.get(name)?.firmware === firmware) this.#knownGood.set(name, firmware);
-      });
-      timer?.unref();
-      this.#probation.set(name, { until: Date.now() + this.#probationMs, timer, group: names });
+      if (probation !== undefined) this.#endProbation(probation);
     }
+    const group = [...devices];
+    if (this.#probationMs === 0) {
+      for (const { name, firmware } of group) this.#knownGood.set(name, firmware);
+      return;
+    }
+    const tried = new Map<Slot, string>();
+    for (const slot of group) if (!this.#runsKnownGood(slot)) tried.set(slot, slot.firmware.hash);
+    if (tried.size === 0) return;
+    // A probation longer than a timer can wait, such as 30 days, lasts its whole length.
+    // @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
+    const timer = armTimer(this.#probationMs, () => {
+      if (this.#phase !== "running") return;
+      const left = [...tried].filter(([slot]) => !slot.removed);
+      // While one of them is down, or already runs firmware newer than this probation, none has
+      // proved itself.
+      const proved = ([slot, hash]: [Slot, string]) =>
+        slot.installed !== null && slot.firmware.hash === hash;
+      if (left.every(proved)) {
+        for (const [slot] of left) this.#knownGood.set(slot.name, slot.firmware);
+        this.#endProbation(probation);
+      } else {
+        this.#startProbation(left.map(([slot]) => slot.name));
+      }
+    });
+    timer?.unref();
+    const probation: Probation = { until: Date.now() + this.#probationMs, timer, group };
+    for (const { name } of group) this.#probation.set(name, probation);
   }
 
-  #endProbation(name: string): void {
-    const probation = this.#probation.get(name);
-    if (probation === undefined) return;
+  #runsKnownGood(slot: Slot): boolean {
+    return this.#knownGood.get(slot.name)?.hash === slot.firmware.hash;
+  }
+
+  /** The probation of a device. One that runs its known-good firmware needs none. */
+  #probationOf(slot: Slot): Probation | undefined {
+    return this.#runsKnownGood(slot) ? undefined : this.#probation.get(slot.name);
+  }
+
+  #endProbation(probation: Probation): void {
     probation.timer?.clear();
-    this.#probation.delete(name);
+    for (const { name } of probation.group) {
+      if (this.#probation.get(name) === probation) this.#probation.delete(name);
+    }
   }
 
   /**
@@ -4306,7 +4332,8 @@ class Rack implements InstanceHost {
     this.#history.push(record);
     if (this.#history.length > this.#historyLimit) this.#history.shift();
     if (event.mode === "unplug") {
-      this.#endProbation(event.device);
+      // Those that would have fallen back with it stay on probation without it.
+      this.#probation.delete(event.device);
       if (record.ok) this.#knownGood.delete(event.device);
     } else if (event.mode === "plug" && record.ok) {
       const slot = this.#slots.get(event.device);
@@ -4627,6 +4654,7 @@ class Rack implements InstanceHost {
     const window = crashWindow(slot.longestWatchdog);
     slot.crashes = slot.crashes.filter((time) => now - time < window);
     slot.crashes.push(now);
+    slot.crash = error;
     slot.error = error;
     const reset = slot.crashes.length <= CRASH_LIMIT;
     if (!reset) slot.state = "faulted";
@@ -4640,13 +4668,35 @@ class Rack implements InstanceHost {
     return reset;
   }
 
-  /** After a failed swap lost the old instance: reset, or stay faulted at the crash limit. */
+  /**
+   * Brings back a device that is down after a crash that was counted, unless that reached the
+   * crash limit. On probation it falls back to its known-good firmware, together with the devices
+   * on the same probation; otherwise it resets from the firmware that it ran.
+   *
+   * @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
+   */
   #recover(slot: Slot): void {
     const now = Date.now();
     const window = crashWindow(slot.longestWatchdog);
-    const recent = slot.crashes.filter((time) => now - time < window).length;
-    if (recent > CRASH_LIMIT) slot.state = "faulted";
-    else void this.#reset(slot);
+    if (slot.crashes.filter((time) => now - time < window).length > CRASH_LIMIT) {
+      slot.state = "faulted";
+      return;
+    }
+    const probation = this.#probationOf(slot);
+    const { crash } = slot;
+    if (probation === undefined || crash === undefined) {
+      slot.reset = this.#reset(slot);
+      return;
+    }
+    if (probation.group.length > 1) {
+      const { hash } = slot.firmware;
+      slot.state = "resetting";
+      void this.#operate("fallback", () => this.#fallBackGroup(slot, hash, crash));
+      return;
+    }
+    this.#endProbation(probation);
+    const context = { cause: "fallback" as const, started: Date.now(), crash };
+    void updates.run(context, () => this.#fallBack(slot, crash));
   }
 
   /**
@@ -4765,7 +4815,8 @@ class Rack implements InstanceHost {
       if (owner !== undefined) status.owner = owner;
       if (slot.hotplug) status.hotplug = true;
       if (slot.firmware.packaged === true) status.packaged = true;
-      const probation = this.#probation.get(slot.name);
+      // A device that is down, as until its fallback, has no instance on probation.
+      const probation = slot.installed === null ? undefined : this.#probationOf(slot);
       if (probation !== undefined) status.probationUntil = probation.until;
       // Each read gets an error of its own, parsed from the text that the slot keeps.
       // @decision .agents/decisions/261210_222701-error-data-in-reports.md#fresh-objects
@@ -5233,6 +5284,15 @@ interface Booted {
   hotplug?: boolean;
 }
 
+/** A probation, which the devices that fall back together share. */
+interface Probation {
+  /** When it ends, in milliseconds since the epoch. */
+  until: number;
+  timer: LongTimer | undefined;
+  /** The devices, also those of an update that brought them their known-good firmware. */
+  group: readonly Slot[];
+}
+
 /** What an update runs for: its cause and start time, and for a fallback, the crash. */
 /**
  * A failure while an executable's rack starts that a device's outside file caused, which its
@@ -5318,6 +5378,14 @@ interface SlotRecord {
 /** A stuck `chassis` child, as the rack's messages name it: by its process id, when known. */
 function processOf(stuck: Stuck): string {
   return stuck.pid === undefined ? "the bridge" : `process ${stuck.pid}`;
+}
+
+/** Waits for `done`, for `ms` milliseconds at most. */
+async function atMost(ms: number, done: Promise<unknown>): Promise<void> {
+  const expired = Promise.withResolvers<void>();
+  const timer = armTimer(ms, expired.resolve);
+  await Promise.race([done, expired.promise]);
+  timer?.clear();
 }
 
 function snapshotOf(slot: Slot): SlotRecord {
