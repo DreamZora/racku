@@ -1,8 +1,8 @@
 /**
  * Tests of the parity run's script, `scripts/test-chassis.ts`: its arguments, the runs of
  * `bun test` that it makes, the check of its list of the tests left out, and its patterns of `-t`,
- * which a test runs with `bun test` on a fixture file; and of the script of `package.json` that
- * runs it.
+ * which a test runs with `bun test` on a fixture file; and of the jobs of CI, their steps and their
+ * bounds, and of the script of `package.json` that runs it.
  *
  * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-script
  * @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out

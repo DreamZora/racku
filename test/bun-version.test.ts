@@ -51,9 +51,12 @@ test("CI runs the minimum on every system, and the latest Bun release on Linux",
   ];
   expect(jobs.map(([, name, runner, version]) => [name, runner, version])).toEqual([
     ["Linux", "ubuntu-latest", MINIMUM],
+    ["Linux, chassis", "ubuntu-latest", MINIMUM],
     ["macOS", "macos-latest", MINIMUM],
     ["Windows", "windows-latest", MINIMUM],
+    ["Windows, chassis", "windows-latest", MINIMUM],
     ["Linux, latest Bun", "ubuntu-latest", "latest"],
+    ["Linux, latest Bun, chassis", "ubuntu-latest", "latest"],
   ]);
   expect(workflow).not.toContain("continue-on-error");
 });
