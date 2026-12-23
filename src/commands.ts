@@ -526,10 +526,10 @@ export interface RunOptions {
   /** Prints the usage and exits; called on a malformed flag. */
   usage: () => never;
   /**
-   * Watches the base directory once the rack runs, and reloads it after changes: for `rack dev`,
-   * with its manifest file, and for an executable with `--watch`, with the changes that count.
+   * Watches the base directory, and reloads the rack after changes: for `rack dev`, with its
+   * manifest file, and for an executable with `--watch`, with the changes that count.
    */
-  watch?: Omit<WatchOptions, "baseDir" | "log">;
+  watch?: Omit<WatchOptions, "baseDir" | "log" | "started">;
 }
 
 /**
@@ -590,7 +590,34 @@ export async function runRack(options: RunOptions): Promise<void> {
     })();
   }
 
+  // The watch begins before the rack reads its files, so that one that changes while the rack
+  // starts applies too, once the rack runs.
+  const started = Promise.withResolvers<void>();
+  const watching = { baseDir, log: logger, started: started.promise };
+  const rack = () => running as RackHandle;
+  if (options.watch !== undefined) {
+    unwatch = watchAndReload(
+      { reload: (manifest) => rack().reload(manifest) },
+      { ...options.watch, ...watching },
+    );
+  }
   const manifest = await options.manifest();
+  // rack start watches the hot-plug directories, and applies the hot-plug devices' changes
+  // alone; the fixed devices change at rack ctl reload. rack dev's watch applies them with the
+  // rest.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  const hotplug = manifest.scan?.hotplug ?? [];
+  if (command === "start" && options.watch === undefined && hotplug.length > 0) {
+    unwatch = watchAndReload(
+      { reload: () => reloadHotplug(rack()) },
+      {
+        ...watching,
+        scope: hotplugScope(baseDir, hotplug),
+        counts: isDeviceFileOrJson,
+        what: `the hot-plug directories ${hotplug.map((dir) => `${dir}/`).join(", ")}`,
+      },
+    );
+  }
   // rack dev keeps the plan file in step with the devices; rack start follows it.
   // @decision .agents/decisions/261116_233919-automatic-assembly.md#plan-file
   const planMode = flags.has("--no-plan") ? false : command === "dev" ? "update" : true;
@@ -642,27 +669,7 @@ export async function runRack(options: RunOptions): Promise<void> {
     message: "control listening",
     data: { address: control.address },
   });
-  if (options.watch !== undefined) {
-    unwatch = watchAndReload(running, { ...options.watch, baseDir, log: logger });
-  }
-  // rack start watches the hot-plug directories, and applies the hot-plug devices' changes
-  // alone; the fixed devices change at rack ctl reload. rack dev's watch applies them with the
-  // rest.
-  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
-  const hotplug = manifest.scan?.hotplug ?? [];
-  if (command === "start" && options.watch === undefined && hotplug.length > 0) {
-    const handle = running;
-    unwatch = watchAndReload(
-      { reload: () => reloadHotplug(handle) },
-      {
-        baseDir,
-        log: logger,
-        scope: hotplugScope(baseDir, hotplug),
-        counts: isDeviceFileOrJson,
-        what: `the hot-plug directories ${hotplug.map((dir) => `${dir}/`).join(", ")}`,
-      },
-    );
-  }
+  started.resolve();
 }
 
 /**

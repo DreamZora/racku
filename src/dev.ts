@@ -89,6 +89,12 @@ export interface WatchOptions {
   scope?: (path: string, event: string) => string | undefined;
   /** What the log says is watched, as `watching <what> for changes`; the base directory by default. */
   what?: string;
+  /**
+   * For a watch that begins before the rack reads its files, as a command's does, so that it sees
+   * those that change while the rack starts: resolves once the rack runs. The log says then that it
+   * watches, and one reload applies what changed before.
+   */
+  started?: Promise<unknown>;
   /** Writes the watcher's own log entries. */
   log: (entry: LogEntry) => void;
 }
@@ -127,6 +133,11 @@ export function watchAndReload(
     const entry: LogEntry = { time: Date.now(), level, message };
     if (data !== undefined) entry.data = data;
     options.log(entry);
+  };
+  /** Logs what the watch says of itself as it begins, once the rack runs. */
+  const announce = (level: LogEntry["level"], message: string) => {
+    if (options.started === undefined) log(level, message);
+    else void options.started.then(() => log(level, message));
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   /** When the first change that the next reload applies arrived. */
@@ -169,6 +180,8 @@ export function watchAndReload(
       return;
     }
     reloading = true;
+    await options.started;
+    if (closed) return;
     do {
       again = false;
       try {
@@ -249,7 +262,7 @@ export function watchAndReload(
     });
   } catch (error) {
     closed = true;
-    log("error", `cannot watch ${where}: ${error instanceof Error ? error.message : error}`);
+    announce("error", `cannot watch ${where}: ${error instanceof Error ? error.message : error}`);
     return () => undefined;
   }
   watcher.on("error", (error: unknown) => {
@@ -263,9 +276,12 @@ export function watchAndReload(
       if (gone !== undefined) stopWatching(gone);
     },
     (reason) =>
-      log("warn", `cannot watch ${dirname(baseDir)}${sep} for the removal of ${where}: ${reason}`),
+      announce(
+        "warn",
+        `cannot watch ${dirname(baseDir)}${sep} for the removal of ${where}: ${reason}`,
+      ),
   );
-  log("info", `watching ${options.what ?? where} for changes`);
+  announce("info", `watching ${options.what ?? where} for changes`);
 
   return close;
 }

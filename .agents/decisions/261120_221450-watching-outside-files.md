@@ -110,6 +110,9 @@ None.
   - When a reload is due, a base directory that is gone, or no longer a directory, stops watching, with `it was removed`; so does an `error` event of the watch, with its message. A watch that can't start logs `cannot watch <dir>: <reason>`, and returns.
   - `isDeviceFileOrJson()` is what an executable counts.
 - `src/commands.ts`: `runRack()` takes `watch`, which `rack dev` passes with its manifest file, and an executable with `--watch` passes with `isDeviceFileOrJson`.
+- **A change made while the rack starts**, as the Agent fixed on 2026-12-23: `runRack()` begins the watch before it loads the manifest, and the watch of the hot-plug directories under `rack start` before it starts the rack, and gives the watch `started`, which resolves once the rack runs and its management endpoint listens. `watchAndReload()` then says that it watches, and one reload applies the changes that came before.
+  - The watch began after the start, so a file that changed between the rack's read of it and the watch's begin didn't apply until another change came, on every system, and the log didn't say so. The Agent's probe on Linux wrote a device file 100 and 200 ms after it had spawned `rack dev`, which began to watch after 250 to 310 ms, and the rack ran the old code on. The `--watch` test of `test/net-tool.test.ts`, which writes a device file as soon as the rack's endpoint listens, failed so on macOS in CI.
+  - `test/cli.test.ts` tests a device file and the manifest that change while `rack dev` starts, `test/hotplug.test.ts` a file that comes to a hot-plug directory while `rack start` starts, and `test/watch.test.ts` the one reload and the log with a stub rack. The first two fail with the code before the fix.
 - `src/executable.ts`: `--watch` in `START_FLAGS` and in the usage.
 - Tests:
   - `test/watch.test.ts`: the wait of changes every 50 ms, one reload at a time with one more after it, a filter, and a watch that can't start, with a stub rack.

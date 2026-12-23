@@ -195,7 +195,7 @@ export default device({
 
 - **At start and at each reload.** At start, and at each `reload()`, which `rack ctl reload` calls, the rack scans the hot-plug directories again, and builds each file where the symbolic links on the way to it lead then. It plugs in the devices whose files came, swaps those whose firmware changed, and unplugs those whose files went.
 - **Reaching and leaving.** The every needs above a hot-plug device reach it once it is online, and stop reaching it before it is unplugged. Its calls in flight finish, or fail with `RACK_LINK_DOWN` after `drainTimeout`.
-- **`rack start`** watches the hot-plug directories, and a change of a device file or of JSON in them, or of a hot-plug directory itself, as when it comes or goes, reloads the hot-plug devices alone. The fixed devices change at `rack ctl reload`, as without hot-plug directories.
+- **`rack start`** watches the hot-plug directories, and a change of a device file or of JSON in them, or of a hot-plug directory itself, as when it comes or goes, reloads the hot-plug devices alone. A change made while the rack starts applies once the rack runs. The fixed devices change at `rack ctl reload`, as without hot-plug directories.
 - **`rack dev`** applies hot-plug changes with the rest, from its watch of the whole base directory.
 - **`start()`** doesn't watch: its caller applies changes with `reload()`.
 - **Nothing restarts** for a hot-plug device: its host, the other hot-plug devices, and the fixed instances keep running, and only slot numbers move. A new kind of extension point comes with a new version of the host, which replaces the host as any change of a device file does. A hot-plug directory added to the manifest applies under `rack dev`, and takes a restart under `rack start`.

@@ -673,6 +673,46 @@ export default rack("cli", {
     expect((await fetch(new URL("/web/echo", url))).status).toBe(200);
   });
 
+  // The watch began once the rack ran, so a file that changed after the rack had read it, while the
+  // rest of the rack started, stayed without effect until another change came.
+  test("applies what changes while the rack starts, a device file and the manifest, once the rack runs", async () => {
+    const manifest = (slots: string) => `import { rack, slot } from "racku";
+
+export default rack("cli", { slots: { ${slots} } });
+`;
+    // Its powerOn waits for a file in a directory whose changes don't count.
+    const slow = (version: string) => `import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { device } from "racku";
+
+export default device({
+  model: "slow",
+  powerOn: async (ctx) => {
+    ctx.log.info("${version} starts");
+    while (!existsSync(join(ctx.baseDir, ".test", "go"))) await Bun.sleep(10);
+    return {};
+  },
+});
+`;
+    const created = await app(manifest('1: slot("./devices/slow.ts")'));
+    await created.write("devices/slow.ts", slow("first"));
+    const cli = run(["dev"], created.dir);
+    await cli.waitFor(/first starts/);
+    await created.write("devices/slow.ts", slow("second"));
+    await created.write(
+      "rack.ts",
+      manifest('1: slot("./devices/slow.ts"), 2: slot("./devices/counter.ts")'),
+    );
+    // Longer than a reload waits after a change, so that this one waits for the rack alone.
+    await Bun.sleep(500);
+    expect(cli.output).not.toMatch(/watching|the manifest changed/);
+    await created.write(".test/go", "");
+    await cli.waitFor(/watching .* for changes/);
+    await cli.waitFor(/\[rack\] info slow swapped/);
+    expect(cli.output).toContain("second starts");
+    expect(cli.output).toContain("counter plugged in at U2");
+  });
+
   test("ignores changes under node_modules and dot directories", async () => {
     const created = await app();
     const cli = run(["dev"], created.dir);

@@ -1073,6 +1073,38 @@ describe("the rack command with hot-plug directories", () => {
       "rack.ts",
       `import { rack } from "racku";\n\nexport default rack("app", ${JSON.stringify(spec)});\n`,
     );
+  // The watch began once the rack ran, so it saw no file that came while the rack started.
+  test("rack start plugs in the device of a hot-plug file that comes while the rack starts, once it runs", async () => {
+    const app = await hotplugApp();
+    await manifest(app, { ...SPEC, roots: ["host", "slow"] });
+    // Its powerOn waits for a file outside the hot-plug directory.
+    await app.write(
+      "devices/slow.ts",
+      `import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { device } from "racku";
+
+export default device({
+  model: "slow",
+  powerOn: async (ctx) => {
+    ctx.log.info("slow starts");
+    while (!existsSync(join(ctx.baseDir, "go"))) await Bun.sleep(10);
+    return {};
+  },
+});
+`,
+    );
+    const cli = new Cli(["start"], app.dir);
+    running.push(cli);
+    await cli.waitFor(/slow starts/);
+    await app.write("plugins/twice.ts", tool("twice", "text + text"));
+    await Bun.sleep(500);
+    await app.write("go", "");
+    await cli.waitFor(/watching the hot-plug directories plugins\/ for changes/);
+    await cli.waitFor(/twice plugged in at U/);
+    expect(cli.process.exitCode).toBeNull();
+  }, 30_000);
+
   // The watch passed over every path with a part named node_modules, or that starts with a dot,
   // before it asked whether the path lay in a hot-plug directory, so it saw no change in one that
   // lies in node_modules, or under such a name. Below a hot-plug directory, such parts keep a

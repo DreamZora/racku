@@ -111,6 +111,46 @@ describe("watchAndReload", () => {
     await waitFor(() => rack.starts.length === 1);
   }, 10_000);
 
+  // As the watch of the rack command, which sees what changes while the rack starts.
+  test("a watch that begins before its rack runs applies what changes meanwhile in one reload once the rack runs, and then says that it watches", async () => {
+    const rack = new StubRack();
+    const dir = await mkdtemp(join(tmpdir(), "racku-test-watch-"));
+    dirs.push(dir);
+    const logs: LogEntry[] = [];
+    const log = (entry: LogEntry) => logs.push(entry);
+    const start = () => {
+      const started = Promise.withResolvers<void>();
+      const stop = watchAndReload(rack, { baseDir: dir, log, started: started.promise });
+      stops.push(stop);
+      return { started, stop };
+    };
+    const { started, stop } = start();
+    // Each change's wait ends before the rack runs.
+    for (const name of ["a.ts", "b.ts", "c.ts"]) {
+      await Bun.write(join(dir, name), "export {};\n");
+      await Bun.sleep(300);
+    }
+    expect([rack.starts.length, logs.length]).toEqual([0, 0]);
+    started.resolve();
+    await waitFor(() => rack.starts.length > 0);
+    await Bun.sleep(300);
+    expect(rack.starts.length).toBe(1);
+    expect(logs.map((entry) => entry.message)).toEqual([
+      `watching ${dir}${sep} for changes`,
+      "reload: no firmware changed",
+    ]);
+    stop();
+    // One that stops before the rack runs reloads nothing.
+    const other = start();
+    await Bun.sleep(300);
+    await Bun.write(join(dir, "d.ts"), "export {};\n");
+    await Bun.sleep(300);
+    other.stop();
+    other.started.resolve();
+    await Bun.sleep(300);
+    expect(rack.starts.length).toBe(1);
+  }, 10_000);
+
   // Bun 1.4.4 on macOS reports a watched directory's own removal only to its parent's watch.
   // @decision .agents/decisions/261121_034144-watching-the-parent-directory.md
   test.each(["removed", "renamed away"])(
