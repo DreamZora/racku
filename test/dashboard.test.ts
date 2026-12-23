@@ -325,6 +325,7 @@ describe("forwarding to a running rack", () => {
     expect(printed.length).toBe(8);
   }, 30_000);
 
+  // @doc docs/guides/managing.md#rack-ctl
   // @decision .agents/decisions/261210_082430-chassis-form.md#observation
   // @decision .agents/decisions/261211_025602-chassis-details.md#observation
   test("forwards the form and the process id of a chassis device as status() reports them, which rack ctl status prints too, and neither for a sled device", async () => {

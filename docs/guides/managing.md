@@ -16,7 +16,7 @@ rack ctl events [--after <seq>]          # the rack's recent events, such as cra
 rack ctl stop                            # shut down in order, like Ctrl-C
 ```
 
-`rack ctl` finds the rack whose base directory is the current directory, or `--dir <path>`, even when the rack and `rack ctl` reach that directory by different paths, such as through a symlink. It prints the result as JSON and exits with 0, or prints the error and exits with 1.
+`rack ctl` finds the rack whose base directory is the current directory, or `--dir <path>`, even when the rack and `rack ctl` reach that directory by different paths, such as through a symlink. It prints the result as JSON and exits with 0, or prints the error and exits with 1. For a [`chassis` device](faults.md#faults-in-native-code), `rack ctl status` also prints its `form` and the id of its process, `pid`, as [status()](../reference/reports.md#status) describes.
 
 The errors in what it prints are in their reported form, `{ code, message, data?, cut? }`: their `data` as JSON writes it, within 4 096 characters, and `cut: true` where the rack cut them, as [Errors in reports](../reference/reports.md#errors-in-reports) describes. So `rack ctl status` and `rack ctl history` answer whatever a device's error holds. A long message of the rack's own, such as a build failure's, shows in the rack's log up to 16 384 characters, whole for a build failure of tens of errors, and its start in `rack ctl`. `rack ctl` also says on standard error when the rack cut an operation's error, or couldn't write its result.
 

@@ -131,7 +131,7 @@ try {
 
 ## The environment
 
-Each Worker receives a copy of `process.env` as it is when the Worker starts.
+Each Worker receives a copy of `process.env` as it is when the Worker starts. So does the process of a [`chassis` device](faults.md#faults-in-native-code), without the variables of Bun's own options, as [Chassis devices](../reference/limits.md#chassis-devices) lists.
 
 ## A Worker shared with racku
 
@@ -139,7 +139,7 @@ A device's code runs in its Worker beside racku's Worker host, which loads the d
 
 - **The Worker's own channel belongs to the device.** The rack talks to the Worker host on a port of its own, which the host takes before the device file loads. So `self.onmessage`, a listener of `message` on the Worker's global, and `parentPort` of `node:worker_threads` get nothing from racku, and a library that takes each message there as one of its own works. Nothing takes what device code or a library posts there: the rack drops it, and logs `dropped a message that the device posted on its Worker's channel` once per instance.
 - **Leave alone the built-ins that racku uses.** The Worker host uses the Worker's built-ins after the device file loads, such as `EventTarget.prototype.addEventListener`, the methods of `MessagePort.prototype`, the getter of `MessageEvent.prototype.data`, `Map.prototype.set`, `Atomics`, `Int32Array`, and `structuredClone`, and racku's classes that the device file imports, such as `RackError`. Code that replaces them, or changes `Object.prototype` or `Promise.prototype`, changes what the host does in that Worker. It reaches the host's control port, its data channel, the ends of its links, and the counters that it shares with the rack, so it can read the instance's traffic, send messages that the receivers act on, such as calls past its needs' `queueLimit`, outside their counters, and feed its own watchdogs from a thread of its own, which hides a hang, as [Hangs and watchdogs](faults.md#hangs-and-watchdogs) says. What it sends to another device or to the rack is still checked where it arrives: a malformed message is dropped, with a warning that names its sender, as [The log](../reference/reports.md#the-log) lists, and stops neither. Such code can also dispatch message events on a port that it took, which the device's own host takes as coming from the port's other end. On the control port, the host acts on them, which reaches only the device's own instance. On a link or the data channel, the host drops a malformed one with the warning of a message from the other end, which names the device at the link's other end, or the rack, though neither sent it.
-- **racku contains faults, and is no sandbox.** A device's faults stay in its device, but its code is trusted: it shares the rack's process, with its memory, `process.exit`, the environment, and the files. Code that isn't trusted needs a boundary that racku doesn't give, such as a process in a sandbox of the operating system.
+- **racku contains faults, and is no sandbox.** A device's faults stay in its device, but its code is trusted: it shares the rack's process, with its memory, `process.exit`, the environment, and the files, and the process of a [`chassis` device](faults.md#faults-in-native-code) runs as the same user, with the same environment and files. Code that isn't trusted needs a boundary that racku doesn't give, such as a process in a sandbox of the operating system.
 
 ## Needs from configuration
 

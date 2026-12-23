@@ -3,7 +3,8 @@
  * its process, from a device of each form; a query of `sqlite` that never ends; the unplug of a
  * device whose process is stuck; buffers that move to and from a child process, a shared
  * `WebAssembly.Memory`, the shapes in which many values cross, and a call whose input takes longer
- * to cross than the call's timeout; and the terminal that a device opens.
+ * to cross than the call's timeout; the entries that `memkv` hands over; and the terminal that a
+ * device opens.
  *
  * @decision .agents/decisions/261210_082430-chassis-form.md#what-the-form-is-for
  * @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
@@ -19,7 +20,8 @@ import { pathToFileURL } from "node:url";
 import { type RackHandle, slot } from "racku";
 import { sqlite } from "racku/std";
 import { resetSeams, setSeams } from "../src/chassis/entries.ts";
-import { COUNT_TOO_HIGH } from "../src/chassis/wire.ts";
+import { COUNT_TOO_HIGH, CROSSING_BOUNDS, crossing } from "../src/chassis/wire.ts";
+import memkvDevice from "../src/std/memkv.ts";
 import { errorOf, FIXTURES, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
 import { build } from "./fixtures/chassis/kinds.ts";
 
@@ -126,6 +128,7 @@ await running.stop();
 
   // The thread of a sled device would be stuck until the query returned, as test/ending.test.ts
   // has it of a read that blocks.
+  // @doc docs/guides/storage.md#sqlite
   // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
   test("a query of a chassis sqlite that never ends is cut short by the watchdog, with no stuck instance, and the next instance answers from the database's file", async () => {
@@ -282,6 +285,34 @@ describe("what crosses a process", () => {
       end: "7]",
     });
     expect(running.status()[0]).toMatchObject({ state: "online", crashes: 0 });
+  });
+
+  // The snapshot that memkv gives, and the walk with which the relays count it, without a rack and
+  // with a small bound: a hot swap of a chassis memkv with a million entries takes seconds. A
+  // snapshot that can't cross fails a chassis device's hot swap with RACK_HOOK_FAILED, and its
+  // instance serves on, as test/chassis-values.test.ts has it.
+  // @doc docs/guides/storage.md#memkv
+  // @decision .agents/decisions/261215_024251-keys-across-a-process.md#what-counts
+  test("each entry of memkv's snapshot counts 4 of a message's objects and keys, so that the snapshot of 2^20 entries can't cross a process", async () => {
+    const ctx = { emit: { kv: { changed: async () => {} } } };
+    const hooks = memkvDevice as unknown as {
+      powerOn(ctx: unknown): {
+        kv: { set(entry: { key: string; value: string }): Promise<void> };
+      };
+      snapshot(ctx: unknown): unknown;
+    };
+    const { kv } = hooks.powerOn(ctx);
+    const crosses = (count: number) =>
+      crossing({ id: 1, ok: true, value: hooks.snapshot(ctx) }, { ...CROSSING_BOUNDS, count }) !==
+      undefined;
+    // The reply that carries the snapshot counts 4 beside it, and the snapshot's array 1.
+    const beside = 5;
+    for (const entries of [100, 1_000]) {
+      for (let n = 0; n < entries; n++) await kv.set({ key: `key ${n}`, value: "value" });
+      expect(crosses(4 * entries + beside)).toBe(false);
+      expect(crosses(4 * entries + beside + 1)).toBe(true);
+    }
+    expect(4 * 2 ** 20).toBe(COUNT_TOO_HIGH);
   });
 });
 

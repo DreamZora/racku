@@ -657,6 +657,9 @@ describe("standard devices", () => {
   // as it binds, as the probes of the decision on a chassis device's processes found.
   // @doc docs/reference/api.md#standard-devices
   // @doc docs/guides/racks.md#placing-devices-by-hand
+  // @doc docs/guides/storage.md#memkv
+  // @doc docs/guides/storage.md#sqlite
+  // @doc docs/guides/listeners.md#swaps-and-faults
   // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
   // @decision .agents/decisions/261118_070617-panels-as-devices.md#hot-swaps
@@ -1171,6 +1174,8 @@ describe("crashes", () => {
 
 describe("the device's environment", () => {
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/devices.md#the-environment
+  // @doc docs/guides/devices.md#a-worker-shared-with-racku
   // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
   // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
   // @decision .agents/decisions/261211_025602-chassis-details.md#buns-options-in-the-child
@@ -2860,6 +2865,7 @@ export default device({
   // The counterpart of "a thread stuck in native code keeps its port, and status() lists its
   // listeners", which the parity run leaves out: the bite kills the child, which frees the port.
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/listeners.md#swaps-and-faults
   // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
   // @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out
   test("a chassis device blocked in native code is bitten, and its next instance listens on its port again", async () => {

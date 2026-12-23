@@ -229,4 +229,4 @@ A file that is left out runs no instance, and the log says why, while the rest o
 
 <!-- no claims: what the rack doesn't do, which no test can show -->
 
-Whoever can write a hot-plug directory runs code as the rack's user: at once under `rack start` and `rack dev`. That holds for `devices` and `node_modules` already, from the next start or reload. A hot-plug device runs in a Worker of the rack's process, as every device does, which contains its faults, not its access. So a hot-plug directory is writable only by those who may run code as the rack's user.
+Whoever can write a hot-plug directory runs code as the rack's user: at once under `rack start` and `rack dev`. That holds for `devices` and `node_modules` already, from the next start or reload. A hot-plug device runs in a Worker of the rack's process, or, in the form `chassis`, in a child process of its own, as every device does. Both contain its faults, not its access: the child process runs as the rack's user too. So a hot-plug directory is writable only by those who may run code as the rack's user.
