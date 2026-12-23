@@ -57,6 +57,13 @@ export type Form = "sled" | "chassis";
 const TEST_FORMS: readonly string[] = ["sled", "chassis", "alternate"];
 
 /**
+ * How long the hook that stops a test's racks may take, in ms. bun:test gives a hook 5 s, while
+ * the thread of a device that holds millions of values can take longer than that to end, for which
+ * the rack waits up to its `hookTimeout`, 30 s by default.
+ */
+const STOP_MS = 60_000;
+
+/**
  * Reads the pass that `RACKU_TEST_FORM` sets.
  *
  * @param value The variable's value; `undefined` when it is unset.
@@ -660,7 +667,7 @@ export function useFormSwitch(
     const racks = started.splice(0);
     for (const { checked } of racks) checked?.checkAtEnd();
     await Promise.all(racks.map(({ running }) => running.stop()));
-  });
+  }, STOP_MS);
   if (pass === "sled") {
     return async (spec, options) => {
       const running = await starter(spec, options);
