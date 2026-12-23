@@ -455,6 +455,22 @@ export default device({
     expect(firmware()).not.toBe(before);
   });
 
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("the reload of hot-plug devices alone applies the change of a hot-plug file that a spec in devices names too, and leaves the spec's device on its firmware", async () => {
+    const app = await hotplugApp();
+    const devices = ["./devices", slot("./plugins/upper.ts", { name: "shout" })];
+    const { running } = await startRack(
+      { ...SPEC, devices, roots: ["host", "shout"] },
+      { baseDir: app.dir },
+    );
+    const first = status(running, "upper")?.firmware;
+    expect(status(running, "shout")?.firmware).toBe(first);
+    await app.write("plugins/upper.ts", tool("upper", 'text.toUpperCase() + "!"'));
+    expect(summary(await reloadHotplug(running))).toEqual([["upper", "hot", null]]);
+    expect(status(running, "shout")?.firmware).toBe(first);
+    expect(status(running, "upper")?.firmware).not.toBe(first);
+  });
+
   test("a hot-plug device's priority sets where it comes in the host's order", async () => {
     const app = await hotplugApp();
     await app.write("plugins/zeta.ts", tool("zeta", "text", "\n  priority: 10,"));

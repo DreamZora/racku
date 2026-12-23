@@ -2548,15 +2548,19 @@ class Rack implements InstanceHost {
     // after a rollback; one whose change of form failed tries it again with that firmware.
     // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
     // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+    const running = change?.target.running;
     const keeps = (slot: Slot) =>
-      change?.target.hotplugAlone === true &&
-      change.target.devices.get(slot.name)?.hotplugSource !== slot.source;
+      running !== undefined && change?.target.devices.get(slot.name)?.hotplugSource !== slot.source;
     for (const slot of slots) {
       if (!keeps(slot) && !builds.has(slot.source)) {
         builds.set(slot.source, this.#build(slot.source));
       }
     }
     await Promise.allSettled(builds.values());
+    // Those have no new firmware for a replacement that would take them along either.
+    const others = running
+      ? new Map([...running].map(([source, slot]) => [source, Promise.resolve(slot.firmware)]))
+      : builds;
     const results: ReloadResult[] = [...(change?.results ?? [])];
     const done = new Set<string>();
     for (const slot of slots) {
@@ -2586,7 +2590,7 @@ class Rack implements InstanceHost {
         slot,
         firmware,
         slot.source,
-        builds,
+        others,
         done,
         change?.forms,
       );
@@ -2609,12 +2613,13 @@ class Rack implements InstanceHost {
   async #replan(builds: Map<string, Promise<Firmware>>, hotplugOnly = false): Promise<Target> {
     if (hotplugOnly && this.#fixedModels !== undefined && this.#plan !== undefined) {
       // The fixed instances keep their plan and the firmware they run, whatever their files, which
-      // the copies of fixed models that the reload plugs get too.
+      // the copies of fixed models that the reload plugs get too. A hot-plug file that a fixed
+      // instance runs too is built anew, as any other.
       // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+      const running = new Map<string, Slot>();
       for (const slot of this.#slots.values()) {
-        if (!slot.hotplug && !slot.removed && !builds.has(slot.source)) {
-          builds.set(slot.source, Promise.resolve(slot.firmware));
-        }
+        if (!slot.hotplug && !slot.removed && !running.has(slot.source))
+          running.set(slot.source, slot);
       }
       const target = await this.#targetWithHotplug(this.#plan, this.#fixedModels, builds);
       // They keep their file, which the models of the last full scan may give otherwise, as after
@@ -2630,7 +2635,7 @@ class Rack implements InstanceHost {
         if (device.hotplugSource !== device.source) device.source = slot.source;
         if (device.hotplug !== true) device.form = slot.form;
       }
-      return { ...target, hotplugAlone: true };
+      return { ...target, running };
     }
     const models = await this.#scanModels(builds);
     const computed = this.#computePlan(models);
@@ -2772,9 +2777,12 @@ class Rack implements InstanceHost {
     arriving.sort(([, a], [, b]) => a.u - b.u);
     const failedGroups = new Set<string>();
     for (const [name, next] of arriving) {
+      // The fixed instance whose firmware a copy of its model gets.
+      const model =
+        next.hotplugSource === next.source ? undefined : target.running?.get(next.source);
       let firmware: Firmware | undefined;
       try {
-        let build = builds.get(next.source);
+        let build = model ? Promise.resolve(model.firmware) : builds.get(next.source);
         if (build === undefined) {
           build = this.#build(next.source);
           builds.set(next.source, build);
@@ -5367,9 +5375,10 @@ interface Target {
   models?: Map<string, ModelSource>;
   /**
    * For a reload of a scanned rack's hot-plug devices alone, whose fixed instances, and copies of
-   * fixed models, keep the firmware that they run.
+   * fixed models, keep the firmware that they run: by file, the first fixed instance that runs
+   * from it, whose firmware a copy that arrives gets.
    */
-  hotplugAlone?: boolean;
+  running?: ReadonlyMap<string, Slot>;
 }
 
 /** A change of layout in progress. */
