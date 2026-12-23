@@ -8,6 +8,8 @@ const GREETING = "hello";
 const instance = Math.random().toString(36).slice(2, 8);
 /** Bytes that downloads have produced, as their sources were pulled. */
 let produced = 0;
+/** Breaks the newest body of `/web/broken`. */
+let breakBody = () => {};
 
 /** Streams `size` bytes in chunks of `chunk`, or text lines `gap` ms apart. */
 function body(
@@ -118,13 +120,16 @@ const app = httpHandler(async (request) => {
       );
     }
     case "/web/broken": {
-      // The head goes out, then the body fails after its first chunk.
+      // The head goes out, then the body fails after its first chunk, once `/web/break` asks.
+      const broken = new Promise<void>((resolve) => {
+        breakBody = resolve;
+      });
       let sent = false;
       return new Response(
         new ReadableStream<Uint8Array>({
           async pull(controller) {
             if (sent) {
-              await Bun.sleep(20);
+              await broken;
               throw new Error("the body broke");
             }
             sent = true;
@@ -133,6 +138,9 @@ const app = httpHandler(async (request) => {
         }),
       );
     }
+    case "/web/break":
+      breakBody();
+      return new Response("broke");
     case "/web/stall": {
       // The head goes out, then the body stalls after its first chunk.
       let sent = false;

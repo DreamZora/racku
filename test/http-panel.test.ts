@@ -443,19 +443,25 @@ describe("http-panel requests", () => {
 
   test("a response body that fails or stalls after its head ends the response abruptly", async () => {
     const { get } = await panelRack({ idleTimeout: 1 });
-    const rest = async (path: string) => {
+    const open = async (path: string) => {
       const response = await get(path);
       expect(response.status).toBe(200);
       const reader = (response.body as ReadableStream<Uint8Array>).getReader();
       expect(new TextDecoder().decode((await reader.read()).value)).toBe("first");
-      return await reader.read().then(
+      return reader;
+    };
+    const rest = (reader: Awaited<ReturnType<typeof open>>) =>
+      reader.read().then(
         () => "more",
         () => "cut",
       );
-    };
-    expect(await rest("/web/broken")).toBe("cut");
+    // The body breaks once the client has read the head and the first chunk. Bun's fetch fails
+    // when the end of the connection arrives together with them.
+    const broken = await open("/web/broken");
+    await get("/web/break", { keepalive: false });
+    expect(await rest(broken)).toBe("cut");
     const started = performance.now();
-    expect(await rest("/web/stall")).toBe("cut");
+    expect(await rest(await open("/web/stall"))).toBe("cut");
     expect(performance.now() - started).toBeGreaterThan(900);
   });
 
