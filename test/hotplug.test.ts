@@ -309,6 +309,38 @@ export default device({
     expect(error.message).toContain("exited with code 3");
   });
 
+  // Bun's bundler kept where the link led first, so a reload swapped nothing, and left out the new
+  // place's files as missing from the old one.
+  // @doc docs/guides/hotplug.md#when-changes-apply
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("after a hot-plug directory's link changes, a reload applies the files where it leads then", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write("connectors.ts", CONNECTORS);
+    await app.write("devices/host.ts", HOST);
+    await app.write("first/lower.ts", tool("lower", "text.toLowerCase()"));
+    await app.write("first/upper.ts", tool("upper", "text.toUpperCase()"));
+    await app.write("second/twice.ts", tool("twice", "text + text"));
+    await app.write("second/upper.ts", tool("upper", 'text.toUpperCase() + "!"'));
+    const link = (target: string) =>
+      symlink(join(app.dir, target), join(app.dir, "plugins"), WINDOWS ? "junction" : "dir");
+    await link("first");
+    const { running, rec } = await startRack(SPEC, { baseDir: app.dir });
+    expect(names(running)).toEqual(["lower", "upper", "host"]);
+    expect(await host(running).run("upper", "Hi")).toBe("HI");
+    await unlink(join(app.dir, "plugins"));
+    await link("second");
+    expect(summary(await running.reload()).sort()).toEqual([
+      ["lower", "unplug", null],
+      ["twice", "plug", null],
+      ["upper", "hot", null],
+    ]);
+    expect(names(running)).toEqual(["twice", "upper", "host"]);
+    expect(await host(running).run("upper", "Hi")).toBe("HI!");
+    expect(await host(running).run("twice", "Hi")).toBe("HiHi");
+    expect(rec.logs.filter((entry) => entry.message.includes("left out"))).toEqual([]);
+  });
+
   test("a file that is left out runs at the reload after it is fixed", async () => {
     const app = await hotplugApp();
     await app.write("plugins/twice.ts", "export default device({");

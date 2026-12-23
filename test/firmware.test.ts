@@ -5,7 +5,7 @@
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, realpathSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, stat, utimes } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, rm, stat, symlink, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -107,6 +107,45 @@ describe("buildFirmware", () => {
     expect(module.default.model).toBe("counter");
     expect(firmware.path.startsWith(created.dir)).toBe(true);
     expect(ROOT).not.toBe(created.dir);
+  });
+
+  // Bun's bundler keeps where a link to a directory led when a build first went through it, so a
+  // build by the path through the link went on reading the file there.
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("builds the file where the links on the way to it lead at each build", async () => {
+    const created = await app();
+    const link = async (target: string, path: string) => {
+      await rm(join(created.dir, path), { recursive: true, force: true });
+      const to = join(created.dir, target);
+      await symlink(to, join(created.dir, path), WINDOWS ? "junction" : "dir");
+    };
+    for (const place of ["first", "second", "third"]) {
+      await created.write(
+        `${place}/devices/greeter.ts`,
+        `import { device } from "racku";\nexport default device({ model: "${place}" });\n`,
+      );
+    }
+    const built = async () => {
+      const source = join(created.dir, "current", "devices", "greeter.ts");
+      const firmware = await buildFirmware(source, created.dir);
+      expect(firmware.source).toBe(source);
+      return /"(first|second|third)"/.exec(await Bun.file(firmware.path).text())?.[1];
+    };
+    await link("first", "current");
+    expect(await built()).toBe("first");
+    // The link leads elsewhere, then through another link, which leads elsewhere in turn.
+    await link("second", "current");
+    expect(await built()).toBe("second");
+    await link("first", "release");
+    await link("release", "current");
+    expect(await built()).toBe("first");
+    await link("third", "release");
+    expect(await built()).toBe("third");
+    // A directory takes the link's place.
+    await rm(join(created.dir, "current"), { recursive: true });
+    await cp(join(created.dir, "second"), join(created.dir, "current"), { recursive: true });
+    expect(await built()).toBe("second");
   });
 
   test("reports build errors with the device file", async () => {

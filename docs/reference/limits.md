@@ -89,6 +89,7 @@ See [The HTTP panel](../guides/http.md).
 | Firmware bundles under `.rack/firmware/`, with every file that their builds wrote | those that an instance, a known-good firmware, or a kept record needs | The rack deletes the others. A rack that holds its base directory's management endpoint, as under `rack start`, also deletes at its start those that earlier runs and `rack plan` left. |
 | Imports of a firmware bundle that Bun reports missing while it is on disk | 4 attempts, 10 ms apart | The error of the last one. |
 | Builds of firmware whose relative imports Bun reports missing while their files are on disk | 4 attempts, 10 ms apart | The error of the last one. |
+| Symbolic links that the imports of a device file go through, such as one to a directory of shared code | A build can follow one as the first build that went through it did, since Bun keeps where such a link led for the life of its process | After such a link changes, start the rack again. The links on the way to the device file itself are followed anew at each build. |
 | Macros in a device file's imports | none | The build fails, with Bun's "Macros are disabled". |
 | Memory of a device | none of its own: its Worker shares the rack's process, and Bun 1.4.4 doesn't apply a Worker's `resourceLimits` | A device that exhausts memory can end the rack's process, which its service manager then starts again. |
 

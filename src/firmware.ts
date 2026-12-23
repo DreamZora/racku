@@ -303,7 +303,7 @@ export async function buildFirmware(
     try {
       output = await retryMissedImports(() =>
         Bun.build({
-          entrypoints: [source],
+          entrypoints: [whereItLeads(source)],
           outdir,
           target: "bun",
           sourcemap: "inline",
@@ -332,6 +332,23 @@ export async function buildFirmware(
     return { path, url: Bun.pathToFileURL(path).href, hash, source, files };
   } finally {
     if (!direct) await rm(outdir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The real path of a device file, from which its build starts. Bun's bundler, in 1.4.4 as in
+ * 1.5.0, keeps for the life of the process where a symbolic link to a directory led when a build
+ * first went through it. By a path through such a link, a reload would so build the file where the
+ * link led first, after the link came to lead elsewhere or a directory took its place.
+ *
+ * @returns The real path; `source` while it has none, for the build to report the missing file.
+ * @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+ */
+function whereItLeads(source: string): string {
+  try {
+    return realpathSync(source);
+  } catch {
+    return source;
   }
 }
 
