@@ -2589,6 +2589,7 @@ class Rack implements InstanceHost {
         others,
         done,
         change?.forms,
+        running !== undefined,
       );
       results.push(...replaced.results);
     }
@@ -3049,6 +3050,8 @@ class Rack implements InstanceHost {
    * @param done Collects the names of the devices replaced, so that a caller can skip them.
    * @param forms The form of each device whose form an edited manifest changes, by name, in which
    *   its new instance starts; every other device's starts in its slot's form.
+   * @param alone Whether a reload of the hot-plug devices alone replaces the device, which takes
+   *   none of the devices that it uses along.
    * @returns One result per device replaced or tried, and the error when the replacement failed.
    * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#choosing-the-kind-in-reload
    * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
@@ -3060,6 +3063,7 @@ class Rack implements InstanceHost {
     builds: Map<string, Promise<Firmware>>,
     done: Set<string> = new Set(),
     forms: ReadonlyMap<string, Form> = new Map(),
+    alone = false,
   ): Promise<{ results: ReloadResult[]; error?: RackError }> {
     const from = slot.installed?.firmware.hash ?? null;
     const form = forms.get(slot.name) ?? slot.form;
@@ -3067,7 +3071,7 @@ class Rack implements InstanceHost {
     let cold: boolean;
     try {
       const fru = await this.#describeForSwap(firmware, slot.config, form);
-      members = await this.#groupFor(slot, firmware, source, fru, builds, forms);
+      members = await this.#groupFor(slot, firmware, source, fru, builds, forms, alone);
       cold = members.length > 1 || slot.fru.swap === "cold" || fru.swap === "cold";
     } catch (error) {
       if (slot.installed !== null && !slot.busy) slot.state = "degraded";
@@ -3153,6 +3157,8 @@ class Rack implements InstanceHost {
    *
    * @param forms As for {@link #replace}: the form that each device whose form changes starts
    *   in, so that a device taken along starts in its new form too.
+   * @param alone Whether it takes no provider along: in a reload of the hot-plug devices alone,
+   *   the fixed instances and the copies of their models keep their firmware.
    * @returns The device itself first, then those it takes along.
    * @throws RackError `RACK_SWAP_REJECTED` when such a consumer has no new firmware.
    * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#contract-changes
@@ -3164,6 +3170,7 @@ class Rack implements InstanceHost {
     fru: Fru,
     builds: Map<string, Promise<Firmware>>,
     forms: ReadonlyMap<string, Form> = new Map(),
+    alone = false,
   ): Promise<Member[]> {
     const members: Member[] = [{ slot, firmware, source, form: forms.get(slot.name) }];
     const frus = new Map<string, Fru>([[slot.name, fru]]);
@@ -3212,7 +3219,8 @@ class Rack implements InstanceHost {
           await this.#describeForSwap(next, consumer.config, form ?? consumer.form),
         );
       }
-      await this.#takeProviders(provider, members, frus, builds, forms);
+      // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+      if (!alone) await this.#takeProviders(provider, members, frus, builds, forms);
     }
     return members;
   }

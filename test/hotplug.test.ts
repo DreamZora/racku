@@ -795,6 +795,43 @@ function refuse() {
     expect(await host(running).run("keeper", "!")).toBe("v1!");
   });
 
+  // A contract change also takes along the devices that a changed one waits for, and so the reload
+  // of hot-plug devices alone gave keeper's copy of aux the firmware that the fixed aux was rolled
+  // back to, which alone has the member that keeper's new version needs.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("after a rollback of a fixed device, the reload of hot-plug devices alone leaves a copy of its model on its firmware when its owner's new version needs what only the fixed device gives, and that version fails until a full reload", async () => {
+    const app = await auxApp();
+    await app.write(
+      "connectors.ts",
+      `${await app.read("connectors.ts")}export const Older = connector("test.aux/v1", {
+  version: rpc(v.undefined(), v.string()),
+  older: rpc(v.undefined(), v.string()),
+});
+`,
+    );
+    const older = (version: string) =>
+      aux(version)
+        .replaceAll("Aux", "Older")
+        .replace("aux: { version", 'aux: { older: () => "", version');
+    await app.write("devices/aux.ts", older("v1"));
+    await app.write("plugins/keeper.ts", KEEPER);
+    const { running } = await startRack(AUX_SPEC, { baseDir: app.dir });
+    await app.write("devices/aux.ts", aux("v2"));
+    await running.reload();
+    await running.rollback("aux");
+    const versions = async () => [
+      await running.call("aux.aux", "version", undefined),
+      await host(running).run("keeper", "!"),
+    ];
+    expect(await versions()).toEqual(["v1", "v2!"]);
+    await app.write("plugins/keeper.ts", KEEPER.replaceAll("Aux", "Older"));
+    expect(summary(await reloadHotplug(running))).toEqual([["keeper", "hot", "RACK_MANIFEST"]]);
+    expect(await versions()).toEqual(["v1", "v2!"]);
+    await app.write("devices/aux.ts", older("v3"));
+    await running.reload();
+    expect(await versions()).toEqual(["v3", "v3!"]);
+  });
+
   test("rack plan lists the hot-plug devices with their slots, and the files left out", async () => {
     const app = await hotplugApp();
     await app.write("plugins/broken.ts", "export default device({");
