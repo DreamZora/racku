@@ -106,6 +106,7 @@ import {
   type LogNotice,
   type Marker,
   type MemberInfo,
+  type NeedInfo,
   QUEUE_LIMIT,
   type ReserveAsk,
   WATCHDOG_MIN,
@@ -2197,9 +2198,7 @@ class Rack implements InstanceHost {
       // A patch decides first: when a plan or a manifest changes, its wiring wins. A need that
       // patched() wires carries a patch of its own, which a patch of the manifest overrides.
       // @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
-      const patch =
-        this.#patch.find(([consumer]) => consumer === `${name}.${need}`) ??
-        (info.patched === undefined ? undefined : ([`${name}.${need}`, info.patched] as const));
+      const patch = this.#patchFor(name, need, info);
       const kept = patch === undefined ? previous.get(need) : undefined;
       const keptSlot = kept && this.#slots.get(kept.provider);
       const keptPort = kept && keptSlot && !keptSlot.removed && fruOf(keptSlot).provides[kept.port];
@@ -2257,6 +2256,19 @@ class Rack implements InstanceHost {
       wiring.set(need, { provider: only.slot.name, port: only.port });
     }
     return wiring;
+  }
+
+  /** The patch that decides a need: the manifest's or the plan's, or the need's own. */
+  #patchFor(
+    name: string,
+    need: string,
+    info: NeedInfo,
+  ): readonly [need: string, port: string] | undefined {
+    const address = `${name}.${need}`;
+    return (
+      this.#patch.find(([consumer]) => consumer === address) ??
+      (info.patched === undefined ? undefined : [address, info.patched])
+    );
   }
 
   /**
@@ -3111,11 +3123,12 @@ class Rack implements InstanceHost {
 
   /**
    * Collects the devices a replacement must take along: every consumer whose wired needs the
-   * new firmware no longer fits, with that consumer's own new firmware, and so on upward.
+   * new firmware no longer fits, with that consumer's own new firmware, every provider whose own
+   * new firmware such a consumer waits for, and so on.
    *
    * @param forms As for {@link #replace}: the form that each device whose form changes starts
-   *   in, so that a consumer taken along starts in its new form too.
-   * @returns The device itself first, then the consumers it takes along.
+   *   in, so that a device taken along starts in its new form too.
+   * @returns The device itself first, then those it takes along.
    * @throws RackError `RACK_SWAP_REJECTED` when such a consumer has no new firmware.
    * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#contract-changes
    */
@@ -3174,8 +3187,52 @@ class Rack implements InstanceHost {
           await this.#describeForSwap(next, consumer.config, form ?? consumer.form),
         );
       }
+      await this.#takeProviders(provider, members, frus, builds, forms);
     }
     return members;
+  }
+
+  /**
+   * Adds to a group the devices that one of its members waits for: a need of the member's new
+   * firmware asks for a contract that such a device gives only with new firmware of its own, which
+   * the operation built to replace it with. One edit can change the contracts of two providers and
+   * a consumer of both, and neither provider can change without the other then.
+   */
+  async #takeProviders(
+    member: Slot,
+    members: Member[],
+    frus: Map<string, Fru>,
+    builds: ReadonlyMap<string, Promise<Firmware>>,
+    forms: ReadonlyMap<string, Form>,
+  ): Promise<void> {
+    for (const [need, info] of Object.entries((frus.get(member.name) as Fru).needs)) {
+      if (info.every) continue;
+      // The need's patch names its port; without one, any port of a device below can serve it.
+      const patch = this.#patchFor(member.name, need, info);
+      const target = patch && parseAddress(patch[1]);
+      const near = this.#ordered().filter(
+        (slot) =>
+          !slot.removed && (target === undefined ? slot.u < member.u : slot.name === target.device),
+      );
+      const serves = ({ provides }: Fru) =>
+        target === undefined
+          ? Object.values(provides).some((port) => fits(port, info))
+          : fits(provides[target.port], info);
+      if (near.some((slot) => serves(frus.get(slot.name) ?? slot.fru))) continue;
+      for (const slot of near) {
+        const next = await builds.get(slot.source)?.catch(() => undefined);
+        if (next === undefined || next.hash === slot.firmware.hash || frus.has(slot.name)) continue;
+        const form = forms.get(slot.name);
+        // One whose new firmware can't be read gives nothing; its own replacement says why.
+        const fru = await this.#describeForSwap(next, slot.config, form ?? slot.form).catch(
+          () => undefined,
+        );
+        if (fru === undefined || !serves(fru)) continue;
+        members.push({ slot, firmware: next, source: slot.source, form });
+        frus.set(slot.name, fru);
+        break;
+      }
+    }
   }
 
   /**

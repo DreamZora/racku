@@ -158,6 +158,7 @@ Status: accepted
 - **Choosing the kind** (`src/rack.ts`).
   - `#replace` picks it, for `reload()` and for `swap()`.
   - `#groupFor` collects the consumers a contract change takes along.
+  - With them, `#takeProviders` collects the providers that a member of the group waits for, as the Agent fixed on 2026-12-23: a need of the member's new firmware asks for a contract that only such a provider's new firmware gives. One edit that changed the contracts of two providers, with a consumer of both, made two groups that waited for each other, so `reload()` failed with `RACK_MANIFEST` each time, and the old firmware ran on until a restart, against [Contract changes](#contract-changes). `test/replace.test.ts` tests it in a rack placed by hand and in a scanned one, and both cases failed without the fix on the workstation. A device that the same edit adds is in no group: when it needs the changed contract, and a consumer needs it, neither can go first, as `docs/guides/updates.md` says and a test holds.
   - A device is swapped cold when either its old or its new firmware declares `swap: "cold"`, because either one rules out an overlap.
 - **The cold engine:** `#replaceCold` serves cold swaps, restarts, and group replacements.
   - Its stop phase holds, drains, and stops one device at a time, from the top down, through `#stopForReplacement`. Holding the whole group at once would leave a consumer's last calls waiting on its provider's hold until `drainTimeout`.

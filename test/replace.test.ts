@@ -339,4 +339,118 @@ describe("contract changes", () => {
     expect(result?.error?.message).toContain("client has no new firmware to replace with it");
     expect(await running.call("store.store", "id", undefined)).toBe(before);
   });
+
+  /**
+   * The connectors `demo.left` and `demo.right`, each at a version, `demo.new`, and
+   * `demo.answer`, on which each device below answers with its text and those of its providers.
+   */
+  const contracts = (left: string, right: string) => `import { connector, rpc } from "racku";
+import * as v from "valibot";
+
+const answer = { ask: rpc(v.undefined(), v.string()) };
+export const Left = connector("demo.left/${left}", answer);
+export const Right = connector("demo.right/${right}", answer);
+export const New = connector("demo.new/v1", answer);
+export const Answer = connector("demo.answer/v1", answer);
+`;
+  const answering = (model: string, gives: string, needs: string[], text = model) =>
+    `import { device } from "racku";
+import { Answer, Left, New, Right } from "../contracts.ts";
+
+const connectors = { Answer, Left, New, Right };
+export default device({
+  model: "${model}",
+  needs: { ${needs.map((need) => `${need.toLowerCase()}: connectors.${need}`).join(", ")} },
+  provides: { main: connectors.${gives} },
+  powerOn: (ctx) => ({
+    main: {
+      ask: async () =>
+        ["${text}"${needs.map((need) => `, await ctx.ports.${need.toLowerCase()}.ask(undefined)`).join("")}].join(" "),
+    },
+  }),
+});
+`;
+  const placedRack = (names: string[]) => ({
+    slots: Object.fromEntries(names.map((name, i) => [i + 1, slot(`./devices/${name}.ts`)])),
+  });
+  const scannedRack = (names: string[]) => ({ devices: ["./devices"], roots: names });
+
+  // One edit of a shared connector file can change both. Each provider's group waited for the
+  // other's then, and the rack ran the old firmware until a restart.
+  test.each([
+    ["placed by hand", placedRack],
+    ["scanned", scannedRack],
+  ])(
+    "contracts of two providers that change together, with a consumer of both, replace all three as one group, in a rack %s",
+    async (_, layout) => {
+      const created = await app({
+        "contracts.ts": contracts("v1", "v1"),
+        "devices/left.ts": answering("left", "Left", []),
+        "devices/right.ts": answering("right", "Right", []),
+        "devices/user.ts": answering("user", "Answer", ["Left", "Right"]),
+      });
+      const { running } = await startRack(layout(["left", "right", "user"]), {
+        baseDir: created.dir,
+        plan: "update",
+      });
+      const all = [
+        ["left", "cold", undefined],
+        ["right", "cold", undefined],
+        ["user", "cold", undefined],
+      ];
+      const reload = async () =>
+        (await running.reload()).map((result) => [result.device, result.mode, result.error]);
+      const ask = () => running.call("user.main", "ask", undefined);
+      await created.write("contracts.ts", contracts("v2", "v2"));
+      expect(await reload()).toEqual(all);
+      expect(await ask()).toBe("user left right");
+      expect(await reload()).toEqual([]);
+
+      // Also when one of the providers fails to start: the whole group runs on as it was.
+      await created.write("contracts.ts", contracts("v3", "v3"));
+      const broken = answering("right", "Right", []).replace("(ctx) => (", "(ctx) => ctx.no ?? (");
+      await created.write("devices/right.ts", broken.replace("ctx.no", "(ctx as any).no.such"));
+      const failed = await running.reload();
+      expect(failed.map((result) => [result.device, result.error?.code])).toEqual([
+        ["left", "RACK_HOOK_FAILED"],
+        ["right", "RACK_HOOK_FAILED"],
+        ["user", "RACK_HOOK_FAILED"],
+      ]);
+      expect(await ask()).toBe("user left right");
+
+      // And when one of them newly needs the contract of the other, which sits below it.
+      await created.write("devices/right.ts", answering("right", "Right", ["Left"], "right2"));
+      expect(await reload()).toEqual(all);
+      expect(await ask()).toBe("user left right2 left");
+    },
+  );
+
+  test("a new device that needs a changed contract, and that a consumer of that contract needs, waits until the contract has changed", async () => {
+    const created = await app({
+      "contracts.ts": contracts("v1", "v1"),
+      "devices/left.ts": answering("left", "Left", []),
+      "devices/user.ts": answering("user", "Answer", ["Left"]),
+    });
+    const { running } = await startRack(scannedRack(["user"]), {
+      baseDir: created.dir,
+      plan: "update",
+    });
+    const ask = () => running.call("user.main", "ask", undefined);
+    await created.write("contracts.ts", contracts("v2", "v1"));
+    await created.write("devices/added.ts", answering("added", "New", ["Left"]));
+    await created.write("devices/user.ts", answering("user", "Answer", ["Left", "New"]));
+    const failed = await running.reload();
+    expect(failed.map((result) => [result.device, result.mode, result.error?.code])).toEqual([
+      ["added", "plug", "RACK_MANIFEST"],
+      ["left", "cold", "RACK_MANIFEST"],
+      ["user", "cold", "RACK_MANIFEST"],
+    ]);
+    expect(await ask()).toBe("user left");
+    // The contract first, then the new device.
+    await created.write("devices/user.ts", answering("user", "Answer", ["Left"], "user2"));
+    expect((await running.reload()).map((result) => result.error)).toEqual([undefined, undefined]);
+    await created.write("devices/user.ts", answering("user", "Answer", ["Left", "New"]));
+    expect((await running.reload()).map((result) => result.error)).toEqual([undefined, undefined]);
+    expect(await ask()).toBe("user left added left");
+  });
 });
