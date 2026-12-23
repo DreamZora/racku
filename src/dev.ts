@@ -11,6 +11,7 @@
  * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#applying-a-changed-plan
  * @decision .agents/decisions/261120_221450-watching-outside-files.md
  * @decision .agents/decisions/261121_034144-watching-the-parent-directory.md
+ * @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md
  */
 import { type FSWatcher, statSync, watch } from "node:fs";
 import { copyFile, rm } from "node:fs/promises";
@@ -52,6 +53,15 @@ const DEVICE_FILE_EXTENSIONS = new Set([
 ]);
 
 /**
+ * What the rack itself writes in its base directory at each build, relative to it: `.rack`, whose
+ * mode a build sets again, the firmware directory, and the directories where a build writes first.
+ * A reload that counted a change there would bring the next.
+ *
+ * @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#the-racks-own-builds
+ */
+const OWN_BUILDS = /^\.rack(?:$|[\\/]firmware(?:-[^\\/]*)?(?:$|[\\/]))/;
+
+/**
  * Whether a file is of a kind that device files are written in, or JSON: what counts as a change
  * for an executable with `--watch`.
  *
@@ -73,18 +83,19 @@ export interface WatchOptions {
   /**
    * Whether a change to a file counts, by its path relative to `baseDir`: by default, every
    * file. Files in `node_modules`, and files and directories whose names start with a dot, never
-   * count, but for the part of a path above the directory that `scope` finds for it.
+   * count, but for the part of a path above the directory that `scope` finds for it. What the rack
+   * itself writes in `.rack` as it builds never counts.
    */
   counts?: (path: string) => boolean;
   /**
-   * For a watch of some directories of `baseDir` alone: from a changed file's path relative to
-   * `baseDir`, and the watch's event, `rename` or `change`, its path below the directory that holds
-   * it, or `undefined` for a file in none of them, whose change doesn't count. `node_modules` and
-   * the names that start with a dot then keep a change from counting only below that directory, so
-   * that one that lies in `node_modules`, or under a name that starts with a dot, is watched too.
-   * An empty string, for such a directory itself or a path on the way to it that comes, goes, or
-   * moves, counts as a change whatever `counts` says, as an event without a file name does, since
-   * all that it holds may have come or gone with it.
+   * For a watch that looks for some directories of `baseDir` wherever they lie: from a changed
+   * file's path relative to `baseDir`, and the watch's event, `rename` or `change`, its path below
+   * the directory that holds it, or `undefined` for one whose change doesn't count. `node_modules`
+   * and the names that start with a dot then keep a change from counting only in the path that it
+   * returns, so that a directory that lies in `node_modules`, or under a name that starts with a
+   * dot, is watched too. An empty string, for such a directory itself or a path on the way to it
+   * that comes, goes, or moves, counts as a change whatever `counts` says, as an event without a
+   * file name does, since all that it holds may have come or gone with it.
    */
   scope?: (path: string, event: string) => string | undefined;
   /** What the log says is watched, as `watching <what> for changes`; the base directory by default. */
@@ -246,6 +257,7 @@ export function watchAndReload(
         return;
       }
       const relative = filename.toString();
+      if (OWN_BUILDS.test(relative)) return;
       const below = options.scope === undefined ? relative : options.scope(relative, event);
       if (below === undefined) return;
       if (below === "") {

@@ -21,7 +21,7 @@
 
 ## Flags of rack start and rack dev
 
-`rack start` watches the hot-plug directories of a scanned rack, and applies the changes of its hot-plug devices alone, as [Hot-plug directories under rack start](../guides/running.md#hot-plug-directories-under-rack-start) describes; `rack dev` watches the whole base directory.
+`rack start` watches the hot-plug directories of a scanned rack, and applies the changes of its hot-plug devices alone, as [Hot-plug directories under rack start](../guides/running.md#hot-plug-directories-under-rack-start) describes; `rack dev` watches the whole base directory, passing over `node_modules` and dot directories but for the hot-plug directories that lie there. Neither sees a change outside the base directory, where a link may lead: it applies at the next reload.
 
 | Flag | Meaning |
 |---|---|

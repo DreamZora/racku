@@ -28,7 +28,7 @@ A program written in Bun can instead run a rack inside itself with `start()`, wi
 
 ## Hot reload with rack dev
 
-`rack dev` watches the base directory, ignoring `node_modules` and dot directories. After a change it rebuilds every device and replaces the ones whose firmware hash changed, so editing a file that several devices bundle, such as a shared connector, replaces all of them. Edits to the manifest itself take effect at once, as [Changed plans and edited manifests](updates.md#changed-plans-and-edited-manifests) describes.
+`rack dev` watches the base directory, ignoring `node_modules` and dot directories, but for the [hot-plug directories](hotplug.md#when-changes-apply) that lie there. After a change it rebuilds every device and replaces the ones whose firmware hash changed, so editing a file that several devices bundle, such as a shared connector, replaces all of them. Edits to the manifest itself take effect at once, as [Changed plans and edited manifests](updates.md#changed-plans-and-edited-manifests) describes.
 
 - **When:** a reload starts 100 ms after the last change, and at most 1 s after the first, so that changes that never pause don't hold it off. One reload runs at a time, and the changes made during one start one more after it. Watching begins before the rack reads its files, so a change made while the rack starts isn't lost: one reload applies all such changes once the rack runs.
 - **Failures:** a device that fails to build keeps running its old firmware, and a reload that fails logs `reload failed`. Watching goes on.
@@ -39,6 +39,8 @@ A program written in Bun can instead run a rack inside itself with `start()`, wi
 ## Hot-plug directories under rack start
 
 `rack start` watches the hot-plug directories of a scanned rack, as [Hot-plug devices](hotplug.md#when-changes-apply) describes, with the watcher of `rack dev`. A change of a device file or of JSON in them, or of a hot-plug directory itself, reloads the hot-plug devices alone: a new file's device is plugged in, a changed one is swapped, and a removed one is unplugged, as are the devices of a directory that goes. The fixed devices change at `rack ctl reload`, and the log says `watching the hot-plug directories plugins/ for changes`.
+
+No watch sees a hot-plug directory that a link leads out of the base directory, of which the log warns, nor one among the rack's own builds in `.rack/`: their changes apply at `rack ctl reload`, or with a change in another hot-plug directory. `.rack` itself, as it comes or goes, reloads nothing.
 
 ## Running a rack from code
 

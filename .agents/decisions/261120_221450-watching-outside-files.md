@@ -121,6 +121,7 @@ None.
   - `test/reference.test.ts`: the executable's two flags of its own in the reference.
 - [A watching rack also watches its base directory's parent](261121_034144-watching-the-parent-directory.md) replaces the bound of one watch, and how a removed base directory is noticed: the first run of `check.yml` on macOS found no event for it.
 - Documentation: `--watch` in [The command line of an executable](../../docs/reference/cli.md#the-command-line-of-an-executable); "On command, or as files change" in [A rack in one executable](../../docs/guides/running.md#a-rack-in-one-executable); the wait and the failures in [Hot reload with rack dev](../../docs/guides/running.md#hot-reload-with-rack-dev); and [Watching](../../docs/reference/limits.md#watching) in the limits.
+- [The decision on the watches of hot-plug directories](261217_111526-watches-of-hot-plug-directories.md#where-it-comes-first), built on 2026-12-23, comes first over [What counts as a change](#what-counts-as-a-change) for `rack dev`, on the way to a hot-plug directory in `node_modules` or under a name that starts with a dot. No watch counts what the rack's own builds write in `.rack/`, `OWN_BUILDS` in `src/dev.ts`.
 
 ## Confirmation
 

@@ -9,7 +9,8 @@
  * @decision .agents/decisions/261121_065823-hot-plug-directories.md#failures
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, rename, rm, stat, symlink, unlink } from "node:fs/promises";
+import { renameSync } from "node:fs";
+import { mkdir, realpath, rename, rm, stat, symlink, unlink } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { type RackHandle, type RackManifest, type RackSpec, rack, slot, start } from "racku";
 import { memkv } from "racku/std";
@@ -1444,6 +1445,272 @@ export default device({
     await cli.waitFor(/lower unplugged/);
     expect(cli.process.exitCode).toBeNull();
   }, 60_000);
+
+  /** A symbolic link at `path`, or a junction on Windows, that leads to `target`. */
+  const link = (target: string, path: string) =>
+    symlink(target, path, WINDOWS ? "junction" : "dir");
+
+  /** The app of a host alone, and a directory outside it, whose hot-plug files stand by themselves. */
+  async function appAndOutside(): Promise<[TempApp, TempApp]> {
+    const [app, outside] = await Promise.all([tempApp(), tempApp()]);
+    apps.push(app, outside);
+    for (const { write } of [app, outside]) await write("connectors.ts", CONNECTORS);
+    await app.write("devices/host.ts", HOST);
+    return [app, outside];
+  }
+
+  /** Starts a command that watches, and waits until it does. */
+  async function watching(command: "start" | "dev", app: TempApp): Promise<Cli> {
+    const cli = new Cli([command], app.dir);
+    running.push(cli);
+    await cli.waitFor(/watching .* for changes/);
+    return cli;
+  }
+
+  /**
+   * Writes a hot-plug file until the watch has applied it, and so sees the changes after it: on
+   * macOS, one made at once after a watch starts is sometimes lost.
+   */
+  async function applied(cli: Cli, app: TempApp, path: string, model: string): Promise<void> {
+    const plugged = new RegExp(`${model} plugged in at U`);
+    const code = toolAt(path.split("/").length - 1, model, "text");
+    for (let n = 0; n < 10 && !plugged.test(cli.output); n++) {
+      await app.write(path, code);
+      await cli.waitFor(plugged, 1_500).catch(() => undefined);
+    }
+    await cli.waitFor(plugged, 1);
+  }
+
+  /** Runs `rack ctl` against the app's rack, and returns what it printed. */
+  async function ctl(app: TempApp, ...args: string[]): Promise<string> {
+    const cli = new Cli(["ctl", ...args], app.dir);
+    running.push(cli);
+    expect([await cli.exited(), args]).toEqual([0, args]);
+    await cli.ended;
+    return cli.output;
+  }
+
+  /** The warnings that hot-plug directories lead out of the base directory, as `<dir>: <place>`. */
+  const ledOut = (output: string) =>
+    [
+      ...output.matchAll(
+        /hot-plug directory (\S+)\/ leads out of the base directory, to (.*?), where/g,
+      ),
+    ].map(([, dir, place]) => `${dir}: ${place}`);
+
+  /** Longer than a watch takes to apply a change that it sees. */
+  const BEYOND = 1_500;
+
+  // No watch sees a place outside the base directory, so the scan that brings its devices says so.
+  // @doc docs/guides/hotplug.md#hot-plug-directories
+  // @doc docs/guides/hotplug.md#watching-hot-plug-devices
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#a-hot-plug-directory-that-a-link-leads-out-of-the-base-directory
+  test("rack start warns once of a hot-plug directory that a link leads out of the base directory, and applies its changes at the next reload", async () => {
+    const [app, outside] = await appAndOutside();
+    await outside.write("plugs/upper.ts", tool("upper", "text.toUpperCase()"));
+    await outside.write("late/fifth.ts", tool("fifth", "text"));
+    await app.write("more/README.md", "More plugins.\n");
+    await app.write("vendor/README.md", "Plugins of others.\n");
+    await link(join(outside.dir, "plugs"), join(app.dir, "vendor", "plugins"));
+    await manifest(app, { ...SPEC, hotplug: ["vendor/plugins", "more", "late"] });
+    const cli = await watching("start", app);
+    const plugs = `vendor/plugins: ${await realpath(join(outside.dir, "plugs"))}`;
+    expect(ledOut(cli.output)).toEqual([plugs]);
+    expect(ledOut(await ctl(app, "events"))).toEqual([plugs]);
+    await applied(cli, app, "more/first.ts", "first");
+    await outside.write("plugs/twice.ts", tool("twice", "text + text"));
+    await Bun.sleep(BEYOND);
+    expect(cli.output).not.toContain("twice plugged in");
+    expect(await ctl(app, "reload")).toContain("twice");
+    expect(cli.output).toContain("twice plugged in at U");
+    // A change that the watch sees applies those that it doesn't.
+    await outside.write("plugs/third.ts", tool("third", "text"));
+    await app.write("more/fourth.ts", tool("fourth", "text"));
+    await cli.waitFor(/third plugged in at U/);
+    await cli.waitFor(/fourth plugged in at U/);
+    // A path on the way that goes and comes back leads there still.
+    renameSync(join(app.dir, "vendor"), join(app.dir, "vendor.old"));
+    renameSync(join(app.dir, "vendor.old"), join(app.dir, "vendor"));
+    await cli.waitFor(/reload: no firmware changed/);
+    expect(ledOut(cli.output)).toEqual([plugs]);
+    // A link out that comes counts, and the scan warns before the reload plugs its devices.
+    await link(join(outside.dir, "late"), join(app.dir, "late"));
+    await cli.waitFor(/fifth plugged in at U/);
+    const late = `late: ${await realpath(join(outside.dir, "late"))}`;
+    expect(ledOut(cli.output)).toEqual([plugs, late]);
+    expect(cli.output.indexOf("hot-plug directory late/")).toBeLessThan(
+      cli.output.indexOf("fifth plugged in"),
+    );
+    expect(cli.process.exitCode).toBeNull();
+  }, 60_000);
+
+  // The place comes outside the base directory, so no watch sees it come.
+  // @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#failure-modes
+  test("rack ctl reload warns of a place outside the base directory that a link led to before it was there, and of the new place of a link outside, before it applies their files", async () => {
+    const [app, outside] = await appAndOutside();
+    await app.write("more/README.md", "More plugins.\n");
+    await link(join(outside.dir, "plugs"), join(app.dir, "plugins"));
+    await outside.write("first/upper.ts", tool("upper", "text.toUpperCase()"));
+    await outside.write("second/upper.ts", tool("upper", 'text.toUpperCase() + "!"'));
+    await outside.write("second/third.ts", tool("third", "text"));
+    await link(join(outside.dir, "first"), join(outside.dir, "current"));
+    await link(join(outside.dir, "current"), join(app.dir, "linked"));
+    await manifest(app, { ...SPEC, hotplug: ["plugins", "linked", "more"] });
+    const cli = await watching("start", app);
+    const place = async (dir: string) => realpath(join(outside.dir, dir));
+    const first = `linked: ${await place("first")}`;
+    expect(ledOut(cli.output)).toEqual([first]);
+    await applied(cli, app, "more/first.ts", "first");
+    await outside.write("plugs/twice.ts", tool("twice", "text + text"));
+    await unlink(join(outside.dir, "current"));
+    await link(join(outside.dir, "second"), join(outside.dir, "current"));
+    await Bun.sleep(BEYOND);
+    expect(cli.output).not.toContain("twice plugged in");
+    expect(ledOut(cli.output)).toEqual([first]);
+    const before = cli.output.length;
+    await ctl(app, "reload");
+    const applying = cli.output.slice(before);
+    expect(ledOut(applying)).toEqual([
+      `plugins: ${await place("plugs")}`,
+      `linked: ${await place("second")}`,
+    ]);
+    const last = applying.lastIndexOf("leads out of the base directory");
+    for (const done of ["twice plugged in", "third plugged in", "upper swapped"]) {
+      expect([done, applying.indexOf(done) > last]).toEqual([done, true]);
+    }
+    expect(cli.process.exitCode).toBeNull();
+  }, 60_000);
+
+  // @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#a-hot-plug-directory-that-a-link-leads-out-of-the-base-directory
+  test("start() warns of a hot-plug directory that leads out of the base directory, in the log and in events(), again only once a scan found it elsewhere or not at all, and rack plan warns on its standard error", async () => {
+    const [app, outside] = await appAndOutside();
+    await outside.write("plugs/upper.ts", tool("upper", "text.toUpperCase()"));
+    await link(join(outside.dir, "plugs"), join(app.dir, "plugins"));
+    const place = await realpath(join(outside.dir, "plugs"));
+    const { running: started, rec } = await startRack(SPEC, { baseDir: app.dir, plan: false });
+    const warnings = () =>
+      rec.logs.filter((entry) => entry.message.includes("leads out of the base directory"));
+    expect(warnings()).toEqual([
+      {
+        time: expect.any(Number),
+        level: "warn",
+        message: `hot-plug directory plugins/ leads out of the base directory, to ${place}, where no watch sees a change: its changes apply at the next reload, such as rack ctl reload`,
+        data: { dir: "plugins", place },
+      },
+    ]);
+    expect(JSON.stringify(started.events())).toContain("leads out of the base directory");
+    await started.reload();
+    expect(warnings()).toHaveLength(1);
+    // A manifest without the directory finds it nowhere, and so does a link that leads nowhere.
+    await started.reload(rack("test", { ...SPEC, hotplug: [] }));
+    expect(warnings()).toHaveLength(1);
+    await started.reload(rack("test", SPEC));
+    expect(warnings()).toHaveLength(2);
+    await rename(place, `${place}.old`);
+    await started.reload();
+    await rename(`${place}.old`, place);
+    await started.reload();
+    expect(warnings()).toHaveLength(3);
+    await started.stop();
+    await manifest(app, SPEC);
+    const plan = new Cli(["plan"], app.dir);
+    running.push(plan);
+    expect(await plan.exited()).toBe(0);
+    await plan.ended;
+    expect(ledOut(plan.output)).toEqual([`plugins: ${place}`]);
+    expect(ledOut(plan.stdout)).toEqual([]);
+  }, 30_000);
+
+  // rack dev's watch passed over node_modules and dot names on the way to a hot-plug directory too.
+  // @doc docs/reference/cli.md#flags-of-rack-start-and-rack-dev
+  // @doc docs/guides/running.md#hot-reload-with-rack-dev
+  // @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#what-the-watches-of-rack-start-and-rack-dev-count
+  test("rack dev watches a hot-plug directory in node_modules, under a dot name, or that a link leads to there, one that an edited manifest adds too, and elsewhere passes over both", async () => {
+    const app = await hotplugApp();
+    const hotplug = ["node_modules/acme/plugins", ".plugins", "linked", "late"];
+    await app.write("node_modules/acme/plugins/README.md", "Plugins of acme.\n");
+    await app.write("node_modules/acme/plugins/node_modules/dep/README.md", "A dependency.\n");
+    await app.write("node_modules/other/README.md", "Another package.\n");
+    await app.write(".plugins/.cache/README.md", "A cache.\n");
+    await app.write(".real/README.md", "The place of a link.\n");
+    await app.write(".late/fifth.ts", toolAt(1, "fifth", "text"));
+    await app.write(".added/README.md", "Later.\n");
+    await link(join(app.dir, ".real"), join(app.dir, "linked"));
+    await manifest(app, { ...SPEC, hotplug });
+    const cli = await watching("dev", app);
+    await applied(cli, app, ".plugins/first.ts", "first");
+    await app.write("node_modules/acme/plugins/twice.ts", toolAt(3, "twice", "text + text"));
+    await cli.waitFor(/twice plugged in at U/);
+    await app.write("linked/third.ts", toolAt(1, "third", "text"));
+    await cli.waitFor(/third plugged in at U/);
+    await app.write("node_modules/acme/plugins/node_modules/dep/index.js", "export {};\n");
+    await app.write("node_modules/other/index.js", "export {};\n");
+    await app.write(".plugins/.cache/state.json", "{}\n");
+    await app.write(".added/fourth.ts", toolAt(1, "fourth", "text"));
+    await Bun.sleep(BEYOND);
+    expect(cli.output).not.toContain("reload: no firmware changed");
+    // Any file counts, as elsewhere under rack dev.
+    await app.write(".plugins/notes.txt", "A note.\n");
+    await cli.waitFor(/reload: no firmware changed/);
+    await link(join(app.dir, ".late"), join(app.dir, "late"));
+    await cli.waitFor(/fifth plugged in at U/);
+    await unlink(join(app.dir, "late"));
+    await cli.waitFor(/fifth unplugged/);
+    // A fixed device's file, outside the hot-plug directories, counts as before.
+    await app.write(
+      "devices/host.ts",
+      HOST.replace("let changes = 0;", "let changes = 0;\nconst edited = 1;\nvoid edited;"),
+    );
+    await cli.waitFor(/host swapped/);
+    await manifest(app, { ...SPEC, hotplug: [".added"] });
+    await cli.waitFor(/fourth plugged in at U/);
+    await app.write(".added/sixth.ts", toolAt(1, "sixth", "text"));
+    await cli.waitFor(/sixth plugged in at U/);
+    expect(cli.process.exitCode).toBeNull();
+  }, 60_000);
+
+  // @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#tests
+  test("under rack dev, a hot-plug device under a dot name that a chassis path covers comes in a child process with its file", async () => {
+    const app = await hotplugApp();
+    await app.write(".plugins/README.md", "More plugins.\n");
+    await manifest(app, { ...SPEC, hotplug: [".plugins"], chassis: ["."] });
+    const cli = await watching("dev", app);
+    await applied(cli, app, ".plugins/first.ts", "first");
+    const devices = JSON.parse(await ctl(app, "status")) as { name: string; form: string }[];
+    expect(devices.map(({ name, form }) => [name, form]).sort()).toEqual([
+      ["first", "chassis"],
+      ["host", "chassis"],
+    ]);
+  }, 60_000);
+
+  // Each build writes in .rack, so a watch that counted that reloaded without end.
+  // @doc docs/reference/limits.md#watching
+  // @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#the-racks-own-builds
+  test.each([[["plugins", ".rack"]], [[".rack/plugins"]]])(
+    "the rack's own builds bring no reload under rack start and rack dev when the hot-plug directories are %j",
+    async (hotplug) => {
+      await Promise.all(
+        (["start", "dev"] as const).map(async (command) => {
+          const app = await hotplugApp();
+          await app.write(".rack/plugins/README.md", "Plugins beside the firmware.\n");
+          await manifest(app, { ...SPEC, hotplug });
+          const cli = await watching(command, app);
+          await applied(cli, app, ".rack/plugins/first.ts", "first");
+          const before = cli.output.length;
+          const [dir] = hotplug as [string];
+          await app.write(`${dir}/twice.ts`, toolAt(dir.split("/").length, "twice", "text"));
+          await cli.waitFor(/twice plugged in at U/);
+          await Bun.sleep(2 * BEYOND);
+          expect([command, cli.output.slice(before)]).toEqual([
+            command,
+            expect.not.stringContaining("reload: no firmware changed"),
+          ]);
+        }),
+      );
+    },
+    60_000,
+  );
 });
 
 // @doc docs/guides/hotplug.md#extension-points

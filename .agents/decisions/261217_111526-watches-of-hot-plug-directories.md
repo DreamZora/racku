@@ -299,3 +299,12 @@ The tests that hold a section of the documentation name it with `@doc`, and the 
   - What macOS reports for a change of the mode of `.rack` on other versions than the runners' 26.7.3, and on other volumes than APFS and the exFAT and FAT32 disk images, such as a network volume, which may not keep the mode 0700; and a move of `.rack` as a whole while hot-plug devices run from `.rack/plugins`, which only the code was read for.
   - Junctions inside a hot-plug directory on Windows, which round 1 named.
 - **Accepted by the Agent, 2026-12-23**, by [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md#who-accepts). Three rounds reviewed it, and every finding is resolved: the last round's changes were of wording, so none is left without a review. No question is open, and nothing in it is left for the user. It breaks no documented API, changes no security rule, and its tradeoffs are clear: a warning, in place of a watch with states of its own on each system, for a layout that nobody has reported.
+
+## Implementation
+
+- Built on 2026-12-23, on `chassis-form`.
+- `src/commands.ts`: `runRack()` gives the watch of `rack dev` the scope of the manifest that the rack was given last, `hotplugScope()`, and takes an edited manifest's as it hands the manifest over. A path that the scope finds in no hot-plug directory goes to the watch whole, which counts it as before. So `watchAndReload()` got no option for either, which [Impact](#impact) had foreseen.
+- `src/dev.ts`: `OWN_BUILDS` matches the paths of the rack's own builds, which no watch counts.
+- `src/rack.ts`: `#noteLedOut()` reads where each hot-plug directory leads, and warns, before the scan reads the files. `within()` of `src/firmware.ts`, which it uses, took a name that starts with two dots for a way out of the directory, and no longer does.
+- Tests: in `test/hotplug.test.ts`, seven tests of the rack command with hot-plug directories, and in `test/watch.test.ts`, "counts no change that the rack's own builds make in .rack, …". With the rule on the builds, the scope of `rack dev`, that of an edited manifest, or the memory of the last place taken out, tests of these fail.
+- The documentation that [Impact](#impact) lists.

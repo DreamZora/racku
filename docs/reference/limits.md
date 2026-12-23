@@ -194,6 +194,8 @@ See [A rack in one executable](../guides/running.md#a-rack-in-one-executable).
 | The wait before a reload | 100 ms after the last change, and at most 1 s after the first | Changes made while the rack starts wait until it runs, and one reload applies them. |
 | Reloads | One at a time, and one more waiting, which applies the changes made during the one that runs | |
 | Builds per reload | One per device file, as at `ctl reload` | |
+| Links that a watch follows | Those that lead within the base directory, to a hot-plug directory. Where one leads is read as the watch starts, at a change on the way to the directory, and at each edited manifest | A change outside the base directory, of any file, applies at the next reload, and so does one that moves where a link further along leads. The log warns of a hot-plug directory that leads out, once for each place where a scan finds it. Under `rack start`, one that leads to the base directory itself isn't watched either. |
+| Reloads by the rack's own builds | None: `.rack` itself, `.rack/firmware/`, and the names in `.rack/` that start with `firmware-` don't count, also in a hot-plug directory | Where `.rack` is itself a link to another place in the base directory, the builds count there, so that each reload can bring the next. |
 
 See [Hot reload with rack dev](../guides/running.md#hot-reload-with-rack-dev) and [A rack in one executable](../guides/running.md#a-rack-in-one-executable).
 

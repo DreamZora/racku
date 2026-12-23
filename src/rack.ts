@@ -63,6 +63,7 @@ import {
   type Firmware,
   type PackagedBuild,
   sweepFirmware,
+  within,
 } from "./firmware.ts";
 import { CodeForms, type FilePaths } from "./forms.ts";
 import { type Form, Instance, type InstanceHost, timedOut, type Wire } from "./instance.ts";
@@ -614,6 +615,8 @@ class Rack implements InstanceHost {
   readonly #hotplugFiles = new Map<string, number | undefined>();
   /** Whether each chassis path of the manifest covered a device file at the last scan. */
   readonly #chassisCover = new Map<string, boolean>();
+  /** Where each hot-plug directory led that led out of the base directory at the last scan. */
+  readonly #ledOut = new Map<string, string>();
 
   constructor(manifest: RackManifest, options: StartOptions) {
     this.#manifest = manifest;
@@ -1413,6 +1416,7 @@ class Rack implements InstanceHost {
   ): Promise<{ instances: RunningInstance[]; models: Map<string, ModelSource> }> {
     const scan = this.#manifest.scan as ScanSpec;
     const fixedKeys = [...fixed.values()].map((model) => model.key);
+    await this.#noteLedOut();
     if (scan.hotplug.length === 0) {
       this.#noteChassisCover(fixedKeys);
       return {
@@ -1559,14 +1563,38 @@ class Rack implements InstanceHost {
   }
 
   /**
+   * Warns of each hot-plug directory that a link leads out of the base directory, where no watch
+   * sees a change: before the scan reads it, unless the scan before found it leading there too.
+   *
+   * @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#a-hot-plug-directory-that-a-link-leads-out-of-the-base-directory
+   */
+  async #noteLedOut(): Promise<void> {
+    const before = new Map(this.#ledOut);
+    this.#ledOut.clear();
+    const { hotplug } = this.#manifest.scan as ScanSpec;
+    if (hotplug.length === 0) return;
+    const base = await realOf(this.#baseDir);
+    for (const dir of hotplug) {
+      // One whose real path can't be read, such as through a dangling link, holds no devices yet.
+      const place = await realpath(resolvePath(this.#baseDir, dir)).catch(() => undefined);
+      if (place === undefined || within(place, base)) continue;
+      this.#ledOut.set(dir, place);
+      if (before.get(dir) === place) continue;
+      this.#log(
+        "warn",
+        `hot-plug directory ${dir}/ leads out of the base directory, to ${place}, where no watch sees a change: its changes apply at the next reload, such as rack ctl reload`,
+        { dir, place },
+      );
+    }
+  }
+
+  /**
    * Checks that a hot-plug directory overlaps no directory of `devices`.
    *
    * @throws RackError `RACK_MANIFEST` when it does.
    */
   #checkHotplugDir(dir: string, path: string): void {
     const scan = this.#manifest.scan as ScanSpec;
-    const within = (outer: string, inner: string) =>
-      inner === outer || inner.startsWith(outer.endsWith(sep) ? outer : `${outer}${sep}`);
     for (const entry of scan.devices) {
       if (typeof entry !== "string") continue;
       const other = resolvePath(this.#baseDir, entry);

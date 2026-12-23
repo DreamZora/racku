@@ -341,8 +341,9 @@ function checkScan(name: string, spec: ScannedRackSpec): ScanSpec {
   for (const entry of hotplug) {
     if (typeof entry !== "string" || entry === "")
       fail("each entry of hotplug is a directory path");
-    // Inside the base directory, which the watchers of rack start and rack dev watch; the rack
-    // checks that it overlaps no devices directory, once it knows the base directory.
+    // Inside the base directory, which the watchers of rack start and rack dev watch, by the path
+    // that the manifest gives; the rack checks that it overlaps no devices directory, once it knows
+    // the base directory, and warns of one that a link leads out of it, which no watch sees.
     // @decision .agents/decisions/261121_065823-hot-plug-directories.md#hot-plug-directories
     const dir = relativeDir(entry);
     if (dir === undefined || dir === ".") {

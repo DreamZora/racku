@@ -9,7 +9,7 @@
  */
 import { existsSync, realpathSync } from "node:fs";
 import { chmod, mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { fileKey, importMetaExpression } from "./packaged.ts";
 
@@ -227,9 +227,9 @@ function insideBaseDir(baseDir: string): Bun.BunPlugin {
 }
 
 /** Whether `path` is `dir` or lies inside it. */
-function within(path: string, dir: string): boolean {
+export function within(path: string, dir: string): boolean {
   const rest = relative(dir, path);
-  return rest === "" || (!rest.startsWith("..") && !isAbsolute(rest));
+  return rest !== ".." && !rest.startsWith(`..${sep}`) && !isAbsolute(rest);
 }
 
 const DEPENDENCY_FIELDS = [

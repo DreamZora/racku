@@ -10,7 +10,13 @@ import { chmod, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { type LogEntry, RackError, type RackManifest, type ReloadResult } from "racku";
-import { DEBOUNCE_MS, isDeviceFileOrJson, MAX_WAIT_MS, watchAndReload } from "../src/dev.ts";
+import {
+  DEBOUNCE_MS,
+  isDeviceFileOrJson,
+  MAX_WAIT_MS,
+  type WatchOptions,
+  watchAndReload,
+} from "../src/dev.ts";
 import { type TempApp, tempApp, WINDOWS, waitFor } from "./fixtures/app.ts";
 
 /** A rack that records when each reload starts, and holds them while `hold` is set. */
@@ -66,7 +72,7 @@ async function quiet(reloads: () => number): Promise<void> {
 /** Watches a new directory with a stub rack, which counts its reloads from then on. */
 async function watched(
   rack: StubRack,
-  counts?: (path: string) => boolean,
+  options: Pick<WatchOptions, "counts" | "scope"> = {},
 ): Promise<{ dir: string; logs: LogEntry[] }> {
   const dir = await mkdtemp(join(tmpdir(), "racku-test-watch-"));
   dirs.push(dir);
@@ -75,7 +81,7 @@ async function watched(
     watchAndReload(rack, {
       baseDir: dir,
       log: (entry) => logs.push(entry),
-      ...(counts === undefined ? {} : { counts }),
+      ...options,
     }),
   );
   const { hold } = rack;
@@ -127,12 +133,38 @@ describe("watchAndReload", () => {
 
   test("counts only the changes that its filter counts", async () => {
     const rack = new StubRack();
-    const { dir } = await watched(rack, isDeviceFileOrJson);
+    const { dir } = await watched(rack, { counts: isDeviceFileOrJson });
     await Bun.write(join(dir, "notes.txt"), "x");
     await Bun.write(join(dir, "data", "app.db"), "x");
     await Bun.sleep(500);
     expect(rack.starts.length).toBe(0);
     await Bun.write(join(dir, "data", "settings.json"), "{}");
+    await waitFor(() => rack.starts.length === 1);
+  }, 10_000);
+
+  // As under a hot-plug directory that is .rack: every path counts below it, but for the builds'.
+  // @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#the-racks-own-builds
+  test("counts no change that the rack's own builds make in .rack, also under a scope that finds it there", async () => {
+    const rack = new StubRack();
+    const { dir } = await watched(rack, {
+      scope: (path) => path.replaceAll("\\", "/").replace(/^\.rack\/?/, "") || "",
+    });
+    // The first build makes the directories, before a watch that sees each build after it.
+    for (const path of ["firmware/a.js", "firmware-1-1/a.js", "plugins/a.ts"]) {
+      await Bun.write(join(dir, ".rack", path), "export {};\n");
+    }
+    await quiet(() => rack.starts.length);
+    rack.starts.length = 0;
+    if (!WINDOWS) await chmod(join(dir, ".rack"), 0o700);
+    await Bun.write(join(dir, ".rack", "firmware-1-1", "b.js"), "export {};\n");
+    await rename(
+      join(dir, ".rack", "firmware-1-1", "b.js"),
+      join(dir, ".rack", "firmware", "b.js"),
+    );
+    await rm(join(dir, ".rack", "firmware-1-1"), { recursive: true });
+    await Bun.sleep(500);
+    expect(rack.starts.length).toBe(0);
+    await Bun.write(join(dir, ".rack", "plugins", "b.ts"), "export {};\n");
     await waitFor(() => rack.starts.length === 1);
   }, 10_000);
 

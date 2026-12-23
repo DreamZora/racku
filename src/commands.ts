@@ -595,24 +595,38 @@ export async function runRack(options: RunOptions): Promise<void> {
   const started = Promise.withResolvers<void>();
   const watching = { baseDir, log: logger, started: started.promise };
   const rack = () => running as RackHandle;
+  /** Where the hot-plug directories lie of the manifest that the rack was given last. */
+  let scope: HotplugScope | undefined;
+  const scopeTo = (manifest: RackManifest) => {
+    const dirs = manifest.scan?.hotplug ?? [];
+    scope = dirs.length > 0 ? hotplugScope(baseDir, dirs) : undefined;
+  };
   if (options.watch !== undefined) {
+    // rack dev applies the changes of hot-plug directories with the rest: below one, as rack start
+    // counts them, and elsewhere by the whole path.
+    // @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#what-the-watches-of-rack-start-and-rack-dev-count
     unwatch = watchAndReload(
-      { reload: (manifest) => rack().reload(manifest) },
-      { ...options.watch, ...watching },
+      {
+        reload: (manifest) => {
+          if (manifest !== undefined) scopeTo(manifest);
+          return rack().reload(manifest);
+        },
+      },
+      { ...options.watch, ...watching, scope: (path, event) => scope?.(path, event) ?? path },
     );
   }
   const manifest = await options.manifest();
+  scopeTo(manifest);
   // rack start watches the hot-plug directories, and applies the hot-plug devices' changes
-  // alone; the fixed devices change at rack ctl reload. rack dev's watch applies them with the
-  // rest.
+  // alone; the fixed devices change at rack ctl reload.
   // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
   const hotplug = manifest.scan?.hotplug ?? [];
-  if (command === "start" && options.watch === undefined && hotplug.length > 0) {
+  if (command === "start" && options.watch === undefined && scope !== undefined) {
     unwatch = watchAndReload(
       { reload: () => reloadHotplug(rack()) },
       {
         ...watching,
-        scope: hotplugScope(baseDir, hotplug),
+        scope,
         counts: isDeviceFileOrJson,
         what: `the hot-plug directories ${hotplug.map((dir) => `${dir}/`).join(", ")}`,
       },
@@ -672,14 +686,18 @@ export async function runRack(options: RunOptions): Promise<void> {
   started.resolve();
 }
 
+/** From a changed path and the watch's event, the path below its hot-plug directory. */
+type HotplugScope = NonNullable<WatchOptions["scope"]>;
+
 /**
- * Finds the hot-plug directory that holds a changed file, for the watch of `rack start`: by the
- * path that the manifest gives the directory, or by the path where a symbolic link on the way, or
- * a junction on Windows, leads within the base directory, by which the watch reports a change
- * there. Those paths are read again when a change names a hot-plug directory's path or one on the
- * way to it, as when a link is made there after the start; and, while the real path of a hot-plug
- * directory can't be read, at each file or directory that comes or goes in a path that none of
- * them holds, as when the directory is made after the start below a link, or where a link leads.
+ * Finds the hot-plug directory that holds a changed file, for the watches of `rack start` and
+ * `rack dev`: by the path that the manifest gives the directory, or by the path where a symbolic
+ * link on the way, or a junction on Windows, leads within the base directory, by which the watch
+ * reports a change there. Those paths are read again when a change names a hot-plug directory's
+ * path or one on the way to it, as when a link is made there after the start; and, while the real
+ * path of a hot-plug directory can't be read, at each file or directory that comes or goes in a
+ * path that none of them holds, as when the directory is made after the start below a link, or
+ * where a link leads.
  *
  * @param dirs The hot-plug directories, relative to `baseDir`, with `/` separators.
  * @returns From a changed file's path relative to `baseDir`, and the watch's event, its path below
@@ -688,11 +706,9 @@ export async function runRack(options: RunOptions): Promise<void> {
  *   goes, or moves; or `undefined` for a file in none of them, and for another change of such a
  *   path.
  * @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+ * @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#what-the-watches-of-rack-start-and-rack-dev-count
  */
-function hotplugScope(
-  baseDir: string,
-  dirs: readonly string[],
-): (path: string, event: string) => string | undefined {
+function hotplugScope(baseDir: string, dirs: readonly string[]): HotplugScope {
   const realBase = realpathOr(baseDir);
   /** Whether the real path of a hot-plug directory couldn't be read at the last reading. */
   let unread = false;
@@ -709,7 +725,9 @@ function hotplugScope(
         continue;
       }
       const led = relative(realBase, real).replaceAll("\\", "/");
-      // A link that leads out of the base directory, which the watch doesn't see, adds no path.
+      // A link that leads out of the base directory, which the watch doesn't see, adds no path;
+      // the rack's scan warns of it.
+      // @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md#a-hot-plug-directory-that-a-link-leads-out-of-the-base-directory
       if (led !== "" && led !== ".." && !led.startsWith("../") && !isAbsolute(led)) paths.add(led);
     }
     // The innermost first: of two hot-plug directories, one can lie in the other, below a
