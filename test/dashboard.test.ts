@@ -307,6 +307,9 @@ describe("forwarding to a running rack", () => {
       { error: `no running rack has the base directory ${created.dir}` },
     ]);
     await waitFor(async () => JSON.stringify(await answer(api(d, "status"))) === none);
+    // The dashboard's lines and its answers come through different channels, so the last line can
+    // come after the answer that followed it.
+    await waitFor(() => lines(d.cli).length >= 8);
     const printed = lines(d.cli);
     expect(printed.slice(0, 7)).toEqual([
       `dashboard of ${created.dir} at ${d.url}`,
