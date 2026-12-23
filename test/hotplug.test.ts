@@ -51,6 +51,10 @@ async function hotplugApp(): Promise<TempApp> {
   return app;
 }
 
+/** A tool's file `depth` directories below the app, where it imports the app's connectors. */
+const toolAt = (depth: number, model: string, expression: string) =>
+  tool(model, expression).replace('"../connectors.ts"', `"${"../".repeat(depth)}connectors.ts"`);
+
 const names = (running: { status(): { name: string }[] }) => running.status().map((s) => s.name);
 
 /** The status of the device named `name`. */
@@ -337,6 +341,23 @@ export default device({
     ]);
     expect(names(running)).toEqual(["twice", "upper", "host"]);
     expect(await host(running).run("upper", "Hi")).toBe("HI!");
+    expect(await host(running).run("twice", "Hi")).toBe("HiHi");
+    expect(rec.logs.filter((entry) => entry.message.includes("left out"))).toEqual([]);
+  });
+
+  // The scan of the outer directory found the file, and that of the inner one found it again, so
+  // that it was left out as a second file of its model.
+  // @doc docs/guides/hotplug.md#hot-plug-directories
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#hot-plug-directories
+  test("a hot-plug directory can lie in another, and a file that both hold is one device", async () => {
+    const app = await hotplugApp();
+    await app.write("plugins/more/twice.ts", toolAt(2, "twice", "text + text"));
+    await app.write("plugins/.extra/third.ts", toolAt(2, "third", "text"));
+    const { running, rec } = await startRack(
+      { ...SPEC, hotplug: ["./plugins", "./plugins/more", "./plugins/.extra"] },
+      { baseDir: app.dir },
+    );
+    expect(names(running)).toEqual(["lower", "third", "twice", "upper", "host"]);
     expect(await host(running).run("twice", "Hi")).toBe("HiHi");
     expect(rec.logs.filter((entry) => entry.message.includes("left out"))).toEqual([]);
   });
@@ -1025,10 +1046,6 @@ describe("the rack command with hot-plug directories", () => {
       "rack.ts",
       `import { rack } from "racku";\n\nexport default rack("app", ${JSON.stringify(spec)});\n`,
     );
-  /** A tool's file `depth` directories below the app, where it imports the app's connectors. */
-  const toolAt = (depth: number, model: string, expression: string) =>
-    tool(model, expression).replace('"../connectors.ts"', `"${"../".repeat(depth)}connectors.ts"`);
-
   // The watch passed over every path with a part named node_modules, or that starts with a dot,
   // before it asked whether the path lay in a hot-plug directory, so it saw no change in one that
   // lies in node_modules, or under such a name. Below a hot-plug directory, such parts keep a
@@ -1056,6 +1073,24 @@ describe("the rack command with hot-plug directories", () => {
     await cli.waitFor(/third plugged in at U/);
     // The changes below the hot-plug directory started no reload of their own.
     expect(cli.output).not.toContain("reload: no firmware changed");
+    expect(cli.process.exitCode).toBeNull();
+  }, 30_000);
+
+  // The watch took a changed path as below the first listed directory that holds it, so a
+  // node_modules or a dot name on the way to a directory that lies in that one hid its changes.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+  test("rack start watches a hot-plug directory that lies in the node_modules, or under a dot name, of another", async () => {
+    const app = await hotplugApp();
+    const inner = ["plugins/node_modules/acme/devices", "plugins/.extra"];
+    await manifest(app, { ...SPEC, hotplug: ["plugins", ...inner] });
+    for (const dir of inner) await app.write(`${dir}/README.md`, "More plugins.\n");
+    const cli = new Cli(["start"], app.dir);
+    running.push(cli);
+    await cli.waitFor(/watching the hot-plug directories .* for changes/);
+    await app.write(`${inner[0]}/twice.ts`, toolAt(4, "twice", "text + text"));
+    await cli.waitFor(/twice plugged in at U/);
+    await app.write(`${inner[1]}/third.ts`, toolAt(2, "third", "text"));
+    await cli.waitFor(/third plugged in at U/);
     expect(cli.process.exitCode).toBeNull();
   }, 30_000);
 

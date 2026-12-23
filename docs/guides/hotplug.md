@@ -22,7 +22,7 @@ export default rack("tools", {
 ```
 
 - **Hot-plug devices.** Each device file in a hot-plug directory, found as in a `devices` directory, is a hot-plug device: it starts on its own, without being a root.
-- **Where the directory lies.** A hot-plug directory lies inside the base directory, and overlaps no `devices` directory. Otherwise the manifest, or the start, fails with `RACK_MANIFEST`. A hot-plug directory that doesn't exist holds no devices.
+- **Where the directory lies.** A hot-plug directory lies inside the base directory, and overlaps no `devices` directory. Otherwise the manifest, or the start, fails with `RACK_MANIFEST`. A hot-plug directory can lie in another, such as below its `node_modules`, where the outer one's scan doesn't look, and a file that both hold is one device. A hot-plug directory that doesn't exist holds no devices.
 - **Fixed instances** are the others: the roots, and what they need. Hot-plug devices leave them as they are:
   - A hot-plug device's needs are met by the fixed shared instances, among which a `use` entry by connector id picks. It starts no shared instance, so a service for hot-plug devices is a root, or a need of one.
   - Its `own` needs get copies of models that `devices` gives, which belong to it and come and go with it.

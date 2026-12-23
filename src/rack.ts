@@ -1463,14 +1463,16 @@ class Rack implements InstanceHost {
   ): Promise<{ models: Map<string, ModelSource>; keys: string[] }> {
     const scan = this.#manifest.scan as ScanSpec;
     this.#leftOut = new Map();
-    const found: string[] = [];
+    // Each file once: a hot-plug directory can lie in another.
+    const files = new Set<string>();
     for (const dir of scan.hotplug) {
       const path = resolvePath(this.#baseDir, dir);
       this.#checkHotplugDir(dir, path);
-      const files = (await isDirectory(path)) ? await deviceFiles(path) : undefined;
-      this.#hotplugFiles.set(dir, files?.length);
-      found.push(...(files ?? []));
+      const held = (await isDirectory(path)) ? await deviceFiles(path) : undefined;
+      this.#hotplugFiles.set(dir, held?.length);
+      for (const file of held ?? []) files.add(file);
     }
+    const found = [...files];
     // Each file's form, before any of its code loads: a chassis path's, or the form of the file of
     // a fixed model, which a spec in devices can give. A file is the one that its key names, so a
     // spec that reaches it through a symbolic link gives it its form too.

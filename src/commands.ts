@@ -676,9 +676,10 @@ export async function runRack(options: RunOptions): Promise<void> {
  *
  * @param dirs The hot-plug directories, relative to `baseDir`, with `/` separators.
  * @returns From a changed file's path relative to `baseDir`, and the watch's event, its path below
- *   the hot-plug directory that holds it, with `/` separators; an empty string for a hot-plug
- *   directory, the path where a link leads it, or a path on the way to either, that comes, goes, or
- *   moves; or `undefined` for a file in none of them, and for another change of such a path.
+ *   the innermost hot-plug directory that holds it, with `/` separators; an empty string for a
+ *   hot-plug directory, the path where a link leads it, or a path on the way to either, that comes,
+ *   goes, or moves; or `undefined` for a file in none of them, and for another change of such a
+ *   path.
  * @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
  */
 function hotplugScope(
@@ -704,7 +705,9 @@ function hotplugScope(
       // A link that leads out of the base directory, which the watch doesn't see, adds no path.
       if (led !== "" && led !== ".." && !led.startsWith("../") && !isAbsolute(led)) paths.add(led);
     }
-    return [...paths];
+    // The innermost first: of two hot-plug directories, one can lie in the other, below a
+    // node_modules or a name that starts with a dot, where the outer one's scan doesn't look.
+    return [...paths].sort((a, b) => b.length - a.length);
   };
   let paths = read();
   const inside = (changed: string) =>
