@@ -249,6 +249,7 @@ If D needed A through a need named `back`, assembly would fail with `cycle: a.d 
   - `test/assembly.test.ts` covers scanned racks through Workers and through the `rack` command.
   - `test/device.test.ts` and `test/manifest.test.ts` cover the API additions.
   - Ten parts of the implementation were each taken out in turn, and each time at least one test failed.
+- **A plan file that keeps a device below one that its every need should reach**, since 2026-12-23, by [the decision on where the devices sit](261223_010700-where-devices-sit.md): the file still fits, and each start moves the device above the other one, with a warning, until the file has the new order. The same decision has two needs share a device that one of them owns, in a rack placed by hand whose manifest left out the owner, while that stays.
 
 ## Confirmation
 

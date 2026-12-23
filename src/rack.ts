@@ -35,6 +35,9 @@
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
  * @decision .agents/decisions/261211_025602-chassis-details.md#a-chassis-path-that-covers-nothing
  * @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
+ * @decision .agents/decisions/261223_010700-where-devices-sit.md#when-the-devices-move
+ * @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
+ * @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Dirent } from "node:fs";
@@ -93,6 +96,7 @@ import {
   fitPlan,
   formatInstance,
   formatPlan,
+  layoutOfRunning,
   makePlan,
   type Plan,
   type PlannedInstance,
@@ -469,8 +473,23 @@ interface Slot extends BaseSlot {
   declared: Declared;
   /** The last crash that was counted, as the JSON text of its reported form. */
   crash?: string;
-  /** The last reset from the firmware that the device ran, which may still run. */
-  reset?: Promise<boolean>;
+  /**
+   * The change of the layout that runs now leaves the device out. It serves the devices wired to
+   * it, and resets, until it is unplugged; while a device still uses it, or its thread is stuck,
+   * it stays.
+   */
+  leaving: boolean;
+  /**
+   * For a copy that the plan made for an `own` need, the instance whose need that is. It stays,
+   * while the instance runs firmware without the need, as after a fallback.
+   */
+  owner: string | undefined;
+  /** The reset or the fallback that runs or ran last, for whose end the device's unplug waits. */
+  reset: Promise<boolean> | undefined;
+  /** Where the device sat before the change of the layout that runs now moved it. */
+  was: number | undefined;
+  /** The height that the change of the layout that runs now gives the device. */
+  next: number | undefined;
 }
 
 /**
@@ -487,6 +506,13 @@ interface Layout {
   name: string;
   u: number;
   height: number;
+}
+
+/** A device with its FRU and the wires of its needs. */
+interface Wired {
+  name: string;
+  fru: Fru;
+  wiring: ReadonlyMap<string, Wire>;
 }
 
 class Rack implements InstanceHost {
@@ -529,6 +555,8 @@ class Rack implements InstanceHost {
   #feedSeq = 0;
   /** Each device's known-good firmware, by device name. */
   readonly #knownGood = new Map<string, KnownGood>();
+  /** What the devices' slots can't hold, as the rack last warned of it. */
+  #unsettled: readonly string[] = [];
   /** Devices on probation, by name. Those that fall back together share one probation. */
   readonly #probation = new Map<string, Probation>();
   /** Bundles this rack built, by path; only these are ever deleted. */
@@ -956,7 +984,7 @@ class Rack implements InstanceHost {
     slot.error = error;
     void stopped.then((closed) => {
       slot.busy = false;
-      if (this.#phase !== "running" || slot.removed || slot.installed !== null) return;
+      if (this.#phase !== "running" || gone(slot) || slot.installed !== null) return;
       if (closed) {
         this.#crashed(slot, instance, error);
         return;
@@ -1005,6 +1033,9 @@ class Rack implements InstanceHost {
       await this.#powerUpFallingBack();
       this.#settleKnownGood();
       this.#phase = "running";
+      // A plan file can keep a device below one that a newer every need of it should reach.
+      // @decision .agents/decisions/261223_010700-where-devices-sit.md#when-the-devices-move
+      await this.#settle();
       await this.#logHotplugStart();
       const control = this.#controlOption;
       if (control !== undefined && control !== false) {
@@ -1331,6 +1362,7 @@ class Rack implements InstanceHost {
           firmware,
           instance,
           hotplug: entry.hotplug === true,
+          owner: entry.owner,
         };
       }),
     );
@@ -1393,6 +1425,7 @@ class Rack implements InstanceHost {
         source,
         hotplug: instance.hotplug,
         group: groups.get(instance.name),
+        owner: instance.owner,
       };
     });
     return {
@@ -1405,6 +1438,7 @@ class Rack implements InstanceHost {
    * Places the hot-plug devices around the plan of the fixed instances, which it leaves as it is,
    * and warns of the chassis paths that cover none of the device files that the scan found.
    *
+   * @param size The slots that the devices have: the rack's size, or up to where they end.
    * @returns The instances to run, fixed ones at their new slots, and the models of all of them.
    * @decision .agents/decisions/261121_065823-hot-plug-directories.md#where-hot-plug-devices-go
    * @decision .agents/decisions/261211_025602-chassis-details.md#a-chassis-path-that-covers-nothing
@@ -1413,6 +1447,7 @@ class Rack implements InstanceHost {
     plan: Plan,
     fixed: ReadonlyMap<string, ModelSource>,
     builds: Map<string, Promise<Firmware>>,
+    size: number = this.#manifest.size,
   ): Promise<{ instances: RunningInstance[]; models: Map<string, ModelSource> }> {
     const scan = this.#manifest.scan as ScanSpec;
     const fixedKeys = [...fixed.values()].map((model) => model.key);
@@ -1449,7 +1484,7 @@ class Rack implements InstanceHost {
       types,
       hotplug: [...hot.values()].map((model) => model.type),
       use,
-      size: this.#manifest.size,
+      size,
     });
     for (const [model, reason] of placed.leftOut) {
       const { source } = hot.get(model) as ModelSource;
@@ -2203,8 +2238,7 @@ class Rack implements InstanceHost {
     }
   }
 
-  #checkLayout(layout: Layout[]): void {
-    const size = this.#manifest.size;
+  #checkLayout(layout: Layout[], size: number = this.#manifest.size): void {
     const sorted = [...layout].sort((a, b) => a.u - b.u);
     for (const [index, item] of sorted.entries()) {
       const top = item.u + item.height - 1;
@@ -2222,6 +2256,15 @@ class Rack implements InstanceHost {
         );
       }
     }
+  }
+
+  /** Checks that a device fits at its slot, beside the others as the change that runs has them. */
+  #checkPlace(device: Layout): void {
+    const { name, u, height } = device;
+    const beside = this.#layout().filter(
+      (other) => other.name !== name && other.u < u + height && u < other.u + other.height,
+    );
+    this.#checkLayout([...beside, device], this.#room());
   }
 
   /**
@@ -2266,9 +2309,14 @@ class Rack implements InstanceHost {
       const ran = running?.needs[need];
       const stays = ran !== undefined && ran.patched === info.patched;
       if (stays && had === undefined) continue;
-      const kept = stays || patch === undefined ? had : undefined;
+      const kept = stays || patch === undefined || patch[1] === addressOf(had) ? had : undefined;
       const keptSlot = kept && this.#slots.get(kept.provider);
-      const keptPort = kept && keptSlot && !keptSlot.removed && fruOf(keptSlot).provides[kept.port];
+      const keptPort =
+        kept &&
+        keptSlot &&
+        !keptSlot.removed &&
+        !this.#turnedOver(name, u, keptSlot) &&
+        fruOf(keptSlot).provides[kept.port];
       if (kept !== undefined && keptPort && keptPort.id === info.id && covers(keptPort, info)) {
         wiring.set(need, kept);
         continue;
@@ -2344,6 +2392,18 @@ class Rack implements InstanceHost {
   }
 
   /**
+   * Whether the change of the layout that runs now puts a provider above a device that it was
+   * below. The start refuses such an order, and so does the change, which only an edited manifest
+   * of a rack placed by hand can ask for.
+   *
+   * @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
+   */
+  #turnedOver(name: string, u: number, provider: Slot): boolean {
+    const before = this.#slots.get(name)?.was ?? u;
+    return provider.u >= u && (provider.was ?? provider.u) < before;
+  }
+
+  /**
    * What the every needs of an instance reach: the devices below its slot that provide the
    * connector on one port, which covers the need, apart from copies that serve an `own` need
    * and devices that are being unplugged.
@@ -2364,10 +2424,7 @@ class Rack implements InstanceHost {
       for (const other of this.#slots.values()) {
         if (other.removed || other === slot || other.u >= slot.u || copies.has(other.name))
           continue;
-        const ports = Object.entries(other.fru.provides).filter(
-          ([, port]) => port.id === info.id && covers(port, info),
-        );
-        const [only, ...more] = ports;
+        const [only, ...more] = portsFor(other.fru, info);
         if (only === undefined) continue;
         if (more.length > 0) {
           this.#warnOnce(
@@ -2377,7 +2434,7 @@ class Rack implements InstanceHost {
           continue;
         }
         reached.push(other);
-        wires.set(`${need}:${other.name}`, { provider: other.name, port: only[0] });
+        wires.set(`${need}:${other.name}`, { provider: other.name, port: only });
       }
       reached.sort((a, b) => a.u - b.u);
       members.set(
@@ -2464,43 +2521,57 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Names an `own` need whose provider is also wired to another need, if there is one.
+   * Names an `own` need whose provider is also wired to another need, if there is one. For a
+   * change, one that the rack runs with already doesn't count, as after a change that it took in
+   * part, whose `own` need's device stays: it refuses nothing, so that a later change can end it.
    *
    * @param change A device whose wiring is about to change, with its new FRU and wiring.
    * @decision .agents/decisions/261116_233919-automatic-assembly.md#shared-and-own-needs
+   * @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
    */
-  #ownershipProblem(change?: {
-    name: string;
-    fru: Fru;
-    wiring: ReadonlyMap<string, Wire>;
-  }): string | undefined {
-    const users = new Map<string, string[]>();
-    const owners = new Map<string, string>();
-    const consider = (name: string, fru: Fru, wiring: ReadonlyMap<string, Wire>) => {
-      for (const [need, wire] of wiring) {
-        const user = `${name}.${need}`;
-        users.set(wire.provider, [...(users.get(wire.provider) ?? []), user]);
-        if (fru.needs[need]?.own) owners.set(wire.provider, user);
-      }
-    };
-    for (const slot of this.#slots.values()) {
-      if (!slot.removed && slot.name !== change?.name) consider(slot.name, slot.fru, slot.wiring);
-    }
-    if (change !== undefined) consider(change.name, change.fru, change.wiring);
-    for (const [provider, owner] of owners) {
-      const others = (users.get(provider) ?? []).filter((user) => user !== owner);
-      if (others.length > 0) {
-        return `${owner} owns ${provider}, but ${others.join(", ")} ${others.length === 1 ? "is" : "are"} wired to it too`;
+  #ownershipProblem(change?: Wired): string | undefined {
+    const known = change === undefined ? undefined : this.#ownedAndUsed();
+    for (const [owned, users] of this.#ownedAndUsed(change)) {
+      const added = users.filter((user) => !known?.get(owned)?.includes(user));
+      if (added.length > 0) {
+        return `${owned}, but ${added.join(", ")} ${added.length === 1 ? "is" : "are"} wired to it too`;
       }
     }
     return undefined;
   }
 
-  /** Maps each copy that serves an `own` need to the instance whose need it serves. */
+  /** Each `own` need with its provider, as `x.b owns x-b`, and the other needs wired to that. */
+  #ownedAndUsed(change?: Wired): Map<string, string[]> {
+    const users = new Map<string, string[]>();
+    const owners: [owner: string, provider: string][] = [];
+    const consider = ({ name, fru, wiring }: Wired) => {
+      for (const [need, { provider }] of wiring) {
+        const user = `${name}.${need}`;
+        users.set(provider, [...(users.get(provider) ?? []), user]);
+        if (fru.needs[need]?.own) owners.push([user, provider]);
+      }
+    };
+    for (const slot of this.#slots.values()) {
+      if (!slot.removed && slot.name !== change?.name) consider(slot);
+    }
+    if (change !== undefined) consider(change);
+    return new Map(
+      owners.map(([owner, provider]) => [
+        `${owner} owns ${provider}`,
+        (users.get(provider) ?? []).filter((user) => user !== owner),
+      ]),
+    );
+  }
+
+  /**
+   * Maps each device that serves an `own` need, and each copy that the plan made for one, to the
+   * instance whose need that is.
+   */
   #owners(): Map<string, string> {
     const owners = new Map<string, string>();
     for (const slot of this.#slots.values()) {
       if (slot.removed) continue;
+      if (slot.owner !== undefined) owners.set(slot.name, slot.owner);
       for (const [need, wire] of slot.wiring) {
         if (slot.fru.needs[need]?.own) owners.set(wire.provider, slot.name);
       }
@@ -2519,10 +2590,7 @@ class Rack implements InstanceHost {
       try {
         return await updates.run({ cause, started: Date.now() }, operation);
       } finally {
-        // What every needs reach follows the devices that an operation plugged, swapped, moved,
-        // or unplugged.
-        // @decision .agents/decisions/261121_065823-hot-plug-directories.md#every-needs
-        await this.#syncEvery();
+        await this.#settle();
         await this.#collectGarbage();
       }
     });
@@ -2665,7 +2733,10 @@ class Rack implements InstanceHost {
         if (!slot.hotplug && !slot.removed && !running.has(slot.source))
           running.set(slot.source, slot);
       }
-      const target = await this.#targetWithHotplug(this.#plan, this.#fixedModels, builds);
+      // What runs decides, which can be other firmware than the files', with other needs.
+      const plan = this.#runningPlan(this.#plan);
+      const models = this.#runningModels(plan, this.#fixedModels);
+      const target = await this.#targetWithHotplug(plan, models, builds, this.#room());
       // They keep their file, which the models of the last full scan may give otherwise, as after
       // a rollback to the firmware of a file that the scan no longer finds, and so do the copies
       // of fixed models that hot-plug devices own, which keep their firmware too.
@@ -2708,8 +2779,9 @@ class Rack implements InstanceHost {
     plan: Plan,
     models: ReadonlyMap<string, ModelSource>,
     builds: Map<string, Promise<Firmware>>,
+    size?: number,
   ): Promise<Target> {
-    const layout = await this.#withHotplug(plan, models, builds);
+    const layout = await this.#withHotplug(plan, models, builds, size);
     const groups = groupsOf(layout.instances);
     const devices = new Map<string, TargetDevice>();
     for (const instance of layout.instances) {
@@ -2719,6 +2791,7 @@ class Rack implements InstanceHost {
         source,
         config: this.#configFor(instance, layout.models),
         form,
+        owner: instance.owner,
       };
       const group = groups.get(instance.name);
       if (group !== undefined) {
@@ -2783,33 +2856,53 @@ class Rack implements InstanceHost {
     const staying = current.filter((slot) => target.devices.has(slot.name));
     const leaving = current.filter((slot) => !target.devices.has(slot.name));
     const wanted = (slot: Slot) => target.devices.get(slot.name) as TargetDevice;
-    try {
-      this.#checkLayout(
-        staying.map((slot) => ({ name: slot.name, u: wanted(slot).u, height: slot.height })),
-      );
-    } catch (error) {
-      throw new RackError("RACK_SWAP_REJECTED", asRackError(error).message);
+    // A reload of the hot-plug devices alone compares the devices of hot-plug files alone.
+    // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
+    const compares = (next: TargetDevice) =>
+      target.running === undefined || next.hotplugSource === next.source;
+    // The slots of a layout go with the heights of its new firmware, by which each step is checked.
+    // @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
+    const heights = new Map<Slot, number>();
+    for (const slot of staying) {
+      const next = wanted(slot);
+      heights.set(slot, compares(next) ? await this.#newHeight(slot, next, builds) : slot.height);
+    }
+    if (target.plan === undefined) {
+      const check = (height: (slot: Slot) => number) =>
+        this.#checkLayout(
+          staying.map((slot) => ({ name: slot.name, u: wanted(slot).u, height: height(slot) })),
+        );
+      try {
+        check((slot) => slot.height);
+      } catch (error) {
+        try {
+          check((slot) => heights.get(slot) as number);
+        } catch {
+          // Neither fits; the error names the heights that run.
+          throw new RackError("RACK_SWAP_REJECTED", asRackError(error).message);
+        }
+      }
     }
     const models = [...(target.models?.values() ?? [])];
     for (const slot of leaving) {
       slot.removed = true;
+      slot.leaving = true;
       // One that another device still uses stays, and its file has the form that the scan gives it.
       // A reload of the hot-plug devices alone gives it nothing.
       if (target.running !== undefined) continue;
       const model = models.find(({ source }) => source === slot.source);
       slot.declared = { form: model?.form ?? slot.declared.form, source: model?.source };
     }
-    // A reload of the hot-plug devices alone compares the devices of hot-plug files alone.
-    // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
-    const compares = (next: TargetDevice) =>
-      target.running === undefined || next.hotplugSource === next.source;
     this.#patch = target.patch;
     const forced = new Set<string>();
     const compared = new Set<string>();
     for (const slot of staying) {
       const next = wanted(slot);
+      slot.was = slot.u;
+      slot.next = heights.get(slot);
       slot.u = next.u;
       slot.source = next.source;
+      slot.owner = next.owner;
       if (!Bun.deepEquals(next.config, slot.config, true)) {
         slot.config = next.config;
         forced.add(slot.name);
@@ -2864,7 +2957,7 @@ class Rack implements InstanceHost {
           mountSpec(next.source, { name, config: next.config, form: next.form }),
           firmware,
           name,
-          { hotplug: next.hotplug === true, form: model?.form },
+          { hotplug: next.hotplug === true, owner: next.owner, form: model?.form },
         );
         results.push({ device: name, from: null, to: firmware.hash, mode: "plug" });
       } catch (error) {
@@ -2894,6 +2987,22 @@ class Rack implements InstanceHost {
     return { target, forced, compared, leaving, results };
   }
 
+  /** The height that a device takes with the firmware that a change gives it. */
+  async #newHeight(
+    slot: Slot,
+    next: TargetDevice,
+    builds: ReadonlyMap<string, Promise<Firmware>>,
+  ): Promise<number> {
+    try {
+      const firmware = await builds.get(next.source);
+      if (firmware === undefined || firmware.hash === slot.firmware.hash) return slot.height;
+      return (await this.#describeForSwap(firmware, next.config, next.form ?? "sled")).height;
+    } catch {
+      // Its replacement reports why it can't load, and leaves the device at the height it has.
+      return slot.height;
+    }
+  }
+
   /**
    * Finishes moving the running rack to a target layout, after the replacements: rewires the
    * devices that stayed and were not replaced, unplugs the devices that left once nothing uses
@@ -2911,6 +3020,9 @@ class Rack implements InstanceHost {
     for (const slot of this.#ordered()) {
       const instance = slot.installed;
       if (slot.removed || replaced.has(slot.name) || instance === null) continue;
+      // The plan of a reload of the hot-plug devices alone has the wires that the fixed ones run
+      // with, so that a need without a provider, as after a fallback, stays as it is.
+      if (change.target.running !== undefined && !slot.hotplug) continue;
       const hash = instance.firmware.hash;
       let wiring: Map<string, Wire>;
       try {
@@ -2940,12 +3052,21 @@ class Rack implements InstanceHost {
         needs: changed.map(([need, wire]) => `${need} -> ${wire.provider}.${wire.port}`),
       });
     }
+    // A device that stays keeps what it uses too, around a cycle as well.
+    // @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
+    const used = (slot: Slot) => slot.removed && this.#usersOf(slot.name).length > 0;
+    for (
+      let kept = change.leaving.find(used);
+      kept !== undefined;
+      kept = change.leaving.find(used)
+    ) {
+      kept.removed = false;
+    }
     for (const slot of [...change.leaving].sort((a, b) => b.u - a.u)) {
       const from = slot.installed?.firmware.hash ?? null;
       const users = this.#usersOf(slot.name);
       if (users.length > 0) {
         slot.removed = false;
-        this.#placeKept(slot);
         const message = `${slot.name} is still used by ${users.join(", ")}`;
         const inUse = new RackError("RACK_SWAP_REJECTED", message);
         const failure = freshError(this.#swapFailed(slot.name, "unplug", from, null, inUse));
@@ -2994,65 +3115,145 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Gives a device that a change was to unplug, and that stays since instances still use it, a
-   * slot that leaves a valid rack: its own, while that holds no other device, lies above the
-   * devices that it uses and below those that use it, and fits the rack; otherwise the slot of its
-   * lowest user, which moves up by the device's height with every device above it, as hot-plug
-   * devices move the fixed instances above them. Moving changes only slot numbers. When a device
-   * that it uses sits at or above its lowest user, or the rack has no room for the move, no such
-   * slot exists, and it keeps its own.
+   * Ends the start, an operation, or a fallback: moves the devices to where what runs fits, when
+   * it doesn't where they sit, and brings what their every needs reach up to date. A device whose
+   * replacement failed still needs what its old firmware does, one that a change left out can stay,
+   * and one that went back to earlier firmware can need another order.
    *
-   * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#applying-a-changed-plan
+   * @decision .agents/decisions/261223_010700-where-devices-sit.md#when-the-devices-move
+   * @decision .agents/decisions/261121_065823-hot-plug-directories.md#every-needs
    */
-  #placeKept(slot: Slot): void {
-    const size = this.#manifest.size;
-    const others = this.#ordered().filter((other) => !other.removed && other !== slot);
-    const top = (item: { u: number; height: number }) => item.u + item.height - 1;
-    const uses = (consumer: Slot, provider: Slot) =>
-      [...consumer.wiring.values()].some((wire) => wire.provider === provider.name);
-    const lowest = Math.min(...others.filter((other) => uses(other, slot)).map((user) => user.u));
-    const floor = Math.max(0, ...others.filter((other) => uses(slot, other)).map(top));
-    const fits = (u: number) =>
-      u > floor &&
-      u + slot.height <= Math.min(lowest, size + 1) &&
-      others.every((other) => top(other) < u || other.u >= u + slot.height);
-    if (fits(slot.u)) return;
-    const moving = others.filter((other) => other.u >= lowest);
-    if (floor >= lowest || Math.max(lowest - 1, ...moving.map(top)) + slot.height > size) return;
-    for (const other of moving) other.u += slot.height;
-    slot.u = lowest;
+  async #settle(): Promise<void> {
+    if (this.#phase === "running") this.#moveToFit();
+    await this.#syncEvery();
   }
 
   /**
-   * The plan of the fixed instances that a scanned rack actually runs, read from its slots: at the
-   * slots that they take without the hot-plug devices, as a plan holds them, around which a reload
-   * of the hot-plug devices alone places those devices again.
+   * Moves the devices to where what runs fits. Moving changes only slot numbers.
    *
+   * @decision .agents/decisions/261223_010700-where-devices-sit.md#where-they-go
+   * @decision .agents/decisions/261223_010700-where-devices-sit.md#observation
+   */
+  #moveToFit(): void {
+    const live = this.#ordered().filter((slot) => !slot.removed);
+    const scanned = this.#manifest.scan !== undefined;
+    const copies = this.#owners();
+    // In a scanned rack, an every need reaches every device that provides the connector, which a
+    // plan puts below the device; in a rack placed by hand, those that its manifest puts there.
+    const reached = (slot: Slot) =>
+      Object.values(slot.fru.needs).flatMap((info) =>
+        !info.every
+          ? []
+          : live.filter(
+              (other) =>
+                other !== slot &&
+                (scanned || other.u < slot.u) &&
+                !copies.has(other.name) &&
+                portsFor(other.fru, info).length === 1,
+            ),
+      );
+    const { size } = this.#manifest;
+    const { slots, cycles } = layoutOfRunning(
+      live.map((slot) => ({
+        name: slot.name,
+        u: slot.u,
+        height: slot.height,
+        leftOut: slot.leaving,
+        needs: [...slot.wiring.values()].map((wire) => wire.provider),
+        reaches: reached(slot).map((other) => other.name),
+      })),
+      !scanned,
+      size,
+    );
+    const moved: string[] = [];
+    for (const slot of live) {
+      const from = slot.was ?? slot.u;
+      const at = slots.get(slot.name) as number;
+      if (at !== slot.u && at !== from) moved.push(`${slot.name}: U${from} -> U${at}`);
+      slot.u = at;
+      slot.leaving = false;
+      slot.was = undefined;
+      slot.next = undefined;
+    }
+    if (moved.length > 0) this.#log("warn", "the devices moved to where what runs fits", { moved });
+    const warnings = cycles.map((cycle) => ({
+      message: `no order of slots puts every device above what it needs: ${cycle}`,
+    }));
+    const end = this.#room();
+    if (end > size) {
+      warnings.push({ message: `the devices end at U${end}, past the rack's ${size}U` });
+    }
+    for (const { message } of warnings) {
+      if (!this.#unsettled.includes(message)) this.#log("warn", message);
+    }
+    this.#unsettled = warnings.map(({ message }) => message);
+  }
+
+  /** The slots that devices have: the rack's size, or up to where they end, when that is past it. */
+  #room(): number {
+    return Math.max(this.#manifest.size, ...this.#layout().map(({ u, height }) => u + height - 1));
+  }
+
+  /**
+   * The models of a scanned rack as its instances run them, which can differ from their files, as
+   * after a failed replacement, a fallback, or a rollback. A model's shared instance describes it,
+   * or its first copy.
+   *
+   * @decision .agents/decisions/261223_010700-where-devices-sit.md#what-the-rack-records
+   * @decision .agents/decisions/261121_065823-hot-plug-directories.md#where-hot-plug-devices-go
+   */
+  #runningModels(plan: Plan, known: ReadonlyMap<string, ModelSource>): Map<string, ModelSource> {
+    const models = new Map(known);
+    const copiesLast = [...plan.instances].sort(
+      (a, b) => Number(a.owner !== undefined) - Number(b.owner !== undefined) || a.u - b.u,
+    );
+    const seen = new Set<string>();
+    for (const { name, model } of copiesLast) {
+      const source = models.get(model);
+      const fru = this.#slots.get(name)?.fru;
+      if (source === undefined || fru === undefined || seen.has(model)) continue;
+      seen.add(model);
+      const { height, priority, needs, provides } = fru;
+      models.set(model, { ...source, type: { ...source.type, height, priority, needs, provides } });
+    }
+    return models;
+  }
+
+  /**
+   * The plan of the fixed instances that a scanned rack actually runs, in the order in which they
+   * sit: at the slots that `target` gives them, when the rack runs it whole, and otherwise from U1
+   * up, as a plan does. A reload of the hot-plug devices alone places those devices around it.
+   *
+   * @decision .agents/decisions/261223_010700-where-devices-sit.md#what-the-rack-records
    * @decision .agents/decisions/261121_065823-hot-plug-directories.md#the-plan-file
    */
   #runningPlan(target: Plan): Plan {
     const models = new Map<string, string>();
-    for (const instance of [...(this.#plan?.instances ?? []), ...target.instances]) {
-      models.set(instance.name, instance.model);
+    for (const { name, model } of [...(this.#plan?.instances ?? []), ...target.instances]) {
+      models.set(name, model);
     }
     const owners = this.#owners();
-    const live = this.#ordered().filter((slot) => !slot.removed);
-    const hotplugBelow = (slot: Slot) =>
-      live
-        .filter((other) => other.hotplug && other.u < slot.u)
-        .reduce((sum, other) => sum + other.height, 0);
-    const instances = live
-      .filter((slot) => !slot.hotplug)
-      .map(
-        (slot): PlannedInstance => ({
-          name: slot.name,
-          model: models.get(slot.name) ?? slot.model,
-          owner: owners.get(slot.name),
-          u: slot.u - hotplugBelow(slot),
-          height: slot.height,
-          wiring: Object.fromEntries(slot.wiring),
-        }),
+    const fixed = this.#ordered().filter((slot) => !slot.removed && !slot.hotplug);
+    const planned = [...target.instances].sort((a, b) => a.u - b.u);
+    // A plan that runs whole keeps its slots. Otherwise a gap can be one that a failed step left.
+    const whole =
+      planned.length === fixed.length &&
+      planned.every(
+        ({ name, height }, i) => name === fixed[i]?.name && height === fixed[i]?.height,
       );
+    let free = 1;
+    const instances = fixed.map((slot, i): PlannedInstance => {
+      const u = whole ? (planned[i] as PlannedInstance).u : free;
+      free = u + slot.height;
+      return {
+        name: slot.name,
+        model: models.get(slot.name) ?? slot.model,
+        owner: owners.get(slot.name),
+        u,
+        height: slot.height,
+        wiring: Object.fromEntries(slot.wiring),
+      };
+    });
     return { instances, unused: target.unused };
   }
 
@@ -3387,6 +3588,7 @@ class Rack implements InstanceHost {
       m.slot.state = "swapping";
     }
     const neos = new Map<Slot, Instance>();
+    let starting = ordered;
     try {
       for (const m of ordered) {
         neos.set(
@@ -3405,21 +3607,27 @@ class Rack implements InstanceHost {
         ordered.map((m) => [m.slot.name, (neos.get(m.slot) as Instance).fru as Fru]),
       );
       const group = new Set(frus.keys());
+      const wired = new Map<string, Wired>(
+        [...frus].map(([name, fru]) => [name, { name, fru, wiring: new Map() }]),
+      );
       for (const m of ordered) {
         const neo = neos.get(m.slot) as Instance;
-        const fru = frus.get(m.slot.name) as Fru;
-        if (fru.height !== m.slot.height) {
-          this.#checkLayout(
-            this.#layout().map((item) =>
-              item.name === m.slot.name ? { ...item, height: fru.height } : item,
-            ),
-          );
+        const { name, u } = m.slot;
+        const fru = frus.get(name) as Fru;
+        if (crash === undefined) {
+          if (fru.height !== m.slot.height) this.#checkPlace({ name, u, height: fru.height });
+          const running = m.staysWired ? m.slot.fru : undefined;
+          neo.wiring = this.#wire(name, u, fru, m.slot.wiring, frus, running);
+          const shared = this.#ownershipProblem({ name, fru, wiring: neo.wiring });
+          if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
+        } else {
+          neo.wiring = this.#wireFallback(m.slot, fru, wired);
+          wired.set(name, { name, fru, wiring: neo.wiring });
         }
-        const running = m.staysWired ? m.slot.fru : undefined;
-        neo.wiring = this.#wire(m.slot.name, m.slot.u, fru, m.slot.wiring, frus, running);
-        const shared = this.#ownershipProblem({ name: m.slot.name, fru, wiring: neo.wiring });
-        if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
         this.#checkCompatibility(m.slot, fru, group);
+      }
+      if (crash !== undefined) {
+        starting = startOrder(ordered, (m) => (neos.get(m.slot) as Instance).wiring);
       }
     } catch (error) {
       await Promise.all([...neos].map(([slot, neo]) => this.#end(neo, slot.name)));
@@ -3457,7 +3665,7 @@ class Rack implements InstanceHost {
               `${jammed.slot.name}: the old instance's thread did not stop within ${this.#hookTimeout} ms; it is stuck in native code`,
             );
     } else {
-      for (const m of ordered) {
+      for (const m of starting) {
         const neo = neos.get(m.slot) as Instance;
         try {
           await this.#startReplacement(m.slot, neo, states.get(m.slot));
@@ -3562,6 +3770,7 @@ class Rack implements InstanceHost {
     source: string,
     outcome: { state: "online" | "degraded"; error?: string } = { state: "online" },
   ): Promise<void> {
+    this.#keepGoodRun(slot);
     slot.installed = instance;
     slot.form = instance.form;
     slot.firmware = firmware;
@@ -3579,9 +3788,11 @@ class Rack implements InstanceHost {
 
   /**
    * Brings a group back to its old firmware after a cold replacement failed to start: stops the
-   * new instances already installed, from the top down, then starts the old firmware from the
-   * bottom up with the snapshots taken before, each in the form that it ran in. A device whose old
-   * firmware fails too is marked faulted, and the calls held for it fail.
+   * new instances already installed, from the top down, then starts the old firmware with the
+   * snapshots taken before, each device after those that it needs, in the form that it ran in. A
+   * device whose old firmware fails too is marked faulted, and the calls held for it fail.
+   *
+   * @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
    */
   async #rollBackCold(
     ordered: Member[],
@@ -3598,7 +3809,8 @@ class Rack implements InstanceHost {
       if (answered && !neo.dead && neo.poweredOn) await this.#bestEffort(neo, "powerOff");
       await this.#end(neo, slot.name);
     }
-    for (const m of ordered) {
+    const wiresOf = (m: Member) => (before.get(m.slot) as SlotRecord).fields.wiring;
+    for (const m of startOrder(ordered, wiresOf)) {
       const was = before.get(m.slot) as SlotRecord;
       Object.assign(m.slot, was.fields);
       if (!was.running) {
@@ -3757,11 +3969,7 @@ class Rack implements InstanceHost {
       neo = await this.#boot(firmware, slot.name, slot.u, slot.config, "RACK_SWAP_REJECTED", form);
       const fru = neo.fru as Fru;
       if (fru.height !== slot.height) {
-        this.#checkLayout(
-          this.#layout().map((item) =>
-            item.name === slot.name ? { ...item, height: fru.height } : item,
-          ),
-        );
+        this.#checkPlace({ name: slot.name, u: slot.u, height: fru.height });
       }
       const running = staysWired ? slot.fru : undefined;
       neo.wiring = this.#wire(slot.name, slot.u, fru, slot.wiring, undefined, running);
@@ -3885,6 +4093,7 @@ class Rack implements InstanceHost {
     }
     // Requests are make-before-break: the routes switch to the new instance in one step.
     // @decision .agents/decisions/261112_035943-hot-swap.md#the-swap-sequence
+    this.#keepGoodRun(slot);
     slot.installed = neo;
     slot.form = neo.form;
     slot.firmware = firmware;
@@ -3993,13 +4202,13 @@ class Rack implements InstanceHost {
     spec: SlotSpec,
     firmware: Firmware,
     label: string,
-    kind: { hotplug?: boolean; form?: Form | undefined } = {},
+    kind: Pick<Booted, "hotplug" | "owner"> & { form?: Form | undefined } = {},
   ): Promise<void> {
     const declared = {
       form: spec.form ?? "sled",
       source: resolveSource(spec.source, this.#baseDir),
     };
-    const { hotplug = false, form = declared.form } = kind;
+    const { hotplug, owner, form = declared.form } = kind;
     let instance: Instance | undefined;
     try {
       instance = await this.#boot(firmware, spec.name, u, spec.config, "RACK_SWAP_REJECTED", form);
@@ -4009,7 +4218,7 @@ class Rack implements InstanceHost {
         throw new RackError("RACK_MANIFEST", `a device named ${fru.name} is already in the rack`);
       }
       await this.#give(fru.name, form, firmware.source, firmware.hash);
-      this.#checkLayout([...this.#layout(), { name: fru.name, u, height: fru.height }]);
+      this.#checkPlace({ name: fru.name, u, height: fru.height });
       instance.wiring = this.#wire(fru.name, u, fru, new Map());
       const shared = this.#ownershipProblem({ name: fru.name, fru, wiring: instance.wiring });
       if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
@@ -4024,7 +4233,7 @@ class Rack implements InstanceHost {
       }
       throw this.#swapFailed(name, "plug", null, firmware.hash, asRackError(error));
     }
-    const slot = newSlot({ u, config: spec.config, firmware, instance, hotplug, declared });
+    const slot = newSlot({ u, config: spec.config, firmware, instance, hotplug, owner, declared });
     slot.wiring = instance.wiring;
     slot.state = "online";
     this.#slots.set(slot.name, slot);
@@ -4080,6 +4289,7 @@ class Rack implements InstanceHost {
     const { name } = slot;
     const jammed = (stuck: Stuck): RackError => {
       slot.removed = false;
+      slot.leaving = true;
       slot.busy = false;
       slot.state = "faulted";
       const failure = new RackError(
@@ -4091,13 +4301,23 @@ class Rack implements InstanceHost {
     const before = this.#stuckDevice(name);
     if (before !== undefined) throw jammed(before);
     slot.removed = true;
+    slot.leaving = false;
     slot.busy = true;
     // Every needs stop reaching the device first, and the calls in flight to it drain.
     // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
     await this.#syncEvery();
     const instance = slot.installed;
     slot.installed = null;
+    // One that a reset or a fallback of the device is starting ends too, without another hook, and
+    // the reset with it; no thread or process of the device runs once the unplug is done.
+    // @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
+    // @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
+    for (const starting of this.#instances) {
+      if (starting.slot === name && starting !== instance) void this.#end(starting, name);
+    }
     if (instance !== null) await this.#retire(instance);
+    await slot.reset;
+    await this.#stopping(name);
     const stuck = this.#stuckDevice(name);
     if (stuck !== undefined) throw jammed(stuck);
     this.#slots.delete(name);
@@ -4211,7 +4431,11 @@ class Rack implements InstanceHost {
     slot.source = firmware.source;
     slot.form = form;
     const installed = await this.#reset(slot, crash);
+    // Its ports can differ, which the every needs above it learn at once. Firmware with other
+    // needs, ports, or height can also need another layout. A change that runs wires its devices
+    // by the slots that it gave them, so the move waits for its end.
     await this.#syncEvery();
+    void this.#serialize(() => this.#settle());
     if (installed) {
       this.#emit({
         type: "swap",
@@ -4226,7 +4450,7 @@ class Rack implements InstanceHost {
     // A fallback whose known-good firmware didn't start fails, and its record says why, as the
     // slot does. One that the rack's stop or the device's leaving cut short leaves none.
     // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#update-history
-    if (this.#phase !== "running" || slot.removed) return;
+    if (this.#phase !== "running" || gone(slot)) return;
     this.#emit({
       type: "swap",
       device: slot.name,
@@ -4236,6 +4460,85 @@ class Rack implements InstanceHost {
       to,
       error: slot.error ?? crash,
     });
+  }
+
+  /**
+   * Keeps how a device runs its known-good firmware, if it runs that. The firmware of the record
+   * stays, which can be an executable's packaged one, with the same hash.
+   */
+  #keepGoodRun(slot: Slot): void {
+    const good = this.#knownGood.get(slot.name);
+    if (good?.firmware.hash !== slot.firmware.hash) return;
+    good.form = slot.form;
+    good.wiring = slot.wiring;
+  }
+
+  /**
+   * The wires of a device that fell back, wherever its providers sit, since the devices move
+   * after. Each need takes the first of these that provides its connector: what a patch or the
+   * plan gives it, the wire that it has, the one that it had with this firmware, and the only
+   * fixed device that provides the connector. None breaks the rule of `own` needs, and a need that
+   * isn't `own` takes a copy of the device's only when nothing else serves it. A need that nothing
+   * serves stays without a link.
+   *
+   * @param group The devices that fall back with it, with their FRUs, and the wires found so far.
+   * @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
+   * @decision .agents/decisions/261116_233919-automatic-assembly.md#shared-and-own-needs
+   */
+  #wireFallback(
+    slot: Slot,
+    fru: Fru,
+    group: ReadonlyMap<string, Wired> = new Map(),
+  ): Map<string, Wire> {
+    const wiring = new Map<string, Wire>();
+    const others = [...this.#slots.values()].filter((other) => other !== slot && !gone(other));
+    const runs = (other: Slot): Wired => group.get(other.name) ?? other;
+    // Whether a need can't take a provider: an own need shares it with no other need.
+    const taken = (provider: Slot, info: NeedInfo) =>
+      [{ name: slot.name, fru, wiring }, ...others.map(runs)].some((user) =>
+        [...user.wiring].some(
+          ([need, wire]) =>
+            wire.provider === provider.name && (info.own || user.fru.needs[need]?.own),
+        ),
+      );
+    const providerOf = (wire: Wire | undefined, info: NeedInfo) =>
+      others.find(
+        (other) =>
+          other.name === wire?.provider &&
+          fits(runs(other).fru.provides[wire.port], info) &&
+          !taken(other, info),
+      );
+    const only = (info: NeedInfo): Wire | undefined => {
+      const wires = others
+        .filter(
+          (other) =>
+            !other.removed && !other.hotplug && other.owner === undefined && !taken(other, info),
+        )
+        .flatMap((other) =>
+          portsFor(runs(other).fru, info).map((port) => ({ provider: other.name, port })),
+        );
+      return wires.length === 1 ? wires[0] : undefined;
+    };
+    for (const [need, info] of Object.entries(fru.needs)) {
+      if (info.every) continue;
+      const patch = this.#patchFor(slot.name, need, info);
+      const target = patch && parseAddress(patch[1]);
+      const known = [
+        target && { provider: target.device, port: target.port },
+        slot.wiring.get(need),
+        this.#knownGood.get(slot.name)?.wiring?.get(need),
+      ].filter((wire) => providerOf(wire, info) !== undefined);
+      const shared = (wire: Wire | undefined) => providerOf(wire, info)?.owner === undefined;
+      const wire = info.own ? known[0] : (known.find(shared) ?? only(info) ?? known[0]);
+      if (wire !== undefined) wiring.set(need, wire);
+      else {
+        this.#log(
+          "warn",
+          `${slot.name} fell back without a provider for ${slot.name}.${need} (${info.id})`,
+        );
+      }
+    }
+    return wiring;
   }
 
   /**
@@ -4298,16 +4601,14 @@ class Rack implements InstanceHost {
       if (slot === undefined) continue;
       const probation = this.#probation.get(name);
       for (const device of [slot, ...(probation?.group ?? [])]) {
-        if (!device.removed) devices.add(device);
+        if (!gone(device)) devices.add(device);
       }
       if (probation !== undefined) this.#endProbation(probation);
     }
     const group = [...devices];
     const tried = new Map<Slot, string>();
     for (const slot of group) {
-      const good = this.#knownGood.get(slot.name);
-      // It keeps the firmware, which can be an executable's packaged one, with the same hash.
-      if (good?.firmware.hash === slot.firmware.hash) good.form = slot.form;
+      if (this.#runsKnownGood(slot)) this.#keepGoodRun(slot);
       else if (this.#probationMs === 0) this.#knownGood.set(slot.name, ranAs(slot));
       else tried.set(slot, slot.firmware.hash);
     }
@@ -4316,7 +4617,7 @@ class Rack implements InstanceHost {
     // @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
     const timer = armTimer(this.#probationMs, () => {
       if (this.#phase !== "running") return;
-      const left = [...tried].filter(([slot]) => !slot.removed);
+      const left = [...tried].filter(([slot]) => !gone(slot));
       // While one of them is down, or already runs firmware newer than this probation, none has
       // proved itself.
       const proved = ([slot, hash]: [Slot, string]) =>
@@ -4807,7 +5108,7 @@ class Rack implements InstanceHost {
     const probation = this.#probationOf(slot);
     const { crash } = slot;
     if (probation === undefined || crash === undefined) {
-      slot.reset = this.#reset(slot);
+      void this.#reset(slot);
       return;
     }
     if (probation.group.length > 1) {
@@ -4832,13 +5133,20 @@ class Rack implements InstanceHost {
    * @returns Whether it installed an instance; the slot's error then says why not, unless the rack
    *   stopped or the device left meanwhile.
    */
-  async #reset(slot: Slot, fallback?: string): Promise<boolean> {
+  #reset(slot: Slot, fallback?: string): Promise<boolean> {
+    slot.reset = this.#runReset(slot, fallback);
+    return slot.reset;
+  }
+
+  async #runReset(slot: Slot, fallback: string | undefined): Promise<boolean> {
+    const over = () => this.#phase !== "running" || gone(slot);
     slot.busy = true;
     slot.state = "resetting";
     try {
-      while (this.#phase === "running" && !slot.removed) {
+      while (!over()) {
         // @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
         await this.#stopping(slot.name);
+        if (over()) return false;
         const stuck = this.#stuckDevice(slot.name);
         if (stuck !== undefined) {
           const failure = new RackError("RACK_DEVICE_FAULT", this.#stuckMessage(slot.name, stuck));
@@ -4858,21 +5166,29 @@ class Rack implements InstanceHost {
             "RACK_MANIFEST",
             slot.form,
           );
-          instance.wiring = slot.wiring;
-          await this.#backplane.connect(instance);
-          await this.#powerOn(instance);
-          if (this.#phase !== "running" || slot.removed) {
+          if (!over()) {
+            if (fallback !== undefined) slot.wiring = this.#wireFallback(slot, instance.fru as Fru);
+            instance.wiring = slot.wiring;
+            await this.#backplane.connect(instance);
+            await this.#powerOn(instance);
+          }
+          if (over()) {
             await this.#end(instance, slot.name);
             return false;
           }
           slot.installed = instance;
           slot.form = instance.form;
           slot.fru = instance.fru as Fru;
+          slot.model = slot.fru.model;
+          slot.height = slot.fru.height;
           // The state is final before the install awaits, so status() never shows a fallback
           // online in between.
           slot.state = fallback === undefined ? "online" : "degraded";
           if (fallback !== undefined) slot.error = fallback;
           await this.#backplane.install(slot, instance, null);
+          // The devices that its every needs reach can have changed since it linked to them.
+          // @decision .agents/decisions/261121_065823-hot-plug-directories.md#every-needs
+          await this.#backplane.syncEvery(instance);
           if (instance.dead) {
             // It exited while it was being installed. onExit counted the crash and left the
             // reset to this loop, which was still running; at the crash limit it set the slot
@@ -4885,7 +5201,7 @@ class Rack implements InstanceHost {
           return true;
         } catch (error) {
           if (instance !== undefined) await this.#end(instance, slot.name);
-          if (this.#phase !== "running") return false;
+          if (over()) return false;
           if (!this.#countCrash(slot, slot.firmware.hash, reportedOf(error))) return false;
         }
       }
@@ -5107,7 +5423,7 @@ class Rack implements InstanceHost {
   #layout(): Layout[] {
     return this.#ordered()
       .filter((slot) => !slot.removed)
-      .map(({ name, u, height }) => ({ name, u, height }));
+      .map(({ name, u, height, next }) => ({ name, u, height: next ?? height }));
   }
 }
 
@@ -5404,6 +5720,8 @@ interface Booted {
   instance: Instance;
   /** A hot-plug device, or a copy that one owns. */
   hotplug?: boolean;
+  /** For a copy, the instance whose `own` need it serves. */
+  owner?: string | undefined;
   /** What a plug gives the device; by default its instance's form, with the firmware's file. */
   declared?: Declared;
 }
@@ -5418,11 +5736,13 @@ interface Booted {
 interface KnownGood {
   readonly firmware: Firmware;
   form?: Form;
+  /** The wires that the device had as it last ran it. */
+  wiring?: ReadonlyMap<string, Wire>;
 }
 
 /** What a device runs, as its known-good firmware. */
-function ranAs({ firmware, form }: Slot): KnownGood {
-  return { firmware, form };
+function ranAs({ firmware, form, wiring }: Slot): KnownGood {
+  return { firmware, form, wiring };
 }
 
 /** A probation, which the devices that fall back together share. */
@@ -5588,6 +5908,8 @@ interface TargetDevice {
    * it, or a scanned rack's model's; `undefined` for `sled`.
    */
   form?: Form | undefined;
+  /** For a copy, the instance whose `own` need it serves. */
+  owner?: string | undefined;
   /** A hot-plug device, or a copy that one owns. */
   hotplug?: boolean;
   /** For a hot-plug instance, the file of the hot-plug device of its group. */
@@ -5633,6 +5955,8 @@ interface Entry {
   hotplug?: boolean;
   /** For a hot-plug instance, the hot-plug device of its group: itself, or its owner. */
   group?: string;
+  /** For a copy, the instance whose `own` need it serves. */
+  owner?: string | undefined;
 }
 
 /** A device file that a directory of `devices` holds, or that a spec there names. */
@@ -5852,7 +6176,7 @@ function refuse(where: string, input: unknown, options: CallOptions): Promise<ne
   return Promise.reject(new RackError("RACK_LINK_DOWN", "the rack is not running"));
 }
 
-function newSlot({ u, config, firmware, instance, hotplug = false, declared }: Booted): Slot {
+function newSlot({ u, config, firmware, instance, hotplug, owner, declared }: Booted): Slot {
   const fru = instance.fru as Fru;
   return {
     form: instance.form,
@@ -5876,8 +6200,28 @@ function newSlot({ u, config, firmware, instance, hotplug = false, declared }: B
     longestWatchdog: 0,
     error: undefined,
     removed: false,
-    hotplug,
+    leaving: false,
+    owner,
+    reset: undefined,
+    was: undefined,
+    next: undefined,
+    hotplug: hotplug === true,
   };
+}
+
+/** Whether a device is being unplugged, or was: a device that is to leave serves until then. */
+function gone(slot: Slot): boolean {
+  return slot.removed && !slot.leaving;
+}
+
+/** The address of the port that a wire leads to. */
+function addressOf(wire: Wire | undefined): string | undefined {
+  return wire && `${wire.provider}.${wire.port}`;
+}
+
+/** The ports of a device that a need of `info` can use. */
+function portsFor(fru: Fru, info: NeedInfo): string[] {
+  return Object.keys(fru.provides).filter((port) => fits(fru.provides[port], info));
 }
 
 function covers(provider: ConnectorInfo, need: ConnectorInfo): boolean {

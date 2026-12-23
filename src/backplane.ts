@@ -229,9 +229,10 @@ export class Backplane {
     const work: Promise<unknown>[] = [];
     for (const [need, wire] of instance.wiring) {
       if (this.#currentLink(instance, need) !== undefined) continue;
-      const slot = this.#slots.get(wire.provider);
-      const provider = slot?.installed;
-      if (slot === undefined || slot.removed || provider == null || provider.dead) continue;
+      // A device that is to leave the rack serves the devices wired to it until it is unplugged.
+      // @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
+      const provider = this.#slots.get(wire.provider)?.installed;
+      if (provider == null || provider.dead) continue;
       work.push(this.#link(instance, need, provider, wire.port));
     }
     // Every needs: a link to each device they reach, then the list of them, which the instance

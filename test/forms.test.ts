@@ -74,7 +74,7 @@ function slotStatus(
     height: 1,
     state: firmware === null ? "faulted" : "online",
     firmware,
-    source: join(BASE, `${name}.ts`),
+    source: join(BASE, "devices", `${name}.ts`),
     inFlight: 0,
     crashes: 0,
     knownGood: firmware,
@@ -102,6 +102,8 @@ class Stub {
   plugAs: "sled" | "chassis" | undefined;
   readonly reloaded: Array<RackManifest | undefined> = [];
   readonly reloadAs = new Map<string, "sled" | "chassis">();
+  /** The slots at which a reload leaves devices, by name, in the place of the manifest's. */
+  readonly reloadAt = new Map<string, number>();
   readonly #listeners = new Set<(event: RackEvent) => void>();
   readonly handle: RackHandle;
 
@@ -131,7 +133,9 @@ class Stub {
         this.slots = manifest.slots.map(({ u, spec }) => {
           const name = spec.name ?? basename(String(spec.source), ".ts");
           const form = this.reloadAs.get(name) ?? spec.form ?? "sled";
-          return slotStatus(u, name, form, { firmware: before.get(name)?.firmware ?? "f9" });
+          return slotStatus(this.reloadAt.get(name) ?? u, name, form, {
+            firmware: before.get(name)?.firmware ?? "f9",
+          });
         });
         for (const status of this.slots) {
           const was = before.get(status.name);
@@ -211,13 +215,13 @@ describe("the forms that the switch gives", () => {
       expect(given).toEqual({
         kind: "placed",
         slots: new Map([
-          [1, { form: "chassis", source: join(BASE, "devices", "probe.ts"), named: true }],
+          [1, { form: "chassis", source: join(BASE, "devices", "probe.ts"), name: "p" }],
           [
             3,
             {
               form: pass === "chassis" ? "chassis" : "sled",
               source: join(BASE, "devices", "relay.ts"),
-              named: false,
+              name: undefined,
             },
           ],
         ]),
@@ -320,7 +324,7 @@ describe("the forms that the switch gives", () => {
       const below = convertPlug(1, spec, pass, "placed", [2, 4], BASE);
       expect([below.spec, below.given]).toEqual([
         expect.objectContaining({ form: "chassis", name: "c" }),
-        { form: "chassis", source: join(BASE, "devices", "counter.ts"), named: true },
+        { form: "chassis", source: join(BASE, "devices", "counter.ts"), name: "c" },
       ]);
       const between = convertPlug(3, spec, pass, "placed", [2, 4], BASE);
       expect((between.spec as SlotSpec).form).toBe(pass === "chassis" ? "chassis" : "sled");
@@ -341,8 +345,8 @@ describe("the forms that the switch gives", () => {
   test("a reload that moves a device that runs, adds one below it, and keeps another by its name with another source: the devices that run keep their forms, and the new ones take the forms of their places", () => {
     // In the alternating pass, p ran chassis in U1 and q sled in U2.
     const records = new Map<string, FormRecord>([
-      ["p", { form: "chassis", source: join(BASE, "devices", "p.ts"), named: false }],
-      ["q", { form: "sled", source: join(BASE, "devices", "q.ts"), named: true }],
+      ["p", { form: "chassis", source: join(BASE, "devices", "p.ts"), name: undefined }],
+      ["q", { form: "sled", source: join(BASE, "devices", "q.ts"), name: "q" }],
     ]);
     const manifest = rack("test", {
       slots: {
@@ -459,7 +463,7 @@ describe("the checks", () => {
     slots: new Map(
       slots.map(([u, form, name]) => [
         u,
-        { form, source: join(BASE, "devices", `${name}.ts`), named: false },
+        { form, source: join(BASE, "devices", `${name}.ts`), name: undefined },
       ]),
     ),
   });
@@ -615,8 +619,8 @@ describe("the checks", () => {
   const pq: Given = {
     kind: "placed",
     slots: new Map([
-      [1, { form: "chassis", source: join(BASE, "devices", "p.ts"), named: false }],
-      [2, { form: "sled", source: join(BASE, "devices", "q.ts"), named: true }],
+      [1, { form: "chassis", source: join(BASE, "devices", "p.ts"), name: undefined }],
+      [2, { form: "sled", source: join(BASE, "devices", "q.ts"), name: "q" }],
     ]),
   };
   const pqSlots = () => [slotStatus(1, "p", "chassis"), slotStatus(2, "q", "sled")];
@@ -648,6 +652,24 @@ describe("the checks", () => {
         ["q", "sled"],
       ],
     );
+    expect(findings.empty).toBe(true);
+  });
+
+  test("a reload after which devices sit at other slots than the manifest's, as after a failed step, records each device's form by its spec's name or file", async () => {
+    const { stub, findings, rack } = checked("alternate", pqSlots(), pq);
+    rack.started(pq);
+    for (const [name, u] of Object.entries({ q: 1, n: 2, p: 3 })) stub.reloadAt.set(name, u);
+    await rack.handle.reload(
+      manifestOf({
+        slots: {
+          1: slot("./devices/p.ts"),
+          2: slot("./devices/q.ts", { name: "q" }),
+          3: slot("./devices/n.ts"),
+        },
+      }),
+    );
+    const forms = [...rack.records.entries()].map(([name, record]) => [name, record.form]);
+    expect(Object.fromEntries(forms)).toEqual({ p: "chassis", q: "sled", n: "chassis" });
     expect(findings.empty).toBe(true);
   });
 

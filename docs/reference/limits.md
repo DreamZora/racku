@@ -72,6 +72,15 @@ See [Listeners](../guides/listeners.md).
 
 See [The HTTP panel](../guides/http.md).
 
+## Slots
+
+| Bound | Value | Beyond it |
+|---|---|---|
+| Slots of a rack | the manifest's `size`, 42 by default | A start, a `plug()`, or an edited manifest whose devices need more is refused, and hot-plug devices without room are left out. A change of which a step failed can leave more devices than fit: they run past the rack's size, with a warning, until a later change ends that, and hot-plug devices have the slots up to where they end. |
+| Devices that need each other, directly or through others | none | A plan in which devices do fails, at the start and at a reload. A change of which a step failed can leave such devices: they all serve, with a warning that names them, and at `stop()` one of them powers off after the device that it uses. |
+
+See [Changed plans and edited manifests](../guides/updates.md#changed-plans-and-edited-manifests).
+
 ## Supervision and history
 
 | Bound | Value | Beyond it |

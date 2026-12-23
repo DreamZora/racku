@@ -53,6 +53,8 @@ Data that crosses the backplane is copied, unless a call moves or shares its buf
 
 A device may depend only on devices in lower slots. So the rack powers devices on from the bottom up and off from the top down: storage sits low, entry points such as panels sit high, and a provider is always running before its consumers start and after they stop. A lower device that has news for an upper one emits events, which the upper one subscribes to. In a scanned rack, the plan places each device above what it needs, and a cycle fails at startup, as [Racks](guides/racks.md#shared-instances-and-own-copies) describes.
 
+Only a change of the running rack can leave devices that break the rule: while its steps run, and after one of which a step failed, when devices that need each other are left. Those go on serving, with a warning in the log, until a later change ends that, as [Updates](guides/updates.md#changed-plans-and-edited-manifests) describes.
+
 ## Firmware
 
 The rack builds each device file into one bundle, its firmware, with the content hash in its file name. The hash is the firmware's version: a rebuild that gives a device the same hash leaves it running, and one that gives it a new hash replaces it. The framework and the app's declared dependencies stay outside the bundle, so firmware stays small, and every device loads them from the app's `node_modules`. In the bundle, `import.meta` keeps naming each file's source, as [A device file](guides/devices.md#a-device-file) describes. The rack keeps the firmware of earlier versions while it can still go back to them, as [Updates](guides/updates.md#history) describes.

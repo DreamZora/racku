@@ -10,6 +10,7 @@
  * @decision .agents/decisions/261116_233919-automatic-assembly.md#start-priority
  * @decision .agents/decisions/261116_233919-automatic-assembly.md#placement
  * @decision .agents/decisions/261116_233919-automatic-assembly.md#plan-file
+ * @decision .agents/decisions/261223_010700-where-devices-sit.md#where-they-go
  */
 import type { ConnectorInfo } from "./connector.ts";
 import { RackError } from "./errors.ts";
@@ -287,8 +288,9 @@ function place(drafts: Draft[], size: number): PlannedInstance[] {
       if (next === undefined || before(draft, next, priority, layer)) next = draft;
     }
     if (next === undefined) {
-      const left = drafts.filter((draft) => !placed.has(draft.name));
-      throw new RackError("RACK_MANIFEST", `cycle: ${cycleOf(left, byName, providersOf)}`);
+      const left = drafts.filter((draft) => !placed.has(draft.name)).map((draft) => draft.name);
+      const below = (name: string) => providersOf(byName.get(name) as Draft);
+      throw new RackError("RACK_MANIFEST", `cycle: ${cycleText(cycleOf(left, below))}`);
     }
     placed.add(next.name);
     const { height } = next.type;
@@ -312,25 +314,29 @@ function place(drafts: Draft[], size: number): PlannedInstance[] {
 }
 
 /**
- * A cycle among drafts that can't be placed, as `a → b → a`, where each step is a need, every
- * needs included.
+ * A cycle among instances that can't be placed: each needs the next, every needs included, and the
+ * last needs the first.
+ *
+ * @param left The instances that wait, each for another one of them.
  */
 function cycleOf(
-  left: readonly Draft[],
-  byName: ReadonlyMap<string, Draft>,
-  providersOf: (draft: Draft) => string[],
-): string {
-  const waiting = new Set(left.map((draft) => draft.name));
-  // Every draft left waits for another one left, so following those steps comes round.
-  let at = left[0]?.name ?? "";
+  left: readonly string[],
+  providersOf: (name: string) => readonly string[],
+): string[] {
+  const waiting = new Set(left);
+  // Every instance left waits for another one left, so following those steps comes round.
+  let at = left[0] ?? "";
   const path: string[] = [];
   while (!path.includes(at)) {
     path.push(at);
-    const draft = byName.get(at) as Draft;
-    at = providersOf(draft).find((name) => waiting.has(name)) ?? at;
+    at = providersOf(at).find((name) => waiting.has(name)) ?? at;
   }
-  const loop = path.slice(path.indexOf(at));
-  return [...loop, at].join(" → ");
+  return path.slice(path.indexOf(at));
+}
+
+/** A cycle as `a → b → a`. */
+function cycleText(cycle: readonly string[]): string {
+  return [...cycle, cycle[0]].join(" → ");
 }
 
 function before(
@@ -342,6 +348,127 @@ function before(
   if (priority(a) !== priority(b)) return priority(a) > priority(b);
   if (layer(a) !== layer(b)) return layer(a) < layer(b);
   return a.name < b.name;
+}
+
+// ---- What runs ----
+
+/** A device as the rack runs it, whatever its plan or manifest gives now. */
+export interface RunningDevice {
+  name: string;
+  /** The slot that the rack gave it last. */
+  u: number;
+  height: number;
+  /** The newest change of the layout left it out, and it stays, so its slot means nothing. */
+  leftOut: boolean;
+  /** The devices that its needs are wired to. */
+  needs: readonly string[];
+  /** The devices that its every needs should reach. */
+  reaches: readonly string[];
+}
+
+/** Where the devices of a rack sit, by name. */
+export interface RunningLayout {
+  slots: ReadonlyMap<string, number>;
+  /** Cycles, as `a → b → a`, whose devices no order puts each above what it needs. */
+  cycles: readonly string[];
+}
+
+/**
+ * Works out where the devices of a rack sit when it runs other firmware than its layout was made
+ * for, as after a change that it took in part. They stay where they are while each sits above the
+ * devices that it needs and above those that its every needs should reach, in a slot of its own
+ * within the rack. Otherwise they keep the order of their slots, but each comes after those
+ * devices, and a device that the change left out comes right before the first device that needs
+ * it, or last. In a cycle, one device comes before what it needs: one whose every need reaches the
+ * next, where there is one, and otherwise the lowest.
+ *
+ * @param keep Whether a device keeps its slot, or moves up to the next free one, as in a rack
+ *   placed by hand; otherwise the devices fill the slots from U1, as a plan does, and they do so
+ *   too when they would end past `size`.
+ * @param size Rack capacity in U; what runs can need more, and then ends past it.
+ * @decision .agents/decisions/261223_010700-where-devices-sit.md#where-they-go
+ * @decision .agents/decisions/261223_010700-where-devices-sit.md#what-no-order-holds
+ */
+export function layoutOfRunning(
+  devices: readonly RunningDevice[],
+  keep: boolean,
+  size: number,
+): RunningLayout {
+  let layout = onePass(devices, keep, size);
+  // Where cycles share devices, the order that breaks them can break fewer of their steps in a
+  // further pass, so the passes go on until one moves nothing, as the next operation then does.
+  for (let pass = 1; layout.cycles.length > 1 && pass < devices.length; pass++) {
+    const { slots } = layout;
+    const at = ({ name }: RunningDevice) => slots.get(name) as number;
+    layout = onePass(
+      devices.map((device) => ({ ...device, u: at(device), leftOut: false })),
+      keep,
+      size,
+    );
+    if (devices.every((device) => layout.slots.get(device.name) === at(device))) break;
+  }
+  return layout;
+}
+
+function onePass(devices: readonly RunningDevice[], keep: boolean, size: number): RunningLayout {
+  const sorted = [...devices].sort((a, b) => a.u - b.u);
+  const slotOf = new Map(devices.map(({ name, u }) => [name, u]));
+  const fits = sorted.every((device, i) => {
+    const below = sorted[i - 1];
+    return (
+      device.u + device.height - 1 <= size &&
+      (below === undefined || below.u + below.height <= device.u) &&
+      [...device.needs, ...device.reaches].every((name) => (slotOf.get(name) ?? 0) < device.u)
+    );
+  });
+  if (fits) return { slots: slotOf, cycles: [] };
+  const waiting = sorted.filter((device) => !device.leftOut);
+  // From the top down, so that a device that only another one left out needs finds it there.
+  for (const device of sorted.filter((other) => other.leftOut).reverse()) {
+    const user = waiting.findIndex((other) => other.needs.includes(device.name));
+    waiting.splice(user < 0 ? waiting.length : user, 0, device);
+  }
+  // What each device still waits for, with whether a need or only an every need has it wait.
+  const waits = new Map<string, Map<string, "need" | "every">>();
+  for (const { name, needs, reaches } of waiting) {
+    const steps = new Map<string, "need" | "every">();
+    for (const other of reaches) if (slotOf.has(other)) steps.set(other, "every");
+    for (const other of needs) if (slotOf.has(other)) steps.set(other, "need");
+    waits.set(name, steps);
+  }
+  const stepsOf = (name: string) => waits.get(name) as Map<string, "need" | "every">;
+  const cycles: string[] = [];
+  const order: RunningDevice[] = [];
+  while (waiting.length > 0) {
+    const next = waiting.findIndex(({ name }) => stepsOf(name).size === 0);
+    if (next < 0) {
+      // Only one step of the cycle goes, so that the order holds for all the others.
+      // It is read in the order of the names, so that one cycle always reads the same.
+      const names = waiting.map(({ name }) => name);
+      const cycle = cycleOf([...names].sort(), (name) => [...stepsOf(name).keys()].sort());
+      cycles.push(cycleText(cycle));
+      const after = (name: string) => cycle[(cycle.indexOf(name) + 1) % cycle.length] as string;
+      const lowest = names.filter((name) => cycle.includes(name));
+      const first = lowest.find((name) => stepsOf(name).get(after(name)) === "every") ?? lowest[0];
+      stepsOf(first as string).delete(after(first as string));
+      continue;
+    }
+    const [device] = waiting.splice(next, 1) as [RunningDevice];
+    order.push(device);
+    for (const steps of waits.values()) steps.delete(device.name);
+  }
+  const fill = (keeping: boolean) => {
+    const slots = new Map<string, number>();
+    let free = 1;
+    for (const { name, u, height } of order) {
+      const at = keeping ? Math.max(free, u) : free;
+      slots.set(name, at);
+      free = at + height;
+    }
+    return { slots, end: free - 1 };
+  };
+  const kept = fill(keep);
+  return { slots: kept.end > size ? fill(false).slots : kept.slots, cycles };
 }
 
 // ---- The plan file ----

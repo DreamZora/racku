@@ -237,3 +237,18 @@ The rack runs these as they are, with a warning, until a change ends them. In a 
 - **Open questions:** none.
 - **Not checked:** macOS and Windows, though no part of the change reads a system; `rack dev` from end to end with these cases; and the documentation, which comes with the build.
 - **Accepted by the Agent, 2026-12-23**, by [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md#who-accepts). Three rounds reviewed it, and every finding is resolved: the last round asked for changes of wording alone, and its changes to the prototype bring that to the text, so none is left without a review. Its finding 1, which asked for a fix of its own, is `2217730`. No question is open, and nothing in the decision is left for the user. It breaks no documented API, changes no security rule, and its tradeoffs are clear: the rack runs what a failed change leaves, moved to where it fits, or with a warning, in place of refusing it or going back.
+
+## Implementation
+
+- Built on 2026-12-23, on `chassis-form`.
+- `src/plan.ts`: `layoutOfRunning()` is the function of [Where they go](#where-they-go). It takes a `RunningDevice` for each device, with its slot, its height, the providers of its needs, and what its every needs should reach, and gives a `RunningLayout`: the slots, and the cycles that no order holds. It passes over cycles that share devices until a pass moves nothing. `cycleOf()` finds a cycle for it, as for `place()`.
+- `src/rack.ts`:
+  - `#settle()` ends the start, each operation, and, in the queue of the operations, each fallback: `#moveToFit()` moves the devices and warns, and `#syncEvery()` brings the every needs up to date. `#unsettled` holds the warnings that stand, so that each comes once.
+  - During a change, `Slot.leaving` marks a device that the change leaves out, which `#wire()` gives no new user, and `Slot.was` and `Slot.next` where a device sat and the height that it gets, by which `#checkPlace()` checks each step, up to where the devices end, `#room()`.
+  - `Slot.reset` is the reset or the fallback that runs, whose end `#unplugSlot()` waits for, after it ended the instance that this was starting.
+  - `#wireFallback()` gives a fallback its wires, and `#rollBackCold()` and a group's fallback start the devices in the order of the wires that they get, with `startOrder()`. `#turnedOver()` tells `#wire()` that a manifest put a provider above its user.
+  - `#ownershipProblem()` refuses only what a change adds to `#ownedAndUsed()`, and `Slot.owner` keeps the owner of a copy.
+  - `#runningPlan()` and `#runningModels()` are the plan and the models of what runs, by which a reload of the hot-plug devices alone places them.
+- `src/backplane.ts`: `connect()` links an instance to a device that is to leave, until that is unplugged.
+- Tests: the 51 of the files that [Tests](#tests) names, most of them on the devices of `test/fixtures/parts.ts`, which tell what they reach, and one of the switch in `test/forms.test.ts`.
+- The documentation that [Tests](#tests) lists, with a section of its own in `docs/reference/limits.md`, on slots.

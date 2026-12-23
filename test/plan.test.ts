@@ -1,14 +1,26 @@
 /**
- * Tests for the planner of scanned racks and for the plan file, without Workers.
+ * Tests for the planner of scanned racks, for the plan file, and for the layout of what a rack
+ * runs, without Workers.
  *
  * @decision .agents/decisions/261116_233919-automatic-assembly.md#the-plan
  * @decision .agents/decisions/261116_233919-automatic-assembly.md#cycles
  * @decision .agents/decisions/261116_233919-automatic-assembly.md#placement
  * @decision .agents/decisions/261116_233919-automatic-assembly.md#plan-file
+ * @decision .agents/decisions/261223_010700-where-devices-sit.md#where-they-go
+ * @decision .agents/decisions/261223_010700-where-devices-sit.md#what-no-order-holds
  */
 import { describe, expect, test } from "bun:test";
 import type { ConnectorInfo } from "../src/connector.ts";
-import { fitPlan, formatPlan, makePlan, type Plan, type PlanType, parsePlan } from "../src/plan.ts";
+import {
+  fitPlan,
+  formatPlan,
+  layoutOfRunning,
+  makePlan,
+  type Plan,
+  type PlanType,
+  parsePlan,
+  type RunningDevice,
+} from "../src/plan.ts";
 import type { NeedInfo } from "../src/protocol.ts";
 
 function port(id: string): ConnectorInfo {
@@ -332,5 +344,132 @@ describe("the plan file", () => {
     expect(failure(() => parsePlan("# header\nU1 a-d\n", "demo.plan"))).toBe(
       "RACK_MANIFEST: demo.plan line 2 is malformed: U1 a-d",
     );
+  });
+});
+
+describe("the layout of what runs", () => {
+  /** A device as `<name>` at its slot, with what it needs and what its every needs reach. */
+  const at = (u: number, name: string, given: Partial<RunningDevice> = {}): RunningDevice => ({
+    name,
+    u,
+    height: 1,
+    leftOut: false,
+    needs: [],
+    reaches: [],
+    ...given,
+  });
+  /** The layout as `U1 a, U2 b`, with the cycles after it. */
+  const layout = (devices: RunningDevice[], keep = false, size = 10) => {
+    const { slots, cycles } = layoutOfRunning(devices, keep, size);
+    const sorted = [...slots].sort(([, a], [, b]) => a - b);
+    return [sorted.map(([name, u]) => `U${u} ${name}`).join(", "), ...cycles];
+  };
+
+  test("devices that sit above what they need, in slots of their own within the rack, stay, gaps included", () => {
+    const devices = [at(2, "d"), at(5, "x", { needs: ["d"] }), at(6, "h", { reaches: ["x"] })];
+    expect(layout(devices)).toEqual(["U2 d, U5 x, U6 h"]);
+    expect(layout(devices, true)).toEqual(["U2 d, U5 x, U6 h"]);
+  });
+
+  test("otherwise they keep their order, each after what it needs and reaches, from U1 or in their own slots", () => {
+    const devices = [
+      at(1, "x", { needs: ["d"] }),
+      at(2, "y"),
+      at(3, "d", { height: 2 }),
+      at(7, "z"),
+    ];
+    expect(layout(devices)).toEqual(["U1 y, U2 d, U4 x, U5 z"]);
+    expect(layout(devices, true)).toEqual(["U2 y, U3 d, U5 x, U7 z"]);
+  });
+
+  test("devices that keep their slots fill them from U1 when they would end past the rack, and end past it when they need more", () => {
+    const devices = [at(2, "x", { needs: ["d"] }), at(3, "d"), at(5, "z", { height: 2 })];
+    expect(layout(devices, true, 6)).toEqual(["U3 d, U4 x, U5 z"]);
+    expect(layout([...devices, at(5, "y")], true, 6)).toEqual(["U1 d, U2 x, U3 z, U5 y"]);
+    expect(layout(devices, true, 3)).toEqual(["U1 d, U2 x, U3 z"]);
+  });
+
+  test("a device that the change left out comes right before the first that needs it, or last", () => {
+    // Those left out have the slots that they had before the change, e below d.
+    const devices = [
+      at(1, "x", { needs: ["d"] }),
+      at(2, "b"),
+      at(2, "e", { leftOut: true }),
+      at(3, "d", { leftOut: true, needs: ["e"] }),
+      at(1, "j", { leftOut: true }),
+      at(3, "y"),
+    ];
+    expect(layout(devices)).toEqual(["U1 e, U2 d, U3 x, U4 b, U5 y, U6 j"]);
+  });
+
+  test("a cycle drops one step, an every need's before a need's, and keeps the order of every device outside it", () => {
+    const ring = [at(1, "p", { needs: ["d"] }), at(2, "d", { needs: ["p"] })];
+    // One cycle always reads the same, whatever the slots.
+    expect(layout(ring)).toEqual(["U1 p, U2 d", "d → p → d"]);
+    const host = [
+      at(1, "host", { reaches: ["tool"] }),
+      at(2, "d", { needs: ["p"] }),
+      at(3, "p", { needs: ["d"] }),
+      at(4, "tool", { needs: ["d"] }),
+    ];
+    expect(layout(host)).toEqual(["U1 d, U2 p, U3 tool, U4 host", "d → p → d"]);
+    const reached = [at(1, "a", { needs: ["b"] }), at(2, "b", { reaches: ["a"] })];
+    expect(layout(reached)).toEqual(["U1 b, U2 a", "a → b → a"]);
+  });
+
+  test("cycles that share devices drop no more steps than they need, so that a second look moves nothing", () => {
+    const a = (u: number) => at(u, "a", { reaches: ["c"] });
+    const b = (u: number) => at(u, "b", { needs: ["c"], reaches: ["a"] });
+    const c = (u: number) => at(u, "c", { reaches: ["b"] });
+    // Without its step to b, c comes first, and both others can come after what they need.
+    const found = ["U1 c, U2 a, U3 b", "a → c → b → a"];
+    expect(layout([b(1), c(2), a(3)])).toEqual(found);
+    expect(layout([c(1), a(2), b(3)])).toEqual(found);
+  });
+
+  test("random layouts hold the rules: each device once, above what it needs and reaches but for cycles, and in slots of its own, where it then stays", () => {
+    // A generator of its own, since the seeds make a failure repeat.
+    const random = (seed: number) => () => {
+      seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x297a2d39) | 0;
+      return ((seed ^ (seed >>> 12)) >>> 0) / 2 ** 32;
+    };
+    for (let seed = 1; seed <= 400; seed++) {
+      const next = random(seed);
+      const pick = (chance: number) => next() < chance;
+      const names = Array.from({ length: 1 + Math.floor(next() * 12) }, (_, i) => `d${i}`);
+      const rings = seed % 4 === 0;
+      const others = (i: number, chance: number) =>
+        names.filter((_, j) => j !== i && (rings || j < i) && pick(chance));
+      const devices = names.map((name, i) =>
+        at(1 + Math.floor(next() * 14), name, {
+          height: pick(0.2) ? 2 : 1,
+          leftOut: pick(0.15),
+          needs: others(i, 0.2),
+          reaches: pick(0.2) ? others(i, 0.5) : [],
+        }),
+      );
+      const keep = pick(0.5);
+      const size = 6 + Math.floor(next() * 12);
+      const { slots, cycles } = layoutOfRunning(devices, keep, size);
+      const u = (name: string) => slots.get(name) as number;
+      expect([...slots.keys()].sort()).toEqual([...names].sort());
+      const sorted = [...devices].sort((a, b) => u(a.name) - u(b.name));
+      let free = 1;
+      for (const { name, height } of sorted) {
+        expect(u(name)).toBeGreaterThanOrEqual(free);
+        free = u(name) + height;
+      }
+      const total = devices.reduce((sum, { height }) => sum + height, 0);
+      expect(free - 1).toBeLessThanOrEqual(Math.max(size, total));
+      const wrong = devices.flatMap(({ name, needs, reaches }) =>
+        [...new Set([...needs, ...reaches])].filter((other) => u(other) >= u(name)),
+      );
+      // Each cycle drops one step.
+      expect([seed, wrong.length <= cycles.length]).toEqual([seed, true]);
+      if (!rings) expect(cycles).toEqual([]);
+      // A device that the change left out counts as any other once the change has ended.
+      const placed = devices.map((item) => ({ ...item, u: u(item.name), leftOut: false }));
+      expect([seed, layoutOfRunning(placed, keep, size)]).toEqual([seed, { slots, cycles }]);
+    }
   });
 });

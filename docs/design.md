@@ -71,7 +71,7 @@ A hot swap starts the new instance before the old one stops, so requests keep be
 
 A device may depend only on devices below it. That one rule gives the order to start and stop in, rules out cycles of dependencies, and makes the rack's slots a picture of what depends on what.
 
-**Cost:** a lower device that needs to reach an upper one does it with events. A scanned rack works the slots out by itself.
+**Cost:** a lower device that needs to reach an upper one does it with events. A scanned rack works the slots out by itself. And a change that fails in part can leave devices that need each other: the rack keeps them serving, with a warning, since stopping one for the sake of the order would take away what still works.
 
 ### Fixed bounds instead of breakers
 

@@ -26,6 +26,7 @@ import {
   WINDOWS,
   waitFor,
 } from "./fixtures/app.ts";
+import { part, parts, partsApp, placeWarnings } from "./fixtures/parts.ts";
 
 const startRack = useRacks();
 useControlDir();
@@ -492,6 +493,29 @@ describe("the plan file", () => {
       "b",
     ]);
     expect((await app.read("test.plan")).split("\n")[2]).toBe("U1 c-f f c");
+  });
+
+  // The file binds each device's needs, and their order, but a new every need changes neither.
+  // @doc docs/guides/racks.md#the-plan-file
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#what-this-comes-first-over
+  test("under rack start, a device whose new every need should reach one that the file keeps above it moves above that one as the rack starts", async () => {
+    const created = await partsApp(apps, {
+      "devices/host.ts": part("host"),
+      "devices/tool.ts": part("tool", { gives: "Tool" }),
+      "devices/z.ts": part("z"),
+    });
+    const spec = { devices: ["./devices"], roots: ["host", "tool", "z"] };
+    const first = await startRack(spec, { baseDir: created.dir });
+    expect(parts(created, first.running).sit()).toEqual(["U1 host", "U2 tool", "U3 z"]);
+    await first.running.stop();
+    const file = await created.read("test.plan");
+    await created.write("devices/host.ts", part("host", { v: 2, host: true }));
+    const { running, rec } = await startRack(spec, { baseDir: created.dir });
+    const { sit, reaches } = parts(created, running);
+    expect(sit()).toEqual(["U1 tool", "U2 host", "U3 z"]);
+    expect(await reaches("host")).toEqual({ tools: ["tool"] });
+    expect(placeWarnings(rec)).toEqual(["host: U1 -> U2", "tool: U2 -> U1"]);
+    expect(await created.read("test.plan")).toBe(file);
   });
 
   test("under rack dev, a reload applies a priority change by moving instances to new slots", async () => {

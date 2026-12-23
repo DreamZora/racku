@@ -2092,6 +2092,30 @@ describe("stuck instances", () => {
     });
   });
 
+  test("a chassis device whose process is stuck as a manifest leaves it out goes above the others until the process ends, and a later reload unplugs it", async () => {
+    await holding(async (held) => {
+      const other = slot(NATIVE, { name: "other", form: "sled" });
+      const { running } = await startRack(
+        { slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }), 2: other } },
+        { hookTimeout: 1_000 },
+      );
+      const sit = () => running.status().map(({ u, name, state }) => `U${u} ${name} ${state}`);
+      const without = rack("test", { slots: { 1: other } });
+      const [stays, ...others] = await running.reload(without);
+      expect([others, stays?.device, stays?.mode, stays?.error?.code]).toEqual([
+        [],
+        "nat",
+        "unplug",
+        "RACK_DEVICE_FAULT",
+      ]);
+      expect(sit()).toEqual(["U1 other online", "U2 nat faulted"]);
+      await rm(held);
+      await waitFor(() => running.status().every(({ stuck }) => stuck.length === 0));
+      expect((await running.reload(without)).map(({ error }) => error)).toEqual([undefined]);
+      expect(sit()).toEqual(["U1 other online"]);
+    });
+  });
+
   // While the bridge's Worker runs, only it ends the child, so that one thread kills a group, once.
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/reports.md#status

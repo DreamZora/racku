@@ -2,10 +2,11 @@
  * Tests for applying a changed plan, or an edited manifest, to a running rack: devices are
  * plugged, moved, rewired, replaced, and unplugged while the rest keeps running, and replaced in
  * the form that the manifest changes them to. After a change that failed, the devices stay wired
- * as they run.
+ * as they run, and sit where what they run fits.
  *
  * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#applying-a-changed-plan
  * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+ * @decision .agents/decisions/261223_010700-where-devices-sit.md#where-they-go
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { rm, stat } from "node:fs/promises";
@@ -15,12 +16,14 @@ import { reloadHotplug } from "../src/rack.ts";
 import {
   codeOf,
   errorOf,
+  type Recorder,
   type TempApp,
   tempApp,
   useRacks,
   WINDOWS,
   waitFor,
 } from "./fixtures/app.ts";
+import { activations, part, parts, partsApp, placeWarnings, steps } from "./fixtures/parts.ts";
 import { HOST, host, CONNECTORS as TOOLS, tool } from "./fixtures/tools.ts";
 
 const startRack = useRacks();
@@ -524,6 +527,436 @@ describe("edited manifests", () => {
       ["d", undefined],
       ["x", "RACK_MANIFEST"],
     ]);
+  });
+});
+
+// A change gives its slots for its new firmware, and a step that fails leaves other firmware running.
+// @doc docs/guides/updates.md#changed-plans-and-edited-manifests
+// @decision .agents/decisions/261223_010700-where-devices-sit.md#when-the-devices-move
+// @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
+describe("where devices sit after a change", () => {
+  const scanned = (roots: string[], size?: number): RackSpec => ({
+    devices: ["./devices"],
+    roots,
+    size,
+  });
+  const placed = (slots: Record<number, string>, size?: number): RackSpec => ({
+    size,
+    slots: Object.fromEntries(
+      Object.entries(slots).map(([u, name]) => [u, slot(`./devices/${name}.ts`)]),
+    ),
+  });
+  /** Starts a rack of parts, each in `devices`. */
+  const startParts = async (files: Record<string, string>, spec: RackSpec) => {
+    const created = await partsApp(
+      apps,
+      Object.fromEntries(Object.entries(files).map(([name, text]) => [`devices/${name}.ts`, text])),
+    );
+    const { running, rec } = await startRack(spec, { baseDir: created.dir, plan: false });
+    return { created, running, rec, ...parts(created, running) };
+  };
+  const D = part("d", { gives: "D" });
+  const X = part("x", { needs: ["D"] });
+  /** The new x that needs nothing, which a plan puts lowest, and which doesn't start. */
+  const FAILS = part("x", { v: 2, priority: 10, fails: true });
+  /** Starts a rack in which a step that fails then leaves `d` and `p` needing each other. */
+  const startCycle = async () => {
+    const started = await startParts(
+      { p: part("p", { gives: "P" }), d: part("d", { gives: "D", needs: ["P"] }) },
+      scanned(["p", "d"]),
+    );
+    const { created, running } = started;
+    await created.write("devices/d.ts", part("d", { v: 2, gives: "D", fails: true }));
+    await created.write("devices/p.ts", part("p", { v: 2, gives: "P", needs: ["D"] }));
+    expect(steps(await running.reload())).toEqual(["d hot RACK_HOOK_FAILED", "p hot"]);
+    return started;
+  };
+  /** Stops the rack, and names its devices in the order in which they power off. */
+  const powerOffs = async (running: RackHandle, rec: Recorder) => {
+    rec.events.length = 0;
+    await running.stop();
+    return rec.events.flatMap((event) =>
+      event.type === "power" && event.state === "off" ? [event.device] : [],
+    );
+  };
+
+  test("a device whose replacement fails stays above what its old firmware needs, and powers off before it", async () => {
+    const { created, running, rec, sit, reaches } = await startParts(
+      { d: D, x: X },
+      scanned(["x", "d"]),
+    );
+    await created.write("devices/x.ts", FAILS);
+    expect(steps(await running.reload())).toEqual(["x hot RACK_HOOK_FAILED"]);
+    expect(sit()).toEqual(["U1 d", "U2 x"]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
+    // The devices end where they were before the change, so the log says nothing of a move.
+    expect(placeWarnings(rec)).toEqual([]);
+    expect(await powerOffs(running, rec)).toEqual(["x", "d"]);
+  });
+
+  test("a device that a change leaves out, and that stays, sits right below the device that uses it, in a slot of its own, until a later change unplugs it", async () => {
+    const { created, running, sit, reaches } = await startParts(
+      { b: part("b", { gives: "B" }), d: part("d", { gives: "D", needs: ["B"] }), x: X },
+      scanned(["x", "b"]),
+    );
+    await created.write("devices/x.ts", FAILS);
+    for (let i = 0; i < 2; i++) {
+      expect(steps(await running.reload())).toEqual([
+        "x hot RACK_HOOK_FAILED",
+        "d unplug RACK_SWAP_REJECTED",
+      ]);
+      expect(sit()).toEqual(["U1 b", "U2 d", "U3 x"]);
+      expect([await reaches("x"), await reaches("d")]).toEqual([{ d: "d1" }, { b: "b1" }]);
+    }
+    await created.write("devices/x.ts", part("x", { v: 3 }));
+    expect(steps(await running.reload())).toEqual(["x hot", "d unplug"]);
+    expect(sit()).toEqual(["U1 b", "U2 x"]);
+  });
+
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#observation
+  test("in a rack placed by hand, a device whose replacement fails moves above what its old firmware needs, with a warning", async () => {
+    const { created, running, rec, sit, reaches } = await startParts(
+      { d: D, x: X },
+      placed({ 1: "d", 2: "x" }),
+    );
+    await created.write("devices/x.ts", FAILS);
+    const swapped = rack("test", placed({ 1: "x", 2: "d" }));
+    expect(steps(await running.reload(swapped))).toEqual(["x hot RACK_HOOK_FAILED"]);
+    expect(sit()).toEqual(["U2 d", "U3 x"]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
+    expect(placeWarnings(rec)).toEqual(["x: U2 -> U3"]);
+  });
+
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
+  test("an edited manifest that puts a provider above the device that needs it fails that step, as the rack's start does, and the device turns to another provider below where there is one", async () => {
+    const { running, sit, reaches } = await startParts({ d: D, x: X }, placed({ 1: "d", 2: "x" }));
+    const swapped = rack("test", placed({ 1: "x", 2: "d" }));
+    const [failed, ...others] = await running.reload(swapped);
+    expect([others, failed?.device, failed?.error?.code, failed?.error?.message]).toEqual([
+      [],
+      "x",
+      "RACK_MANIFEST",
+      "x.d (demo.d/v1): no device below U1 provides it; d.main is above it (gravity rule)",
+    ]);
+    expect(sit()).toEqual(["U2 d", "U3 x"]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
+
+    const two = await startParts(
+      { d: D, d2: part("d2", { gives: "D" }), x: X },
+      placed({ 1: "d", 2: "x", 3: "d2" }),
+    );
+    expect(await two.reaches("x")).toEqual({ d: "d1" });
+    const turned = rack("test", placed({ 1: "d2", 2: "x", 3: "d" }));
+    expect(steps(await two.running.reload(turned))).toEqual([]);
+    expect(two.sit()).toEqual(["U1 d2", "U2 x", "U3 d"]);
+    expect(await two.reaches("x")).toEqual({ d: "d21" });
+  });
+
+  // @doc docs/concepts.md#the-gravity-rule
+  // @doc docs/design.md#the-gravity-rule
+  // @doc docs/reference/limits.md#slots
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#what-no-order-holds
+  test("two devices that a failed step leaves needing each other both serve, with one warning that names the cycle, until a change ends it", async () => {
+    const { created, running, rec, sit, reaches } = await startCycle();
+    expect(steps(await running.reload())).toEqual(["d hot RACK_HOOK_FAILED"]);
+    expect(steps(await running.restart("p"))).toEqual(["p restart", "d hot"]);
+    expect(sit()).toEqual(["U1 d", "U2 p"]);
+    expect([await reaches("p"), await reaches("d")]).toEqual([{ d: "d1" }, { p: "p2" }]);
+    expect(placeWarnings(rec)).toEqual([
+      "no order of slots puts every device above what it needs: d → p → d",
+    ]);
+    await created.write("devices/d.ts", part("d", { v: 3, gives: "D" }));
+    expect(steps(await running.reload())).toEqual(["d hot"]);
+    expect([await reaches("p"), await reaches("d")]).toEqual([{ d: "d3" }, {}]);
+  });
+
+  // @doc docs/reference/limits.md#slots
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#what-no-order-holds
+  test("of two devices that need each other, one powers off after the other, which it needs, as the rack stops", async () => {
+    const { running, rec, sit, reaches } = await startCycle();
+    expect(sit()).toEqual(["U1 d", "U2 p"]);
+    expect(await reaches("d")).toEqual({ p: "p2" });
+    expect(await powerOffs(running, rec)).toEqual(["p", "d"]);
+  });
+
+  // @doc docs/reference/limits.md#slots
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#what-no-order-holds
+  test("more devices than the rack holds, which a failed step leaves, run past its size, with a warning, until a change ends it", async () => {
+    const { created, running, rec, sit, reaches } = await startParts(
+      {
+        e: part("e", { gives: "E" }),
+        d: part("d", { gives: "D", needs: ["E"] }),
+        x: X,
+        m: part("m"),
+        n: part("n"),
+      },
+      scanned(["x"], 3),
+    );
+    await created.write("devices/x.ts", FAILS);
+    const wider = rack("test", scanned(["x", "m", "n"], 3));
+    expect(steps(await running.reload(wider))).toEqual([
+      "m plug",
+      "n plug",
+      "x hot RACK_HOOK_FAILED",
+      "d unplug RACK_SWAP_REJECTED",
+      "e unplug RACK_SWAP_REJECTED",
+    ]);
+    expect(sit()).toEqual(["U1 e", "U2 d", "U3 x", "U4 m", "U5 n"]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
+    expect(placeWarnings(rec)).toEqual([
+      "m: U2 -> U4",
+      "n: U3 -> U5",
+      "the devices end at U5, past the rack's 3U",
+    ]);
+    await created.write("devices/x.ts", part("x", { v: 3, priority: 10 }));
+    expect(steps(await running.reload())).toEqual(["x hot", "d unplug", "e unplug"]);
+    expect(sit()).toEqual(["U1 x", "U2 m", "U3 n"]);
+  });
+
+  test("in a smaller rack placed by hand, a device that stays has the others run past its size, until a later manifest unplugs it", async () => {
+    const { created, running, rec, sit } = await startParts(
+      { d: D, x: X, z: part("z") },
+      placed({ 1: "d", 2: "x", 3: "z" }, 3),
+    );
+    await created.write("devices/x.ts", FAILS);
+    const smaller = rack("test", placed({ 1: "x", 2: "z" }, 2));
+    expect(steps(await running.reload(smaller))).toEqual([
+      "x hot RACK_HOOK_FAILED",
+      "d unplug RACK_SWAP_REJECTED",
+    ]);
+    expect(sit()).toEqual(["U1 d", "U2 x", "U3 z"]);
+    expect(placeWarnings(rec)).toEqual(["the devices end at U3, past the rack's 2U"]);
+    await created.write("devices/x.ts", part("x", { v: 3 }));
+    // Without the manifest, no reload unplugs what it left out, which sits as any other now.
+    expect(steps(await running.reload())).toEqual(["x hot"]);
+    expect(sit()).toEqual(["U1 d", "U2 x", "U3 z"]);
+    expect(steps(await running.reload(smaller))).toEqual(["d unplug"]);
+    expect(sit()).toEqual(["U1 x", "U2 z"]);
+  });
+
+  test("devices that a change left out keep their places from then on, also past the rack's size", async () => {
+    const { created, running, rec, sit, reaches } = await startParts(
+      { d: D, e: part("e", { gives: "E" }), x: part("x", { needs: ["D", "E"] }), n: part("n") },
+      scanned(["x"], 3),
+    );
+    await created.write("devices/x.ts", FAILS);
+    await running.reload(rack("test", scanned(["x", "n"], 3)));
+    const seats = sit();
+    const warnings = placeWarnings(rec);
+    expect(warnings.at(-1)).toBe("the devices end at U4, past the rack's 3U");
+    for (let i = 0; i < 3; i++) {
+      expect(steps(await running.restart("n"))).toEqual(["n restart"]);
+      expect(sit()).toEqual(seats);
+    }
+    expect(placeWarnings(rec)).toEqual(warnings);
+    expect(await reaches("x")).toEqual({ d: "d1", e: "e1" });
+  });
+
+  test("two devices that need each other and that a change leaves out both stay while another device uses one of them", async () => {
+    const { created, running, sit, reaches } = await startParts(
+      { p: part("p", { gives: "P" }), d: part("d", { gives: "D", needs: ["P"] }), x: X },
+      scanned(["p", "d", "x"]),
+    );
+    await created.write("devices/d.ts", part("d", { v: 2, gives: "D", fails: true }));
+    await created.write("devices/p.ts", part("p", { v: 2, gives: "P", needs: ["D"] }));
+    await running.reload();
+    await created.write("devices/x.ts", part("x", { v: 2, fails: true }));
+    const without = rack("test", scanned(["x"]));
+    expect(steps(await running.reload(without)).sort()).toEqual([
+      "d unplug RACK_SWAP_REJECTED",
+      "p unplug RACK_SWAP_REJECTED",
+      "x hot RACK_HOOK_FAILED",
+    ]);
+    expect([await reaches("x"), await reaches("d")]).toEqual([{ d: "d1" }, { p: "p2" }]);
+    await created.write("devices/x.ts", part("x", { v: 3 }));
+    expect(steps(await running.reload(without)).sort()).toEqual(["d unplug", "p unplug", "x hot"]);
+    expect(sit()).toEqual(["U1 x"]);
+  });
+
+  test("a group whose replacement fails starts its old firmware again in the order of its old needs, also where the change turned a need around", async () => {
+    const { created, running, rec, sit, state, reaches } = await startParts(
+      {
+        b: part("b", { gives: "D" }),
+        p: part("p", { gives: "P", needs: ["D"], calls: true }),
+        x: part("x", { needs: ["D", "P"], calls: true }),
+      },
+      scanned(["x", "p"]),
+    );
+    expect(sit()).toEqual(["U1 b", "U2 p", "U3 x"]);
+    // The new p needs the new x, where the old x needs the old p.
+    await created.write("devices/b.ts", part("b", { v: 2, gives: "D2" }));
+    await created.write("devices/x.ts", part("x", { v: 2, needs: ["D2"], gives: "E" }));
+    await created.write("devices/p.ts", part("p", { v: 2, needs: ["D2", "E"], fails: true }));
+    expect(steps(await running.reload())).toEqual([
+      "b cold RACK_HOOK_FAILED",
+      "x cold RACK_HOOK_FAILED",
+      "p cold RACK_HOOK_FAILED",
+    ]);
+    expect(["b", "p", "x"].map(state)).toEqual(["degraded", "degraded", "degraded"]);
+    expect(await reaches("x")).toEqual({ d: "b1", p: "p1" });
+    expect(sit()).toEqual(["U1 b", "U2 p", "U3 x"]);
+    expect(placeWarnings(rec)).toEqual([]);
+  });
+
+  test("a device that a change unplugs while its reset still runs starts no more, and can come back at once", async () => {
+    const { created, running, rec, crash, state, finish } = await heldReload(
+      part("x", { v: 2, priority: 10 }),
+      part("d", { gives: "D", stalls: true }),
+    );
+    await created.write("stall", "");
+    await crash("d");
+    await waitFor(() => state("d") === "resetting");
+    expect(await finish()).toEqual(["x hot", "slow hot", "d unplug"]);
+    await rm(join(created.dir, "stall"));
+    const back = rack("test", scanned(["x", "slow", "d"]));
+    expect(steps(await running.reload(back))).toEqual(["d plug"]);
+    // The instance that the reset was starting never became active.
+    expect(activations(rec, "d")).toBe(2);
+    expect(state("d")).toBe("online");
+  });
+
+  test("a device that owns what the change gave to two other ones, and that stays, holds back no other operation", async () => {
+    const files = {
+      b: part("b", { gives: "B" }),
+      y: part("y", { owns: ["B"], gives: "D" }),
+      w: part("w"),
+      x: part("x"),
+      z: part("z", { needs: ["D"] }),
+    };
+    const { created, running, sit, reaches } = await startParts(
+      files,
+      placed({ 1: "b", 2: "y", 3: "w", 4: "x", 5: "z" }),
+    );
+    for (const user of ["w", "x"]) {
+      await created.write(`devices/${user}.ts`, part(user, { v: 2, needs: ["B"] }));
+    }
+    await created.write("devices/z.ts", part("z", { v: 2, fails: true }));
+    const without = rack("test", placed({ 1: "b", 3: "w", 4: "x", 5: "z" }));
+    expect(steps(await running.reload(without))).toEqual([
+      "w hot",
+      "x hot",
+      "z hot RACK_HOOK_FAILED",
+      "y unplug RACK_SWAP_REJECTED",
+    ]);
+    for (const user of ["w", "x", "y"]) expect(await reaches(user)).toEqual({ b: "b1" });
+    expect(steps(await running.restart("x"))).toEqual(["x restart"]);
+    // One of the two that share it leaves it, while the other one still does.
+    await created.write("devices/w.ts", part("w", { v: 3 }));
+    await running.swap("w");
+    await created.write("devices/z.ts", part("z", { v: 3 }));
+    await running.swap("z");
+    expect(steps(await running.reload(without))).toEqual(["y unplug"]);
+    expect(sit()).toEqual(["U1 b", "U3 w", "U4 x", "U5 z"]);
+  });
+
+  test("a device that a change leaves out serves the devices wired to it until it is unplugged: a cold swap that fails starts the old firmware, which calls it as it powers on", async () => {
+    const { created, running, sit, state, reaches } = await startParts(
+      { d: D, x: part("x", { needs: ["D"], cold: true, calls: true }) },
+      scanned(["x"]),
+    );
+    await created.write("devices/x.ts", part("x", { v: 2, cold: true, fails: true }));
+    expect(steps(await running.reload())).toEqual([
+      "x cold RACK_HOOK_FAILED",
+      "d unplug RACK_SWAP_REJECTED",
+    ]);
+    expect([sit(), state("x")]).toEqual([["U1 d", "U2 x"], "degraded"]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+
+  /**
+   * Starts a reload that leaves `d` out, and that waits for the new version of `slow` after it
+   * replaced `x`, or failed to.
+   */
+  const heldReload = async (x: string, d = D) => {
+    const started = await startParts(
+      { d, x: part("x", { needs: ["D"], calls: true }), slow: part("slow", { priority: -10 }) },
+      scanned(["x", "slow"]),
+    );
+    const { created, running, state } = started;
+    const before = running.status().find((status) => status.name === "x")?.firmware;
+    await created.write("devices/x.ts", x);
+    await created.write("devices/slow.ts", part("slow", { v: 2, priority: -10, waits: true }));
+    const reload = running.reload();
+    await waitFor(() => {
+      const now = running.status().find((status) => status.name === "x");
+      return (
+        (now?.firmware !== before || now?.state === "degraded") && state("slow") === "swapping"
+      );
+    });
+    const finish = async () => {
+      await created.write("go", "");
+      return steps(await reload);
+    };
+    return { ...started, finish };
+  };
+
+  test("a device resets during a change that leaves out its provider, and reaches it, also as it powers on", async () => {
+    const { crash, finish, reaches, crashes, state, sit } = await heldReload(FAILS);
+    await crash("x");
+    await waitFor(() => crashes("x") !== 0 && state("x") !== "resetting");
+    expect([crashes("x"), await reaches("x")]).toEqual([1, { d: "d1" }]);
+    expect(await finish()).toEqual([
+      "x hot RACK_HOOK_FAILED",
+      "slow hot",
+      "d unplug RACK_SWAP_REJECTED",
+    ]);
+    expect([sit(), await reaches("x")]).toEqual([["U1 d", "U2 x", "U3 slow"], { d: "d1" }]);
+  });
+
+  test("a device falls back during a change that leaves out the provider of its earlier firmware, which then stays", async () => {
+    const { crash, finish, reaches, state, sit } = await heldReload(
+      part("x", { v: 2, priority: 10 }),
+    );
+    await crash("x");
+    await waitFor(() => ["degraded", "faulted"].includes(state("x") ?? ""));
+    expect([state("x"), await reaches("x")]).toEqual(["degraded", { d: "d1" }]);
+    expect(await finish()).toEqual(["x hot", "slow hot", "d unplug RACK_SWAP_REJECTED"]);
+    expect([sit(), await reaches("x")]).toEqual([["U1 d", "U2 x", "U3 slow"], { d: "d1" }]);
+  });
+
+  test("a device that a change leaves out resets after a crash while the change runs, and stays for the device that still uses it", async () => {
+    const { crash, finish, reaches, crashes, state } = await heldReload(FAILS);
+    await crash("d");
+    await waitFor(async () => ((await reaches("x")) as { d: string }).d === "d1");
+    expect(await finish()).toEqual([
+      "x hot RACK_HOOK_FAILED",
+      "slow hot",
+      "d unplug RACK_SWAP_REJECTED",
+    ]);
+    expect([state("d"), crashes("d"), await reaches("x")]).toEqual(["online", 1, { d: "d1" }]);
+  });
+
+  test("a device whose new version is shorter lets the devices above it move down, and one that fails leaves them where they were", async () => {
+    const tall = part("a", { height: 2, priority: 10 });
+    const failing = await startParts({ a: tall, b: part("b") }, scanned(["a", "b"]));
+    await failing.created.write("devices/a.ts", part("a", { v: 2, priority: 10, fails: true }));
+    expect(steps(await failing.running.reload())).toEqual(["a hot RACK_HOOK_FAILED"]);
+    expect(failing.sit()).toEqual(["U1 a", "U3 b"]);
+    expect(placeWarnings(failing.rec)).toEqual([]);
+    await failing.created.write("devices/a.ts", part("a", { v: 3, priority: 10 }));
+    expect(steps(await failing.running.reload())).toEqual(["a hot"]);
+    expect(failing.sit()).toEqual(["U1 a", "U2 b"]);
+  });
+
+  test("a rack placed by hand takes a manifest that fits a device's new, lower height, and refuses one that fits neither height", async () => {
+    const { created, running, sit } = await startParts(
+      { a: part("a", { height: 2 }), b: part("b") },
+      placed({ 1: "a", 3: "b" }),
+    );
+    const lower = rack("test", placed({ 1: "a", 2: "b" }));
+    await created.write("devices/a.ts", part("a", { v: 2, height: 2 }));
+    const refused = await errorOf(running.reload(lower));
+    expect([refused.code, refused.message]).toEqual([
+      "RACK_SWAP_REJECTED",
+      "b at U2 overlaps a at U1-U2",
+    ]);
+    expect(sit()).toEqual(["U1 a", "U3 b"]);
+    await created.write("devices/a.ts", part("a", { v: 3 }));
+    expect(steps(await running.reload(lower))).toEqual(["a hot"]);
+    expect(sit()).toEqual(["U1 a", "U2 b"]);
   });
 });
 

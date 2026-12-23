@@ -95,8 +95,8 @@ export interface GivenSlot {
   form: Form;
   /** The spec's source, resolved: an absolute path, or a URL's `href`. */
   source: string;
-  /** Whether the spec gave the device a name. */
-  named: boolean;
+  /** The name that the spec gave the device, if it gave one. */
+  name: string | undefined;
 }
 
 /**
@@ -208,7 +208,7 @@ export function convertRack(spec: RackSpec, pass: Pass, baseDir: string): Conver
     given.set(entry.u, {
       form,
       source: sourceKey(entry.spec.source, baseDir),
-      named: entry.spec.name !== undefined,
+      name: entry.spec.name,
     });
   }
   return { spec: { ...spec, slots }, given: { kind: "placed", slots: given } };
@@ -255,7 +255,7 @@ export function convertPlug(
   if (made === undefined) return { spec, given: undefined };
   return {
     spec: made,
-    given: { form, source: sourceKey(spec.source, baseDir), named: spec.name !== undefined },
+    given: { form, source: sourceKey(spec.source, baseDir), name: spec.name },
   };
 }
 
@@ -322,12 +322,12 @@ export function convertReload(
     const kept =
       name !== undefined
         ? records.get(name)
-        : running.find(([, record]) => !record.named && record.source === source)?.[1];
+        : running.find(([, { name, source: of }]) => name === undefined && of === source)?.[1];
     const form = kept?.form ?? formOfPlace(pass, index);
     const made = withForm(entry.spec, form);
     if (made === undefined) return { manifest, given: undefined };
     slots[entry.u] = made;
-    given.set(entry.u, { form, source, named: name !== undefined });
+    given.set(entry.u, { form, source, name });
   }
   return {
     manifest: rack(manifest.name, {
@@ -551,13 +551,20 @@ export class CheckedRack {
     this.#findings.add(`${this.#label} "${device}"`, `${this.#label}: ${finding}`);
   }
 
-  /** Records, for each device that `status()` lists, the form given to its slot's spec. */
+  /**
+   * Records, for each device that `status()` lists, the form given to its spec. After a reload, a
+   * device can sit at another slot than its spec's, so a spec goes by its name, or by its file.
+   */
   #record(given: Given): void {
     // Every device of a scanned rack is chassis, by its record or without one.
     if (given.kind === "scanned") return;
-    for (const status of this.#running.status()) {
-      const slot = given.slots.get(status.u);
-      if (slot !== undefined) this.#records.set(status.name, slot);
+    const slots = [...given.slots.values()];
+    for (const { name, source } of this.#running.status()) {
+      const key = sourceKey(source, this.#baseDir);
+      const slot = slots.find((slot) =>
+        slot.name === undefined ? slot.source === key : slot.name === name,
+      );
+      if (slot !== undefined) this.#records.set(name, slot);
     }
   }
 

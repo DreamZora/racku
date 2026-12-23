@@ -370,6 +370,36 @@ describe("a thread stuck in native code", () => {
     expect(running.status()).toEqual([]);
   }, 15_000);
 
+  test("a device whose thread is stuck as a manifest leaves it out goes above the others until the thread stops, and a later reload unplugs it", async () => {
+    const created = await app();
+    await created.write(
+      "devices/idle.ts",
+      `import { device } from "racku";\n\nexport default device({ model: "idle" });\n`,
+    );
+    const pipe = await pipeIn(created);
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/jam.ts"), 2: slot("./devices/idle.ts") } },
+      options(created),
+    );
+    const sit = () => running.status().map(({ u, name, state }) => `U${u} ${name} ${state}`);
+    void codeOf(running.call("jam.jam", "read", pipe));
+    await Bun.sleep(100);
+    const without = rack("test", { slots: { 1: slot("./devices/idle.ts") } });
+    const [stays, ...others] = await running.reload(without);
+    expect([others, stays?.device, stays?.mode, stays?.error?.code]).toEqual([
+      [],
+      "jam",
+      "unplug",
+      "RACK_DEVICE_FAULT",
+    ]);
+    // Its slot went to the device that stays, so it goes above that one.
+    expect(sit()).toEqual(["U1 idle online", "U2 jam faulted"]);
+    expect(await release(pipe)).toBe(true);
+    await waitFor(() => running.status().every(({ stuck }) => stuck.length === 0), 5_000);
+    expect((await running.reload(without)).map(({ error }) => error)).toEqual([undefined]);
+    expect(sit()).toEqual(["U1 idle online"]);
+  }, 15_000);
+
   test("a slot that a watchdog bite left faulted restarts only once the stuck thread has stopped", async () => {
     const created = await app();
     const pipe = await pipeIn(created);

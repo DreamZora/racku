@@ -96,6 +96,7 @@ The rack keeps the plan in `<rack name>.plan` next to the manifest, one line per
 
 - The first start writes it. After that, `rack start` follows the file as written while it fits the devices. When it no longer fits, `rack start` refuses to start and lists the differences.
 - A changed priority alone doesn't change the order `rack start` follows.
+- When the file keeps a device below one that an [every need](hotplug.md#every-needs) of it should reach, as after an edit that gave the device that need, each start moves the device above it, with a warning. The file still fits, and keeps its order until `rack plan --write` or `rack dev` writes the new one.
 - It records no forms: a rack with `chassis` paths has the plan file of the same rack without them, and `rack dev` leaves the file as it is when an edit changes only forms.
 - `rack dev` rewrites the file whenever the devices or the priorities give another plan, and leaves it as it is otherwise. It applies a new order to the running rack by moving slot numbers.
 - `rack plan` prints the plan without starting the rack. `rack plan --write` writes the file, and `rack plan --check` exits with code 1 while the file is missing or no longer fits, for CI.

@@ -28,6 +28,7 @@ import {
   WINDOWS,
   waitFor,
 } from "./fixtures/app.ts";
+import { part, parts, partsApp, placeWarnings, steps } from "./fixtures/parts.ts";
 import { CONNECTORS, HOST, host, tool } from "./fixtures/tools.ts";
 import { typecheck } from "./fixtures/typecheck.ts";
 
@@ -897,6 +898,272 @@ function forms(running: RackHandle): Record<string, string> {
       ]),
   );
 }
+
+// A reload that fails in part, a rollback, and a fallback leave other firmware running than the
+// plan's, and each later reload of the hot-plug devices alone places them around what runs.
+// @doc docs/guides/hotplug.md#where-hot-plug-devices-go
+// @decision .agents/decisions/261223_010700-where-devices-sit.md#where-they-go
+// @decision .agents/decisions/261223_010700-where-devices-sit.md#what-the-rack-records
+describe("where hot-plug devices sit when other firmware runs than the plan's", () => {
+  /** A rack of parts whose host reaches two hot-plug devices, `lower` and `upper`. */
+  const startHost = async (
+    files: Record<string, string> = {},
+    spec: { roots?: string[]; size?: number } = {},
+  ) => {
+    const app = await partsApp(apps, {
+      "devices/host.ts": part("host", { host: true }),
+      "plugins/lower.ts": part("lower", { gives: "Tool" }),
+      "plugins/upper.ts": part("upper", { gives: "Tool" }),
+      ...files,
+    });
+    const { running, rec } = await startRack(
+      { ...SPEC, ...spec },
+      { baseDir: app.dir, plan: false },
+    );
+    /** Reloads the hot-plug devices alone, as rack start does when their files change. */
+    const alone = async () => steps(await reloadHotplug(running));
+    return { app, running, rec, alone, ...parts(app, running) };
+  };
+  const TWICE = part("twice", { gives: "Tool" });
+
+  test("a host whose new version has no every need, and doesn't start, stays above its hot-plug devices, and reaches the ones that come later", async () => {
+    const { app, running, alone, sit, reaches } = await startHost();
+    await app.write("devices/host.ts", part("host", { v: 2, fails: true }));
+    expect(steps(await running.reload())).toEqual(["host hot RACK_HOOK_FAILED"]);
+    expect(sit()).toEqual(["U1 lower", "U2 upper", "U3 host"]);
+    expect(await reaches("host")).toEqual({ tools: ["lower", "upper"] });
+    await app.write("plugins/twice.ts", TWICE);
+    expect(await alone()).toEqual(["twice plug"]);
+    expect(sit()).toEqual(["U1 lower", "U2 twice", "U3 upper", "U4 host"]);
+    expect(await reaches("host")).toEqual({ tools: ["lower", "twice", "upper"] });
+  });
+
+  test("a host that resets as such a reload ends reaches its hot-plug devices once it runs again", async () => {
+    const { app, running, crash, state, sit, reaches } = await startHost(
+      { "devices/slow.ts": part("slow", { priority: -10 }) },
+      { roots: ["host", "slow"] },
+    );
+    await app.write("devices/host.ts", part("host", { v: 2, fails: true }));
+    await app.write("devices/slow.ts", part("slow", { v: 2, priority: -10, waits: true }));
+    const reload = running.reload();
+    await waitFor(() => state("host") === "degraded" && state("slow") === "swapping");
+    await crash("host");
+    await app.write("go", "");
+    await reload;
+    await waitFor(() => state("host") === "online");
+    await waitFor(async () => {
+      const { tools } = (await reaches("host")) as { tools: string[] };
+      return tools.length === 2;
+    });
+    // The change's plan has slow above the new host, which needs nothing below it.
+    expect(sit()).toEqual(["U1 slow", "U2 lower", "U3 upper", "U4 host"]);
+  });
+
+  test("a hot-plug device whose new version provides another connector, and doesn't start, stays below the host that reaches it", async () => {
+    const { app, running, alone, sit, reaches } = await startHost();
+    await app.write("plugins/upper.ts", part("upper", { v: 2, gives: "P", fails: true }));
+    for (const reload of [async () => steps(await running.reload()), alone]) {
+      expect(await reload()).toEqual(["upper hot RACK_HOOK_FAILED"]);
+      expect(sit()).toEqual(["U1 lower", "U2 upper", "U3 host"]);
+      expect(await reaches("host")).toEqual({ tools: ["lower", "upper"] });
+    }
+  });
+
+  test("a hot-plug device that is rolled back to a version which the host should reach moves below the host", async () => {
+    const { app, running, rec, sit, reaches } = await startHost();
+    await app.write("plugins/upper.ts", part("upper", { v: 2, gives: "P" }));
+    expect(steps(await running.reload())).toEqual(["upper hot"]);
+    expect(sit()).toEqual(["U1 lower", "U2 host", "U3 upper"]);
+    expect(await reaches("host")).toEqual({ tools: ["lower"] });
+    await running.rollback("upper");
+    expect(sit()).toEqual(["U1 lower", "U2 upper", "U3 host"]);
+    expect(await reaches("host")).toEqual({ tools: ["lower", "upper"] });
+    expect(placeWarnings(rec)).toEqual(["host: U2 -> U3", "upper: U3 -> U2"]);
+  });
+
+  test("hot-plug devices come and go beside a device that a change left out, and that stays", async () => {
+    const { app, running, alone, sit, reaches } = await startHost(
+      {
+        "devices/b.ts": part("b", { gives: "B" }),
+        "devices/d.ts": part("d", { gives: "D", needs: ["B"] }),
+        "devices/x.ts": part("x", { needs: ["D"] }),
+      },
+      { roots: ["host", "b", "x"] },
+    );
+    expect(sit()).toEqual(["U1 b", "U2 lower", "U3 upper", "U4 host", "U5 d", "U6 x"]);
+    await app.write("devices/x.ts", part("x", { v: 2, priority: 10, fails: true }));
+    expect(steps(await running.reload())).toEqual([
+      "x hot RACK_HOOK_FAILED",
+      "d unplug RACK_SWAP_REJECTED",
+    ]);
+    await app.write("plugins/twice.ts", TWICE);
+    expect(await alone()).toEqual(["twice plug"]);
+    await unlink(join(app.dir, "plugins/upper.ts"));
+    expect(await alone()).toEqual(["upper unplug"]);
+    expect(await alone()).toEqual([]);
+    expect(await reaches("host")).toEqual({ tools: ["lower", "twice"] });
+    expect(await reaches("x")).toEqual({ d: "d1" });
+    expect(running.status().length).toBe(6);
+  });
+
+  test("a hot-plug device takes the slot that a fixed device which failed to plug leaves free", async () => {
+    const { app, running, alone, reaches } = await startHost(
+      { "devices/a.ts": part("a", { priority: 10 }) },
+      { roots: ["a", "host"], size: 5 },
+    );
+    await app.write("devices/b.ts", part("b", { priority: 5, fails: true }));
+    const wider = rack("test", { ...SPEC, roots: ["a", "b", "host"], size: 5 });
+    expect(steps(await running.reload(wider))).toEqual(["b plug RACK_HOOK_FAILED"]);
+    await app.write("plugins/twice.ts", TWICE);
+    expect(await alone()).toEqual(["twice plug"]);
+    expect(await reaches("host")).toEqual({ tools: ["lower", "twice", "upper"] });
+  });
+
+  test("two fixed devices that need each other leave the hot-plug devices beside them where they belong, and their reloads change nothing", async () => {
+    const { app, running, rec, alone, sit, reaches } = await startHost(
+      {
+        "devices/p.ts": part("p", { gives: "P" }),
+        "devices/d.ts": part("d", { gives: "D", needs: ["P"] }),
+        "plugins/upper.ts": part("upper", { gives: "Tool", needs: ["D"] }),
+      },
+      { roots: ["p", "d", "host"] },
+    );
+    await app.write("devices/d.ts", part("d", { v: 2, gives: "D", fails: true }));
+    await app.write("devices/p.ts", part("p", { v: 2, gives: "P", needs: ["D"] }));
+    const results = steps(await running.reload());
+    expect(results).toContain("d hot RACK_HOOK_FAILED");
+    expect(results).toContain("p hot");
+    for (let i = 0; i < 2; i++) expect(await alone()).toEqual([]);
+    expect(await reaches("host")).toEqual({ tools: ["lower", "upper"] });
+    const order = sit().map((device) => device.replace(/^U\d+ /, ""));
+    expect(order.indexOf("d")).toBeLessThan(order.indexOf("upper"));
+    expect(order.indexOf("upper")).toBeLessThan(order.indexOf("host"));
+    expect(placeWarnings(rec).filter((text) => text.startsWith("no order"))).toEqual([
+      "no order of slots puts every device above what it needs: d → p → d",
+    ]);
+  });
+
+  test("a fixed device that fell back to firmware whose provider is gone has no reload of the hot-plug devices alone report anything of it", async () => {
+    const { app, running, alone, crash, state, reaches } = await startHost(
+      { "devices/d.ts": part("d", { gives: "D" }), "devices/x.ts": part("x", { needs: ["D"] }) },
+      { roots: ["host", "x"] },
+    );
+    await app.write("devices/x.ts", part("x", { v: 2 }));
+    expect(steps(await running.reload())).toEqual(["x hot", "d unplug"]);
+    await crash("x");
+    // The record of a fallback comes after its instance serves.
+    await waitFor(() => running.history()[0]?.mode === "restart");
+    expect(state("x")).toBe("degraded");
+    const records = running.history().length;
+    expect(await alone()).toEqual([]);
+    expect(running.history().length).toBe(records);
+    await app.write("plugins/twice.ts", TWICE);
+    expect(await alone()).toEqual(["twice plug"]);
+    expect(await reaches("x")).toEqual({ d: "RACK_LINK_DOWN" });
+  });
+
+  test("a hot-plug device that falls back takes no other hot-plug device as its provider, so that each still comes and goes on its own", async () => {
+    const { app, running, alone, crash, state, reaches } = await startHost(
+      {
+        "devices/b.ts": part("b", { gives: "B" }),
+        "plugins/lower.ts": part("lower", { gives: "Tool", needs: ["B"] }),
+      },
+      { roots: ["host", "b"] },
+    );
+    await app.write("plugins/lower.ts", part("lower", { v: 2, gives: "Tool" }));
+    await app.write("plugins/other.ts", part("other", { gives: "B" }));
+    const without = rack("test", { ...SPEC, roots: ["host"] });
+    expect(steps(await running.reload(without)).sort()).toEqual([
+      "b unplug",
+      "lower hot",
+      "other plug",
+    ]);
+    await crash("lower");
+    await waitFor(() => state("lower") === "degraded");
+    expect(await reaches("lower")).toEqual({ b: "RACK_LINK_DOWN" });
+    await unlink(join(app.dir, "plugins/other.ts"));
+    expect(await alone()).toEqual(["lower hot", "other unplug"]);
+  });
+
+  test("a device that crashes again while its host takes in its fallback resets again", async () => {
+    const { app, running, crash, crashes, state, reaches } = await startHost({
+      "devices/host.ts": part("host", { host: true, busy: 300 }),
+    });
+    await app.write("plugins/upper.ts", part("upper", { v: 2, gives: "Tool" }));
+    expect(steps(await running.reload())).toEqual(["upper hot"]);
+    await crash("upper");
+    await waitFor(() => state("upper") === "degraded");
+    await crash("upper");
+    await waitFor(() => crashes("upper") === 2 && state("upper") !== "resetting");
+    expect(running.status().find(({ name }) => name === "upper")?.firmware).not.toBeNull();
+    expect(await reaches("host")).toEqual({ tools: ["lower", "upper"] });
+  });
+
+  test("a host learns at once, while a reload runs, that a hot-plug device fell back to firmware without the connector", async () => {
+    const { app, running, alone, crash, state, reaches } = await startHost(
+      { "devices/slow.ts": part("slow", { priority: -10 }), "plugins/upper.ts": part("upper") },
+      { roots: ["host", "slow"] },
+    );
+    await app.write("plugins/upper.ts", part("upper", { v: 2, gives: "Tool" }));
+    expect(await alone()).toEqual(["upper hot"]);
+    expect(await reaches("host")).toEqual({ tools: ["lower", "upper"] });
+    await app.write("devices/slow.ts", part("slow", { v: 2, priority: -10, waits: true }));
+    const reload = running.reload();
+    await waitFor(() => state("slow") === "swapping");
+    await crash("upper");
+    await waitFor(() => running.history()[0]?.mode === "restart");
+    expect(await reaches("host")).toEqual({ tools: ["lower"] });
+    expect(state("slow")).toBe("swapping");
+    await app.write("go", "");
+    expect(steps(await reload)).toEqual(["slow hot"]);
+  });
+
+  test("a host reaches no copy whose owner fell back to firmware without the own need", async () => {
+    const { app, running, crash, state, sit, reaches } = await startHost(
+      {
+        "devices/base.ts": part("base", { gives: "Tool" }),
+        "devices/x.ts": part("x", { needs: ["Tool"] }),
+        "devices/y.ts": part("y", { needs: ["Tool"] }),
+      },
+      { roots: ["host", "x", "y"] },
+    );
+    await app.write("devices/x.ts", part("x", { v: 2, owns: ["Tool"] }));
+    expect(steps(await running.reload())).toEqual(["x-tool plug", "x hot"]);
+    const tools = { tools: ["base", "lower", "upper"] };
+    expect(await reaches("host")).toEqual(tools);
+    await crash("x");
+    await waitFor(() => state("x") === "degraded");
+    expect(sit().some((seat) => seat.endsWith(" x-tool"))).toBe(true);
+    await running.restart("y");
+    expect(await reaches("host")).toEqual(tools);
+  });
+
+  // @doc docs/reference/limits.md#slots
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#what-no-order-holds
+  test("while fixed devices end past the rack's size, the hot-plug devices change, come, and go in the slots up to that end", async () => {
+    const { app, running, rec, alone, reaches } = await startHost(
+      {
+        "devices/e.ts": part("e", { gives: "E" }),
+        "devices/d.ts": part("d", { gives: "D", needs: ["E"] }),
+        "devices/x.ts": part("x", { needs: ["D"] }),
+        "devices/m.ts": part("m"),
+        "devices/n.ts": part("n"),
+      },
+      { roots: ["host", "x"], size: 6 },
+    );
+    await app.write("devices/x.ts", part("x", { v: 2, priority: 10, fails: true }));
+    await running.reload(rack("test", { ...SPEC, roots: ["host", "x", "m", "n"], size: 6 }));
+    expect(running.status().length).toBe(8);
+    expect(placeWarnings(rec).at(-1)).toBe("the devices end at U8, past the rack's 6U");
+    expect(await alone()).toEqual([]);
+    await app.write("plugins/lower.ts", part("lower", { v: 2, gives: "Tool" }));
+    expect(await alone()).toEqual(["lower hot"]);
+    await unlink(join(app.dir, "plugins/upper.ts"));
+    expect(await alone()).toEqual(["upper unplug"]);
+    expect(await reaches("host")).toEqual({ tools: ["lower"] });
+    expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+});
 
 // @doc docs/reference/api.md#manifests
 // @doc docs/guides/hotplug.md#hot-plug-directories

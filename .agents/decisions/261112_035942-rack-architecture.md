@@ -68,6 +68,7 @@ Because devices hold only addresses, a reset or swap of a lower device does not 
 - Standard Schema validation of connector schemas: `validate`, `formatIssues`, and `isStandardSchema` in `src/schema.ts`, tested in `test/schema.test.ts`.
 - Rack runtime: assembly, the gravity rule, and power sequencing in `src/rack.ts`; the backplane in `src/backplane.ts`; tested in `test/rack.test.ts`.
 - The power-on self-test is the `selfTest` hook. The watchdog is implemented as [Watchdog](261117_062959-watchdog.md) decides, and [Bounded backlogs instead of a breaker and thermal](261117_063228-bounded-backlogs.md) takes the place of the circuit breaker and thermal. The indicator LED, management controller, and top-of-rack switch are not implemented yet.
+- **The gravity rule while a change runs, and after one that failed in part**, since 2026-12-23, by [the decision on where the devices sit](261223_010700-where-devices-sit.md), which comes first over [Gravity rule](#gravity-rule) there: the rack moves the devices to where what runs keeps the rule, and [what no order holds](261223_010700-where-devices-sit.md#what-no-order-holds) runs on with a warning until a later change ends it.
 
 ## Confirmation
 
