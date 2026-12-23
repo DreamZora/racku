@@ -247,7 +247,9 @@ describe("swap", () => {
 
   test("requests are make before break: calls in flight finish on the old instance", async () => {
     const { running, rec } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });
-    const inFlight = running.call("probe.probe", "wait", { ms: 400 });
+    // The call outlasts the start of the new instance by far, which a chassis instance can take
+    // longer than 300 ms to do on a busy machine.
+    const inFlight = running.call("probe.probe", "wait", { ms: 1_000 });
     let finished = false;
     void inFlight.then(() => {
       finished = true;
@@ -291,7 +293,9 @@ describe("swap", () => {
       { slots: { 1: slot("./devices/counter.ts") } },
       { drainTimeout: 100 },
     );
-    const slow = running.call("counter.counter", "slowInc", 400);
+    // The drain begins once the new instance has started, which a chassis instance can take longer
+    // than 300 ms to do on a busy machine, so the call outlasts that and the drain by far.
+    const slow = running.call("counter.counter", "slowInc", 1_000);
     await Bun.sleep(20);
     const error = await errorOf(running.swap("counter"));
     expect(error.code).toBe("RACK_SWAP_REJECTED");
