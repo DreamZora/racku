@@ -7,7 +7,7 @@
  * @decision .agents/decisions/261120_203926-net-tool-installers.md#tests
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,6 +29,7 @@ import {
   Cli,
   codeOf,
   ROOT,
+  removeDir,
   type TempApp,
   tempApp,
   useControlDir,
@@ -541,7 +542,7 @@ describe("the net tool's rack as the sidecar of a built app", () => {
   afterEach(async () => {
     // This hook runs before the file's own, so it stops the sidecars before their directories go.
     await Promise.all(processes.splice(0).map((cli) => cli.stop()));
-    await Promise.all(bases.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+    await Promise.all(bases.splice(0).map(removeDir));
   });
 
   afterAll(async () => {

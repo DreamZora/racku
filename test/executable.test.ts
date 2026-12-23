@@ -20,6 +20,7 @@ import {
   Cli,
   FIXTURES,
   ROOT,
+  removeDir,
   type TempApp,
   tempApp,
   useControlDir,
@@ -170,7 +171,7 @@ async function stopRunning(): Promise<void> {
 
 afterEach(async () => {
   await stopRunning();
-  await Promise.all(bases.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+  await Promise.all(bases.splice(0).map(removeDir));
 });
 
 afterAll(async () => {

@@ -112,7 +112,7 @@ export function useControlDir(): void {
   });
   afterAll(async () => {
     controlDirInUse = false;
-    await rm(CONTROL_DIR, { recursive: true, force: true });
+    await removeDir(CONTROL_DIR);
   });
 }
 
@@ -146,6 +146,32 @@ function removeEndedRunsControlDirs(): void {
   }
 }
 removeEndedRunsControlDirs();
+
+/** How long {@link removeDir} goes on trying, in ms. */
+const REMOVE_MS = 10_000;
+
+/**
+ * Removes a directory, if there is one, and tries again for {@link REMOVE_MS} while it fails:
+ * Windows keeps the files that a process ran or holds open until the process has ended, which can
+ * come a moment after its exit is known.
+ *
+ * @throws Error naming the directory when it is still there after that.
+ */
+export async function removeDir(dir: string): Promise<void> {
+  const until = Date.now() + REMOVE_MS;
+  for (;;) {
+    try {
+      await rm(dir, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (Date.now() >= until) {
+        const { message } = error as Error;
+        throw new Error(`${dir} couldn't be removed within ${REMOVE_MS} ms: ${message}`);
+      }
+      await Bun.sleep(100);
+    }
+  }
+}
 
 /** A temporary app directory whose `node_modules` links to this repository. */
 export interface TempApp {
@@ -190,7 +216,7 @@ export async function tempApp(copy: string[] = [], from = ROOT): Promise<TempApp
     dir,
     write: (path, content) => Bun.write(join(dir, path), content).then(() => undefined),
     read: (path) => Bun.file(join(dir, path)).text(),
-    remove: () => rm(dir, { recursive: true, force: true }),
+    remove: () => removeDir(dir),
   };
 }
 

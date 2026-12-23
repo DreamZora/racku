@@ -14,10 +14,11 @@
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#tests
  */
 import { existsSync, rmSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { BROWSERS } from "../../scripts/render-images.ts";
+import { removeDir } from "./app.ts";
 
 /**
  * How long {@link launchBrowser} waits for the browser to announce its DevTools endpoint on its
@@ -33,12 +34,6 @@ export const TIMEOUT_MS = 10_000;
 
 /** How long `close()` waits for the browser to exit once asked, and again once killed, in ms. */
 const CLOSE_MS = 5_000;
-
-/**
- * How long `close()` goes on removing the profile, in ms: Windows keeps the files that the
- * browser's processes hold until they have ended.
- */
-const REMOVE_MS = 10_000;
 
 /** How often `waitFor` and `click` look again, in ms. */
 const POLL_MS = 50;
@@ -392,7 +387,7 @@ async function start(executable: string, sandbox: boolean): Promise<ChromeBrowse
       stderr: "pipe",
     });
   } catch (error) {
-    const removed = await removeProfile(profile).then(
+    const removed = await removeDir(profile).then(
       () => "",
       (e) => `; ${messageOf(e)}`,
     );
@@ -417,7 +412,7 @@ async function start(executable: string, sandbox: boolean): Promise<ChromeBrowse
       // What it wrote before it exited may still be in the pipe.
       await within(stderr.ended, CLOSE_MS);
       if (sandbox && stderr.tail.includes("--no-sandbox")) {
-        await removeProfile(profile);
+        await removeDir(profile);
         throw new SandboxUnavailable();
       }
       failure = `exited with code ${outcome.code} before it announced its DevTools endpoint`;
@@ -428,7 +423,7 @@ async function start(executable: string, sandbox: boolean): Promise<ChromeBrowse
   }
   killTree(child);
   await ended(child, stderr);
-  const removed = await removeProfile(profile).then(
+  const removed = await removeDir(profile).then(
     () => "",
     (e) => `; ${messageOf(e)}`,
   );
@@ -551,7 +546,7 @@ class ChromeBrowser implements Browser {
     await ended(this.#child, this.#stderr);
     live.delete(this);
     this.#connection.close();
-    await removeProfile(this.#profile);
+    await removeDir(this.#profile);
   }
 
   /**
@@ -647,29 +642,6 @@ function descendants(pid: number): number[] {
     }
   }
   return [...found];
-}
-
-/**
- * Removes a profile, and tries again for {@link REMOVE_MS} while it fails, since Windows keeps
- * the files of processes that are still ending.
- *
- * @throws Error naming the profile when it is still there after that.
- */
-async function removeProfile(profile: string): Promise<void> {
-  const until = Date.now() + REMOVE_MS;
-  for (;;) {
-    try {
-      await rm(profile, { recursive: true, force: true });
-      return;
-    } catch (error) {
-      if (Date.now() >= until) {
-        throw new Error(
-          `the browser's profile ${profile} couldn't be removed within ${REMOVE_MS} ms: ${messageOf(error)}`,
-        );
-      }
-      await Bun.sleep(100);
-    }
-  }
 }
 
 /** A message from the browser: an answer carries its command's `id`, an event its `method`. */
