@@ -50,6 +50,9 @@ The documentation ships with the package, and this skill names each document by 
 - **A device's own error codes** must not start with `RACK_`, except `RACK_OVERLOADED` for a limit of its own: `node_modules/racku/docs/guides/devices.md#data-and-errors`.
 - **Each Worker gets a copy of `process.env`** as it is when the Worker starts: `node_modules/racku/docs/guides/devices.md#the-environment`.
 - **A device neither posts nor listens on its Worker's own channel**, with `self.postMessage`, `self.onmessage`, or `parentPort`, which racku doesn't use, and leaves alone the built-ins that racku's Worker host uses in the same Worker, such as `EventTarget.prototype.addEventListener` and the methods of `MessagePort.prototype`: `node_modules/racku/docs/guides/devices.md#a-worker-shared-with-racku`.
+- **Native code that crashes takes the whole rack down**, and native code that blocks can't be stopped. A device that uses a native extension, a library through `bun:ffi`, or hardware runs in a child process of its own with the form `chassis`: `slot("./devices/scanner.ts", { form: "chassis" })`, or its path in `chassis` in a scanned manifest. The other devices stay `sled`, the default, whose calls are faster: `node_modules/racku/docs/guides/faults.md#faults-in-native-code`.
+- **A `chassis` device shares no memory** with other devices: a `SharedArrayBuffer`, a `Blob`, or a `File` fails the call that carries it, and a moved buffer is copied. Data of hundreds of megabytes goes as a stream, since a large message holds up the device's watchdogs: `node_modules/racku/docs/guides/data.md#what-crosses-a-process`.
+- **A `chassis` device opens a terminal**, such as a serial port, with `O_NOCTTY`, or an interrupt on the line ends the programs that the device started. Those end with its instance too, unless it starts them `detached`, and on Windows even then: `node_modules/racku/docs/guides/running.md#the-processes-of-chassis-devices`.
 
 ## Where to look
 
@@ -64,6 +67,7 @@ The documentation ships with the package, and this skill names each document by 
 | How do I store data? | `node_modules/racku/docs/guides/storage.md` |
 | How do I call or serve AI models, convert between vendors' APIs, or run an agent that calls tools? | `node_modules/racku/docs/guides/ai.md` and `node_modules/racku/docs/reference/ai.md` |
 | What happens when a device crashes, hangs, or falls behind? | `node_modules/racku/docs/guides/faults.md` |
+| How do I keep a device's native code from taking the rack down? | `node_modules/racku/docs/guides/faults.md#faults-in-native-code` |
 | How do swaps, reloads, fallback, and rollback work? | `node_modules/racku/docs/guides/updates.md` |
 | How do a running rack's devices follow data, such as one per entry of a file? | `node_modules/racku/docs/guides/running.md#a-layout-that-follows-data` |
 | How do I ship the app as one executable, and replace a device in it with a file? | `node_modules/racku/docs/guides/running.md#a-rack-in-one-executable` |

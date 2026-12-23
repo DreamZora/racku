@@ -62,7 +62,7 @@ curl localhost:3000     # Hello again
 <img src="docs/images/rack.png" width="880" alt="A rack of four devices, each in a Worker of its own: http-panel, web, notes, and sqlite, above the main thread, which runs none of them. web is in a hot swap from firmware 9c1e7a to 4b7a20 while the others keep serving. Three cards: hot swaps, faults stay put, and safe updates.">
 <!-- docs/images/rack.html de5b377747e3 -->
 
-- **[Devices](docs/concepts.md#devices)** run in Workers of their own, so a crash, a leak, or a blocked event loop stays in its device.
+- **[Devices](docs/concepts.md#devices)** run in Workers of their own, so a crash, a leak, or a blocked event loop stays in its device. One whose native code can crash or block can run [in a child process of its own](docs/guides/faults.md#faults-in-native-code).
 - **[Connectors](docs/concepts.md#connectors-and-ports)** are the contracts between devices, such as `notes/v1`, with a schema for everything that crosses. No device imports another.
 - **[Swaps](docs/concepts.md#swaps)** start a new version beside the old one, which hands over its calls in one step, and its state. A new version that fails leaves the old firmware in its slot.
 - **[Supervision](docs/concepts.md#faults)** resets devices that crash, catches those that hang, bounds every backlog, and falls back from updates that fail. `status()`, `metrics()`, `history()`, `events()`, and the log report it all, and `rack dashboard` shows it in the browser.
@@ -114,6 +114,7 @@ What works, on Linux, macOS, and Windows:
 - hot swaps, cold swaps, restarts, reloads, fallback from updates that fail, rollback, and a history of updates;
 - racks placed by hand, and racks scanned from directories of device files, with a plan file to review;
 - crash resets, watchdogs, bounded backlogs, and threads stuck in native code;
+- devices in child processes of their own, the form `chassis`, so that a crash or a hang in native code stays in its device;
 - listeners that devices open, and the HTTP panel, with WebSocket, files sent from disk, and certificates that change without a restart;
 - the standard `memkv` and `sqlite` devices, the `rack` command, a test bench, injected faults, counters, and logs for other programs;
 - a dashboard in the browser, from `rack dashboard`, that shows a running rack and its recent events, and operates it;
@@ -125,7 +126,6 @@ racku follows semantic versioning from 1.0.0: only a major version breaks the pu
 
 ### Not supported yet
 
-- Devices in child processes. No device ever runs on the rack's main thread.
 - Racks connected to each other.
 
 ## Documentation
