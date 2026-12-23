@@ -136,16 +136,19 @@ describe("transfer", () => {
   // @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
   test("calls that wait while their provider is swapped take their buffers at once and deliver them after the switch", async () => {
     const { running } = await startRack(BYTES_RACK);
-    // A slow call keeps the old instance draining, so the hold lasts until it ends. The hold begins
-    // once the new instance has started, which a chassis instance on Windows can take longer than
-    // 300 ms to do, so the call outlasts that by far.
+    // The slot is held once the new instance has started. A first swap shows how long that takes
+    // here now, such as a chassis instance on a loaded machine, so that the calls go on well after.
+    const began = Date.now();
+    await running.swap("bytes");
+    const ms = 500 + 3 * (Date.now() - began);
+    // A slow call keeps the old instance draining, so the hold lasts until it ends.
     const slow = running
-      .call("bytes.bytes", "write", { bytes: new Uint8Array(1), value: 1, ms: 1_000 })
+      .call("bytes.bytes", "write", { bytes: new Uint8Array(1), value: 1, ms })
       .then(() => Date.now());
     await Bun.sleep(20);
     const sent = running.call("bytes-client.client", "sends", {
       n: 60,
-      gapMs: 5,
+      gapMs: ms / 100,
       size: 1024,
     }) as Promise<{ detachedAtOnce: boolean; sums: number[] }>;
     await Bun.sleep(20);
@@ -154,7 +157,7 @@ describe("transfer", () => {
       const client = (await running.metrics()).devices.find((d) => d.device === "bytes-client");
       const inspect = client?.needs.bytes?.inspect;
       return inspect?.kind === "rpc" && inspect.queued > 0;
-    });
+    }, 30_000);
     // The slot is held, so a call from outside the rack waits at the backplane.
     const bytes = new Uint8Array(1024).fill(4);
     const outside = running
@@ -168,7 +171,7 @@ describe("transfer", () => {
     const { result, at } = await outside;
     expect(result).toEqual({ length: 1024, sum: 4096 });
     expect(at).toBeGreaterThanOrEqual(await slow);
-  });
+  }, 60_000);
 });
 
 // @doc docs/guides/data.md#sharing-buffers
