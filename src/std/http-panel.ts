@@ -243,14 +243,31 @@ function attachSignals(): void {
     const { request, aborter } = waiting;
     waiting.attached = true;
     const signal = request.signal;
-    if (signal.aborted) aborter.abort(signal.reason);
-    else signal.addEventListener("abort", () => aborter.abort(signal.reason), { once: true });
+    if (signal.aborted) clientLeft(aborter, signal.reason);
+    else signal.addEventListener("abort", () => clientLeft(aborter, signal.reason), { once: true });
   }
   due.clear();
   if (aged.size === 0) {
     clearInterval(signalTicker);
     signalTicker = undefined;
   }
+}
+
+/**
+ * Cancels the call of a client that went away. Bun 1.5.0 aborts a request's signal also when its
+ * body crosses `maxRequestBodySize`, just before it fails the read of the body, where 1.4.4 and
+ * 1.4.5 only fail the read. That read's error reaches the device, as {@link bodyError} has it, so
+ * the call goes on, as it does on those releases.
+ *
+ * @decision .agents/decisions/261118_071513-http-panel-device.md#requests
+ */
+function clientLeft(aborter: AbortController, reason: unknown): void {
+  if (!crossedLimit(reason)) aborter.abort(reason);
+}
+
+/** Whether Bun reports with `error` a body that crossed `maxRequestBodySize`. */
+function crossedLimit(error: unknown): boolean {
+  return messageOf(error).includes("maxRequestBodySize");
 }
 
 /**
@@ -370,7 +387,7 @@ function statusFor(
 function bodyError(error: unknown): RackError {
   // Bun fails the body of a chunked request that crosses maxRequestBodySize, and answers the
   // client with 413 itself.
-  return messageOf(error).includes("maxRequestBodySize")
+  return crossedLimit(error)
     ? new RackError("RACK_INVALID_INPUT", "the body is larger than maxBodySize")
     : new RackError("RACK_CANCELLED", `the client went away: ${messageOf(error)}`);
 }
