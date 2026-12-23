@@ -621,14 +621,7 @@ async function boot(request: BootRequest): Promise<Fru> {
     throw new RackError("RACK_MANIFEST", `${request.source} does not default-export a device()`);
   }
   const name = request.name ?? def.model;
-  let config = request.config;
-  if (def.config !== undefined) {
-    const result = await validate(def.config, request.config);
-    if (!result.ok) {
-      throw new RackError("RACK_INVALID_CONFIG", `${name}: invalid config: ${result.message}`);
-    }
-    config = result.value;
-  }
+  const config = await configFor(def, request.config, name);
   declared = needsFor(def, config, name);
   callTimeout = request.callTimeout;
   queueLimit = request.queueLimit;
@@ -668,21 +661,16 @@ async function describe(request: DescribeRequest): Promise<Fru> {
     throw new RackError("RACK_MANIFEST", `${request.source} does not default-export a device()`);
   }
   let needs = def.needs;
+  let needsError: WireError | undefined;
   if (def.needsOf !== undefined) {
-    // Needs computed from the configuration come from the configuration the rack gives.
+    // Needs computed from the configuration come from the configuration the rack gives. A scan
+    // finds that by the model, which this answer tells it, so one without it answers too.
     // @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
-    let config = request.config;
-    if (def.config !== undefined) {
-      const result = await validate(def.config, request.config);
-      if (!result.ok) {
-        throw new RackError(
-          "RACK_INVALID_CONFIG",
-          `${def.model}: invalid config: ${result.message}`,
-        );
-      }
-      config = result.value;
+    try {
+      needs = needsFor(def, await configFor(def, request.config, def.model), def.model);
+    } catch (error) {
+      needsError = toWireError(error);
     }
-    needs = needsFor(def, config, def.model);
   }
   return {
     model: def.model,
@@ -695,7 +683,20 @@ async function describe(request: DescribeRequest): Promise<Fru> {
     priority: def.priority,
     swap: def.swap,
     computedNeeds: def.needsOf !== undefined,
+    needsError,
   };
+}
+
+/**
+ * A device's configuration, as its schema gives it.
+ *
+ * @throws RackError `RACK_INVALID_CONFIG` when the schema refuses it.
+ */
+async function configFor(def: DeviceDefinition, given: unknown, name: string): Promise<unknown> {
+  if (def.config === undefined) return given;
+  const result = await validate(def.config, given);
+  if (result.ok) return result.value;
+  throw new RackError("RACK_INVALID_CONFIG", `${name}: invalid config: ${result.message}`);
 }
 
 function describeNeeds(needs: Needs): Record<string, NeedInfo> {

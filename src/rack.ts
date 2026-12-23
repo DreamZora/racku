@@ -51,6 +51,7 @@ import {
   cutMessage,
   cutText,
   detailText,
+  fromWireError,
   RackError,
   reportedError,
   reportedText,
@@ -1498,10 +1499,7 @@ class Rack implements InstanceHost {
         const form = forms[i] as Form;
         try {
           const firmware = await (builds.get(source) as Promise<Firmware>);
-          let fru = await this.#describe(firmware, undefined, form);
-          if (fru.computedNeeds && Object.hasOwn(scan.config, fru.model)) {
-            fru = await this.#describe(firmware, scan.config[fru.model], form);
-          }
+          const { fru } = await this.#describeScanned(firmware, form);
           return { source, fru, form, key: keys[i] as string };
         } catch (error) {
           const running = [...this.#slots.values()].find(
@@ -1684,12 +1682,7 @@ class Rack implements InstanceHost {
    */
   async #scanModels(builds: Map<string, Promise<Firmware>>): Promise<Map<string, ModelSource>> {
     const scan = this.#manifest.scan as ScanSpec;
-    const found: {
-      source: string;
-      config: unknown;
-      variant: string | undefined;
-      given: Form | undefined;
-    }[] = [];
+    const found: ScannedFile[] = [];
     for (const entry of scan.devices) {
       if (typeof entry === "string") {
         for (const source of await this.#deviceFiles(resolvePath(this.#baseDir, entry))) {
@@ -1718,21 +1711,11 @@ class Rack implements InstanceHost {
           throw this.#buildFailure(item.source, error);
         },
       );
-      let fru: Fru;
-      let config = item.config;
-      try {
-        fru = await this.#describe(firmware, config, form);
-        // Needs that come from the configuration come from the configuration of the model's
-        // shared instance, which the model's entry in `config` gives before the spec does.
-        // @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
-        const name = item.variant ?? fru.model;
-        if (fru.computedNeeds && Object.hasOwn(scan.config, name)) {
-          config = scan.config[name];
-          fru = await this.#describe(firmware, config, form);
-        }
-      } catch (error) {
-        throw this.#outsideFailure(firmware, error);
-      }
+      const { fru, config } = await this.#describeScanned(firmware, form, item, found).catch(
+        (error: unknown) => {
+          throw this.#outsideFailure(firmware, error);
+        },
+      );
       this.#noteOutside(item.source, firmware, fru, config, form);
       return { ...item, form, key: keys[i] as string, firmware, fru };
     });
@@ -1942,21 +1925,58 @@ class Rack implements InstanceHost {
   }
 
   /**
+   * Reads what the firmware of a file that a scan found declares. Needs that come from the
+   * configuration come from the one of the model's shared instance, which the model's entry in
+   * `config` gives before a spec does. A first reading tells the model, by which both name it, so
+   * that reading may fail to compute the needs.
+   *
+   * @param item What `devices` gives the file; nothing for one of a hot-plug directory.
+   * @param found Every file of `devices`, since a spec can give the configuration of a file that a
+   *   directory holds.
+   * @returns What it declares, and the configuration that its needs came from.
+   * @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
+   */
+  async #describeScanned(
+    firmware: Firmware,
+    form: Form,
+    item?: ScannedFile,
+    found: readonly ScannedFile[] = [],
+  ): Promise<{ fru: Fru; config: unknown }> {
+    const first = await this.#describe(firmware, item?.config, form, true);
+    if (!first.computedNeeds) return { fru: first, config: item?.config };
+    const nameOf = (file: ScannedFile | undefined) => file?.variant ?? first.model;
+    const name = nameOf(item);
+    const spec = found.find(
+      (file) => file.config !== undefined && file.source === item?.source && nameOf(file) === name,
+    );
+    const { config: configs } = this.#manifest.scan as ScanSpec;
+    const config = Object.hasOwn(configs, name) ? configs[name] : spec?.config;
+    return { fru: await this.#describe(firmware, config, form), config };
+  }
+
+  /**
    * Reads what a firmware declares, loading it once in a Worker that is ended after. While the
    * thread of an earlier such Worker of the firmware is stuck, it isn't loaded again.
    *
    * @param config The configuration that needs computed from the configuration come from.
+   * @param partly Take what the firmware declares without its needs, and with why it has none,
+   *   when they can't be computed from the configuration, instead of failing.
    * @decision .agents/decisions/261117_185131-ending-instances.md#inspecting-firmware
    * @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
    */
-  async #describe(firmware: Firmware, config?: unknown, form: Form = "sled"): Promise<Fru> {
+  async #describe(
+    firmware: Firmware,
+    config?: unknown,
+    form: Form = "sled",
+    partly = false,
+  ): Promise<Fru> {
     // Firmware whose needs don't come from the configuration describes the same for any, in
     // either form.
     const plain = this.#described.get(firmware.hash);
     if (plain !== undefined && !plain.computedNeeds) return plain;
     const key = describedKey(firmware, config);
     const known = key === undefined ? undefined : this.#described.get(key);
-    if (known !== undefined) return known;
+    if (known !== undefined && (partly || known.needsError === undefined)) return known;
     const stuck = this.#stuckFirmware(firmware.hash);
     if (stuck !== undefined) {
       throw new RackError("RACK_MANIFEST", this.#stuckMessage(firmware.source, stuck));
@@ -1965,6 +1985,7 @@ class Rack implements InstanceHost {
     const instance = new Instance(firmware, firmware.source, this, form);
     try {
       const fru = await instance.describe(this.#hookTimeout, this.#baseDir, config);
+      if (fru.needsError !== undefined && !partly) throw fromWireError(fru.needsError);
       const keep = fru.computedNeeds ? key : firmware.hash;
       if (keep !== undefined) this.#described.set(keep, fru);
       return fru;
@@ -5374,6 +5395,15 @@ interface Entry {
   hotplug?: boolean;
   /** For a hot-plug instance, the hot-plug device of its group: itself, or its owner. */
   group?: string;
+}
+
+/** A device file that a directory of `devices` holds, or that a spec there names. */
+interface ScannedFile {
+  source: string;
+  /** What its spec gives: the configuration, the model's name, and the form. */
+  config: unknown;
+  variant: string | undefined;
+  given: Form | undefined;
 }
 
 /**

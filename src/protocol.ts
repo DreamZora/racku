@@ -158,6 +158,11 @@ export interface Fru {
   swap: "hot" | "cold";
   /** Whether the needs come from the configuration, so that other configuration gives others. */
   computedNeeds: boolean;
+  /**
+   * In the answer to a `describe` request: why the needs, which are empty then, couldn't be
+   * computed from the configuration that the request gave.
+   */
+  needsError?: WireError;
 }
 
 /** Main thread to Worker: load the firmware and report FRU data. */
@@ -190,7 +195,9 @@ export interface BootRequest {
 
 /**
  * Main thread to Worker: load the firmware and report what the device declares, without
- * validating a configuration or preparing a context. The Worker is terminated afterwards.
+ * preparing a context. Only needs that come from the configuration have it validated, and when they
+ * can't be computed from it, the answer says why beside the rest. The Worker is terminated
+ * afterwards.
  */
 export interface DescribeRequest {
   id: number;
@@ -685,6 +692,7 @@ const FRU_FIELDS: readonly (readonly [string, (fru: Record<string, unknown>) => 
   ["priority", (fru) => Number.isSafeInteger(fru.priority)],
   ["swap", (fru) => fru.swap === "hot" || fru.swap === "cold"],
   ["computedNeeds", (fru) => typeof fru.computedNeeds === "boolean"],
+  ["needsError", (fru) => fru.needsError === undefined || isWireError(fru.needsError)],
 ];
 
 /**
