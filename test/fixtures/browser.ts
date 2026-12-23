@@ -22,9 +22,10 @@ import { removeDir } from "./app.ts";
 
 /**
  * How long {@link launchBrowser} waits for the browser to announce its DevTools endpoint on its
- * standard error and to accept a connection there, in ms.
+ * standard error and to accept a connection there, in ms. The first start of Chrome on a new
+ * Windows machine, such as a CI runner, can take most of a minute; later ones take a second.
  */
-export const LAUNCH_MS = 15_000;
+export const LAUNCH_MS = 120_000;
 
 /**
  * The bound, in ms, on a command's answer, a page's load, `waitFor`, and `click`, when the call
