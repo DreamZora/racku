@@ -620,6 +620,33 @@ export default device({ model: "extra", provides: { extra: Extra }, powerOn: () 
     expect(await host(running).run("keeper", "!")).toBe("v1!");
   });
 
+  // @doc docs/guides/updates.md#history
+  // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#update-history
+  test("a hot-plug device whose copy of a fixed model fails to plug is in the history beside the copy", async () => {
+    const app = await auxApp();
+    const powerOn = "powerOn: () => ({";
+    expect(aux("v1")).toContain(powerOn);
+    await app.write(
+      "devices/aux.ts",
+      `import { existsSync } from "node:fs";
+import { join } from "node:path";
+${aux("v1").replace(powerOn, "powerOn: () => (refuse(), {")}
+function refuse() {
+  if (existsSync(join(import.meta.dir, "broken"))) throw new Error("aux is broken");
+}
+`,
+    );
+    const { running } = await startRack(AUX_SPEC, { baseDir: app.dir });
+    await app.write("devices/broken", "");
+    await app.write("plugins/keeper.ts", KEEPER);
+    const failed = [
+      ["keeper-aux", "plug", "RACK_HOOK_FAILED"],
+      ["keeper", "plug", "RACK_SWAP_REJECTED"],
+    ];
+    expect(summary(await reloadHotplug(running))).toEqual(failed);
+    expect(summary(running.history().toReversed())).toEqual(failed);
+  });
+
   // A full reload that adopted its plan in part, here since the new aux failed to start, recorded
   // as the fixed plan every instance that ran, hot-plug devices too, at the slots that hot-plug
   // devices move them to. So the reload of hot-plug devices alone left out those that ran, as

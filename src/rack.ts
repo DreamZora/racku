@@ -2746,9 +2746,13 @@ class Rack implements InstanceHost {
           build = this.#build(next.source);
           builds.set(next.source, build);
         }
-        firmware = await build;
-        if (next.hotplugSource !== undefined && failedGroups.has(next.hotplugSource)) {
-          throw new RackError("RACK_SWAP_REJECTED", `a device of its group failed to plug`);
+        try {
+          firmware = await build;
+          if (next.hotplugSource !== undefined && failedGroups.has(next.hotplugSource)) {
+            throw new RackError("RACK_SWAP_REJECTED", `a device of its group failed to plug`);
+          }
+        } catch (error) {
+          throw this.#swapFailed(name, "plug", null, firmware?.hash ?? null, asRackError(error));
         }
         // A device that arrives starts in the form that its spec gives, as at the rack's start.
         // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
@@ -2811,8 +2815,14 @@ class Rack implements InstanceHost {
         const shared = this.#ownershipProblem({ name: slot.name, fru: slot.fru, wiring });
         if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
       } catch (error) {
-        const failure = freshError(asRackError(error));
-        results.push({ device: slot.name, from: hash, to: hash, mode: "hot", error: failure });
+        const failure = this.#swapFailed(slot.name, "swap", hash, hash, asRackError(error), slot);
+        results.push({
+          device: slot.name,
+          from: hash,
+          to: hash,
+          mode: "hot",
+          error: freshError(failure),
+        });
         continue;
       }
       const changed = [...wiring].filter(([need, wire]) => {
@@ -2834,7 +2844,8 @@ class Rack implements InstanceHost {
         slot.removed = false;
         this.#placeKept(slot);
         const message = `${slot.name} is still used by ${users.join(", ")}`;
-        const failure = freshError(new RackError("RACK_SWAP_REJECTED", message));
+        const inUse = new RackError("RACK_SWAP_REJECTED", message);
+        const failure = freshError(this.#swapFailed(slot.name, "unplug", from, null, inUse));
         results.push({ device: slot.name, from, to: from, mode: "unplug", error: failure });
         continue;
       }

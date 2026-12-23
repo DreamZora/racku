@@ -372,11 +372,20 @@ describe("edited manifests", () => {
       { baseDir: created.dir },
     );
     const results = await running.reload(rack("test", { slots: { 3: slot("./devices/x.ts") } }));
-    expect(summary(results)).toEqual([
+    const failed = [
       ["x", "hot", "RACK_MANIFEST"],
       ["d", "unplug", "RACK_SWAP_REJECTED"],
-    ]);
+    ];
+    expect(summary(results)).toEqual(failed);
     expect(await running.call("x.poke", "inc", "d")).toBe(1);
+    // The history holds the steps that failed too, as reload() reports them.
+    // @doc docs/guides/updates.md#history
+    // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#update-history
+    expect(summary(running.history().toReversed())).toEqual(failed);
+    expect(running.status().map((s) => [s.name, s.error?.code])).toEqual([
+      ["d", undefined],
+      ["x", "RACK_MANIFEST"],
+    ]);
   });
 });
 
