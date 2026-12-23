@@ -435,8 +435,13 @@ export class StreamReceiver {
     this.#fail(error, true);
   }
 
-  /** The channel is gone: the reader's stream errors with `error`, and no message goes out. */
+  /**
+   * The channel is gone: the reader's stream errors with `error`, and no message goes out. A stream
+   * that its sending end ended or failed before needs the channel no more: the reader still gets
+   * the pieces that it hasn't taken.
+   */
   lost(error: RackError): void {
+    if (this.#ended || this.#failure !== undefined) return;
     this.#fail(error, false);
   }
 

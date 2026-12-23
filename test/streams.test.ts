@@ -586,6 +586,24 @@ describe("streams through swaps, faults, and holds", () => {
     expect(await read).toMatchObject({ code: null, total: 2 * MiB });
   });
 
+  // @doc docs/guides/data.md#streams
+  // A stream whose source has ended by then reaches its reader whole.
+  test("a stream whose source has ended is read to its end once its instance is gone", async () => {
+    const { running } = await startRack(RACK);
+    // Within the window, so that the sources end before anything is read.
+    const size = WINDOW / 2;
+    const opened = await client(running, "open", { args: { size, chunk: 16 * KiB } });
+    const { bytes } = await produce(running, { size, chunk: 16 * KiB });
+    await waitFor(async () => (await report(running)).produced === 2 * size);
+    await running.swap("streamer");
+    expect(await client(running, "read", { id: opened })).toMatchObject({
+      code: null,
+      total: size,
+    });
+    const { sizes, code } = await readAll(bytes);
+    expect({ code, total: sum(sizes) }).toEqual({ code: null, total: size });
+  });
+
   test("a state handover isn't held by an open stream", async () => {
     const { running } = await startRack(RACK, { drainTimeout: 2_000 });
     const opened = await client(running, "open", { args: { size: 8 * MiB, chunk: 64 * KiB } });
