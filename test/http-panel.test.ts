@@ -262,12 +262,14 @@ describe("http-panel requests", () => {
   });
 
   test("answers 503 for a device that is down", async () => {
-    const { running, rec, get } = await panelRack();
+    const { rec, get } = await panelRack();
     const crashes = () => rec.events.filter((e) => e.type === "fault").length;
     for (let n = 1; n <= 4; n++) {
       await get("/web/crash").catch(() => undefined);
       await waitFor(() => crashes() === n);
-      if (n < 4) await waitFor(() => statusOf(running, "web").state === "online");
+      // The panel's link to the new instance comes after its state, and a request sent before it
+      // gets 503 instead of crashing the device.
+      if (n < 4) await waitFor(async () => (await get("/web/greeting")).ok);
     }
     const response = await get("/web/greeting");
     expect(response.status).toBe(503);
