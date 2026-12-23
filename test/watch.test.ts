@@ -46,6 +46,24 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
+/**
+ * Writes a file into a watched directory, again every 500 ms until `seen` says that the watch
+ * reported it: on macOS, a change made at once after a watch starts can go unreported.
+ */
+async function reported(dir: string, seen: () => boolean): Promise<void> {
+  for (let n = 0; n < 10 && !seen(); n++) {
+    await Bun.write(join(dir, "ready.json"), "{}\n");
+    await waitFor(seen, 500).catch(() => undefined);
+  }
+  if (!seen()) throw new Error(`the watch of ${dir} reported no change`);
+}
+
+/** Waits until 300 ms, longer than a reload waits after a change, have brought no other reload. */
+async function quiet(reloads: () => number): Promise<void> {
+  for (let last = -1; last !== reloads(); await Bun.sleep(300)) last = reloads();
+}
+
+/** Watches a new directory with a stub rack, which counts its reloads from then on. */
 async function watched(
   rack: StubRack,
   counts?: (path: string) => boolean,
@@ -60,6 +78,13 @@ async function watched(
       ...(counts === undefined ? {} : { counts }),
     }),
   );
+  const { hold } = rack;
+  rack.hold = false;
+  await reported(dir, () => rack.starts.length > 0);
+  await quiet(() => rack.starts.length);
+  rack.starts.length = 0;
+  rack.most = 0;
+  rack.hold = hold;
   return { dir, logs };
 }
 
@@ -188,8 +213,7 @@ describe("watchAndReload", () => {
         stops.push(watchAndReload(rack, { baseDir: dir, log: (entry) => logs.push(entry) }));
         expect(logs.map((entry) => entry.level)).toEqual(["warn", "info"]);
         expect(logs[0]?.message).toStartWith(`cannot watch ${parent}${sep} for the removal of`);
-        await Bun.write(join(dir, "device.ts"), "export {};\n");
-        await waitFor(() => rack.starts.length === 1);
+        await reported(dir, () => rack.starts.length > 0);
       } finally {
         await chmod(parent, 0o755);
       }
@@ -218,10 +242,9 @@ describe("watchAndReload", () => {
       reload: () => Promise.reject(new RackError("RACK_SWAP_REJECTED", "f".repeat(1024 * 1024))),
     };
     stops.push(watchAndReload(failing, { baseDir: dir, log: (entry) => logs.push(entry) }));
-    await Bun.write(join(dir, "device.ts"), "export {};\n");
-    const failed = await waitFor(() =>
-      logs.find((entry) => entry.message.startsWith("reload failed: ")),
-    );
+    const find = () => logs.find((entry) => entry.message.startsWith("reload failed: "));
+    await reported(dir, () => find() !== undefined);
+    const failed = find() as LogEntry;
     expect(failed.level).toBe("error");
     expect(failed.message.length).toBeLessThanOrEqual("reload failed: ".length + 16_384);
     // Compared as a boolean: a failed toBe() of a text of 16,399 characters prints it whole.
@@ -233,14 +256,15 @@ describe("watchAndReload", () => {
 describe("an edited manifest", () => {
   /**
    * Watches an app as `rack dev` does, with a rack that keeps the size of each manifest that it
-   * gets, or `undefined`, and answers each reload with the next of `answers`, and then with none.
+   * gets, or `undefined`, and answers each reload with the next of `given`, and then with none.
    */
   async function dev(
     app: TempApp,
-    answers: (ReloadResult[] | RackError)[] = [],
+    given: (ReloadResult[] | RackError)[] = [],
   ): Promise<{ sizes: (number | undefined)[]; logs: string[] }> {
     const sizes: (number | undefined)[] = [];
     const logs: string[] = [];
+    let answers: (ReloadResult[] | RackError)[] = [];
     const reload = async (manifest?: RackManifest) => {
       sizes.push(manifest?.size);
       const answer = answers.shift() ?? [];
@@ -250,6 +274,11 @@ describe("an edited manifest", () => {
     const manifestPath = join(app.dir, "rack.ts");
     const log = (entry: LogEntry) => logs.push(entry.message);
     stops.push(watchAndReload({ reload }, { baseDir: app.dir, manifestPath, log }));
+    await reported(app.dir, () => sizes.length > 0);
+    await quiet(() => sizes.length);
+    sizes.length = 0;
+    logs.length = 0;
+    answers = given;
     return { sizes, logs };
   }
 
@@ -330,8 +359,7 @@ test("a change during a reload that fails starts one more after it", async () =>
   const fail: ((error: Error) => void)[] = [];
   const reload = () => new Promise<ReloadResult[]>((_, reject) => fail.push(reject));
   stops.push(watchAndReload({ reload }, { baseDir: dir, log: () => {} }));
-  await Bun.write(join(dir, "a.ts"), "export {};\n");
-  await waitFor(() => fail.length === 1);
+  await reported(dir, () => fail.length > 0);
   await Bun.write(join(dir, "b.ts"), "export {};\n");
   // The change's own wait ends while the reload runs.
   await Bun.sleep(300);
