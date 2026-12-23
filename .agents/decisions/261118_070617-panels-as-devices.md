@@ -367,6 +367,7 @@ The tests run on Linux, macOS, and Windows, and exercise each failure path:
   - The Worker host asks the main thread to reserve an address with an `ask` notice, which the main thread answers with an `answer` message.
   - The `powerOn` request carries the device's earlier listeners, with their ports and whether an instance of the device listens on them now.
   - `listen` and `unlisten` put the listeners into service and out of it. Their replies list the URLs, which the log entries need.
+    - `unlisten` replies once Bun has written the 503s of the requests that waited, a turn of the event loop later, as the Agent fixed on 2026-12-23: the rack ends the new instance of a failed hot swap as soon as it has the reply, and its thread could end first. In a probe of 30 such swaps at a time, on a busy workstation, all the requests that waited, about 50, lost their connection in one to four of them; with the fix, none did in 180, apart from the odd connection that Linux had queued for the listener that stopped. `test/listeners.test.ts` tests it on the Worker host alone, which failed without the fix.
   - A `listeners` notice reports the URLs and certificates. Two counters per listener in the instance's shared memory hold its requests and WebSockets.
 - **Details the decision left open.**
   - A fixed or inherited port is reserved in the table before the bind that checks for other processes, so that a device of the rack that holds it is named as the holder. Port 0 is checked first, since the check picks the port, then reserved.

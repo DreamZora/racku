@@ -1033,12 +1033,17 @@ export class ListenerHost {
    * get 503, and its WebSockets stop reading and close with `code` once their messages in
    * flight have been handled.
    *
-   * @returns The URLs of the listeners that stopped.
+   * @returns The URLs of the listeners that stopped, once Bun has written the 503s. The rack can
+   *   end the instance as soon as it has them.
    */
-  unlisten(code: number): string[] {
+  async unlisten(code: number): Promise<string[]> {
     const stopped: string[] = [];
+    let refused = false;
     for (const state of this.#states) {
-      for (const held of state.held.splice(0)) held(false);
+      for (const held of state.held.splice(0)) {
+        held(false);
+        refused = true;
+      }
       if (!state.listening) continue;
       state.listening = false;
       state.closing = code;
@@ -1052,6 +1057,8 @@ export class ListenerHost {
     }
     this.#report();
     this.#count();
+    // The answers go out as this turn of the event loop ends.
+    if (refused) await new Promise<void>((resolve) => setImmediate(resolve));
     return stopped;
   }
 

@@ -355,9 +355,12 @@ describe("listeners", () => {
       await waitFor(() =>
         rec.logs.some((e) => e.message === "hook" && e.device === "listener-state"),
       );
-      // The old instance stopped listening at the switch, so this request waits in the new one.
-      const held = await fetch(new URL("/who", url), { keepalive: false });
-      expect(held.status).toBe(503);
+      // The old instance stopped listening at the switch, so these requests wait in the new one,
+      // whose thread the rack ends as soon as it has refused them.
+      const held = await Promise.all(
+        Array.from({ length: 200 }, () => fetch(new URL("/who", url), { keepalive: false })),
+      );
+      expect(new Set(held.map((answer) => answer.status))).toEqual(new Set([503]));
       expect((await errorOf(swapped)).code).toBe("RACK_HOOK_FAILED");
       expect((await text(new URL("/who", url), { keepalive: false })).split(" ")[0]).toBe(old);
     });
@@ -718,11 +721,12 @@ describe("serve() calls in the Worker host", () => {
   function hostOf(
     probe: (hostname: string, port: number) => Promise<number>,
     inherited: InheritedListener[] = [],
+    queueLimit = 1,
   ) {
     const asks: ReserveAsk[] = [];
     const host = new ListenerHost({
       name: () => "probed",
-      queueLimit: () => 1,
+      queueLimit: () => queueLimit,
       ask: (ask) => {
         asks.push(ask);
         return Promise.resolve(undefined);
@@ -815,6 +819,26 @@ describe("serve() calls in the Worker host", () => {
     expect(asks).toEqual([
       { kind: "reserve", hostname: "localhost", declared: 0, ordinal: 0, port: 5002 },
     ]);
+  });
+
+  // The rack ends the thread of an instance that it doesn't install as soon as the listeners have
+  // stopped, and a connection whose answer Bun hasn't written by then closes without one.
+  // @decision .agents/decisions/261118_070617-panels-as-devices.md#hot-swaps
+  test("listeners that stop before the install have answered 503 to every request that waited for it", async () => {
+    const port = await freePort();
+    const { host } = hostOf(() => Promise.resolve(port), [], 100);
+    await host.serve({ port: 0, fetch: () => new Response("served") });
+    await host.end();
+    host.listen();
+    const answers = Array.from({ length: 100 }, () =>
+      rawStatus(port, ["GET / HTTP/1.1", "Host: 127.0.0.1"]),
+    );
+    await waitFor(() => host.pending === 100);
+    await host.unlisten(1012);
+    expect(host.pending).toBe(0);
+    expect(new Set(await Promise.all(answers))).toEqual(
+      new Set(["HTTP/1.1 503 Service Unavailable"]),
+    );
   });
 
   test("a listener whose probes give such ports 8 times in a row fails, and powerOn with it", async () => {
