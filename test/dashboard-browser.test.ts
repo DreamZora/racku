@@ -326,8 +326,14 @@ describe.skipIf(chrome === undefined)("the dashboard's page in a browser", () =>
       );
       expect(running.history("tall")).toEqual([]);
 
-      // Roll back offers the known-good firmware first: the first one, since the swap and the
-      // reload are still on probation. Without `to`, rollback() would go to the second.
+      // Roll back also offers the firmware that the page's history names, which the page reads
+      // every second: with the known-good one alone, the dialog would show no choices.
+      await page.waitFor(
+        "document.querySelectorAll('.history-panel tbody tr[data-seq]').length === 2",
+        SHOWN_MS,
+      );
+      // It offers the known-good firmware first: the first one, since the swap and the reload are
+      // still on probation. Without `to`, rollback() would go to the second.
       await page.click('.device-head button[data-op="rollback"]');
       const rollback = await dialogText(page);
       expect(rollback).toContain("Roll back counter");
