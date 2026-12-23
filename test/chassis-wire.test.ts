@@ -320,6 +320,7 @@ describe("crossing() and strings too long to cross a process", () => {
    */
   const fills = ["x", "Ā"];
 
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#the-bound-on-strings
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#where-the-relays-check
   test("refuses a string of the bound's length, of one-byte or two-byte characters, in each place that it reads, at any depth, and in the clone", () => {
@@ -387,6 +388,7 @@ describe("crossing() and strings too long to cross a process", () => {
     }
   });
 
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
   test("refuses boxed strings of the boxed bound's length in all, one alone or several together, of one-byte or two-byte characters", () => {
     for (const fill of fills) {
@@ -553,6 +555,7 @@ describe("crossing() and the count of a message's objects and keys", () => {
     ];
   };
 
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#what-counts
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
   test("refuses a message whose count is the bound, and passes one whose count is one less, in each way of counting, as built and as cloned", () => {
@@ -588,6 +591,7 @@ describe("crossing() and the count of a message's objects and keys", () => {
   // walkArray() read an array whose holes passed its items by more than 1,024 by `for...in`
   // alone before this decision, which lists every key of an array with a hole before it gives the
   // first, so that no count could stop it.
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#where-the-relays-check
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
   test("counts an array of more than 1,024 holes before its items by its length, and each object among its items, their keys, and its other properties once", () => {

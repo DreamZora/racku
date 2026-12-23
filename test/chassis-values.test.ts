@@ -115,6 +115,8 @@ describe("values that can't cross a process", () => {
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/reports.md#metrics
   // @doc docs/reference/reports.md#the-log
+  // @doc docs/guides/data.md#sharing-buffers
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
   // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
   test.each(KINDS)(
@@ -236,6 +238,7 @@ describe("buffers that move, and streams, beside a value that can't cross", () =
   const SHARED: Spec = { kind: "shared" };
 
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/data.md#moving-buffers
   // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
   // @decision .agents/decisions/261116_213839-transfer-and-shared-buffers.md#transfer
   test("a call or a result that moves a buffer beside a value that can't cross is refused, and the buffer is detached at its sender all the same", async () => {
@@ -281,6 +284,7 @@ describe("buffers that move, and streams, beside a value that can't cross", () =
   });
 
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
   // @decision .agents/decisions/261118_071155-backplane-streams.md#cancellation-and-errors
   test("a call refused beside its input stream cancels the stream's source, and a result refused beside its output stream cancels it at its provider", async () => {
@@ -352,6 +356,7 @@ describe("buffers that move, and streams, beside a value that can't cross", () =
 
 describe("errors whose data can't cross", () => {
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
   test.each([
     ["a SharedArrayBuffer", "shared"],
@@ -388,6 +393,7 @@ describe("errors whose data can't cross", () => {
 describe("requests of the rack, and replies, whose value can't cross", () => {
   // @doc docs/reference/errors.md#codes
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
   test.each(KINDS)(
     "a configuration that holds %s fails a chassis device's start with RACK_INVALID_CONFIG, and a reload that gives it one fails the device's replacement, while its instance serves on",
@@ -421,6 +427,7 @@ describe("requests of the rack, and replies, whose value can't cross", () => {
 
   // @doc docs/reference/errors.md#codes
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
   test.each(KINDS)(
     "a snapshot that holds %s fails a hot swap of a chassis device with RACK_HOOK_FAILED, and its instance serves on",
@@ -450,6 +457,7 @@ describe("requests of the rack, and replies, whose value can't cross", () => {
 
   // A rack sends a chassis instance a restore whose state holds such a value only after a change
   // of form, from a sled instance's snapshot; the test sends it through the instance itself.
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
   test.each([...KINDS, ["a value nested as deep as postMessage carries it", "deep"]] as const)(
     "a restore whose state holds %s fails at the bridge with RACK_INVALID_CONFIG, which the hook's failure names, and the instance answers on",
@@ -516,6 +524,7 @@ function deepest(): number {
 
 describe("values nested as deep as postMessage carries them between two threads", () => {
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
   test("a call, a result, and an event so deep get the outcomes of a value that can't cross, through a bridge and through a host, and the relays and their channels serve on", async () => {
     const { running, rec } = await startRack(PAIRS);
@@ -591,6 +600,7 @@ describe("values nested as deep as postMessage carries them between two threads"
     expect(health(running)).toEqual(SERVING);
   });
 
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
   test("a configuration so deep fails a chassis device's start with RACK_INVALID_CONFIG, and a snapshot so deep fails its hot swap with RACK_HOOK_FAILED", async () => {
     const n = deepest();
@@ -628,6 +638,7 @@ describe("events that a relay drops, and the provider's bound of events", () => 
   }
 
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261211_025602-chassis-details.md#values-that-cant-cross
   test("with a queueLimit of 1, an event that can't cross and then one that can: the second arrives, through a host and through a bridge", async () => {
     const { running, rec } = await startRack(PAIRS, { queueLimit: 1 });
@@ -727,6 +738,7 @@ describe("strings too long to cross a process", () => {
 
   // Strings of 2^28 one-byte characters, which the walk refuses before send(), so that no test
   // serializes one.
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
   test("a string of 2^28 characters fails a call to a chassis device and a result of it by their kinds, its event doesn't arrive, and the device serves on", async () => {
     const { running, rec } = await startRack(PAIRS);
@@ -776,6 +788,7 @@ describe("strings too long to cross a process", () => {
     expect(health(running)).toEqual(SERVING);
   }, 30_000);
 
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
   test("a configuration that holds a string of 2^28 characters fails a chassis device's start with RACK_INVALID_CONFIG, and a snapshot that does fails its hot swap with RACK_HOOK_FAILED", async () => {
     const error = await errorOf(
@@ -806,6 +819,7 @@ describe("strings too long to cross a process", () => {
     expect(running.status()[0]).toMatchObject({ state: "degraded", crashes: 0 });
   }, 30_000);
 
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
   test("boxed strings of 2^16 characters in all fail a call to a chassis device with RACK_INVALID_INPUT, and of one fewer arrive", async () => {
     const { running } = await startRack(PAIRS);
@@ -825,6 +839,7 @@ describe("strings too long to cross a process", () => {
     expect(health(running)).toEqual(SERVING);
   });
 
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
   test("an error whose message has 2^28 characters crosses with its code and its message cut, and one whose code has 2^28 characters fails its caller with RACK_INVALID_OUTPUT, through a host and through a bridge", async () => {
     const { running } = await startRack(PAIRS);
@@ -932,6 +947,7 @@ describe("messages whose objects and keys reach the count from which the relays 
     n: count - beside - 1,
   });
 
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
   test("an array that brings a call's count to the bound fails it with RACK_INVALID_INPUT, one that brings a result's fails it with RACK_INVALID_OUTPUT and counts ok at its provider, and a map of 2^20 numbers to numbers crosses", async () => {
     const { running } = await startRack({
@@ -1002,6 +1018,8 @@ describe("messages whose objects and keys reach the count from which the relays 
 
   // The array makes the bite show the relays' hold alone: a device's own post of such an array
   // holds its event loop about 0.1 s, as the decision measured.
+  // @doc docs/guides/faults.md#hangs-and-watchdogs
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-crossing-and-the-watchdog
   test("with a watchdog of 1,000 ms, a call to a chassis device whose input, and one whose result, brings the count to 2^22 - 1 makes its event-loop watchdog bite while the relays carry it, and the device resets, while a sled device answers throughout and takes the same calls without a bite", async () => {
     const { running, rec } = await startRack(
@@ -1060,6 +1078,7 @@ describe("messages whose objects and keys reach the count from which the relays 
 
   // On the workstation, the bridge's receipt and count of such an object held the instance's
   // counters about 4 s, as the decision measured.
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-crossing-and-the-watchdog
   test("with a watchdog of 1,000 ms, a call to a chassis device whose input is an object of keys 100000 + 2i that brings the count to 2^22 makes its event-loop watchdog bite before the refusal, and the device resets and answers the next call", async () => {
     const { running } = await startRack(

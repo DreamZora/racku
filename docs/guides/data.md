@@ -1,6 +1,6 @@
 # Binary data and streams
 
-Calls and events copy their data from one Worker to the next. For large binary data, a device can move the data or share it instead.
+Calls and events copy their data from one Worker to the next. For large binary data, a device can move the data or share it instead. What a device of the form `chassis` sends and takes also crosses between two processes, as [What crosses a process](#what-crosses-a-process) describes.
 
 ## Moving buffers
 
@@ -32,10 +32,11 @@ const packed = await ctx.ports.gzip.compress({ bytes: data }, { transfer: [data.
 - **Invalid lists:** the call fails with `RACK_INVALID_INPUT`, and nothing is detached, when an entry is not an attached `ArrayBuffer`, is a `SharedArrayBuffer`, or appears twice.
 - **Results:** the buffers passed to `call.transfer` are gone once the result is sent, even when the call fails. Passing a `SharedArrayBuffer` fails the call with `RACK_INVALID_OUTPUT`.
 - **Events:** an event is copied or shared, never moved, because it goes to every subscriber.
+- **`chassis` devices:** a buffer that moves to or from a `chassis` device is detached at its sender in the same way, and its bytes are copied into the other process.
 
 ## Sharing buffers
 
-**Sharing** a `SharedArrayBuffer` gives every receiver the same memory, so nothing is copied. This works in the input or the result of a call, in an event, and with `rack.call`, and a typed array on a `SharedArrayBuffer` is shared too. Declare such a field with `v.instance(SharedArrayBuffer)`. The rack cannot see or order access to shared memory, so these rules are up to the devices:
+**Sharing** a `SharedArrayBuffer` gives every receiver the same memory, so nothing is copied. This works in the input or the result of a call, in an event, and with `rack.call`, and a typed array on a `SharedArrayBuffer` is shared too. Declare such a field with `v.instance(SharedArrayBuffer)`. The devices that share it run `sled`: a `chassis` device's process shares no memory, and a shared buffer to or from it is refused, as [What crosses a process](#what-crosses-a-process) says. The rack cannot see or order access to shared memory, so these rules are up to the devices:
 
 - **A shared buffer belongs to the call that carries it.** The caller leaves it alone until the call succeeds. The provider neither keeps it nor uses it after returning.
 - **Drop the buffer after a failed call.** After a call fails, times out, or is cancelled, do not reuse the buffer: the provider may still be running and writing to it.
@@ -71,5 +72,37 @@ for await (const chunk of bytes) total += chunk.byteLength;
 - **Cancellation and errors:** a reader that cancels a stream cancels its source with `RACK_CANCELLED`, and the call's `signal` cancels its streams, also after the result has arrived. A source that fails errors the reader's stream with its error, after the pieces it sent before; a `RackError` keeps its code, and any other error becomes `RACK_DEVICE_FAULT`. A chunk that isn't a `Uint8Array` fails the stream at both ends with `RACK_INVALID_INPUT` or `RACK_INVALID_OUTPUT`.
 - **Swaps and faults:** the open streams of a device that is hot swapped go on until its old instance retires, at most `drainTimeout` after the switch, and then fail with `RACK_LINK_DOWN`. So a long-lived stream, such as server-sent events, doesn't hold a state handover. A cold swap or a restart cuts the streams once the calls have returned, with `RACK_LINK_DOWN`, and a crash or a watchdog bite fails them with `RACK_DEVICE_FAULT`.
 - **Calls from outside the rack:** `rack.call` streams the same way, in both directions.
+- **`chassis` devices:** a stream to or from a `chassis` device works the same way, within the same bounds. Its pieces hold up nothing for long, so it is the way to send such a device large data.
 - **Counters:** in `rack.metrics()`, each RPC member whose calls carried streams gains `streams`, with `opened`, `open`, `bytesSent`, `bytesReceived`, and `errors` by code. `active` and `pending` count a call until its streams end, while `inFlight` in `status()` counts it until its result.
 - **Limits:** the streams of a need are bounded by its unfinished calls, at most `queueLimit`, each with up to 256 KiB, or one piece of up to 1 MiB, in flight. With the defaults, that is about 2.4 GiB per need and direction, and up to 9.8 GiB in pieces of 1 MiB. Lower `queueLimit` for needs that can have many streams stalled at once.
+
+## What crosses a process
+
+A [`chassis` device](faults.md#faults-in-native-code) runs in a process of its own. Its calls, results, and events, its configuration, and the state that it hands over in a swap cross between that process and the rack's. They are copied, and arrive as they do between two Workers, except that these values can't cross, wherever a message holds them:
+
+- **Memory and files:** a `SharedArrayBuffer` or a view on one, a shared `WebAssembly.Memory`, a `WebAssembly.Module`, a `Blob`, and a `File`, `Bun.file()` included.
+- **Long strings:** a string of 268 435 456 characters (2^28) or more, be it a value, a key of an object or a map, an item of an array or a set, or an error's message, stack, or source URL; and boxed strings, as `new String()` makes them, of 65 536 characters (2^16) or more in all.
+- **Many objects and keys:** a message whose objects and keys reach 4 194 304 (2^22) in all.
+  - Each object counts one, arrays, maps, sets, and typed arrays among them, and each `ArrayBuffer` two.
+  - Each property of an object counts one, and so do each index of an array, up to its length and holes included, and each character of a boxed string.
+  - The entries of a map and the items of a set count only as the objects among them.
+- **Depth and size:** a value nested as deep as `postMessage` can carry, about 40 000 levels, and a message that takes more than 2 GiB.
+
+`sled` devices pass all of these to each other. To or from a `chassis` device, a message that holds one never arrives, and the devices serve on:
+
+| A value that can't cross, in | What happens |
+|---|---|
+| the input of a call | The call fails with `RACK_INVALID_INPUT`, and a stream that it carries is cancelled. |
+| a result | The call fails with `RACK_INVALID_OUTPUT`, and a stream that the result carries is cancelled. The provider counts the call as `ok`. |
+| an event | The subscriber doesn't get the event, which takes nothing of the provider's `queueLimit`. The log warns once for each link. |
+| the device's configuration | The start fails with `RACK_INVALID_CONFIG`. At a reload, the replacement fails with `RACK_SWAP_REJECTED`, and the running instance serves on. |
+| the state of a hot swap | The swap fails with `RACK_HOOK_FAILED`, and the running instance serves on. |
+| the `data` of an error | The error arrives with its code and its message, without its `data`. |
+
+The message of such a failure names the device and the place, such as `scanner: the input holds a value that can't cross a process`, with each name cut to at most 1 024 characters, the last of them `…`. An error whose own message is too long arrives without its `data` too, and with at most 1 024 characters of its message, which end with `… (message cut: too long to cross a process)`. One whose code is too long arrives as `RACK_INVALID_INPUT` or `RACK_INVALID_OUTPUT`, by its direction, or as `RACK_HOOK_FAILED` from a hook.
+
+- **What to send instead:**
+  - bytes of any size as a [stream](#streams), and a file as its path, or as a stream of its bytes;
+  - many numbers as a typed array, such as a `Float64Array`;
+  - many records as a map or a set of strings and numbers, as text such as JSON, or in several calls. An object keyed by ids becomes a map from the ids to the values, and a sparse array a map from its indices to its items.
+- **Large messages take their time.** What follows a message on its way to or from the device waits until it has crossed, and so do the reports that feed the device's [watchdogs](faults.md#hangs-and-watchdogs). On a Linux workstation, 256 MiB of bytes took about 0.9 s to cross, and 1 GiB about 2.9 s. An object with 4 million ids as its keys made the default watchdog of the device that sent it bite, where a map of the same ids to numbers crossed in under 2 s. A message past the bounds can take seconds too, until it is refused. A wait that passes meanwhile decides the outcome: `RACK_TIMEOUT` for the call's `timeout`, `RACK_DEVICE_FAULT` for a watchdog that bites, and `RACK_HOOK_FAILED` for the `hookTimeout` of a swap's hooks. So keep these waits longer than the largest message takes.

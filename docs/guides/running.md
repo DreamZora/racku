@@ -9,7 +9,7 @@ rack plan [manifest]    # print the plan without starting; --write or --check th
 rack ctl <operation>    # operate the rack running from this directory
 ```
 
-On `SIGINT` (Ctrl-C) or `SIGTERM`, and on Windows on `SIGBREAK` (Ctrl-Break), both commands shut down in order. [The rack command](../reference/cli.md) lists their exit codes and flags.
+On `SIGINT` (Ctrl-C) or `SIGTERM`, and on Windows on `SIGBREAK` (Ctrl-Break), both commands shut down in order, and the processes of `chassis` devices leave these signals to them, as [The processes of chassis devices](#the-processes-of-chassis-devices) describes. [The rack command](../reference/cli.md) lists their exit codes and flags.
 
 ## Running a rack from another program
 
@@ -132,6 +132,28 @@ rack compile rack.ts --outfile dist/greeter          # about 100 MiB, most of it
   - An outside file whose imports include a macro fails to build, as under `rack start`.
 - [The command line of an executable](../reference/cli.md#the-command-line-of-an-executable) lists its flags, and [Flags of rack compile](../reference/cli.md#flags-of-rack-compile) how to compile for another system.
 
+## The processes of chassis devices
+
+Each instance of a [`chassis` device](faults.md#faults-in-native-code) runs in a child process of the rack, whose id `status()` gives as `pid`. The rack starts it and ends it:
+
+- **Signals.** The process ignores `SIGINT`, `SIGTERM`, and `SIGHUP`, and on Windows Ctrl-C and Ctrl-Break. So whether a terminal or a service manager signals the rack alone or each of its processes, the rack stops its devices in order. A second signal ends the rack at once, and these processes with it.
+- **The end of the rack.** The process ends with the rack's, however that ends, also at a `SIGKILL`. On Linux and macOS, only one that can't run then, such as a stopped one, outlives the rack, until it runs again.
+- **Programs that the device starts** end with its instance, at every swap, reset, and stop:
+  - On Linux and macOS, those started without `detached` do, and the ones that they start; `pgrep -g <pid>` lists them. A program started `detached`, or one that moves to a session of its own as a daemon does, outlives the instance, so the device ends it, in `deactivate` or through `ctx.signal`.
+  - On Windows, those started `detached` do too. A program that must outlive its instance is started from a `sled` device there.
+- **Containers.** Run the rack under an init there, such as with `docker run --init`. A rack that runs as process 1 inherits the programs that end with an instance, and each stays a zombie, holding a process id, until the rack ends. Such a rack warns once, as it starts its first `chassis` device.
+- **Terminals.** On Linux and macOS, the process has no terminal, so `/dev/tty` doesn't open there. A serial port, or another terminal, that the device opens can become the process's own, and an interrupt on its line then ends the programs that the device started. Open it with `O_NOCTTY`:
+
+  ```ts
+  import { constants, openSync } from "node:fs";
+
+  const line = openSync("/dev/ttyUSB0", constants.O_RDWR | constants.O_NOCTTY);
+  ```
+
+- **After an update of Bun or racku** under a running rack, restart the rack. Until then, the instances that run serve on, but each new instance of a `chassis` device fails its start, as in a swap or a reset.
+
+[Chassis devices](../reference/limits.md#chassis-devices) lists the bounds of these processes, and what they get of the rack's environment.
+
 ## Windows
 
 racku runs on Windows as it does on Linux and macOS, with these differences:
@@ -140,3 +162,4 @@ racku runs on Windows as it does on Linux and macOS, with these differences:
 - **The management endpoint** listens on loopback TCP with a token, since Windows has no Unix sockets. See [Managing a running rack](managing.md).
 - **The control file.** Windows has no file modes: the control file is as private as `%LOCALAPPDATA%`, the local application data folder of your user profile.
 - **Paths.** The rack reports paths with `\`, such as `source` in `status()`. Manifests may write relative paths with `/` on every system.
+- **`chassis` devices.** Every program that such a device starts ends with its instance, those started `detached` included, as [The processes of chassis devices](#the-processes-of-chassis-devices) says. Windows has no signals, so the report of a crash in native code gives the exit code of the process, in hexadecimal above 255, such as `0xC0000005`.

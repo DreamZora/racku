@@ -325,6 +325,9 @@ describe("what ends with an instance", () => {
   // made for itself, and one that the device created with CREATE_BREAKAWAY_FROM_JOB runs on.
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/reports.md#status
+  // @doc docs/guides/faults.md#faults-in-native-code
+  // @doc docs/guides/running.md#the-processes-of-chassis-devices
+  // @doc docs/guides/running.md#windows
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
   // @decision .agents/decisions/261210_142909-chassis-processes.md#observation
   // @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
@@ -517,6 +520,7 @@ describe("a process of an instance's group that holds a port", () => {
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/reports.md#status
   // @doc docs/reference/reports.md#the-log
+  // @doc docs/guides/faults.md#stuck-threads
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
   // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
   // @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
@@ -561,6 +565,7 @@ describe("a process of an instance's group that holds a port", () => {
 describe("signals", () => {
   // A service manager can signal every process of a service, the rack's children included.
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/running.md#the-processes-of-chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
   // @decision .agents/decisions/261210_082430-chassis-form.md#the-racks-life
   test.skipIf(WINDOWS)(
@@ -663,6 +668,8 @@ describe("the rack's end", () => {
   // `keeper` a sled device, whose process, out of the reach of the rack's job object on Windows,
   // outlives the rack.
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/faults.md#faults-in-native-code
+  // @doc docs/guides/running.md#the-processes-of-chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
   // @decision .agents/decisions/261210_142909-chassis-processes.md#tests
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
@@ -747,6 +754,8 @@ describe("the rack's end", () => {
   );
 
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/running.md#the-rack-command
+  // @doc docs/guides/running.md#the-processes-of-chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
   // @decision .agents/decisions/261210_142909-chassis-processes.md#tests
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
@@ -789,6 +798,7 @@ describe("the rack's end", () => {
   );
 
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/running.md#the-processes-of-chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
   // @decision .agents/decisions/261210_142909-chassis-processes.md#tests
   test.skipIf(WINDOWS)(
@@ -819,6 +829,7 @@ describe("the rack's end", () => {
   );
 
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/running.md#the-processes-of-chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
   // @decision .agents/decisions/261210_142909-chassis-processes.md#tests
   test.skipIf(!LINUX)(

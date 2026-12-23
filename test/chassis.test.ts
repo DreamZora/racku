@@ -306,6 +306,7 @@ describe("status", () => {
   // @doc docs/reference/reports.md#status
   // @doc docs/reference/api.md#the-rack-handle
   // @doc docs/guides/racks.md#placing-devices-by-hand
+  // @doc docs/guides/running.md#the-processes-of-chassis-devices
   // @decision .agents/decisions/261210_082430-chassis-form.md#observation
   test("a chassis slot reports its form and its child's process id, which a restart changes, and a sled slot neither", async () => {
     const { running } = await startRack({
@@ -510,6 +511,7 @@ describe("the log", () => {
 
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/reports.md#the-log
+  // @doc docs/guides/running.md#the-processes-of-chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
   // @decision .agents/decisions/261211_025602-chassis-details.md#seams-for-tests
   test("a rack that runs as process 1 warns once, at its first chassis child, and a rack of sled devices doesn't", async () => {
@@ -577,6 +579,8 @@ describe("calls, events, and streams", () => {
     },
   );
 
+  // @doc docs/guides/data.md#streams
+  // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
   // @decision .agents/decisions/261118_071155-backplane-streams.md#streams-in-calls
   test.each([
@@ -653,6 +657,7 @@ describe("standard devices", () => {
   // as it binds, as the probes of the decision on a chassis device's processes found.
   // @doc docs/reference/api.md#standard-devices
   // @doc docs/guides/racks.md#placing-devices-by-hand
+  // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
   // @decision .agents/decisions/261118_070617-panels-as-devices.md#hot-swaps
   test("the standard devices run chassis: the HTTP panel serves a device's routes and hands its listener over across a hot swap, memkv keeps its entries across one, and sqlite answers", async () => {
@@ -706,6 +711,7 @@ describe("crashes", () => {
   // and with code 1 with 1.5.0, and process.exit(3) with code 3, in a bun test process and outside
   // it.
   // @doc docs/reference/reports.md#the-log
+  // @doc docs/guides/faults.md#crashes
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
   test.each(["throw", "reject", "exit"] as const)(
@@ -829,6 +835,8 @@ describe("crashes", () => {
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/api.md#manifests
   // @doc docs/guides/racks.md#placing-devices-by-hand
+  // @doc docs/guides/faults.md#crashes
+  // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261210_142909-chassis-processes.md#crashes-whose-exit-comes-late
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   test("abort() in a chassis device while it serves resets its slot, and the other devices serve on", async () => {
@@ -936,6 +944,7 @@ describe("crashes", () => {
   // the boot at the exit, within the default hookTimeout, or at its timeout past it. The default
   // lets the child end before the test does.
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   test("abort() while a chassis device loads fails the start with RACK_MANIFEST, and the test runner runs on", async () => {
     const error = await errorOf(
@@ -974,6 +983,7 @@ describe("crashes", () => {
   // its handle to the child, so once the device has powered on again, nothing in the rack's
   // process holds the exited child.
   // @doc docs/reference/reports.md#the-log
+  // @doc docs/guides/running.md#windows
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#the-childs-whole-exit-code-on-windows
   // @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#bounds
@@ -1110,6 +1120,7 @@ describe("crashes", () => {
   // the hook, at its timeout; the default hookTimeout lets the late exit end the child before the
   // test does.
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   test("abort() while a swap's new file loads in a chassis child, or in the new instance's powerOn, fails the swap, naming the signal, and the old instance and the other devices serve on", async () => {
@@ -1446,6 +1457,7 @@ describe("the child's first message", () => {
   // The test host stands for a Bun or a racku replaced under the running rack, whose children
   // are of another build than the rack's from then on.
   // @doc docs/reference/limits.md#chassis-devices
+  // @doc docs/guides/running.md#the-processes-of-chassis-devices
   // @decision .agents/decisions/261211_025602-chassis-details.md#the-childs-build
   test("once a running rack's children are of another build, a restart of a chassis device fails naming both builds, a crash leaves its slot faulted at the crash limit, and the instances that run, and sled devices, serve on", async () => {
     const { running } = await startRack(
@@ -1933,6 +1945,7 @@ describe("stuck instances", () => {
   // @doc docs/reference/errors.md#codes
   // @doc docs/reference/reports.md#status
   // @doc docs/reference/api.md#the-rack-handle
+  // @doc docs/guides/faults.md#stuck-threads
   // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
   // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
   test("a crashed chassis instance whose end outlasts hookTimeout is stuck, with its process id, and its device starts again only once it ends", async () => {
@@ -2014,6 +2027,7 @@ describe("stuck instances", () => {
 
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/errors.md#codes
+  // @doc docs/guides/faults.md#stuck-threads
   // @decision .agents/decisions/261211_025602-chassis-details.md#stuck-instances
   // @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
   test("a cold restart whose old chassis instance doesn't end within hookTimeout fails with RACK_DEVICE_FAULT, naming its process, faults the slot, and the device starts again once it ends", async () => {
@@ -2563,6 +2577,7 @@ describe("log entries across a process", () => {
 
 describe("values that can't cross", () => {
   // @doc docs/reference/errors.md#codes
+  // @doc docs/guides/data.md#sharing-buffers
   // @decision .agents/decisions/261210_082430-chassis-form.md#values-that-cross
   test("a call whose input, or a result whose value, holds a SharedArrayBuffer fails at once, and the chassis device serves on", async () => {
     const { running } = await startRack({
@@ -2811,6 +2826,9 @@ export default device({
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/reference/api.md#manifests
   // @doc docs/guides/racks.md#placing-devices-by-hand
+  // @doc docs/guides/faults.md#hangs-and-watchdogs
+  // @doc docs/guides/faults.md#stuck-threads
+  // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
   test("a chassis device blocked in native code is bitten, its process is killed, and its slot serves again, with no stuck instance", async () => {
@@ -2910,6 +2928,7 @@ export default device({
   // event-loop watchdog first, which falls back as well; the default hookTimeout lets the late
   // exit end the child within the instance's end. Windows gives exit code 134.
   // @doc docs/guides/updates.md#fallback
+  // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
   // @decision .agents/decisions/261210_142909-chassis-processes.md#crashes-whose-exit-comes-late
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
@@ -2944,6 +2963,7 @@ export default device({
   // while the rack waits for it", which the parity run leaves out: the bite kills the child, and
   // the crash on probation falls back.
   // @doc docs/guides/updates.md#fallback
+  // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
   // @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out
   test("an update on probation whose chassis instance blocks in native code is bitten, and the device falls back to the firmware before it", async () => {

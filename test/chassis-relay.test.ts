@@ -680,6 +680,7 @@ describe("strings too long to cross a process", () => {
     }
   });
 
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
   test("gives an error whose code has the bound's length the refusal of its kind, at once", () => {
     for (const error of [
@@ -1116,6 +1117,7 @@ describe("a refusal's own error", () => {
 
   // A device declares its names with no bound on their length, and a relay sends a refusal's
   // error without walking it again, so each error cuts each name of its place before it joins it.
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-refusals-own-error
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#tests
   test("names each name of its place cut to 1,024 characters, its first 1,023 and …, joined with a dot, in messages of 2,101, 2,102, and 1,089 characters, and a name of 1,024 whole", () => {
@@ -1485,6 +1487,7 @@ describe("the serializer's cap, through Bun's IPC", () => {
   // channel, in code with no branch by system; the Linux jobs of check.yml run both the minimum
   // Bun and the latest release; and a macOS runner of GitHub has 7 GB, too little to spare the
   // 4 GiB that the test holds beside the suite.
+  // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#tests
   test.skipIf(process.platform !== "linux")(
     "send() of a message of strings past the cap of 2^31 - 1 bytes throws an error that sendFailure() takes for a refusal, each way, and the next message crosses",

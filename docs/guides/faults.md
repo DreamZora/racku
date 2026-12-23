@@ -2,7 +2,7 @@
 
 ## Crashes
 
-When a device crashes (an uncaught exception, an unhandled rejection, or `process.exit`), its calls in flight fail with `RACK_DEVICE_FAULT` and the rack resets it from the same firmware. Calls during the reset fail with `RACK_LINK_DOWN`. In-memory state does not survive a reset, so keep state that matters in a storage device. A test makes a device crash on purpose with `injectFault()`, as [Crashes and hangs](testing.md#crashes-and-hangs) describes. After more than 3 crashes within 60 seconds, the slot is marked `faulted` until a swap succeeds. When a device's longest watchdog timeout is longer than 15 seconds, the window is four times that timeout instead, so a device that hangs after every reset reaches the limit too.
+When a device crashes (an uncaught exception, an unhandled rejection, or `process.exit`, and for a [`chassis` device](#faults-in-native-code) also a crash in native code), its calls in flight fail with `RACK_DEVICE_FAULT` and the rack resets it from the same firmware. Calls during the reset fail with `RACK_LINK_DOWN`. In-memory state does not survive a reset, so keep state that matters in a storage device. A test makes a device crash on purpose with `injectFault()`, as [Crashes and hangs](testing.md#crashes-and-hangs) describes. After more than 3 crashes within 60 seconds, the slot is marked `faulted` until a swap succeeds. When a device's longest watchdog timeout is longer than 15 seconds, the window is four times that timeout instead, so a device that hangs after every reset reaches the limit too.
 
 ## Hangs and watchdogs
 
@@ -28,7 +28,8 @@ A device can hang without crashing: its event loop stays blocked, or one of its 
 - **What a bite does.** A watchdog bites between 1 and 1.25 times its timeout after its last feed.
   - The device's calls in flight fail with `RACK_DEVICE_FAULT`, and the rack resets the device as after a crash, or falls back to its known-good firmware during probation. Bites count toward the crash limit.
   - The slot's error names the watchdog in its `data`: `{ watchdog: "poller", timeout: 5000 }`, or `{ watchdog: "event loop", timeout: 10000 }`.
-- **Hangs in native code.** A device blocked inside native code, such as a long SQLite query or a blocking file read, stops only when that call returns. If its thread hasn't stopped within `hookTimeout` of the bite, the thread is stuck, and the slot is `faulted` until the thread stops and a swap or restart succeeds, as [Stuck threads](#stuck-threads) describes.
+- **Hangs in native code.** A device blocked inside native code, such as a long SQLite query or a blocking file read, stops only when that call returns. If its thread hasn't stopped within `hookTimeout` of the bite, the thread is stuck, and the slot is `faulted` until the thread stops and a swap or restart succeeds, as [Stuck threads](#stuck-threads) describes. A [`chassis` device](#faults-in-native-code) leaves no such thread: the rack kills its process, and resets the device.
+- **Large messages of a `chassis` device.** The device's process reports every 100 ms that its loops run, and a report waits while a message crosses to or from the device. So a message that takes longer to cross than a watchdog's timeout makes the watchdog bite, though nothing hangs. Send large data as a stream, or raise the timeout, as [What crosses a process](data.md#what-crosses-a-process) describes.
 - **When watchdogs watch.** From the end of `activate` to the start of `deactivate`; `hookTimeout` bounds the hooks instead.
 - **Turning them off.** `watchdog: 0`, or `--no-watchdog` for `rack start` and `rack dev`, turns off every watchdog, for example while a debugger holds devices at breakpoints. Raise `watchdog` instead for devices with long synchronous work, such as large SQLite queries.
 - **Observing them.** `status()` lists each device's `watchdogs`, the event loop's first, with their `name`, `timeout`, and `lastFed`. `metrics()` reports each device's event-loop delay as `loop: { delayMs, maxDelayMs }`, the delay of the last tick of the event-loop watchdog's timer and the largest since the instance booted.
@@ -36,19 +37,53 @@ A device can hang without crashing: its event loop stays blocked, or one of its 
 
 ## Stuck threads
 
-Wherever the rack stops an instance, in a swap, restart, rollback, unplug, reset, watchdog bite, or `stop()`, it ends it the same way: it terminates the instance's Worker and waits up to `hookTimeout` for the Worker's thread to stop.
+Wherever the rack stops an instance, in a swap, restart, rollback, unplug, reset, watchdog bite, or `stop()`, it ends it the same way: it terminates the instance's Worker and waits up to `hookTimeout` for the Worker's thread to stop. For a [`chassis` device](#faults-in-native-code), it kills the instance's process, and waits as long for the process to end.
 
 - **Unanswered hooks.** While an instance stops, a hook that it doesn't answer within `hookTimeout` is its last. Its calls in flight fail with `RACK_DEVICE_FAULT`, and the rack ends it without waiting for its calls to drain or sending it `snapshot` or `powerOff`.
 - **Stuck threads.** A thread blocked inside native code, such as a long SQLite query or a blocking file read, stops only when that call returns. One that hasn't stopped within `hookTimeout` of its termination is stuck. The rack logs it, emits a `fault` event, and lists it among the device's `stuck` threads in `status()`, with its `firmware` and `since`, when the rack terminated it. When the thread stops, the rack logs that too.
-- **No second instance.** While a thread of a device is stuck, no other instance of the device starts:
+- **Stuck processes.** A killed process ends at once, also inside a native call, unless the system can't end it, such as one in uninterruptible sleep. A `chassis` device is stuck when its process, or on Linux and macOS a program that it started, still runs `hookTimeout` after the kill, and `status()` lists it in the same way, with its process id, `pid`.
+- **No second instance.** While a thread or a process of a device is stuck, no other instance of the device starts:
   - `swap()`, `restart()`, `rollback()`, and `reload()` fail with `RACK_SWAP_REJECTED` for the device.
-  - A cold swap or restart whose old thread gets stuck fails with `RACK_DEVICE_FAULT`, and the slot is `faulted`.
+  - A cold swap or restart whose old instance gets stuck fails with `RACK_DEVICE_FAULT`, and the slot is `faulted`.
   - A reset, after a crash or a watchdog bite, leaves the slot `faulted` instead.
   - `unplug()` fails with `RACK_DEVICE_FAULT`, and the device stays in the rack, `faulted`.
 
-  Once the thread stops, a swap or restart brings the device back, and `unplug()` removes it.
+  Once the thread stops, or the process ends, a swap or restart brings the device back, and `unplug()` removes it.
 - **Firmware that gets stuck loading.** If a device file's top-level code gets stuck in native code while the rack loads it, the operation fails, and the rack doesn't load that firmware again until the thread stops.
 - **Limits.** Only a restart of the rack reclaims a thread whose native call never returns. `stop()` waits for the threads of all devices together, so a stuck thread delays it by one `hookTimeout` at most.
+
+## Faults in native code
+
+By default, each instance of a device runs in a Worker of the rack's process, the form `sled`. A Worker keeps the faults of JavaScript in the device. Two faults of native code, such as a native extension or a library that the device calls through `bun:ffi`, reach past it:
+
+- **A crash in native code**, such as a segmentation fault or a call of `abort()`, ends the rack's process, and every device with it.
+- **A hang in native code** holds the device's thread until the call returns, and the device can't start again before that, as [Stuck threads](#stuck-threads) describes.
+
+A device of the form `chassis` keeps both to itself. Each of its instances runs in a child process of its own, which the rack can end at any moment:
+
+- **After a crash,** the rack resets the device, or falls back during probation, as after any [crash](#crashes), and the other devices serve on.
+- **After a hang,** the watchdog bites, the rack kills the process, and the device starts again.
+- **While the device's file loads,** a crash in its native code fails only the start, the swap, or the plug that loads it, since the rack reads the file in a child process too.
+- **The programs that the device starts** end with its instance, also after a crash, where those of a `sled` device run on. [The processes of chassis devices](running.md#the-processes-of-chassis-devices) gives the exceptions.
+
+The manifest declares the form. The device's file stays the same, and so do its swaps, state handovers, streams, and listeners:
+
+```ts
+// In rack.ts: the driver of the scanner is native code.
+slots: {
+  1: sqlite({ path: "data/app.db" }),
+  2: slot("./devices/scanner.ts", { form: "chassis" }),
+},
+```
+
+[Racks](racks.md#placing-devices-by-hand) describes the option, which the standard devices take too, and the `chassis` paths of a scanned rack. [The bench](testing.md#the-bench) takes it as well, so a test can crash the device and run on.
+
+- **When to use `chassis`:** for a device whose native code can crash or block, such as one with a native extension, one that calls a library through `bun:ffi`, one that drives hardware, or a database whose queries can outlast the watchdog.
+- **When to keep `sled`:** for every other device, and for devices that [share memory](data.md#sharing-buffers), which no two processes do.
+- **What `chassis` costs:** a process for each instance, and a longer way for each call. On a Linux workstation with Bun 1.4.4, the process took about 10 MiB of memory and about 20 ms more to start, and a call of 1 KiB took 62 µs there and back, where one between two Workers took 16 µs. Data is always copied, and a few kinds of values can't cross, as [What crosses a process](data.md#what-crosses-a-process) lists.
+- **What `chassis` doesn't do:** it contains faults, not access. The process runs as the rack's user, with the rack's environment and files, and reaches what every device reaches, so its code must be as trusted. Nor does it limit memory: a device that uses up the machine's memory takes it from the rack too.
+
+[Chassis devices](../reference/limits.md#chassis-devices) lists the form's bounds, what the process gets of the rack's environment, and how to debug such a device.
 
 ## Overload
 
