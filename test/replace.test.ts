@@ -10,7 +10,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { basename } from "node:path";
-import { slot } from "racku";
+import { rack, slot } from "racku";
 import { errorOf, type TempApp, tempApp, useRacks } from "./fixtures/app.ts";
 
 const startRack = useRacks();
@@ -422,6 +422,46 @@ export default device({
       await created.write("devices/right.ts", answering("right", "Right", ["Left"], "right2"));
       expect(await reload()).toEqual(all);
       expect(await ask()).toBe("user left right2 left");
+    },
+  );
+
+  // The group's new slots put the old user below the old provider. In the order of those slots,
+  // the provider stopped first, and a call of the user to it waited until a timeout.
+  test.each([
+    ["placed by hand", placedRack],
+    ["scanned", scannedRack],
+  ])(
+    "a contract change that turns a need around stops the need's old user before its old provider, in a rack %s",
+    async (_, layout) => {
+      const ask = "ctx.ports.left.ask(undefined)";
+      const created = await app({
+        "contracts.ts": contracts("v1", "v1"),
+        "devices/left.ts": answering("left", "Left", []),
+        // It asks the device below only once it stops, for a call that came before.
+        "devices/right.ts": `const stopping = Promise.withResolvers<void>();
+${answering("right", "Right", ["Left"])
+  .replace(ask, `stopping.promise.then(() => ${ask})`)
+  .replace("powerOn:", "deactivate: () => stopping.resolve(),\n  powerOn:")}`,
+        "devices/user.ts": answering("user", "Answer", ["Left", "Right"]),
+      });
+      const { running } = await startRack(layout(["left", "right", "user"]), {
+        baseDir: created.dir,
+        plan: "update",
+        // A call that waits for the old provider fails before the test's own time runs out.
+        drainTimeout: 1_000,
+      });
+      const last = running.call("right.main", "ask", undefined).catch((error) => error.code);
+      await created.write("contracts.ts", contracts("v2", "v2"));
+      await created.write("devices/left.ts", answering("left", "Left", ["Right"]));
+      await created.write("devices/right.ts", answering("right", "Right", [], "right2"));
+      const results = await running.reload(rack("test", layout(["right", "left", "user"])));
+      expect(results.map((result) => [result.device, result.mode, result.error])).toEqual([
+        ["right", "cold", undefined],
+        ["left", "cold", undefined],
+        ["user", "cold", undefined],
+      ]);
+      expect(await last).toBe("right left");
+      expect(await running.call("user.main", "ask", undefined)).toBe("user left right2 right2");
     },
   );
 

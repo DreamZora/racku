@@ -3246,8 +3246,8 @@ class Rack implements InstanceHost {
   /**
    * Replaces a group of devices without letting an old and a new instance overlap:
    * 1. Boots every new instance in standby and checks how it fits. A failure changes nothing.
-   * 2. Stops the old instances from the top down, each held and drained right before it stops,
-   *    so a device that is still finishing calls can reach the devices below it.
+   * 2. Stops the old instances, each before those that it uses, held and drained right before it
+   *    stops, so a device that is still finishing calls can reach the devices that it uses.
    * 3. Starts the new instances from the bottom up, each restoring its predecessor's snapshot
    *    unless it is in `fresh`, and installs each one.
    *
@@ -3359,7 +3359,7 @@ class Rack implements InstanceHost {
     // Requests are break-before-make here: the old instances stop before the new ones start.
     // @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#three-ways-to-replace-an-instance
     const states = new Map<Slot, { state: unknown; from: string }>();
-    for (const m of [...ordered].reverse()) {
+    for (const m of startOrder(ordered, (m) => m.slot.wiring).reverse()) {
       const restores = ((neos.get(m.slot) as Instance).fru as Fru).restore;
       const saved = await this.#stopForReplacement(m.slot, restores && !fresh.has(m.slot.name));
       if (saved !== undefined) states.set(m.slot, saved);
@@ -5386,6 +5386,28 @@ async function atMost(ms: number, done: Promise<unknown>): Promise<void> {
   const timer = armTimer(ms, expired.resolve);
   await Promise.race([done, expired.promise]);
   timer?.clear();
+}
+
+/**
+ * The order in which the members of a group start: that of their slots, but each after those that
+ * its needs are wired to, since the slots can be those of firmware with other needs.
+ */
+function startOrder(
+  members: readonly Member[],
+  wiresOf: (member: Member) => ReadonlyMap<string, Wire>,
+): Member[] {
+  const waiting = [...members];
+  const order: Member[] = [];
+  while (waiting.length > 0) {
+    const waits = (member: Member) =>
+      [...wiresOf(member).values()].some((wire) =>
+        waiting.some((other) => other !== member && other.slot.name === wire.provider),
+      );
+    // Members that need each other start in the order of their slots.
+    const next = waiting.findIndex((member) => !waits(member));
+    order.push(...waiting.splice(Math.max(next, 0), 1));
+  }
+  return order;
 }
 
 function snapshotOf(slot: Slot): SlotRecord {
