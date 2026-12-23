@@ -52,6 +52,9 @@ delete process.env[COMMAND_ENV];
 
 kernel32.FreeConsole();
 if (kernel32.AllocConsole() === 0) throw new Error("console-host: AllocConsole failed");
+// Git Bash starts a program with Ctrl+C turned off, which every process that this starts takes
+// from it, so that no SIGINT would reach the command.
+kernel32.SetConsoleCtrlHandler(0n, 0);
 user32.ShowWindow(kernel32.GetConsoleWindow(), SW_HIDE);
 const child = Bun.spawn(process.argv.slice(2), {
   env: { ...process.env, ...commandEnv },
