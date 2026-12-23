@@ -13,7 +13,9 @@
  * @decision .agents/decisions/261121_034144-watching-the-parent-directory.md
  */
 import { type FSWatcher, statSync, watch } from "node:fs";
+import { copyFile, rm } from "node:fs/promises";
 import { basename, dirname, extname, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { cutMessage } from "./errors.ts";
 import { buildFirmware } from "./firmware.ts";
 import type { LogEntry } from "./log.ts";
@@ -105,6 +107,9 @@ export interface WatchOptions {
  * goes on; a reload that fails logs `reload failed: <message>`, with at most 16,384 characters of
  * the message, and watching goes on.
  *
+ * An edited manifest counts until a reload takes it in full: one that can't be read, that the rack
+ * refuses, or that a device's failure keeps from applying whole is brought again at each change.
+ *
  * @param running The rack to reload.
  * @param options Directory, manifest path, which changes count, and logger.
  * @returns A function that stops watching.
@@ -130,6 +135,8 @@ export function watchAndReload(
   let again = false;
   let closed = false;
   let manifestChanged = false;
+  /** Whether no reload has taken the manifest's last edit in full yet. */
+  let manifestDue = false;
   let watcher: FSWatcher | undefined;
   /** The parent's watch, for the base directory's own removal. */
   let parentWatcher: FSWatcher | undefined;
@@ -162,26 +169,37 @@ export function watchAndReload(
       return;
     }
     reloading = true;
-    try {
-      do {
-        again = false;
-        let manifest: RackManifest | undefined;
-        if (manifestChanged && manifestPath !== undefined) {
-          manifestChanged = false;
-          manifest = await importManifest(manifestPath, baseDir);
-          log("info", "the manifest changed; applying it", { manifestPath });
-        }
-        const results = await running.reload(manifest);
-        if (results.length === 0) log("info", "reload: no firmware changed");
-      } while (again && !closed);
-    } catch (error) {
-      // Cut before it is joined, as the line of a failed operation cuts its error's message.
-      // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
-      const message = cutMessage(String(error instanceof Error ? error.message : error));
-      log("error", `reload failed: ${message}`);
-    } finally {
-      reloading = false;
+    do {
+      again = false;
+      try {
+        await reloadOnce();
+      } catch (error) {
+        // Cut before it is joined, as the line of a failed operation cuts its error's message.
+        // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+        const message = cutMessage(String(error instanceof Error ? error.message : error));
+        log("error", `reload failed: ${message}`);
+      }
+    } while (again && !closed);
+    reloading = false;
+  };
+
+  // The device files on disk are those that the edited manifest means, so while the rack refuses
+  // it, no reload applies them as the manifest before had them.
+  const reloadOnce = async () => {
+    let manifest: RackManifest | undefined;
+    const edited = manifestChanged;
+    manifestChanged = false;
+    manifestDue ||= edited;
+    if (manifestDue && manifestPath !== undefined) {
+      manifest = await importManifest(manifestPath, baseDir);
+      const what = edited
+        ? "the manifest changed; applying it"
+        : "applying the edited manifest again";
+      log("info", what, { manifestPath });
     }
+    const results = await running.reload(manifest);
+    if (manifest !== undefined) manifestDue = results.some((result) => result.error !== undefined);
+    if (results.length === 0) log("info", "reload: no firmware changed");
   };
 
   const due = () => {
@@ -307,6 +325,9 @@ function goneReason(dir: string): string | undefined {
   }
 }
 
+/** How often each bundle of a manifest failed as it ran, by the bundle's path. */
+const failedRuns = new Map<string, number>();
+
 /**
  * Imports an edited manifest file. Bun 1.4.4 keeps returning its first copy of a module, even
  * for a URL with a new query, so the manifest is bundled like firmware: an edit gives the bundle
@@ -314,11 +335,26 @@ function goneReason(dir: string): string | undefined {
  * `import.meta` paths of its own source, as firmware does, so a manifest that reads a file next
  * to it reads the same file as when the rack started.
  *
- * @throws Error when the file does not build or does not default-export a rack().
+ * Bun also keeps the error of a module that failed as it ran, such as for a file that it reads and
+ * that wasn't there. So the same bundle runs again from a copy, which goes once it ran.
+ *
+ * @throws Error when the file does not build or does not default-export a rack(), and what the
+ *   manifest throws as it runs.
  */
 async function importManifest(manifestPath: string, baseDir: string): Promise<RackManifest> {
-  const bundle = await buildFirmware(manifestPath, baseDir);
-  const manifest = ((await import(bundle.url)) as { default?: unknown }).default;
+  const { path } = await buildFirmware(manifestPath, baseDir);
+  const failures = failedRuns.get(path) ?? 0;
+  const from = failures === 0 ? path : `${path.slice(0, -extname(path).length)}-${failures}.js`;
+  if (from !== path) await copyFile(path, from);
+  let manifest: unknown;
+  try {
+    ({ default: manifest } = (await import(pathToFileURL(from).href)) as { default?: unknown });
+  } catch (error) {
+    failedRuns.set(path, failures + 1);
+    throw error;
+  } finally {
+    if (from !== path) await rm(from, { force: true });
+  }
   if (!isRackManifest(manifest))
     throw new Error(`${manifestPath} does not default-export a rack()`);
   return manifest;

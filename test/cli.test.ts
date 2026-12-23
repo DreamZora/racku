@@ -568,6 +568,27 @@ describe("rack dev", () => {
     expect(cli.output).not.toMatch(/(web|counter) swapped/);
   });
 
+  // The manifest and the files that it names are saved one after the other, in any order.
+  // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
+  test("applies an edited manifest that names a device file which isn't there yet, once it is", async () => {
+    const created = await app();
+    const cli = run(["dev"], created.dir);
+    await cli.panelUrl();
+    await cli.waitFor(/watching /);
+    const last = '    1: slot("./devices/counter.ts"),\n';
+    expect(MANIFEST).toContain(last);
+    await created.write(
+      "rack.ts",
+      MANIFEST.replace(last, `${last}    9: slot("./devices/late.ts"),\n`),
+    );
+    await cli.waitFor(/reload failed: .*late\.ts/);
+    await created.write(
+      "devices/late.ts",
+      'import { device } from "racku";\nexport default device({ model: "late", powerOn: () => ({}) });\n',
+    );
+    await cli.waitFor(/\[rack\] info late plugged in at U9/);
+  });
+
   // An edited manifest is bundled before rack dev imports it again, and keeps the import.meta of
   // its own file, as it had when the rack started.
   test("applies an edited manifest that reads a file next to it", async () => {

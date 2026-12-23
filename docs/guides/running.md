@@ -32,6 +32,7 @@ A program written in Bun can instead run a rack inside itself with `start()`, wi
 
 - **When:** a reload starts 100 ms after the last change, and at most 1 s after the first, so that changes that never pause don't hold it off. One reload runs at a time, and the changes made during one start one more after it.
 - **Failures:** a device that fails to build keeps running its old firmware, and a reload that fails logs `reload failed`. Watching goes on.
+- **An edited manifest** counts until a reload takes it whole, and each change brings it again until then: after it failed to build or threw as it ran, after the rack refused it, such as for a device file that isn't there yet, and after a device that it plugs or replaces failed. While the manifest can't run, or the rack refuses it, the changes of device files wait with it, since they can be meant for it.
 - **A removed base directory:** watching stops, the log errors `stopped watching <dir>: it was removed`, and the rack runs on until it is stopped.
 - **A watch that can't start,** such as at the system's limit of watches, logs `cannot watch <dir>`, and the rack runs on; `rack ctl reload` applies changes.
 

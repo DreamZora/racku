@@ -6,12 +6,12 @@
  * @decision .agents/decisions/261120_221450-watching-outside-files.md#tests
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
-import { type LogEntry, RackError } from "racku";
+import { type LogEntry, RackError, type RackManifest, type ReloadResult } from "racku";
 import { DEBOUNCE_MS, isDeviceFileOrJson, MAX_WAIT_MS, watchAndReload } from "../src/dev.ts";
-import { WINDOWS, waitFor } from "./fixtures/app.ts";
+import { type TempApp, tempApp, WINDOWS, waitFor } from "./fixtures/app.ts";
 
 /** A rack that records when each reload starts, and holds them while `hold` is set. */
 class StubRack {
@@ -188,3 +188,114 @@ describe("watchAndReload", () => {
     expect(failed.message === `reload failed: ${"f".repeat(16_383)}…`).toBe(true);
   }, 10_000);
 });
+
+// @doc docs/guides/running.md#hot-reload-with-rack-dev
+describe("an edited manifest", () => {
+  /**
+   * Watches an app as `rack dev` does, with a rack that keeps the size of each manifest that it
+   * gets, or `undefined`, and answers each reload with the next of `answers`, and then with none.
+   */
+  async function dev(
+    app: TempApp,
+    answers: (ReloadResult[] | RackError)[] = [],
+  ): Promise<{ sizes: (number | undefined)[]; logs: string[] }> {
+    const sizes: (number | undefined)[] = [];
+    const logs: string[] = [];
+    const reload = async (manifest?: RackManifest) => {
+      sizes.push(manifest?.size);
+      const answer = answers.shift() ?? [];
+      if (answer instanceof RackError) throw answer;
+      return answer;
+    };
+    const manifestPath = join(app.dir, "rack.ts");
+    const log = (entry: LogEntry) => logs.push(entry.message);
+    stops.push(watchAndReload({ reload }, { baseDir: app.dir, manifestPath, log }));
+    return { sizes, logs };
+  }
+
+  const manifest = (size: string) => `import { readFileSync } from "node:fs";
+import { rack } from "racku";
+
+export default rack("dev", { size: ${size}, slots: {} });
+`;
+
+  test("is brought again at each change until a reload takes it in full: after one that the rack refuses, and after one in which a device fails", async () => {
+    const app = await tempApp();
+    dirs.push(app.dir);
+    const error = { code: "RACK_HOOK_FAILED", message: "a: powerOn failed" };
+    const { sizes, logs } = await dev(app, [
+      new RackError("RACK_SWAP_REJECTED", "no file"),
+      [{ device: "a", from: null, to: null, mode: "plug", error }] as unknown as ReloadResult[],
+    ]);
+    await app.write("rack.ts", manifest("7"));
+    await waitFor(() => sizes.length === 1);
+    for (const [index, name] of ["a.ts", "b.ts", "c.ts"].entries()) {
+      await app.write(name, "export {};\n");
+      await waitFor(() => sizes.length === index + 2);
+    }
+    expect(sizes).toEqual([7, 7, 7, undefined]);
+    await waitFor(() => logs.at(-1) === "reload: no firmware changed");
+    expect(logs.filter((message) => !message.startsWith("watching "))).toEqual([
+      "the manifest changed; applying it",
+      "reload failed: no file",
+      "applying the edited manifest again",
+      "applying the edited manifest again",
+      "reload: no firmware changed",
+      "reload: no firmware changed",
+    ]);
+  }, 10_000);
+
+  // Bun keeps the error of a module that failed as it ran, so the watcher runs a copy of it.
+  test.each([
+    {
+      what: "fails to build, as one that imports a file that isn't there",
+      size: '(await import("./size.ts")).default',
+      said: "firmware build failed",
+      file: "size.ts",
+      text: "export default 9;\n",
+    },
+    {
+      what: "fails as it runs, as one that reads a file that isn't there",
+      size: 'Number(readFileSync(new URL("./size.txt", import.meta.url), "utf8"))',
+      said: "reload failed: ENOENT",
+      file: "size.txt",
+      text: "9",
+    },
+  ])(
+    "that $what, applies once it is, and until then no other change does",
+    async (given) => {
+      const app = await tempApp();
+      dirs.push(app.dir);
+      const { sizes, logs } = await dev(app);
+      const failures = () => logs.filter((message) => message.includes(given.said)).length;
+      await app.write("rack.ts", manifest(given.size));
+      await waitFor(() => failures() === 1);
+      await app.write("other.ts", "export {};\n");
+      await waitFor(() => failures() === 2);
+      expect(sizes).toEqual([]);
+      await app.write(given.file, given.text);
+      await waitFor(() => sizes.length === 1);
+      expect(sizes).toEqual([9]);
+      const bundles = await readdir(join(app.dir, ".rack", "firmware"));
+      expect(bundles.filter((name) => name.startsWith("rack-"))).toHaveLength(1);
+    },
+    10_000,
+  );
+});
+
+// @doc docs/guides/running.md#hot-reload-with-rack-dev
+test("a change during a reload that fails starts one more after it", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "racku-test-watch-"));
+  dirs.push(dir);
+  const fail: ((error: Error) => void)[] = [];
+  const reload = () => new Promise<ReloadResult[]>((_, reject) => fail.push(reject));
+  stops.push(watchAndReload({ reload }, { baseDir: dir, log: () => {} }));
+  await Bun.write(join(dir, "a.ts"), "export {};\n");
+  await waitFor(() => fail.length === 1);
+  await Bun.write(join(dir, "b.ts"), "export {};\n");
+  // The change's own wait ends while the reload runs.
+  await Bun.sleep(300);
+  fail[0]?.(new Error("on purpose"));
+  await waitFor(() => fail.length === 2);
+  fail[1]?.(new Error("on purpose"));
+}, 10_000);

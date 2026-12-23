@@ -59,7 +59,7 @@ When a scanned rack's plan changes, or `rack dev` sees the manifest change, the 
 - **A change of form,** which the edited manifest, or a scanned rack's `chassis` paths, make, replaces the device as any change does: by a hot swap, a cold swap, or with its group for a contract change, with its state and its [listeners](listeners.md) handed over.
   - Its firmware stays the same, so its result and its record in `history()` name the same firmware before and after, and a device that runs its known-good firmware starts no probation.
   - The device runs in its old form until its new instance serves. When the replacement fails, such as for a configuration that can't cross a process, the device serves on in its old form, `degraded`, and its swaps and resets start it in that form, while `reload()` reports the failure.
-  - Each later reload that compares the devices with the manifest tries the change again: every reload of a scanned rack, and each `reload(manifest)`, as `rack dev` runs one.
+  - Each later reload that compares the devices with the manifest tries the change again: every reload of a scanned rack, and each `reload(manifest)`, as `rack dev` runs one at each change until the edited manifest applies whole.
 - **Under `rack start`:** the plan file decides. A new plan runs only once the file records it, for example after `rack plan --write`.
 - **Restart needed:** renaming the rack, and switching between slots and scanned devices.
 - **From code:** `reload(manifest)` applies an edited manifest the same way.
