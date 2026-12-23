@@ -1,6 +1,6 @@
 # Racks
 
-A rack is one process, and its manifest says which devices it holds: placed in slots by hand, or scanned from directories of device files.
+A rack is one process, with a child process for each instance of a `chassis` device, and its manifest says which devices it holds: placed in slots by hand, or scanned from directories of device files.
 
 ## Placing devices by hand
 

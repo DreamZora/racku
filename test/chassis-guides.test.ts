@@ -383,6 +383,7 @@ export default device({
   // Linux only: whether a terminal that a session's leader opens becomes its controlling terminal
   // is the system's own, and no one has probed macOS for it.
   // @doc docs/guides/running.md#the-processes-of-chassis-devices
+  // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261210_142909-chassis-processes.md#the-racks-life
   test.skipIf(process.platform !== "linux")(
     "on Linux, a chassis device has no terminal, and one that it opens becomes its process's own, whose interrupt ends the programs that the device started, unless it opens it with O_NOCTTY",

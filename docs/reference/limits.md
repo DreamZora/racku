@@ -91,7 +91,7 @@ See [The HTTP panel](../guides/http.md).
 | Builds of firmware whose relative imports Bun reports missing while their files are on disk | 4 attempts, 10 ms apart | The error of the last one. |
 | Symbolic links that the imports of a device file go through, such as one to a directory of shared code | A build can follow one as the first build that went through it did, since Bun keeps where such a link led for the life of its process | After such a link changes, start the rack again. The links on the way to the device file itself are followed anew at each build. |
 | Macros in a device file's imports | none | The build fails, with Bun's "Macros are disabled". |
-| Memory of a device | none of its own: its Worker shares the rack's process, and Bun 1.4.4 doesn't apply a Worker's `resourceLimits` | A device that exhausts memory can end the rack's process, which its service manager then starts again. |
+| Memory of a device | none of its own: a `sled` device's Worker shares the rack's process, and Bun 1.4.4 doesn't apply a Worker's `resourceLimits`; a `chassis` device's process gets no limit of racku's | A device that exhausts the machine's memory can end the rack's process, which its service manager then starts again. |
 
 See [Faults and overload](../guides/faults.md), [Updates](../guides/updates.md#history), and [events()](reports.md#events).
 
@@ -133,7 +133,7 @@ A message near these bounds, or past the one of objects and keys, takes time:
 
 A `chassis` device's process gets the instance's environment without the variables of Bun's options, `BUN_OPTIONS` and those whose names start with `BUN_INSPECT`, and the rack's working directory. It runs without Bun's no-orphans mode, even when the rack's environment turns the mode on. It reads neither the `.env` nor the `bunfig.toml` of the rack's working directory, and gets none of the Bun options of the rack's command line or of `BUN_OPTIONS`, such as `--preload` or `--inspect`, so a debugger attached to the rack doesn't reach it: debug a device as `sled`. The processes that its device starts get none of those variables either, unless the device passes them, where a Bun process that a `sled` device starts gets the rack's.
 
-A `chassis` device's process ignores SIGINT, SIGTERM, and SIGHUP, and on Windows Ctrl+C and Ctrl+Break, which a service manager, or the rack's console, can send every process of the rack: the rack stops its devices in order, and a second signal ends it at once. On Linux and macOS, the process leads a session of its own, without a terminal, so Ctrl-C in a terminal reaches the rack and not the process, nor what its device starts.
+A `chassis` device's process ignores SIGINT, SIGTERM, and SIGHUP, and on Windows Ctrl+C and Ctrl+Break, which a service manager, or the rack's console, can send every process of the rack: the rack stops its devices in order, and a second signal ends it at once. On Linux and macOS, the process leads a session of its own, without a terminal, so Ctrl-C in a terminal reaches the rack and not the process, nor what its device starts. On Linux, a terminal that the device opens, such as a serial port, becomes the process's own unless the device opens it with `O_NOCTTY`, and an interrupt on its line then ends the programs that the device started.
 
 ## Dropped messages
 
