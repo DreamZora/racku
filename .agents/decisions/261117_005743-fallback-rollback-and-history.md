@@ -133,6 +133,7 @@ Status: accepted
   - Every build goes through `#build`, which records the bundles this rack built.
   - `#collectGarbage` runs at the end of each management operation, in the queue, so it never deletes a bundle that an operation has built and not yet booted.
 - **Tests:** `test/safety.test.ts`. Ten parts of the implementation were each taken out in turn, and each time at least one test failed.
+- **The form of earlier firmware**, since 2026-12-23, by [the decision on the code that the manifest or a plug puts in a child process](261222_235822-new-instances-in-the-declared-form.md#which-form-a-new-instance-starts-in): the known-good firmware of a device has the form in which the device ran it last, `KnownGood` in `src/rack.ts`, in which a fallback starts it, and a rollback starts firmware in the form that it was given with its device.
 
 ## Confirmation
 

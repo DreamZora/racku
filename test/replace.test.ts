@@ -281,7 +281,7 @@ describe("contract changes", () => {
     );
   });
 
-  // Each member of the group reads its new firmware, and starts, in its slot's form.
+  // Each member of the group reads its new firmware, and starts, in the form that the manifest gives.
   // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
   test("a contract change replaces chassis members of the group in their form, and the provider's state crosses with it", async () => {
     const created = await app({ "devices/store.ts": STORE, "devices/client.ts": CLIENT });

@@ -300,3 +300,14 @@ In `bun test`, with the rack's process id as the witness of where code loads:
 - **Accepted by the Agent, 2026-12-23**, on the user's words of 2026-12-22, quoted above, "A和C你自己决定做好记录就行", and under [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md), after round 3 of the new count, whose reviewer held that its findings leave the rule as it is, so that no further round is needed. The Agent made them, as that round's entry says. No question is open.
   - It weighed once more what the rule costs: a device that the manifest gives `sled` can come back `chassis` outside a reload, or a swap of it be refused, when its file was once given a child process. That is visible, in `status()` or in the operation's error, and a reload, or a plug with `form: "sled"`, ends it. What the rule prevents is a fault in native code that ends the whole rack, which nothing undoes.
   - The choice of a new count for its rounds, by [When the user doesn't answer a question in time](261216_235108-the-agent-chooses-when-the-user-doesnt-answer.md), stays open to the user, as "The count of the rounds" says. So does this acceptance.
+## Implementation
+
+- Built on 2026-12-23, on `chassis-form`.
+- `src/forms.ts`, `CodeForms`: `give()` records what the manifest or a plug gives a device with its file and firmware, `choose()` is [the rule](#which-form-a-new-instance-starts-in)'s four steps and what they record, and `keep()` drops what neither the rack nor its history holds. `PATHS_KEPT` is the bound on the files' paths.
+- `src/rack.ts`:
+  - `Slot.declared` has what the device was given last, beside `Slot.form`, the form of its instance, and `KnownGood.form` the form in which known-good firmware ran last, which `#startProbation()` brings up to date.
+  - `#prepare()`, `#beginChange()`, `#plug()`, and `#plugSlot()` give the forms. `Change.compared` names the devices that a reload compares with the manifest, so that one of the hot-plug devices alone leaves the others' forms and firmware; nor does it give anything to a device that it leaves out.
+  - `#formFor()` picks the form at a reload, a swap, a restart, a contract change, and a rollback, before the new firmware is read. `#reset()`, `#rollBackCold()`, and the consumers of a restart's `cascade` take the slot's, and `#fallBack()` and `#fallBackGroup()` that of `KnownGood`.
+  - `#scanHotplug()` has a chassis path cover a hot-plug file by its path through its directory, beside its key.
+- Tests: `test/given-forms.test.ts`, and the tests of `test/changes.test.ts`, `test/safety.test.ts`, and `test/hotplug.test.ts` that [Tests](#tests) has change.
+- The documentation that [Impact](#impact) lists.

@@ -416,7 +416,7 @@ describe("the form at each load of a device", () => {
   // @doc docs/reference/api.md#the-rack-handle
   // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
-  test("a rollback after a swap reads the earlier firmware in a child process, and starts it in the slot's form", async () => {
+  test("a rollback after a swap reads the earlier firmware in a child process, and starts it in one", async () => {
     const { running, rec } = await startRack({
       slots: { 1: slot(NATIVE, { name: "nat", form: "chassis" }) },
     });

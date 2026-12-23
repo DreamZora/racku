@@ -11,7 +11,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, rename, rm, stat, symlink, unlink } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { type RackHandle, type RackManifest, rack, slot, start } from "racku";
+import { type RackHandle, type RackManifest, type RackSpec, rack, slot, start } from "racku";
 import { memkv } from "racku/std";
 import { compileRack } from "../src/compile.ts";
 import { planRack, reloadHotplug } from "../src/rack.ts";
@@ -988,6 +988,7 @@ describe("hot-plug directories that a chassis path covers", () => {
   // scans no devices, took the form of the file that the spec named at the last full scan, and so
   // ran the file of the new release in the rack's process.
   // @decision .agents/decisions/261211_025602-chassis-details.md#forms-in-a-scanned-rack
+  // @decision .agents/decisions/261222_235822-new-instances-in-the-declared-form.md#hot-plug-files-and-chassis-paths
   test("a hot-plug file that a spec in devices gives chassis stays chassis once the hot-plug directory is a symbolic link that leads to a new release, at the reload of hot-plug devices alone too", async () => {
     const app = await tempApp();
     apps.push(app);
@@ -1022,34 +1023,99 @@ describe("hot-plug directories that a chassis path covers", () => {
     }
   });
 
-  // A chassis path covers a file by its real path, as rack compile keys it, so for a hot-plug
-  // directory that is a symbolic link, the path where the link leads covers its files, and the
-  // directory's own path covers none, without a warning, as for a hot-plug directory's path.
-  // @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+  // A chassis path covers a hot-plug file by the path through which the rack found it, wherever the
+  // directory leads, beside its real path, by which it covers every other file.
+  // @decision .agents/decisions/261222_235822-new-instances-in-the-declared-form.md#hot-plug-files-and-chassis-paths
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-chassis-path-that-covers-nothing
-  test("for a hot-plug directory that is a symbolic link, the path where the link leads covers its files, and the directory's own path covers none, without a warning", async () => {
+  test("for a hot-plug directory that is a symbolic link, a chassis path that is the directory, holds it, or lies in it covers its files, inside the base directory and outside it, and so does the path where the link leads inside, without a warning", async () => {
+    const app = await tempApp();
+    const elsewhere = await tempApp();
+    apps.push(app, elsewhere);
+    for (const { write } of [app, elsewhere]) {
+      await write("connectors.ts", CONNECTORS);
+      await write("real-plugins/upper.ts", tool("upper", "text.toUpperCase()"));
+    }
+    await app.write("devices/host.ts", HOST);
+    for (const [place, paths] of [
+      [app.dir, ["plugins", "plugins/upper.ts", "real-plugins", "."]],
+      [elsewhere.dir, ["plugins", "plugins/upper.ts", "."]],
+    ] as const) {
+      const type = WINDOWS ? "junction" : "dir";
+      await symlink(join(place, "real-plugins"), join(app.dir, "plugins"), type);
+      for (const chassis of [[], ...paths.map((path) => [path])]) {
+        const { running, rec } = await startRack({ ...SPEC, chassis }, { baseDir: app.dir });
+        expect([place, chassis, forms(running)]).toEqual([
+          place,
+          chassis,
+          {
+            upper: chassis.length === 0 ? "sled" : "chassis",
+            host: chassis[0] === "." ? "chassis" : "sled",
+          },
+        ]);
+        expect(await host(running).run("upper", "Hi")).toBe("HI");
+        const warnings = rec.logs.filter((entry) => entry.message.startsWith("chassis path "));
+        expect(warnings).toEqual([]);
+        await running.stop();
+      }
+      await unlink(join(app.dir, "plugins"));
+    }
+  });
+
+  // The key of a file in node_modules starts with ~/, and the app's own chassis paths cover no such
+  // file by its key.
+  // @decision .agents/decisions/261222_235822-new-instances-in-the-declared-form.md#hot-plug-files-and-chassis-paths
+  test("for a hot-plug directory inside node_modules, a chassis path that is the directory, holds it, or lies in it covers its files", async () => {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write("connectors.ts", CONNECTORS);
+    await app.write("devices/host.ts", HOST);
+    await app.write("node_modules/acme/connectors.ts", CONNECTORS);
+    await app.write("node_modules/acme/plugins/upper.ts", tool("upper", "text.toUpperCase()"));
+    const hotplug = ["./node_modules/acme/plugins"];
+    for (const [path, form] of [
+      ["devices/none", "sled"],
+      ["node_modules/acme/plug", "sled"],
+      ["node_modules/acme/plugins", "chassis"],
+      ["node_modules/acme/plugins/upper.ts", "chassis"],
+      ["node_modules", "chassis"],
+      [".", "chassis"],
+    ] as const) {
+      const { running, rec } = await startRack(
+        { ...SPEC, hotplug, chassis: [path] },
+        { baseDir: app.dir },
+      );
+      expect([path, forms(running)]).toEqual([
+        path,
+        { upper: form, host: path === "." ? "chassis" : "sled" },
+      ]);
+      expect(await host(running).run("upper", "Hi")).toBe("HI");
+      const warnings = rec.logs.filter((entry) => entry.message.startsWith("chassis path "));
+      expect(warnings.map((entry) => entry.data)).toEqual(form === "sled" ? [{ path }] : []);
+      await running.stop();
+    }
+  });
+
+  // The cover through the directory is the hot-plug device's alone.
+  // @decision .agents/decisions/261222_235822-new-instances-in-the-declared-form.md#hot-plug-files-and-chassis-paths
+  test("a spec in devices gives a file its own form beside the hot-plug device that a chassis path covers through a directory that is a symbolic link, and a reload replaces neither", async () => {
     const app = await tempApp();
     apps.push(app);
     await app.write("connectors.ts", CONNECTORS);
     await app.write("devices/host.ts", HOST);
     await app.write("real-plugins/upper.ts", tool("upper", "text.toUpperCase()"));
-    await symlink(join(app.dir, "real-plugins"), join(app.dir, "plugins"), "dir");
-    const warnings = (rec: Recorder) =>
-      rec.logs.filter((entry) => entry.message.startsWith("chassis path "));
-    const named = await startRack({ ...SPEC, chassis: ["plugins"] }, { baseDir: app.dir });
-    expect(forms(named.running)).toEqual({ upper: "sled", host: "sled" });
-    expect(warnings(named.rec)).toEqual([]);
-    await named.running.stop();
-    for (const chassis of [["real-plugins"], ["."]]) {
-      const led = await startRack({ ...SPEC, chassis }, { baseDir: app.dir });
-      expect([chassis, forms(led.running)]).toEqual([
-        chassis,
-        { upper: "chassis", host: chassis[0] === "." ? "chassis" : "sled" },
-      ]);
-      expect(await host(led.running).run("upper", "Hi")).toBe("HI");
-      expect(warnings(led.rec)).toEqual([]);
-      await led.running.stop();
-    }
+    const type = WINDOWS ? "junction" : "dir";
+    await symlink(join(app.dir, "real-plugins"), join(app.dir, "plugins"), type);
+    const spec: RackSpec = {
+      ...SPEC,
+      devices: ["./devices", slot("./real-plugins/upper.ts", { name: "big", form: "sled" })],
+      roots: ["host", "big"],
+      chassis: ["plugins"],
+    };
+    const { running } = await startRack(spec, { baseDir: app.dir, plan: false });
+    const both = { upper: "chassis", big: "sled", host: "sled" };
+    expect(forms(running)).toEqual(both);
+    for (let i = 0; i < 2; i++) expect(await running.reload(rack("test", spec))).toEqual([]);
+    expect(forms(running)).toEqual(both);
   });
 
   test(". runs the fixed devices and the hot-plug devices chassis", async () => {

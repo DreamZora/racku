@@ -1116,13 +1116,14 @@ describe("active rollback", () => {
   });
 });
 
-// A change of form keeps the firmware, and a fallback and a rollback restore code only: each new
-// instance starts in the form of the instance that the slot runs, or ran last.
+// A change of form keeps the firmware. A rollback restores code only, and starts it in the form that
+// the manifest gives the device, and a fallback starts the known-good firmware as it ran.
 // @doc docs/guides/updates.md#fallback
 // @doc docs/guides/updates.md#rollback
 // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
 // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#tests
+// @decision .agents/decisions/261222_235822-new-instances-in-the-declared-form.md#which-form-a-new-instance-starts-in
 describe("changes of form", () => {
   /**
    * The counter's rack, with the counter in `form`. Each rack starts with its form stated, so that
@@ -1141,7 +1142,7 @@ describe("changes of form", () => {
     expect([process.pid, before]).not.toContain(status?.pid);
   };
 
-  test("a change of form alone of a device on its known-good firmware starts no probation, a reload of its file starts the new firmware in the slot's form, and a change of form alone of a device on probation starts its probation again", async () => {
+  test("a change of form alone of a device on its known-good firmware starts no probation, a reload of its file starts the new firmware in the form that the manifest gave last, and a change of form alone of a device on probation starts its probation again", async () => {
     const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
     const { running } = await startRack(formRack("sled"), { baseDir: created.dir });
     const v1 = counterStatus(running)?.firmware ?? null;
@@ -1169,7 +1170,7 @@ describe("changes of form", () => {
 
   // A restart rebuilds the device from its file, which holds v2 throughout, so the restart keeps
   // the firmware once the device runs v2 again.
-  test("after a change of form alone, and after a restart, rollback without to starts the firmware that the device ran before its current one, in the slot's form", async () => {
+  test("after a change of form alone, and after a restart, rollback without to starts the firmware that the device ran before its current one, in the form that the manifest gave the device last", async () => {
     const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
     const { running } = await startRack(formRack("sled"), { baseDir: created.dir });
     const v1 = counterStatus(running)?.firmware ?? null;
@@ -1201,33 +1202,59 @@ describe("changes of form", () => {
     ]);
   });
 
-  test("after an update that changes a device's file and its form together, a crash on probation falls back to the earlier firmware in the new form", async () => {
+  test.each([
+    ["sled", "chassis"],
+    ["chassis", "sled"],
+  ] as const)(
+    "after an update that changes a device's file, and its form from %s to %s, a crash on probation falls back to the earlier firmware in the form that it ran in, and the next reload of the manifest tries both again",
+    async (before, after) => {
+      const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
+      const { running } = await startRack(formRack(before), { baseDir: created.dir });
+      const v1 = counterStatus(running)?.firmware ?? null;
+      await created.write("devices/counter.ts", counter("v2", { crashOnInc: true }));
+      const results = await running.reload(rack("test", formRack(after)));
+      const v2 = counterStatus(running)?.firmware ?? null;
+      expect(rows(results)).toEqual([["counter", v1, v2, "hot"]]);
+      expect(counterStatus(running)?.form ?? "sled").toBe(after);
+      expect(counterStatus(running)?.knownGood).toBe(v1);
+      await inc(running).catch(() => undefined);
+      await waitFor(
+        () =>
+          counterStatus(running)?.firmware === v1 && counterStatus(running)?.state === "degraded",
+      );
+      expect(counterStatus(running)?.form ?? "sled").toBe(before);
+      expect(await inc(running)).toEqual({ n: 1, version: "v1" });
+      const newest = await waitFor(() => {
+        const [record] = running.history("counter");
+        return record?.cause === "fallback" && record;
+      });
+      expect([newest.mode, newest.from, newest.to, newest.ok]).toEqual(["restart", v2, v1, true]);
+      expect(rows(await running.reload(rack("test", formRack(after))))).toEqual([
+        ["counter", v1, v2, "hot"],
+      ]);
+      expect(counterStatus(running)?.form ?? "sled").toBe(after);
+    },
+  );
+
+  // Its form alone changed since, so the known-good firmware ran in the new one last.
+  test("after a change of form alone, a crash on probation of a later update falls back in the new form", async () => {
     const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
     const { running } = await startRack(formRack("sled"), { baseDir: created.dir });
     const v1 = counterStatus(running)?.firmware ?? null;
+    await running.reload(rack("test", formRack("chassis")));
     await created.write("devices/counter.ts", counter("v2", { crashOnInc: true }));
-    const results = await running.reload(rack("test", formRack("chassis")));
-    const v2 = counterStatus(running)?.firmware ?? null;
-    expect(rows(results)).toEqual([["counter", v1, v2, "hot"]]);
-    expectChassis(running);
-    expect(counterStatus(running)?.knownGood).toBe(v1);
+    await running.reload();
     const updated = counterStatus(running)?.pid;
-    await inc(running);
+    await inc(running).catch(() => undefined);
     await waitFor(
       () => counterStatus(running)?.firmware === v1 && counterStatus(running)?.state === "degraded",
     );
     expectChassis(running, updated);
-    expect(await inc(running)).toEqual({ n: 1, version: "v1" });
-    const newest = await waitFor(() => {
-      const [record] = running.history("counter");
-      return record?.cause === "fallback" && record;
-    });
-    expect([newest.mode, newest.from, newest.to, newest.ok]).toEqual(["restart", v2, v1, true]);
   });
 
-  // A cold replacement starts each device of its group in the slot's form too: a rollback of a
-  // device that declares swap: "cold", a fallback of a group, and the restart of a cold consumer
-  // that a restart of its provider takes along.
+  // The devices that a cold replacement starts run chassis too: in a rollback of a device that
+  // declares swap: "cold", in a fallback of a group, and in the restart of a cold consumer that a
+  // restart of its provider takes along.
   test('a rollback of a chassis device that declares swap: "cold" starts the earlier firmware chassis', async () => {
     const created = await app({
       "devices/base.ts": BASE,

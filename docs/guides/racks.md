@@ -55,8 +55,8 @@ export default rack("app", {
 - **`roots`** names the models the rack starts on its own. Everything else starts only when something needs it, such as the models that a panel's routes name.
 - **`hotplug`** names directories whose devices start on their own, and come and go with their files while the rack runs, as [Hot-plug devices](hotplug.md) describes.
 - **`chassis`** names paths of directories and device files, relative to the base directory and inside it, whose device files run `chassis`, as [Placing devices by hand](#placing-devices-by-hand) describes the form, those of hot-plug directories included; `.` names them all. A spec in `devices` with `form: "chassis"` makes its file `chassis` too.
-  - A file has one form, in which the rack reads it as it plans, and runs every model of it, every variant, and every instance, own copies included.
-  - A path covers the app's own files, by their real paths, so a symbolic link counts where it leads. It covers no file in `node_modules` or outside the base directory, such as racku's standard devices and the devices of packages, which only a spec's `form` makes `chassis`.
+  - A file has one form, in which the rack reads it as it plans, and runs every model of it, every variant, and every instance, own copies included. A hot-plug device whose file a path covers only through its [hot-plug directory](hotplug.md#hot-plug-directories) can run beside them in another.
+  - A path covers the app's own files, by their real paths, so a symbolic link counts where it leads, and the files of a hot-plug directory also by their paths through it, wherever a link leads. It covers no file in `node_modules` or outside the base directory, such as racku's standard devices and the devices of packages, which only a spec's `form` makes `chassis`.
   - Specs of one file that give it both forms, and a spec with `form: "sled"` of a file that a path covers, fail the start with `RACK_MANIFEST`. A path that covers no device file warns in the log, and the devices meant for it run `sled`, unless it is a hot-plug directory, lies in one, or holds one, whose files can come later.
 
 ## Shared instances and own copies

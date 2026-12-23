@@ -12,7 +12,15 @@ import { rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { type RackHandle, type RackSpec, rack, type SlotStatus, slot } from "racku";
 import { reloadHotplug } from "../src/rack.ts";
-import { errorOf, type TempApp, tempApp, useRacks, WINDOWS, waitFor } from "./fixtures/app.ts";
+import {
+  codeOf,
+  errorOf,
+  type TempApp,
+  tempApp,
+  useRacks,
+  WINDOWS,
+  waitFor,
+} from "./fixtures/app.ts";
 import { HOST, host, CONNECTORS as TOOLS, tool } from "./fixtures/tools.ts";
 
 const startRack = useRacks();
@@ -596,8 +604,9 @@ describe("changes of form", () => {
   // child fails powerOn: by a hot swap before the switch, and by a cold swap after the old instance
   // stopped, which starts the old firmware again in the form that it ran in.
   // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261222_235822-new-instances-in-the-declared-form.md#which-form-a-new-instance-starts-in
   test.each(["hot", "cold"] as const)(
-    "a change of form whose new instance can't start, by a %s swap, leaves the device serving in its form, which its swaps and resets keep, reload() reports the failure, and each reload that brings the manifest tries it again",
+    "a change of form whose new instance can't start, by a %s swap, leaves the device serving in its form, which its resets keep, and each reload that brings the manifest, each swap, and each restart tries it again, and fails",
     async (swap) => {
       const created = await app({ "devices/keeper.ts": keeper(swap) });
       const config = { onlyIn: process.pid };
@@ -614,10 +623,15 @@ describe("changes of form", () => {
       const failed = statusOf(running);
       expect([failed.state, "form" in failed, "pid" in failed]).toEqual(["degraded", false, false]);
       expect(await keep(running)).toEqual({ n: 2, pid: process.pid });
-      // A swap, and a reset after a crash, start their instances in the form that serves.
-      await running.swap("keeper");
-      expect([statusOf(running).state, "form" in statusOf(running)]).toEqual(["online", false]);
+      // A swap and a restart start the form that the manifest gives, and fail as the reload did; a
+      // reset after a crash starts the form that serves.
+      expect(await codeOf(running.swap("keeper"))).toBe("RACK_HOOK_FAILED");
       expect(await keep(running)).toEqual({ n: 3, pid: process.pid });
+      // A restart hands no state over, also when it brings the old instance's firmware back.
+      expect(await codeOf(running.restart("keeper"))).toBe("RACK_HOOK_FAILED");
+      expect(await keep(running)).toEqual({ n: 1, pid: process.pid });
+      const still = statusOf(running);
+      expect([still.state, "form" in still]).toEqual(["degraded", false]);
       await running.injectFault("keeper", "crash");
       await waitFor(() => statusOf(running).crashes === 1 && statusOf(running).state === "online");
       expect("form" in statusOf(running)).toBe(false);

@@ -85,12 +85,14 @@ export interface ScannedRackSpec {
    * whose device files run `chassis`, each instance in a child process of its own, those of
    * hot-plug directories included; `.` covers every one. They cover the app's own files only, by
    * their real paths: not a standard device, a device of a package, or a file in `node_modules`,
-   * whose spec takes `form` instead. A spec of a covered file that gives `form: "sled"` fails the
-   * start with `RACK_MANIFEST`, as do specs of one file that give it different forms. A path that
-   * covers no device file warns in the log.
+   * whose spec takes `form` instead. A hot-plug device's file they cover also by its path through
+   * its hot-plug directory, wherever a symbolic link leads. A spec of a file covered by its real
+   * path that gives `form: "sled"` fails the start with `RACK_MANIFEST`, as do specs of one file
+   * that give it different forms. A path that covers no device file warns in the log.
    *
    * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
    * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+   * @decision .agents/decisions/261222_235822-new-instances-in-the-declared-form.md#hot-plug-files-and-chassis-paths
    */
   chassis?: readonly string[];
   /** Models that start of their own accord, an HTTP panel among them. */
