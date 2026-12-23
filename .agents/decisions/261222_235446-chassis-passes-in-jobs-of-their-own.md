@@ -131,3 +131,16 @@ Status: accepted
 - `scripts/test-chassis.ts`: `LEFT_OUT` holds the nine entries, and `each`, `fillsOf()`, `isCaseOf()`, `tableBefore()`, and `writesFill()` are gone.
 - The tests that state a form where their racks start: seven of a change of form and the one of a contract change in `test/changes.test.ts`, three in `test/safety.test.ts`, and one in `test/listeners.test.ts`, each `form: "sled"`, or `chassis: []` in a scanned rack; and of a `sled` device, the one of `test/control-channel.test.ts` and the three cases of the one of `test/reset.test.ts`, whose comments name their counterparts in `test/chassis.test.ts`.
 - Tests: `test/bun-version.test.ts` holds the jobs' names, runners, and Bun versions; the `describe` "CI" of `test/test-chassis.test.ts` their keys, steps, conditions, and bounds, under `@doc README.md#development`; and `test/forms.test.ts` the empty `chassis` and the refusal of a form stated late.
+- The first run of `check.yml` with the seven jobs, 51430539769, at `9159710` on 2026-12-23. The six jobs that got a runner passed:
+
+  | Job | Time | Tests |
+  |---|---|---|
+  | Linux | 12 min 39 s | 2,269 pass, 13 skip, after the type check, the lint, and both gates |
+  | Linux, chassis | 9 min 33 s | each pass 507 pass |
+  | Windows | 10 min 18 s | 2,241 pass, 42 skip |
+  | Windows, chassis | 5 min 49 s | 506 pass, 1 skip |
+  | Linux, latest Bun, 1.5.0 | 12 min | 2,269 pass, 13 skip |
+  | Linux, latest Bun, chassis | 5 min 11 s | 507 pass |
+
+  - The macOS job got no runner, and GitHub cancelled it after 15 minutes.
+  - So no job came near its bound of 20 minutes, or took the 15 at which [Jobs](#jobs) calls for another decision.
