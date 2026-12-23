@@ -13,7 +13,15 @@ import { type LogEntry, RackError, type RackHandle, type SlotStatus } from "rack
 import { bench, stub } from "racku/bench";
 import { Kv } from "racku/std";
 import { resetSeams, setSeams } from "../src/chassis/entries.ts";
-import { codeOf, errorOf, FIXTURES, useTimerWarnings, WINDOWS, waitFor } from "./fixtures/app.ts";
+import {
+  codeOf,
+  errorOf,
+  FIXTURES,
+  LATE_ERROR_CODE,
+  useTimerWarnings,
+  WINDOWS,
+  waitFor,
+} from "./fixtures/app.ts";
 import { Blobs } from "./fixtures/connectors.ts";
 import { processState } from "./fixtures/processes.ts";
 
@@ -530,7 +538,7 @@ describe("injected faults", () => {
 });
 
 // A sled device's Worker runs in the rack's process, which a bench shares with the test runner:
-// the test runner of Bun 1.4.4 and 1.4.5 calls no process.on("uncaughtException") or
+// the test runner of Bun, up to 1.5.0, calls no process.on("uncaughtException") or
 // process.on("unhandledRejection") of such a Worker, the fifth Bun bug under watch, so a device
 // whose own code takes its errors with them crashes on each. Under rack start, the same device
 // takes both and serves on, as test/reset.test.ts holds.
@@ -538,7 +546,7 @@ describe("injected faults", () => {
 // @doc docs/reference/reports.md#the-log
 // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
 describe("a device's own process listeners", () => {
-  test('in a test\'s own process, a sled device whose own code takes its errors with process.on("uncaughtException") and process.on("unhandledRejection") crashes on an error that it throws in a task, and on a rejection that it leaves, each once, with exit code 0, and serves again', async () => {
+  test('in a test\'s own process, a sled device whose own code takes its errors with process.on("uncaughtException") and process.on("unhandledRejection") crashes on an error that it throws in a task, and on a rejection that it leaves, each once, and serves again', async () => {
     const dir = await mkdtemp(join(tmpdir(), "racku-once-"));
     try {
       await using own = await bench("./devices/own-listeners.ts", {
@@ -554,9 +562,9 @@ describe("a device's own process listeners", () => {
       // Bun's report of an error quotes the lines around it, which can hold the other error's
       // text, so its own line names it.
       const [thrown, rejected] = own.faults.map(({ error }) => error.message);
-      expect(thrown).toStartWith("own-listeners: instance exited with code 0: ");
+      expect(thrown).toStartWith(`own-listeners: instance exited with code ${LATE_ERROR_CODE}: `);
       expect(thrown).toContain("error: thrown on purpose");
-      expect(rejected).toStartWith("own-listeners: instance exited with code 0: ");
+      expect(rejected).toStartWith(`own-listeners: instance exited with code ${LATE_ERROR_CODE}: `);
       expect(rejected).toContain("error: rejected on purpose");
       // Neither listener ran: the device logs each error that one takes.
       expect(own.logs.filter((entry) => entry.message.startsWith("took "))).toEqual([]);
@@ -567,13 +575,12 @@ describe("a device's own process listeners", () => {
     }
   }, 20_000);
 
-  // A sled device's Worker ends with code 0 under bun test, by the fifth Bun bug, where a chassis
-  // device's Worker runs under bun in its child and ends with code 1. A Bun release that gives
-  // another code has this expect each release's, by Bun.version.
+  // A sled device's Worker ends under bun test with the code that the release of Bun gives there,
+  // where a chassis device's Worker runs under bun in its child and ends with code 1.
   // @decision .agents/decisions/261216_221231-injected-crashes-and-own-listeners.md#what-an-injected-crash-does
   test.each([
     ["chassis", 1],
-    ["sled", 0],
+    ["sled", LATE_ERROR_CODE],
   ] as const)(
     "an injected crash of a %s device under test whose own code takes uncaught exceptions is a fault with exit code %d, of which the device's listener takes nothing",
     async (form, code) => {
@@ -761,10 +768,10 @@ describe("a chassis device on the bench", () => {
     expect(existsSync(BENCHES)).toBe(false);
   }, 120_000);
 
-  // The test runner of Bun 1.4.4 and 1.4.5 calls no process.on("uncaughtException") of a Worker of
-  // its process, and such a Worker that an uncaught exception ends exits with code 0, the fifth Bun
-  // bug under watch: so a frame that the bridge can't take ends the bridge's Worker in a rack that
-  // a test starts, where under rack start the bridge catches it, as test/chassis.test.ts holds.
+  // The test runner of Bun, up to 1.5.0, calls no process.on("uncaughtException") of a Worker of
+  // its process, the fifth Bun bug under watch: so a frame that the bridge can't take ends the
+  // bridge's Worker in a rack that a test starts, with the code that the release of Bun gives
+  // there, where under rack start the bridge catches it, as test/chassis.test.ts holds.
   // Device code can write to its child's channel on Linux and macOS; on Windows, such a write
   // blocks, as the probes of the processes decision found.
   // @doc docs/reference/reports.md#the-log
@@ -791,7 +798,7 @@ describe("a chassis device on the bench", () => {
       expect(native.faults[0]).toMatchObject({ reset: true, error: { code: "RACK_DEVICE_FAULT" } });
       // Bun ends the error's text with a line break.
       expect(native.faults[0]?.error.message.trimEnd()).toBe(
-        "nat: instance bridge exited with code 0: TypeError: Unable to deserialize data.",
+        `nat: instance bridge exited with code ${LATE_ERROR_CODE}: TypeError: Unable to deserialize data.`,
       );
       expect(native.logs.filter((entry) => / bridge /.test(entry.message))).toEqual([
         {
@@ -803,7 +810,9 @@ describe("a chassis device on the bench", () => {
         },
         expect.objectContaining({
           level: "error",
-          message: expect.stringMatching(/^nat crashed: bridge exited with code 0: TypeError: /),
+          message: expect.stringMatching(
+            new RegExp(`^nat crashed: bridge exited with code ${LATE_ERROR_CODE}: TypeError: `),
+          ),
         }),
       ]);
       // No thread of the rack reaps a process whose bridge's Worker has ended.

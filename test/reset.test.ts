@@ -13,6 +13,7 @@ import {
   Cli,
   codeOf,
   FIXTURES,
+  LATE_ERROR_CODE,
   type Recorder,
   tempApp,
   useControlDir,
@@ -109,20 +110,21 @@ describe("crash resets", () => {
     expect(await running.call("probe.probe", "echo", 1)).toBe(1);
   });
 
-  // A sled device's Worker runs in the rack's process, here the test runner's, which ends one that
-  // an uncaught exception ends with code 0, as the test runner of Bun 1.4.4 and 1.4.5 does, the
-  // fifth Bun bug under watch; outside bun test, the code is 1, as the test under rack start below
-  // holds. In Bun's default mode, a late rejection that nothing handles ends a Worker with code 0,
-  // in a bun test process and outside it, and process.exit(3) with code 3. Bun's report of an error
-  // quotes the lines around it, which can hold another error's text, so its own line names it.
+  // A sled device's Worker runs in the rack's process, here the test runner's, which gives one that
+  // an uncaught exception ends code 0 with Bun 1.4.4 and 1.4.5, the fifth Bun bug under watch, and
+  // code 1 with 1.5.0; outside bun test, the code is 1 with each, as the test under rack start
+  // below holds. In Bun's default mode, a late rejection that nothing handles gives code 0 and 1
+  // likewise, in a bun test process and outside it, and process.exit(3) gives code 3. Bun's report
+  // of an error quotes the lines around it, which can hold another error's text, so its own line
+  // names it.
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
   test.each([
-    ["an uncaught exception", 0, "throw", "error: thrown on purpose"],
-    ["a rejection that nothing handles", 0, "reject", "error: rejected on purpose"],
+    ["an uncaught exception", LATE_ERROR_CODE, "throw", "error: thrown on purpose"],
+    ["a rejection that nothing handles", LATE_ERROR_CODE, "reject", "error: rejected on purpose"],
     ["process.exit(3)", 3, "exit", undefined],
   ] as const)(
-    "in a test's own process, a sled device's crash by %s names exit code %d",
+    "in a test's own process, a sled device's crash by %s names the exit code that Bun gives its Worker",
     async (_label, code, kind, text) => {
       const { running, rec } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });
       await crash(running, kind);
@@ -145,8 +147,9 @@ describe("crash resets", () => {
 
   // The rack's process under rack start isn't a bun test process: a sled device's Worker that an
   // uncaught exception ends exits with code 1 there, and a device's own process listeners take its
-  // errors, where in a test's own process the test runner of Bun 1.4.4 and 1.4.5 gives code 0 and
-  // calls neither listener, as the test above and the bench's test of the same device hold.
+  // errors, where in a test's own process Bun's test runner calls neither listener, up to 1.5.0,
+  // and gives code 0 with 1.4.4 and 1.4.5, as the bench's test of the same device and the test
+  // above hold.
   // @doc docs/reference/reports.md#the-log
   // @doc docs/guides/testing.md#crashes-and-hangs
   // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does

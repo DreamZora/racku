@@ -179,10 +179,10 @@ function takeControl(event: MessageEvent<unknown>): void {
   build = start.build;
   // A failure of the bridge's own, such as a frame from the child that Bun can't take, ends the
   // child and names the crash; an `error` listener would leave the Worker to end all the same.
-  // Under bun test, the test runner of Bun 1.4.4 and 1.4.5 calls neither listener, the fifth Bun
-  // bug under watch: the failure ends this Worker, with code 0, and the main thread takes the path
-  // of a bridge that ends too soon, killing the child's group in the bridge's place on Linux and
-  // macOS, where on Windows the child's host ends its own process as its channel closes.
+  // Under bun test, the test runner of Bun, up to 1.5.0, calls neither listener, the fifth Bun bug
+  // under watch: the failure ends this Worker, and the main thread takes the path of a bridge that
+  // ends too soon, killing the child's group in the bridge's place on Linux and macOS, where on
+  // Windows the child's host ends its own process as its channel closes.
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#a-message-that-its-receiver-cant-take
   // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
   process.on("uncaughtException", fail);

@@ -260,8 +260,8 @@ export const LEFT_OUT: readonly LeftOut[] = [
   {
     file: "test/reset.test.ts",
     title:
-      "in a test's own process, a sled device's crash by an uncaught exception names exit code 0",
-    each: "in a test's own process, a sled device's crash by %s names exit code %d",
+      "in a test's own process, a sled device's crash by an uncaught exception names the exit code that Bun gives its Worker",
+    each: "in a test's own process, a sled device's crash by %s names the exit code that Bun gives its Worker",
     why: FIFTH_BUN_BUG,
     counterpart: {
       file: "test/chassis.test.ts",

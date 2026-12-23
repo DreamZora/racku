@@ -41,6 +41,7 @@ import {
   codeOf,
   errorOf,
   FIXTURES,
+  LATE_ERROR_CODE,
   Recorder,
   ROOT,
   type TempApp,
@@ -700,9 +701,10 @@ describe("standard devices", () => {
 describe("crashes", () => {
   // The device's Worker runs under bun in its own process, not under bun test, even in a test's
   // own process: it exits with code 1 after an uncaught exception, where a sled device's Worker
-  // there exits with code 0, as the test runner of Bun 1.4.4 and 1.4.5 ends it, the fifth Bun bug
-  // under watch. In Bun's default mode, a late rejection that nothing handles ends a Worker with
-  // code 0, and process.exit(3) with code 3, in a bun test process and outside it.
+  // there exits with code 0 with Bun 1.4.4 and 1.4.5, the fifth Bun bug under watch. In Bun's
+  // default mode, a late rejection that nothing handles ends a Worker with code 0 with those two,
+  // and with code 1 with 1.5.0, and process.exit(3) with code 3, in a bun test process and outside
+  // it.
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
   // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
@@ -721,7 +723,9 @@ describe("crashes", () => {
         expect(crashed[0]?.message).toMatch(/^probe crashed: exited with code 1: /);
         expect(crashed[0]?.message).toContain("thrown on purpose");
       } else if (kind === "reject") {
-        expect(crashed[0]?.message).toMatch(/^probe crashed: exited with code 0: /);
+        expect(crashed[0]?.message).toStartWith(
+          `probe crashed: exited with code ${LATE_ERROR_CODE}: `,
+        );
         // Bun's report of the error quotes the lines around it, so its own line names it.
         expect(crashed[0]?.message).toContain("error: rejected on purpose");
       } else {
@@ -1569,7 +1573,7 @@ describe("what the bridge checks of its host", () => {
 });
 
 describe("a frame that the bridge can't take", () => {
-  // Under rack start: the test runner of Bun 1.4.4 and 1.4.5 calls no
+  // Under rack start: the test runner of Bun, up to 1.5.0, calls no
   // process.on("uncaughtException") of a Worker of its own process, the fifth Bun bug under watch,
   // so a rack that a test starts in its process can't show the bridge's catch, as the bench's test
   // of such a frame holds; this test holds the side of rack start, and stays there once a release
