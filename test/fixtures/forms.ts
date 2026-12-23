@@ -132,15 +132,9 @@ function withForm(spec: SlotSpec, form: Form): SlotSpec | undefined {
   }
 }
 
-/** Whether a scanned rack's spec or manifest states a form, by its chassis paths or a spec. */
-function scanStatesForm(
-  chassis: readonly string[] | undefined,
-  devices: ReadonlyArray<string | SlotSpec>,
-): boolean {
-  return (
-    (chassis !== undefined && chassis.length > 0) ||
-    devices.some((entry) => isSlotSpec(entry) && entry.form !== undefined)
-  );
+/** Whether a spec among a scanned rack's devices states a form. */
+function specStatesForm(devices: ReadonlyArray<string | SlotSpec>): boolean {
+  return devices.some((entry) => isSlotSpec(entry) && entry.form !== undefined);
 }
 
 /** A scanned rack's devices, each spec `chassis`; `undefined` when `slot()` refuses one. */
@@ -169,9 +163,10 @@ function chassisDevices(
  *   path covers, such as the standard devices'. Its plan places its devices only as it starts, so
  *   a scanned rack is `chassis` in both passes.
  *
- * A rack that states a form, in the options of a spec or with chassis paths, tests forms itself,
- * and one that the manifest refuses fails as it does on `sled`: both stay as their tests wrote
- * them, and aren't checked.
+ * A rack that states a form tests forms itself: in the options of a spec, or, in a scanned rack,
+ * with `chassis`, whose empty list states `sled` for the files that no spec names. One that the
+ * manifest refuses fails as it does on `sled`. Both stay as their tests wrote them, and aren't
+ * checked.
  *
  * @param spec The rack's spec, as the test gives it to `useRacks()`.
  * @param pass The pass.
@@ -187,7 +182,7 @@ export function convertRack(spec: RackSpec, pass: Pass, baseDir: string): Conver
     return unchanged;
   }
   if (spec.devices !== undefined) {
-    if (scanStatesForm(spec.chassis, spec.devices)) return unchanged;
+    if (spec.chassis !== undefined || specStatesForm(spec.devices)) return unchanged;
     const devices = chassisDevices(spec.devices);
     if (devices === undefined) return unchanged;
     return { spec: { ...spec, devices, chassis: ["."] }, given: { kind: "scanned" } };
@@ -216,7 +211,7 @@ export function convertRack(spec: RackSpec, pass: Pass, baseDir: string): Conver
 export type PlugConversion =
   /** It plugs `spec`, whose device takes `given`. */
   | { spec: SlotSpec; given: GivenSlot | "chassis" }
-  /** The spec states a form, so the rack tests forms itself from now on, unchecked. */
+  /** The spec states a form, which the rack's start had to state. */
   | { spec: SlotSpec; given: "stated" }
   /** The rack refuses the spec, as it does on `sled`. */
   | { spec: unknown; given: undefined };
@@ -263,7 +258,7 @@ export type FormRecord = GivenSlot;
 /** What the switch does with a manifest that a test reloads a rack with. */
 export type ReloadConversion =
   | { manifest: RackManifest; given: Given }
-  /** The manifest states a form, so the rack tests forms itself from now on, unchecked. */
+  /** The manifest states a form, which the rack's start had to state. */
   | { manifest: RackManifest; given: "stated" }
   /** The rack refuses the manifest, as it does on `sled`. */
   | { manifest: unknown; given: undefined };
@@ -289,7 +284,10 @@ export function convertReload(
   if (!isRackManifest(manifest)) return { manifest, given: undefined };
   const { scan } = manifest;
   if (scan !== undefined) {
-    if (scanStatesForm(scan.chassis, scan.devices)) return { manifest, given: "stated" };
+    // A manifest holds an empty list for a rack that gives no chassis paths too.
+    if (scan.chassis.length > 0 || specStatesForm(scan.devices)) {
+      return { manifest, given: "stated" };
+    }
     const devices = chassisDevices(scan.devices);
     if (devices === undefined) return { manifest, given: undefined };
     return {
@@ -477,8 +475,6 @@ export class CheckedRack {
   readonly #findings: Findings;
   readonly #label: string;
   readonly #records = new Map<string, FormRecord>();
-  /** Set once the test states a form in a plug or a reload: the rack then tests forms itself. */
-  #unchecked = false;
 
   /**
    * @param running The rack's own handle, once its start has resolved.
@@ -527,7 +523,6 @@ export class CheckedRack {
    * finds. A rack that has stopped reports no slot.
    */
   checkAtEnd(): void {
-    if (this.#unchecked) return;
     for (const status of this.#running.status()) {
       const form = this.#expected(status);
       const wrong =
@@ -539,11 +534,6 @@ export class CheckedRack {
   /** The forms recorded by device name; none in a scanned rack, whose devices are all `chassis`. */
   get records(): ReadonlyMap<string, FormRecord> {
     return this.#records;
-  }
-
-  /** Whether the rack's test states forms itself, so that the switch no longer checks it. */
-  get unchecked(): boolean {
-    return this.#unchecked;
   }
 
   #expected(status: SlotStatus): Form | undefined {
@@ -570,7 +560,6 @@ export class CheckedRack {
   }
 
   #onEvent(event: RackEvent): void {
-    if (this.#unchecked) return;
     // A device that leaves the rack loses its record, so that one that a later plug or reload
     // mounts under its name is checked as a new device.
     if (event.type === "swap" && event.action === "unplug" && event.error === undefined) {
@@ -587,12 +576,11 @@ export class CheckedRack {
   }
 
   async #plug(u: number, spec: SlotSpec): Promise<void> {
-    if (this.#unchecked) return this.#running.plug(u, spec);
     const slots = this.#running.status().map((status) => status.u);
     const converted = convertPlug(u, spec, this.#pass, this.#kind, slots, this.#baseDir);
-    if (converted.given === "stated") this.#leave();
+    if (converted.given === "stated") throw this.#statedLate(`plug(${u})`);
     await this.#running.plug(u, converted.spec as SlotSpec);
-    if (converted.given === undefined || converted.given === "stated") return;
+    if (converted.given === undefined) return;
     const given = converted.given;
     const plugged = this.#running.status().find((status) => status.u === u);
     if (plugged !== undefined && given !== "chassis") this.#records.set(plugged.name, given);
@@ -600,25 +588,29 @@ export class CheckedRack {
   }
 
   async #reload(manifest?: RackManifest): Promise<ReloadResult[]> {
-    if (this.#unchecked) return this.#running.reload(manifest);
     if (manifest === undefined) {
       const results = await this.#running.reload();
       this.#checkNow("after reload()");
       return results;
     }
     const converted = convertReload(manifest, this.#pass, this.#records, this.#baseDir);
-    if (converted.given === "stated") this.#leave();
+    if (converted.given === "stated") throw this.#statedLate("the manifest of reload()");
     const results = await this.#running.reload(converted.manifest as RackManifest);
-    if (converted.given === undefined || converted.given === "stated") return results;
+    if (converted.given === undefined) return results;
     this.#record(converted.given);
     this.#checkNow("after reload(manifest)");
     return results;
   }
 
-  /** The test states forms itself from now on: the rack stays as it writes it, unchecked. */
-  #leave(): void {
-    this.#unchecked = true;
-    this.#records.clear();
+  /**
+   * The error of a plug or a reload that states a form, in a rack whose start stated none: the
+   * rack started in the forms of the pass, so what its test checks of a change of form, or of the
+   * device's form before it, isn't there to check.
+   */
+  #statedLate(what: string): Error {
+    return new Error(
+      `the ${this.#pass} pass: ${this.#label}: ${what} states a form, and the rack's start stated none, so its devices run in the forms of the pass. State the form where the rack starts: form in a slot's spec, such as "sled", or chassis in a scanned rack's, where [] states sled`,
+    );
   }
 }
 

@@ -64,12 +64,6 @@ export interface LeftOut {
   file: string;
   /** The test's title, which its full name ends with. */
   title: string;
-  /**
-   * For a case of `test.each`, whose title its source doesn't write out, the title as the source
-   * writes it, with the placeholders that the case fills in, such as `%s`. The call writes its
-   * table before the title, where the check of the list finds the case.
-   */
-  each?: string;
   /** The section of an accepted decision that makes what it expects differ for `chassis`. */
   why: string;
   /** A test among the chassis tests that `bun test` runs, which checks what `chassis` does. */
@@ -77,7 +71,6 @@ export interface LeftOut {
 }
 
 const ENDING_AND_CRASHES = ".agents/decisions/261210_082430-chassis-form.md#ending-and-crashes";
-const OBSERVATION = ".agents/decisions/261210_082430-chassis-form.md#observation";
 const COUNTERS_LAG = ".agents/decisions/261211_025602-chassis-details.md#bounds";
 const VALUES_THAT_CROSS = ".agents/decisions/261210_082430-chassis-form.md#values-that-cross";
 const BLOCKED_AND_BITTEN = {
@@ -95,28 +88,6 @@ const CANT_CROSS_FROM_OUTSIDE = {
   title:
     "a call whose input, or a result whose value, holds a SharedArrayBuffer fails at once, and the chassis device serves on",
 };
-const CHANGE_OF_FORM = ".agents/decisions/261211_025602-chassis-details.md#a-change-of-form";
-const FIFTH_BUN_BUG = ".agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does";
-
-/**
- * A test of a change of form, whose rack states no form as it starts, and which a reload changes:
- * in a pass, the device starts `chassis`, so the test's expectations of the `sled` instance before
- * the change, such as its process id, aren't met, and the change that the reload asks for from
- * `sled` isn't one, by the section that `why` names. It is one of the chassis tests itself, which
- * `bun test` runs as its test wrote it, so it is its own counterpart.
- */
-function changeOfForm(file: string, title: string, each?: string): LeftOut {
-  return {
-    file,
-    title,
-    ...(each === undefined ? {} : { each }),
-    why: CHANGE_OF_FORM,
-    counterpart: { file, title: each ?? title },
-  };
-}
-
-const CANT_START_IN_ITS_NEW_FORM =
-  "a change of form whose new instance can't start, by a %s swap, leaves the device serving in its form, which its swaps and resets keep, reload() reports the failure, and each reload that brings the manifest tries it again";
 
 /**
  * The list of the tests left out of both passes, and of both runs of `bun test`: only the tests
@@ -194,79 +165,6 @@ export const LEFT_OUT: readonly LeftOut[] = [
     title: "a SharedArrayBuffer in an event is shared with the subscribers",
     why: VALUES_THAT_CROSS,
     counterpart: CANT_CROSS_BETWEEN_DEVICES,
-  },
-  // A chassis slot reports its form and its child's process id, and the log tells the child's
-  // start, which the test of a sled device expects none of.
-  {
-    file: "test/control-channel.test.ts",
-    title:
-      "a sled device that posts the notices of a chassis bridge on its control port is dropped as foreign, with one warning, and gets no process id, and nothing ends",
-    why: OBSERVATION,
-    counterpart: {
-      file: "test/chassis.test.ts",
-      title:
-        "a chassis device whose code posts the notices of its bridge on its control port has them dropped, with one warning, keeps its child's process id, and nothing ends",
-    },
-  },
-  changeOfForm(
-    "test/changes.test.ts",
-    "an edited manifest that changes a device's form replaces it by a hot swap, from sled to chassis and back, with its state handed over and its firmware kept",
-  ),
-  changeOfForm(
-    "test/changes.test.ts",
-    'a device that declares swap: "cold" changes its form by a cold swap, with its state handed over',
-  ),
-  changeOfForm(
-    "test/changes.test.ts",
-    CANT_START_IN_ITS_NEW_FORM.replace("%s", "hot"),
-    CANT_START_IN_ITS_NEW_FORM,
-  ),
-  changeOfForm(
-    "test/changes.test.ts",
-    CANT_START_IN_ITS_NEW_FORM.replace("%s", "cold"),
-    CANT_START_IN_ITS_NEW_FORM,
-  ),
-  changeOfForm(
-    "test/changes.test.ts",
-    "a change of form reads the new firmware in the new form: a file whose loading aborts its process fails the change, naming the signal, and the device serves on in its form",
-  ),
-  changeOfForm(
-    "test/changes.test.ts",
-    "a change of form that fails, as for a configuration that holds a SharedArrayBuffer, is tried again by each reload of a scanned rack, and not by a reload of its hot-plug devices alone",
-  ),
-  changeOfForm(
-    "test/changes.test.ts",
-    "a scanned rack that gains a chassis path replaces only the instances that it covers, own copies included, and leaves the plan file as it is",
-  ),
-  changeOfForm(
-    "test/safety.test.ts",
-    "a change of form alone of a device on its known-good firmware starts no probation, a reload of its file starts the new firmware in the slot's form, and a change of form alone of a device on probation starts its probation again",
-  ),
-  changeOfForm(
-    "test/safety.test.ts",
-    "after a change of form alone, and after a restart, rollback without to starts the firmware that the device ran before its current one, in the slot's form",
-  ),
-  changeOfForm(
-    "test/safety.test.ts",
-    "after an update that changes a device's file and its form together, a crash on probation falls back to the earlier firmware in the new form",
-  ),
-  changeOfForm(
-    "test/listeners.test.ts",
-    "a change of form in an edited manifest hands the listener over, from the rack's process to the device's child and back, on its port",
-  ),
-  // A sled device's Worker runs in the test runner's process, which ends one that an uncaught
-  // exception ends with code 0, while a chassis device's Worker runs under bun in its own process,
-  // which gives code 1.
-  {
-    file: "test/reset.test.ts",
-    title:
-      "in a test's own process, a sled device's crash by an uncaught exception names the exit code that Bun gives its Worker",
-    each: "in a test's own process, a sled device's crash by %s names the exit code that Bun gives its Worker",
-    why: FIFTH_BUN_BUG,
-    counterpart: {
-      file: "test/chassis.test.ts",
-      title: "a crash by %s resets a chassis device, with the detail of a sled crash",
-    },
   },
 ];
 
@@ -375,84 +273,11 @@ function count(text: string, part: string): number {
   return found;
 }
 
-/** A placeholder that Bun fills in a title of `test.each`, or `%%`, which it gives as `%`. */
-const PLACEHOLDER = /(%[sdifjop#%])/;
-
-/**
- * The placeholders whose fills a table of `test.each` writes as they read in a title: a string, as
- * a literal, or a number. `%#` gives a case's index, and `%j`, `%o`, and `%p` format its value.
- */
-const WRITTEN_FILLS: readonly string[] = ["%s", "%d", "%i", "%f"];
-
-/** One placeholder of a title of `test.each`, and the text that a case fills it with. */
-export interface Fill {
-  placeholder: string;
-  text: string;
-}
-
-/**
- * The texts that `title` fills the placeholders of the `test.each` title `each` with: each
- * placeholder that Bun fills in, such as `%s`, `%d`, or `%#`, with some text, and `%%` with `%`.
- *
- * @returns Each placeholder with its text, in order; `undefined` when `title` isn't a case of
- *   `each`.
- */
-export function fillsOf(title: string, each: string): Fill[] | undefined {
-  const placeholders: string[] = [];
-  const pattern = each
-    .split(PLACEHOLDER)
-    .map((part, i) => {
-      if (i % 2 === 0) return escapeTitle(part);
-      if (part === "%%") return "%";
-      placeholders.push(part);
-      return "(.+?)";
-    })
-    .join("");
-  const match = new RegExp(`^${pattern}$`).exec(title);
-  if (match === null) return undefined;
-  return placeholders.map((placeholder, i) => ({ placeholder, text: match[i + 1] ?? "" }));
-}
-
-/**
- * Whether `title` is a case of the `test.each` title `each`: the title with each placeholder that
- * Bun fills in, such as `%s`, `%d`, or `%#`, filled with some text, and `%%` with `%`.
- */
-export function isCaseOf(title: string, each: string): boolean {
-  return fillsOf(title, each) !== undefined;
-}
-
-/**
- * The source of the table of the `test.each` whose title `source` writes at `at`: from the last
- * `.each(` before the title to the title. A table that the call names by a variable lies elsewhere,
- * so none of its cases is found there.
- */
-function tableBefore(source: string, at: number): string | undefined {
-  const start = source.lastIndexOf(".each(", at);
-  return start === -1 ? undefined : source.slice(start, at);
-}
-
-/** Whether a table's source writes a fill: as a string literal, or, for a number, as one. */
-function writesFill(table: string, text: string): boolean {
-  if ([`"${text}"`, `'${text}'`, `\`${text}\``].some((literal) => table.includes(literal))) {
-    return true;
-  }
-  return (
-    /^-?\d+(?:\.\d+)?$/.test(text) &&
-    new RegExp(`(?<![\\w.])${escapeTitle(text)}(?![\\w.])`).test(table)
-  );
-}
-
 /**
  * Checks the list against the sources of the files: each entry's title appears in the source of
  * its file exactly once, as when no other test's title ends with it, and in no other file of the
  * set or {@link ENDING}; and its counterpart's title appears in the source of the counterpart's
  * file.
- *
- * For a case of `test.each`, the title as its source writes it takes the place of its title there,
- * and the title must be a case of it. The case's own title appears neither in its file, where
- * another test's title could end with it, nor in another file of the set or {@link ENDING}, and
- * the table of its `test.each`, written before its title, holds each text that the case fills a
- * string or a number with, so that a case that the table no longer holds is stale.
  *
  * @param list The list.
  * @param sources The text of each file that the list names, and of each file of the set and
@@ -466,38 +291,19 @@ export function checkList(
   const problems: string[] = [];
   for (const entry of list) {
     const named = `"${entry.title}" of ${entry.file}`;
-    const written = entry.each ?? entry.title;
-    const fills = entry.each === undefined ? [] : fillsOf(entry.title, entry.each);
-    if (fills === undefined) {
-      problems.push(`${named}: the title isn't a case of "${entry.each}"`);
-    }
     const own = sources.get(entry.file);
-    const times = own === undefined ? 0 : count(own, written);
+    const times = own === undefined ? 0 : count(own, entry.title);
     if (times !== 1) {
       problems.push(
         own === undefined
           ? `${named}: the file doesn't exist`
           : `${named}: the title appears ${times} times in the file, not once`,
       );
-    } else if (own !== undefined && entry.each !== undefined) {
-      if (own.includes(entry.title)) {
-        problems.push(`${named}: the file writes the title out, besides its test.each`);
-      }
-      const table = tableBefore(own, own.indexOf(written));
-      if (table === undefined) {
-        problems.push(`${named}: no test.each in the file writes "${entry.each}"`);
-      } else {
-        for (const fill of fills ?? []) {
-          if (WRITTEN_FILLS.includes(fill.placeholder) && !writesFill(table, fill.text)) {
-            problems.push(`${named}: the table of its test.each holds no case of "${fill.text}"`);
-          }
-        }
-      }
     }
     for (const file of [...SET, ENDING]) {
       if (file === entry.file) continue;
       const text = sources.get(file);
-      if (text?.includes(written) || text?.includes(entry.title)) {
+      if (text?.includes(entry.title)) {
         problems.push(`${named}: the title appears in ${file} too`);
       }
     }

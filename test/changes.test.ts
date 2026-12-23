@@ -362,8 +362,11 @@ describe("edited manifests", () => {
 // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#tests
 describe("changes of form", () => {
-  /** A rack of the keeper alone, in `form`, with `config`. */
-  const placed = (form?: "chassis", config?: unknown): RackSpec => ({
+  /**
+   * A rack of the keeper alone, in `form`, with `config`. Each rack starts with its form stated, so
+   * that the passes of the parity run leave it as it is.
+   */
+  const placed = (form?: "sled" | "chassis", config?: unknown): RackSpec => ({
     slots: { 1: slot("./devices/keeper.ts", { name: "keeper", config, form }) },
   });
   const keep = (running: RackHandle) =>
@@ -376,7 +379,7 @@ describe("changes of form", () => {
 
   test("an edited manifest that changes a device's form replaces it by a hot swap, from sled to chassis and back, with its state handed over and its firmware kept", async () => {
     const created = await app({ "devices/keeper.ts": keeper() });
-    const { running } = await startRack(placed(), { baseDir: created.dir });
+    const { running } = await startRack(placed("sled"), { baseDir: created.dir });
     const firmware = statusOf(running).firmware;
     expect(await keep(running)).toEqual({ n: 1, pid: process.pid });
 
@@ -406,7 +409,7 @@ describe("changes of form", () => {
 
   test('a device that declares swap: "cold" changes its form by a cold swap, with its state handed over', async () => {
     const created = await app({ "devices/keeper.ts": keeper("cold") });
-    const { running } = await startRack(placed(), { baseDir: created.dir });
+    const { running } = await startRack(placed("sled"), { baseDir: created.dir });
     expect(await keep(running)).toEqual({ n: 1, pid: process.pid });
     expect(summary(await running.reload(rack("test", placed("chassis"))))).toEqual([
       ["keeper", "cold", null],
@@ -433,7 +436,7 @@ describe("changes of form", () => {
       const config = { onlyIn: process.pid };
       const sled = rack("test", placed(undefined, config));
       const chassis = rack("test", placed("chassis", config));
-      const { running } = await startRack(placed(undefined, config), {
+      const { running } = await startRack(placed("sled", config), {
         baseDir: created.dir,
         faultInjection: true,
       });
@@ -470,7 +473,7 @@ describe("changes of form", () => {
   // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
   test("a change of form reads the new firmware in the new form: a file whose loading aborts its process fails the change, naming the signal, and the device serves on in its form", async () => {
     const { running } = await startRack({
-      slots: { 1: slot("./devices/probe.ts", { name: "dev" }) },
+      slots: { 1: slot("./devices/probe.ts", { name: "dev", form: "sled" }) },
     });
     const results = await running.reload(
       rack("test", {
@@ -497,13 +500,13 @@ describe("changes of form", () => {
     await created.write("devices/host.ts", HOST);
     await created.write("plugins/upper.ts", tool("upper", "text.toUpperCase()"));
     const config = { shared: new SharedArrayBuffer(8) };
-    const scanned = (chassis?: string[]): RackSpec => ({
+    const scanned = (chassis: string[]): RackSpec => ({
       devices: [slot("./devices/host.ts", { config })],
       hotplug: ["./plugins"],
       roots: ["host"],
       chassis,
     });
-    const { running } = await startRack(scanned(), { baseDir: created.dir });
+    const { running } = await startRack(scanned([]), { baseDir: created.dir });
     const failures = () => running.history("host").filter((record) => !record.ok).length;
     expect(summary(await running.reload(rack("test", scanned(["devices"]))))).toEqual([
       ["host", "hot", "RACK_INVALID_CONFIG"],
@@ -523,7 +526,10 @@ describe("changes of form", () => {
   // @doc docs/guides/racks.md#the-plan-file
   test("a scanned rack that gains a chassis path replaces only the instances that it covers, own copies included, and leaves the plan file as it is", async () => {
     const created = await app(scannedFiles());
-    const { running } = await startRack(SCANNED, { baseDir: created.dir, plan: "update" });
+    const { running } = await startRack(
+      { ...SCANNED, chassis: [] },
+      { baseDir: created.dir, plan: "update" },
+    );
     const planFile = join(created.dir, "test.plan");
     const plan = [await created.read("test.plan"), (await stat(planFile)).mtimeMs];
     const pokes = async () => [
@@ -560,10 +566,10 @@ describe("changes of form", () => {
       "devices/d.ts": counter("d", "D"),
       "devices/x.ts": consumer("x", { d: "D" }),
     });
-    const devices = (form?: "chassis"): RackSpec => ({
+    const devices = (form: "sled" | "chassis"): RackSpec => ({
       slots: { 1: slot("./devices/d.ts", { form }), 3: slot("./devices/x.ts", { form }) },
     });
-    const { running } = await startRack(devices(), { baseDir: created.dir });
+    const { running } = await startRack(devices("sled"), { baseDir: created.dir });
     expect(await running.call("x.poke", "inc", "d")).toBe(1);
     await created.write("connectors.ts", CONNECTORS.replace("demo.d/v1", "demo.d/v2"));
     expect(summary(await running.reload(rack("test", devices("chassis"))))).toEqual([

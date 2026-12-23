@@ -722,8 +722,11 @@ describe("active rollback", () => {
 // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
 // @decision .agents/decisions/261211_025602-chassis-details.md#tests
 describe("changes of form", () => {
-  /** The counter's rack, with the counter in `form`. */
-  const formRack = (form?: "chassis"): RackSpec => ({
+  /**
+   * The counter's rack, with the counter in `form`. Each rack starts with its form stated, so that
+   * the passes of the parity run leave it as it is.
+   */
+  const formRack = (form?: "sled" | "chassis"): RackSpec => ({
     slots: { 1: slot("./devices/base.ts"), 2: slot("./devices/counter.ts", { form }) },
   });
   const rows = (results: ReloadResult[]) =>
@@ -738,7 +741,7 @@ describe("changes of form", () => {
 
   test("a change of form alone of a device on its known-good firmware starts no probation, a reload of its file starts the new firmware in the slot's form, and a change of form alone of a device on probation starts its probation again", async () => {
     const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
-    const { running } = await startRack(formRack(), { baseDir: created.dir });
+    const { running } = await startRack(formRack("sled"), { baseDir: created.dir });
     const v1 = counterStatus(running)?.firmware ?? null;
     expect(rows(await running.reload(rack("test", formRack("chassis"))))).toEqual([
       ["counter", v1, v1, "hot"],
@@ -766,7 +769,7 @@ describe("changes of form", () => {
   // the firmware once the device runs v2 again.
   test("after a change of form alone, and after a restart, rollback without to starts the firmware that the device ran before its current one, in the slot's form", async () => {
     const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
-    const { running } = await startRack(formRack(), { baseDir: created.dir });
+    const { running } = await startRack(formRack("sled"), { baseDir: created.dir });
     const v1 = counterStatus(running)?.firmware ?? null;
     await created.write("devices/counter.ts", counter("v2"));
     await running.reload();
@@ -798,7 +801,7 @@ describe("changes of form", () => {
 
   test("after an update that changes a device's file and its form together, a crash on probation falls back to the earlier firmware in the new form", async () => {
     const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
-    const { running } = await startRack(formRack(), { baseDir: created.dir });
+    const { running } = await startRack(formRack("sled"), { baseDir: created.dir });
     const v1 = counterStatus(running)?.firmware ?? null;
     await created.write("devices/counter.ts", counter("v2", { crashOnInc: true }));
     const results = await running.reload(rack("test", formRack("chassis")));

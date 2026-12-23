@@ -1501,12 +1501,12 @@ describe("what the bridge checks of its host", () => {
   });
 
   // The counterpart of "a sled device that posts the notices of a chassis bridge on its control
-  // port is dropped as foreign, with one warning, and gets no process id, and nothing ends", which
-  // the parity run leaves out: a chassis slot reports its form and its child's process id, and the
-  // log tells the child's start, whatever the device's code posts.
+  // port is dropped as foreign, with one warning, and gets no process id, and nothing ends" of
+  // test/control-channel.test.ts: a chassis slot reports its form and its child's process id, and
+  // the log tells the child's start, whatever the device's code posts.
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
-  // @decision .agents/decisions/261211_024803-chassis-parity-in-ci.md#the-tests-left-out
+  // @decision .agents/decisions/261222_235446-chassis-passes-in-jobs-of-their-own.md#a-test-whose-title-names-a-form-states-it
   test("a chassis device whose code posts the notices of its bridge on its control port has them dropped, with one warning, keeps its child's process id, and nothing ends", async () => {
     const { running, rec } = await startRack({
       slots: { 1: slot("./devices/forger.ts", { form: "chassis" }) },

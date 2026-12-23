@@ -116,7 +116,8 @@ describe("crash resets", () => {
   // below holds. In Bun's default mode, a late rejection that nothing handles gives code 0 and 1
   // likewise, in a bun test process and outside it, and process.exit(3) gives code 3. Bun's report
   // of an error quotes the lines around it, which can hold another error's text, so its own line
-  // names it.
+  // names it. What a chassis device's crashes name, test/chassis.test.ts checks: "a crash by %s
+  // resets a chassis device, with the detail of a sled crash".
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
   test.each([
@@ -126,7 +127,9 @@ describe("crash resets", () => {
   ] as const)(
     "in a test's own process, a sled device's crash by %s names the exit code that Bun gives its Worker",
     async (_label, code, kind, text) => {
-      const { running, rec } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });
+      const { running, rec } = await startRack({
+        slots: { 1: slot("./devices/probe.ts", { form: "sled" }) },
+      });
       await crash(running, kind);
       await waitFor(() => count(rec, poweredOn) === 1);
       const crashed = rec.logs.filter((entry) => entry.message.startsWith("probe crashed: "));

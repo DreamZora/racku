@@ -457,10 +457,10 @@ describe("listeners", () => {
   // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
   test("a change of form in an edited manifest hands the listener over, from the rack's process to the device's child and back, on its port", async () => {
-    const placed = (form?: "chassis") => ({
+    const placed = (form?: "sled" | "chassis") => ({
       slots: { 1: slot("./devices/listener.ts", { config: { port: 0 }, form }) },
     });
-    const { running, rec } = await startRack(placed());
+    const { running, rec } = await startRack(placed("sled"));
     const url = (await urlOf(running)).href;
     const firmware = statusOf(running).firmware;
     const who = async () =>

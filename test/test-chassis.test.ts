@@ -18,9 +18,7 @@ import {
   ENDING,
   escapeTitle,
   filesPattern,
-  fillsOf,
   HUNG,
-  isCaseOf,
   LEFT_OUT,
   type LeftOut,
   parseArguments,
@@ -105,8 +103,8 @@ describe("the runs of bun test", () => {
     ).toEqual([["./test/links.test.ts"]]);
   });
 
-  test("the list leaves out twenty-two tests, the same in both runs", () => {
-    expect(LEFT_OUT.length).toBe(22);
+  test("the list leaves out nine tests, the same in both runs", () => {
+    expect(LEFT_OUT.length).toBe(9);
     const runs = runsOf({ pass: "chassis", files: [...SET], ending: true });
     for (const run of runs) {
       for (const title of titles) expect(run.pattern).toContain(escapeTitle(title));
@@ -168,104 +166,6 @@ describe("the check of the list", () => {
     expect(checkList([entry], sources({ "test/chassis.test.ts": "" }))).toEqual([
       `${named}: its counterpart "what chassis does instead" isn't in test/chassis.test.ts`,
     ]);
-  });
-
-  test("an entry of a case of test.each is found by the title as its source writes it, of which its title must be a case", () => {
-    const each = "a %s test that differs by %d (%#) at 100%%";
-    const of = (title: string): LeftOut => ({ ...entry, title, each });
-    const call = `test.each([["hot", 3], ["cold", 4]] as const)(${JSON.stringify(each)}, () => {});`;
-    const written = sources({ "test/links.test.ts": call });
-    expect(checkList([of("a hot test that differs by 3 (0) at 100%")], written)).toEqual([]);
-    expect(checkList([of("a cold test that differs by 4 (1) at 100%")], written)).toEqual([]);
-    expect(checkList([of("a hot test that differs by 3 (0) at 100%")], sources())).toEqual([
-      `"a hot test that differs by 3 (0) at 100%" of test/links.test.ts: the title appears 0 times in the file, not once`,
-    ]);
-    expect(checkList([of("a hot test that differs at 100%")], written)).toEqual([
-      `"a hot test that differs at 100%" of test/links.test.ts: the title isn't a case of "${each}"`,
-    ]);
-    expect(
-      checkList(
-        [of("a hot test that differs by 3 (0) at 100%")],
-        sources({ "test/links.test.ts": call, "test/swap.test.ts": call }),
-      ),
-    ).toEqual([
-      `"a hot test that differs by 3 (0) at 100%" of test/links.test.ts: the title appears in test/swap.test.ts too`,
-    ]);
-  });
-
-  test("an entry of a case of test.each whose own title appears in another file of the set, in test/ending.test.ts, or written out in its file fails", () => {
-    const each = "a crash by %s names exit code %d";
-    const title = "a crash by an uncaught exception names exit code 0";
-    const listed: LeftOut = { ...entry, title, each };
-    const call = `test.each([["an uncaught exception", 0], ["a rejection", 0]] as const)(${JSON.stringify(each)}, () => {});`;
-    const named = `"${title}" of test/links.test.ts`;
-    // A test of another file whose title ends with the case's would be left out of the passes too.
-    expect(
-      checkList(
-        [listed],
-        sources({
-          "test/links.test.ts": call,
-          "test/swap.test.ts": `test("after a swap, ${title}", () => {});`,
-          [ENDING]: `// ${title}`,
-        }),
-      ),
-    ).toEqual([
-      `${named}: the title appears in test/swap.test.ts too`,
-      `${named}: the title appears in ${ENDING} too`,
-    ]);
-    expect(
-      checkList(
-        [listed],
-        sources({ "test/links.test.ts": `${call}\ntest("under rack start, ${title}", () => {});` }),
-      ),
-    ).toEqual([`${named}: the file writes the title out, besides its test.each`]);
-  });
-
-  test("an entry of a case of test.each whose table no longer holds the case is stale, as is one whose title no test.each writes", () => {
-    const each = "a change by a %s swap, with code %d";
-    const of = (title: string): LeftOut => ({ ...entry, title, each });
-    const call = (table: string) =>
-      sources({ "test/links.test.ts": `test.each(${table})(${JSON.stringify(each)}, () => {});` });
-    expect(checkList([of("a change by a hot swap, with code 0")], call('[["hot", 0]]'))).toEqual(
-      [],
-    );
-    expect(checkList([of("a change by a hot swap, with code 0")], call('[["cold", 0]]'))).toEqual([
-      `"a change by a hot swap, with code 0" of test/links.test.ts: the table of its test.each holds no case of "hot"`,
-    ]);
-    expect(checkList([of("a change by a hot swap, with code 1")], call('[["hot", 10]]'))).toEqual([
-      `"a change by a hot swap, with code 1" of test/links.test.ts: the table of its test.each holds no case of "1"`,
-    ]);
-    // A table that the call names by a variable lies elsewhere, so the check finds no case there.
-    expect(checkList([of("a change by a hot swap, with code 0")], call("CASES"))).toEqual([
-      `"a change by a hot swap, with code 0" of test/links.test.ts: the table of its test.each holds no case of "hot"`,
-      `"a change by a hot swap, with code 0" of test/links.test.ts: the table of its test.each holds no case of "0"`,
-    ]);
-    expect(
-      checkList(
-        [of("a change by a hot swap, with code 0")],
-        sources({ "test/links.test.ts": `test(${JSON.stringify(each)}, () => {});` }),
-      ),
-    ).toEqual([
-      `"a change by a hot swap, with code 0" of test/links.test.ts: no test.each in the file writes "${each}"`,
-    ]);
-  });
-
-  test("a case of test.each fills each placeholder with some text, and %% with %", () => {
-    expect(isCaseOf("by an uncaught exception, code 0", "by %s, code %d")).toBe(true);
-    expect(isCaseOf("by a (rejection), code 0", "by %s, code %d")).toBe(true);
-    expect(isCaseOf("by , code 0", "by %s, code %d")).toBe(false);
-    expect(isCaseOf("by an exception, kode 0", "by %s, code %d")).toBe(false);
-    expect(isCaseOf("so by an exception, code 0", "by %s, code %d")).toBe(false);
-    expect(isCaseOf("at 100%", "at 100%%")).toBe(true);
-    expect(isCaseOf("at 100x", "at 100%%")).toBe(false);
-    expect(
-      fillsOf("by an uncaught exception, code 0 (2) at 100%", "by %s, code %d (%#) at 100%%"),
-    ).toEqual([
-      { placeholder: "%s", text: "an uncaught exception" },
-      { placeholder: "%d", text: "0" },
-      { placeholder: "%#", text: "2" },
-    ]);
-    expect(fillsOf("by an exception, kode 0", "by %s, code %d")).toBeUndefined();
   });
 
   test("the script's own list holds against the repository", async () => {
@@ -423,6 +323,56 @@ describe("a pass", () => {
         'error: test:chassis: the list: "a test that went" of test/links.test.ts: the title appears 0 times in the file, not once',
       ],
     });
+  });
+});
+
+// @doc README.md#development
+// @decision .agents/decisions/261222_235446-chassis-passes-in-jobs-of-their-own.md#jobs
+describe("CI", () => {
+  interface Step {
+    if?: string;
+    run?: string;
+  }
+  interface Job {
+    name: string;
+    "timeout-minutes": number;
+    steps: Step[];
+  }
+
+  test("each job installs what the lockfile names, then runs its steps, the second also when the first failed, and ends after 20 minutes", async () => {
+    const workflow = Bun.YAML.parse(
+      await readFile(join(ROOT, ".github", "workflows", "check.yml"), "utf8"),
+    ) as { jobs: Record<string, Job> };
+    const install: Step = { run: "bun install --frozen-lockfile" };
+    const second = (run: string): Step => ({ if: `\${{ !cancelled() }}`, run });
+    // A job has no condition of its own, by which GitHub could skip it in a run that passes.
+    for (const job of Object.values(workflow.jobs)) {
+      expect(Object.keys(job).sort()).toEqual(["name", "runs-on", "steps", "timeout-minutes"]);
+    }
+    // The first two steps check out the repository and install Bun.
+    expect(
+      Object.values(workflow.jobs).map((job) => [
+        job.name,
+        job["timeout-minutes"],
+        job.steps.slice(0, 2).map((step) => step.if ?? "always"),
+        job.steps.slice(2),
+      ]),
+    ).toEqual(
+      (
+        [
+          ["Linux", [{ run: "bun run check" }]],
+          [
+            "Linux, chassis",
+            [{ run: "bun run test:chassis" }, second("bun run test:chassis --alternate")],
+          ],
+          ["macOS", [{ run: "bun test" }, second("bun run test:chassis")]],
+          ["Windows", [{ run: "bun test" }]],
+          ["Windows, chassis", [{ run: "bun run test:chassis" }]],
+          ["Linux, latest Bun", [{ run: "bun test" }]],
+          ["Linux, latest Bun, chassis", [{ run: "bun run test:chassis" }]],
+        ] as Array<[string, Step[]]>
+      ).map(([name, steps]) => [name, 20, ["always", "always"], [install, ...steps]]),
+    );
   });
 });
 

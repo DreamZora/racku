@@ -534,11 +534,15 @@ describe("the two channels' warnings", () => {
 
 describe("the chassis bridge's notices", () => {
   // Only a chassis instance takes its bridge's notices, from the bridge's own Worker; a sled
-  // Worker that posts one posts what its Worker host doesn't send.
+  // Worker that posts one posts what its Worker host doesn't send. What a chassis device's code
+  // that posts them gets, test/chassis.test.ts checks: "a chassis device whose code posts the
+  // notices of its bridge on its control port has them dropped, …".
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
   test("a sled device that posts the notices of a chassis bridge on its control port is dropped as foreign, with one warning, and gets no process id, and nothing ends", async () => {
-    const { running, rec } = await startRack(RACK);
+    const { running, rec } = await startRack({
+      slots: { 1: slot("./devices/forger.ts", { form: "sled" }) },
+    });
     const notices = [
       { op: "chassis", kind: "spawned", pid: 1 },
       {

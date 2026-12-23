@@ -288,6 +288,8 @@ describe("the forms that the switch gives", () => {
         },
         { slots: { 1: slot("./devices/probe.ts", { form: "chassis" }) } },
         { devices: ["./devices"], chassis: ["devices/probe.ts"] },
+        // An empty list states sled, where rack() makes the same manifest of it as of none.
+        { devices: ["./devices"], chassis: [] },
         { devices: [slot("./devices/probe.ts", { form: "sled" })] },
       ];
       for (const spec of states)
@@ -594,17 +596,19 @@ describe("the checks", () => {
     ]);
   });
 
-  test("a plug that states a form leaves the rack to its test, which the switch no longer checks", async () => {
+  // The rack started in the forms of the pass, so a test of a change of form would check another
+  // change than its title says.
+  // @decision .agents/decisions/261222_235446-chassis-passes-in-jobs-of-their-own.md#a-test-whose-title-names-a-form-states-it
+  test("a plug that states a form, in a rack whose start stated none, fails before it plugs, saying where to state it", async () => {
     const given = placed([1, "chassis", "a"]);
-    const { stub, findings, rack } = checked("chassis", [slotStatus(1, "a", "chassis")], given);
+    const { stub, rack } = checked("chassis", [slotStatus(1, "a", "chassis")], given);
     rack.started(given);
-    await rack.handle.plug(2, slot("./devices/s.ts", { name: "s", form: "sled" }));
-    expect(stub.plugged.map(([u, spec]) => [u, spec.form])).toEqual([[2, "sled"]]);
-    expect(rack.unchecked).toBe(true);
-    stub.slots = [slotStatus(1, "a", "sled"), slotStatus(2, "s", "sled")];
-    stub.emit({ type: "power", device: "a", firmware: "f1", state: "on" });
-    rack.checkAtEnd();
-    expect(findings.empty).toBe(true);
+    await expect(
+      rack.handle.plug(2, slot("./devices/s.ts", { name: "s", form: "sled" })),
+    ).rejects.toThrow(
+      "the chassis pass: rack 1: plug(2) states a form, and the rack's start stated none, so its devices run in the forms of the pass. State the form where the rack starts: form in a slot's spec, such as \"sled\", or chassis in a scanned rack's, where [] states sled",
+    );
+    expect(stub.plugged).toEqual([]);
   });
 
   /** The given of a placed rack of `p` in U1, `chassis`, unnamed, and `q` in U2, `sled`, named. */
@@ -674,21 +678,23 @@ describe("the checks", () => {
     );
   });
 
-  test("a reload that states a form leaves the rack to its test, which the switch no longer checks, at events and when the test ends, a scanned rack included", async () => {
-    const placedRack = checked(
-      "chassis",
-      [slotStatus(1, "p", "chassis")],
-      placed([1, "chassis", "p"]),
-    );
-    placedRack.rack.started(placed([1, "chassis", "p"]));
+  // @decision .agents/decisions/261222_235446-chassis-passes-in-jobs-of-their-own.md#a-test-whose-title-names-a-form-states-it
+  test("a reload whose manifest states a form, in a rack whose start stated none, fails before it reloads, a scanned rack included, and the switch still checks the rack", async () => {
+    const late = (what: string) =>
+      `the chassis pass: rack 1: ${what} states a form, and the rack's start stated none`;
+    const given = placed([1, "chassis", "p"]);
+    const placedRack = checked("chassis", [slotStatus(1, "p", "chassis")], given);
+    placedRack.rack.started(given);
     const stated = manifestOf({ slots: { 1: slot("./devices/p.ts", { form: "sled" }) } });
-    await placedRack.rack.handle.reload(stated);
-    expect(placedRack.stub.reloaded).toEqual([stated]);
-    expect(placedRack.rack.unchecked).toBe(true);
-    expect(placedRack.stub.slots.map((status) => status.form ?? "sled")).toEqual(["sled"]);
-    placedRack.stub.emit({ type: "power", device: "p", firmware: "f1", state: "on" });
+    await expect(placedRack.rack.handle.reload(stated)).rejects.toThrow(
+      late("the manifest of reload()"),
+    );
+    expect(placedRack.stub.reloaded).toEqual([]);
+    placedRack.stub.slots = [slotStatus(1, "p", "sled")];
     placedRack.rack.checkAtEnd();
-    expect(placedRack.findings.empty).toBe(true);
+    expect(placedRack.findings.take()).toEqual([
+      'rack 1: when the test ended, slot U1 "p" reports sled, where chassis is recorded',
+    ]);
 
     // In a scanned rack, every device is chassis to the switch, whatever it records.
     const scanned = checked("chassis", [slotStatus(1, "x", "chassis")], { kind: "scanned" });
@@ -698,15 +704,15 @@ describe("the checks", () => {
     expect(scanned.findings.take()).toEqual([
       'rack 1: at a power event, slot U1 "x" reports sled, where chassis is recorded',
     ]);
-    scanned.stub.slots = [slotStatus(1, "x", "chassis")];
-    await scanned.rack.handle.reload(
-      manifestOf({ devices: ["./devices"], chassis: ["devices/x.ts"] }),
-    );
-    expect(scanned.rack.unchecked).toBe(true);
-    scanned.stub.slots = [slotStatus(1, "x", "sled")];
-    scanned.stub.emit({ type: "power", device: "x", firmware: "f1", state: "on" });
-    scanned.rack.checkAtEnd();
-    expect(scanned.findings.empty).toBe(true);
+    for (const spec of [
+      { devices: ["./devices"], chassis: ["devices/x.ts"] },
+      { devices: [slot("./devices/x.ts", { form: "sled" })] },
+    ]) {
+      await expect(scanned.rack.handle.reload(manifestOf(spec))).rejects.toThrow(
+        late("the manifest of reload()"),
+      );
+    }
+    expect(scanned.stub.reloaded).toEqual([]);
   });
 
   test("the handle keeps the rack's other members, those keyed by symbols included", () => {
