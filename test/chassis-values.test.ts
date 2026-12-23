@@ -35,8 +35,9 @@ import {
 import { LOG_MESSAGE_MAX } from "../src/errors.ts";
 import { buildFirmware } from "../src/firmware.ts";
 import { Instance, type InstanceHost } from "../src/instance.ts";
-import { errorOf, FIXTURES, type Recorder, useRacks, waitFor } from "./fixtures/app.ts";
+import { errorOf, FIXTURES, type Recorder, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
 import { build, type Spec } from "./fixtures/chassis/kinds.ts";
+import { freePort } from "./fixtures/net.ts";
 
 const startRack = useRacks();
 
@@ -738,6 +739,7 @@ describe("strings too long to cross a process", () => {
 
   // Strings of 2^28 one-byte characters, which the walk refuses before send(), so that no test
   // serializes one.
+  // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
   test("a string of 2^28 characters fails a call to a chassis device and a result of it by their kinds, its event doesn't arrive, and the device serves on", async () => {
@@ -788,6 +790,7 @@ describe("strings too long to cross a process", () => {
     expect(health(running)).toEqual(SERVING);
   }, 30_000);
 
+  // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
   test("a configuration that holds a string of 2^28 characters fails a chassis device's start with RACK_INVALID_CONFIG, and a snapshot that does fails its hot swap with RACK_HOOK_FAILED", async () => {
@@ -819,6 +822,7 @@ describe("strings too long to cross a process", () => {
     expect(running.status()[0]).toMatchObject({ state: "degraded", crashes: 0 });
   }, 30_000);
 
+  // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#boxed-strings
   test("boxed strings of 2^16 characters in all fail a call to a chassis device with RACK_INVALID_INPUT, and of one fewer arrive", async () => {
@@ -839,6 +843,7 @@ describe("strings too long to cross a process", () => {
     expect(health(running)).toEqual(SERVING);
   });
 
+  // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
   test("an error whose message has 2^28 characters crosses with its code and its message cut, and one whose code has 2^28 characters fails its caller with RACK_INVALID_OUTPUT, through a host and through a bridge", async () => {
@@ -868,6 +873,42 @@ describe("strings too long to cross a process", () => {
     });
     expect(health(running)).toEqual(SERVING);
   }, 30_000);
+
+  // The host drops the ask to reserve the port, which no answer can refuse, so the hook waits
+  // until its timeout. With port 0, the Worker host binds before it asks, which fails at once.
+  // @doc docs/reference/limits.md#chassis-devices
+  // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
+  test("a listener on a declared port whose hostname has 2^28 characters gets no answer from the rack, so the powerOn of a chassis device that opens it fails at hookTimeout with RACK_HOOK_FAILED", async () => {
+    const app = await tempApp();
+    try {
+      await app.write(
+        "devices/long-host.ts",
+        `import { device } from "racku";
+
+export default device({
+  model: "long-host",
+  async powerOn(ctx) {
+    const hostname = "h".repeat(${STRING_TOO_LONG});
+    await ctx.serve({ hostname, port: ${await freePort()}, fetch: () => new Response() });
+    return {};
+  },
+});
+`,
+      );
+      const error = await errorOf(
+        startRack(
+          { slots: { 1: slot("./devices/long-host.ts", { form: "chassis" }) } },
+          { baseDir: app.dir, hookTimeout: 5_000 },
+        ),
+      );
+      expect([error.code, error.message]).toEqual([
+        "RACK_HOOK_FAILED",
+        "long-host: powerOn timed out after 5000 ms",
+      ]);
+    } finally {
+      await app.remove();
+    }
+  }, 60_000);
 
   // @doc docs/reference/reports.md#the-log
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#log-notices-and-the-relays-own-entries
@@ -947,6 +988,7 @@ describe("messages whose objects and keys reach the count from which the relays 
     n: count - beside - 1,
   });
 
+  // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#outcomes-by-kind
   test("an array that brings a call's count to the bound fails it with RACK_INVALID_INPUT, one that brings a result's fails it with RACK_INVALID_OUTPUT and counts ok at its provider, and a map of 2^20 numbers to numbers crosses", async () => {
@@ -1019,6 +1061,8 @@ describe("messages whose objects and keys reach the count from which the relays 
   // The array makes the bite show the relays' hold alone: a device's own post of such an array
   // holds its event loop about 0.1 s, as the decision measured.
   // @doc docs/guides/faults.md#hangs-and-watchdogs
+  // @doc docs/reference/errors.md#codes
+  // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-crossing-and-the-watchdog
   test("with a watchdog of 1,000 ms, a call to a chassis device whose input, and one whose result, brings the count to 2^22 - 1 makes its event-loop watchdog bite while the relays carry it, and the device resets, while a sled device answers throughout and takes the same calls without a bite", async () => {
@@ -1078,6 +1122,7 @@ describe("messages whose objects and keys reach the count from which the relays 
 
   // On the workstation, the bridge's receipt and count of such an object held the instance's
   // counters about 4 s, as the decision measured.
+  // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/guides/data.md#what-crosses-a-process
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-crossing-and-the-watchdog
   test("with a watchdog of 1,000 ms, a call to a chassis device whose input is an object of keys 100000 + 2i that brings the count to 2^22 makes its event-loop watchdog bite before the refusal, and the device resets and answers the next call", async () => {

@@ -249,6 +249,7 @@ describe("what crosses a process", () => {
   // On the workstation, an array of 2^22 numbers took 2.7 to 3.0 s to cross, as the decision
   // measured, so this one takes a third of a second or more.
   // @doc docs/guides/data.md#what-crosses-a-process
+  // @doc docs/reference/limits.md#chassis-devices
   // @decision .agents/decisions/261215_024251-keys-across-a-process.md#a-crossing-and-the-watchdog
   test("a call to a chassis device whose input takes longer to cross than the call's timeout fails with RACK_TIMEOUT, and the device answers the next call", async () => {
     const { running } = await startRack({
