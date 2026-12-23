@@ -12,7 +12,15 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { renameSync } from "node:fs";
 import { mkdir, realpath, rename, rm, stat, symlink, unlink } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { type RackHandle, type RackManifest, type RackSpec, rack, slot, start } from "racku";
+import {
+  type EventRecord,
+  type RackHandle,
+  type RackManifest,
+  type RackSpec,
+  rack,
+  slot,
+  start,
+} from "racku";
 import { memkv } from "racku/std";
 import { compileRack } from "../src/compile.ts";
 import { planRack, reloadHotplug } from "../src/rack.ts";
@@ -1768,6 +1776,16 @@ export default device({
   /** Longer than a watch takes to apply a change that it sees. */
   const BEYOND = 1_500;
 
+  /**
+   * Waits until no reload runs or is due any more, and returns how much a command has printed by
+   * then. A write during a reload brings one more, which finds nothing new when the first took it
+   * along, and the first can run as the watch starts, since rack dev writes its plan file then.
+   */
+  async function rested(cli: Cli): Promise<number> {
+    await Bun.sleep(BEYOND);
+    return cli.output.length;
+  }
+
   // No watch sees a place outside the base directory, so the scan that brings its devices says so.
   // @doc docs/guides/hotplug.md#hot-plug-directories
   // @doc docs/guides/hotplug.md#watching-hot-plug-devices
@@ -1784,7 +1802,10 @@ export default device({
     const cli = await watching("start", app);
     const plugs = `vendor/plugins: ${await realpath(join(outside.dir, "plugs"))}`;
     expect(ledOut(cli.output)).toEqual([plugs]);
-    expect(ledOut(await ctl(app, "events"))).toEqual([plugs]);
+    // It prints JSON, in which a path of Windows has its separators escaped.
+    const events = JSON.parse(await ctl(app, "events")) as EventRecord[];
+    const messages = events.map((event) => (event.type === "log" ? event.message : ""));
+    expect(ledOut(messages.join("\n"))).toEqual([plugs]);
     await applied(cli, app, "more/first.ts", "first");
     await outside.write("plugs/twice.ts", tool("twice", "text + text"));
     await Bun.sleep(BEYOND);
@@ -1911,15 +1932,16 @@ export default device({
     await cli.waitFor(/twice plugged in at U/);
     await app.write("linked/third.ts", toolAt(1, "third", "text"));
     await cli.waitFor(/third plugged in at U/);
+    const before = await rested(cli);
     await app.write("node_modules/acme/plugins/node_modules/dep/index.js", "export {};\n");
     await app.write("node_modules/other/index.js", "export {};\n");
     await app.write(".plugins/.cache/state.json", "{}\n");
     await app.write(".added/fourth.ts", toolAt(1, "fourth", "text"));
-    await Bun.sleep(BEYOND);
-    expect(cli.output).not.toContain("reload: no firmware changed");
+    await rested(cli);
+    expect(cli.output.slice(before)).toBe("");
     // Any file counts, as elsewhere under rack dev.
     await app.write(".plugins/notes.txt", "A note.\n");
-    await cli.waitFor(/reload: no firmware changed/);
+    await waitFor(() => cli.output.slice(before).includes("reload: no firmware changed"));
     await link(join(app.dir, ".late"), join(app.dir, "late"));
     await cli.waitFor(/fifth plugged in at U/);
     await unlink(join(app.dir, "late"));
@@ -1964,7 +1986,7 @@ export default device({
           await manifest(app, { ...SPEC, hotplug });
           const cli = await watching(command, app);
           await applied(cli, app, ".rack/plugins/first.ts", "first");
-          const before = cli.output.length;
+          const before = await rested(cli);
           const [dir] = hotplug as [string];
           await app.write(`${dir}/twice.ts`, toolAt(dir.split("/").length, "twice", "text"));
           await cli.waitFor(/twice plugged in at U/);
