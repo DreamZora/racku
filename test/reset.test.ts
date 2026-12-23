@@ -207,6 +207,94 @@ export default rack("errors", {
     }
   }, 30_000);
 
+  // A script's process isn't a bun test process either, so there a sled device's Worker calls its
+  // own listeners too, and would run on after an injected crash that they take.
+  // @doc docs/guides/testing.md#crashes-and-hangs
+  // @doc docs/reference/api.md#the-rack-handle
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261216_221231-injected-crashes-and-own-listeners.md#what-an-injected-crash-does
+  test("outside bun test, an injected crash ends a device whose own code takes uncaught exceptions, in both forms, with exit code 1", async () => {
+    const app = await tempApp(["connectors.ts", "devices/own-listeners.ts"], FIXTURES);
+    const kinds = {
+      listener: {},
+      callback: { capture: true },
+      setter: { setterThrows: true },
+      kept: { keep: true },
+    };
+    try {
+      await app.write(
+        "crash.ts",
+        `import { rack, slot, start } from "racku";
+
+const kinds = ${JSON.stringify(kinds)};
+const slots = {};
+for (const form of ["sled", "chassis"]) {
+  for (const [kind, config] of Object.entries(kinds)) {
+    const name = \`\${form}-\${kind}\`;
+    const exitFile = \`\${import.meta.dir}/exit-\${name}\`;
+    const spec = { name, form, config: { ...config, exitFile } };
+    slots[Object.keys(slots).length + 1] = slot("./devices/own-listeners.ts", spec);
+  }
+}
+const logs = [];
+const running = await start(rack("crashes", { slots }), {
+  baseDir: import.meta.dir,
+  faultInjection: true,
+  logger: ({ device, message }) => logs.push([device, message]),
+});
+const told = {};
+for (const { name } of running.status()) {
+  const inFlight = running.call(\`\${name}.echo\`, "wait", undefined).catch((error) => error.code);
+  await running.injectFault(name, "crash");
+  const code = await inFlight;
+  const slotOf = () => running.status().find((slot) => slot.name === name);
+  while (slotOf().state !== "online" || slotOf().crashes !== 1) await Bun.sleep(5);
+  const lines = logs.filter(([device, message]) => device === name || message.startsWith(name))
+    .map(([, message]) => message)
+    .filter((message) => /^took |^code of the device took |crashed: /.test(message));
+  const exit = await Bun.file(\`\${import.meta.dir}/exit-\${name}\`).text();
+  told[name] = { code, lines, exit, echo: await running.call(\`\${name}.echo\`, "echo", "back") };
+}
+await running.stop();
+console.log(JSON.stringify(told));
+`,
+      );
+      const script = Bun.spawn([process.execPath, "crash.ts"], {
+        cwd: app.dir,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [out, err, exited] = await Promise.all([
+        new Response(script.stdout).text(),
+        new Response(script.stderr).text(),
+        script.exited,
+      ]);
+      expect([exited, err]).toEqual([0, ""]);
+      const told = JSON.parse(out) as Record<
+        string,
+        { code: string; lines: string[]; exit: string; echo: string }
+      >;
+      expect(Object.keys(told)).toHaveLength(8);
+      for (const [name, { code, lines, exit, echo }] of Object.entries(told)) {
+        expect([name, code, exit, echo]).toEqual([name, "RACK_DEVICE_FAULT", "1", "back"]);
+        if (name.endsWith("kept")) {
+          expect(lines).toEqual([
+            "took an uncaught exception: injected crash",
+            "code of the device took the injected crash, by a way that racku doesn't undo, so racku ends its Worker with exit code 1",
+            `${name} crashed: exited with code 1`,
+          ]);
+        } else {
+          expect(lines).toHaveLength(1);
+          expect(lines[0]).toStartWith(`${name} crashed: exited with code 1: `);
+          expect(lines[0]).toContain("error: injected crash");
+        }
+      }
+    } finally {
+      await app.remove();
+    }
+  }, 30_000);
+
   test("the crash log points into the device source through the inline source map", async () => {
     const { running, rec } = await startRack({ slots: { 1: slot("./devices/probe.ts") } });
     await crash(running, "throw");

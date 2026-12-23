@@ -325,6 +325,12 @@ export interface RackHandle {
    * event loop until the event-loop watchdog bites. It resolves once the Worker has taken the
    * fault, before the crash or the bite, and waits for the management operations before it.
    *
+   * A crash ends the device also when its own code takes uncaught exceptions: right before it,
+   * racku removes the Worker's listeners of `uncaughtException` and clears its capture callback,
+   * and where code of the device still takes it, racku logs a warning and ends the Worker with
+   * exit code 1.
+   *
+   * @decision .agents/decisions/261216_221231-injected-crashes-and-own-listeners.md#what-an-injected-crash-does
    * @throws RackError `RACK_NO_ROUTE` for an unknown device; `RACK_SWAP_REJECTED` in a rack
    *   started without `faultInjection`, or for a hang while watchdogs are off; `RACK_INVALID_INPUT`
    *   for another kind; and `RACK_LINK_DOWN` when the device has no installed instance.

@@ -455,6 +455,8 @@ export const Located = connector("test.located/v1", {
  */
 export const OwnListeners = connector("test.own-listeners/v1", {
   echo: rpc(v.unknown(), v.unknown()),
+  /** Never answers, for a call that is in flight when the device crashes. */
+  wait: rpc(v.undefined(), v.undefined()),
 });
 
 /**

@@ -6,7 +6,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type LogEntry, RackError, type RackHandle, type SlotStatus } from "racku";
@@ -566,6 +566,41 @@ describe("a device's own process listeners", () => {
       await rm(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  // A sled device's Worker ends with code 0 under bun test, by the fifth Bun bug, where a chassis
+  // device's Worker runs under bun in its child and ends with code 1. A Bun release that gives
+  // another code has this expect each release's, by Bun.version.
+  // @decision .agents/decisions/261216_221231-injected-crashes-and-own-listeners.md#what-an-injected-crash-does
+  test.each([
+    ["chassis", 1],
+    ["sled", 0],
+  ] as const)(
+    "an injected crash of a %s device under test whose own code takes uncaught exceptions is a fault with exit code %d, of which the device's listener takes nothing",
+    async (form, code) => {
+      const dir = await mkdtemp(join(tmpdir(), "racku-own-"));
+      try {
+        const exitFile = join(dir, "exit");
+        await using own = await bench("./devices/own-listeners.ts", {
+          baseDir: FIXTURES,
+          form,
+          config: { exitFile },
+        });
+        await own.injectFault("crash");
+        const slot = () => own.rack.status().find((each) => each.name === "own-listeners");
+        await waitFor(() => own.faults.length === 1 && slot()?.state === "online", 10_000);
+        const message = own.faults[0]?.error.message;
+        expect(message).toStartWith(`own-listeners: instance exited with code ${code}: `);
+        expect(message).toContain("error: injected crash");
+        // Neither the device's listener nor racku's follow-up took it, which log that they did.
+        const took = own.logs.filter((entry) => /\btook\b/.test(entry.message));
+        expect(took.filter((entry) => !entry.message.includes(" crashed: "))).toEqual([]);
+        expect(await readFile(exitFile, "utf8")).toBe(String(code));
+        expect(await own.call("echo", "echo", "again")).toBe("again");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 // The bench runs the device under test in the form that the test gives it, and its stubs and its

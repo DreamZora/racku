@@ -240,6 +240,39 @@ describe("passive fallback", () => {
     expect(newest).toMatchObject({ cause: "fallback", from: v2, to: v1 });
   });
 
+  // Chassis, since the test runner's process calls no listener of a sled device's Worker, by the
+  // fifth Bun bug.
+  // @doc docs/guides/testing.md#crashes-and-hangs
+  // @decision .agents/decisions/261216_221231-injected-crashes-and-own-listeners.md#tests
+  test("an injected crash during probation falls back also when the update's own code takes uncaught exceptions", async () => {
+    const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
+    const { running } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/base.ts"),
+          2: slot("./devices/counter.ts", { form: "chassis" }),
+        },
+      },
+      { baseDir: created.dir, faultInjection: true },
+    );
+    const v1 = counterStatus(running)?.firmware;
+    const listener = 'process.on("uncaughtException", () => {});';
+    await created.write("devices/counter.ts", `${counter("v2")}\n${listener}\n`);
+    await running.reload();
+    const v2 = counterStatus(running)?.firmware;
+    expect(counterStatus(running)?.knownGood).toBe(v1);
+    await running.injectFault("counter", "crash");
+    const newest = await waitFor(() => {
+      const [record] = running.history("counter");
+      return record?.cause === "fallback" && record;
+    });
+    expect([newest.from, newest.to, newest.ok]).toEqual([v2 ?? "", v1 ?? "", true]);
+    expect([counterStatus(running)?.firmware, counterStatus(running)?.state]).toEqual([
+      v1,
+      "degraded",
+    ]);
+  });
+
   test("a fallback reports the slot degraded, with the crash, from the moment the known-good instance is installed", async () => {
     const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
     const { running } = await startRack(COUNTER_RACK, { baseDir: created.dir });

@@ -146,7 +146,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 | `plug(u, slot(...))` / `unplug(name)` | `Promise<void>` | Add a device to a free slot, or remove one that nothing uses. |
 | `subscribe(listener)` | `() => void` | Receive power, swap, fault, and log events, until the function it returns is called. |
 | `metrics()` | `Promise<RackMetrics>` | Read each device's call and event counters, and the rack's counters of calls from outside the rack. |
-| `injectFault(name, kind)` | `Promise<void>` | Make a device crash, `"crash"`, or hang, `"hang"`, on purpose, for a test, in a rack started with `faultInjection`. See [Crashes and hangs](../guides/testing.md#crashes-and-hangs). |
+| `injectFault(name, kind)` | `Promise<void>` | Make a device crash, `"crash"`, or hang, `"hang"`, on purpose, for a test, in a rack started with `faultInjection`. A crash is an uncaught exception, which ends the device also when its own code takes uncaught exceptions. See [Crashes and hangs](../guides/testing.md#crashes-and-hangs). |
 | `stop()` | `Promise<void>` | Shut down from the top down. |
 
 The types of what the methods take and return:

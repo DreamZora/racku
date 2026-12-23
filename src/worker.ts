@@ -552,19 +552,62 @@ function handle(request: ControlRequest): unknown {
 
 /**
  * Causes a fault on purpose, from a task of its own once the reply has gone out, through the
- * paths of a real fault: an uncaught exception, or an event loop that stays blocked until the
- * event-loop watchdog bites and the rack ends the Worker.
+ * paths of a real fault: an exception that no code of the device takes, or an event loop that
+ * stays blocked until the event-loop watchdog bites and the rack ends the Worker.
  *
  * @decision .agents/decisions/261119_205416-injected-faults.md#injectfault
+ * @decision .agents/decisions/261216_221231-injected-crashes-and-own-listeners.md#what-an-injected-crash-does
  */
 function injectFault(kind: InjectedFault): undefined {
   setTimeout(() => {
-    if (kind === "crash") throw new Error("injected crash");
+    if (kind === "crash") {
+      leaveUncaught();
+      throw new Error("injected crash");
+    }
     for (;;) {
       // The injected hang: nothing ends this loop but the end of the Worker.
     }
   }, 0);
   return undefined;
+}
+
+/**
+ * Leaves the exception that its caller throws next to no code of the device: clears the Worker's
+ * capture callback, and removes the listeners of `uncaughtException`, which are all the device's.
+ * Where code of the device still takes the exception, a task that follows warns and ends the
+ * Worker, so that an injected crash is a crash whatever the device's code registered. A Worker
+ * that the exception ends runs no later task.
+ *
+ * It is a function of its own so that the lines around the throw, which Bun's report of the
+ * exception quotes, don't hold the text of the warning.
+ *
+ * @decision .agents/decisions/261216_221231-injected-crashes-and-own-listeners.md#what-an-injected-crash-does
+ */
+function leaveUncaught(): void {
+  // Scheduled first, so that nothing that the steps below throw keeps it from running.
+  setTimeout(() => {
+    try {
+      log(
+        "warn",
+        "code of the device took the injected crash, by a way that racku doesn't undo, so racku ends its Worker with exit code 1",
+      );
+    } catch {
+      // The device's code can have replaced a built-in that posting uses. The Worker ends all the
+      // same, so the crash isn't silent.
+    }
+    process.exit(1);
+  }, 0);
+  try {
+    process.setUncaughtExceptionCaptureCallback(null);
+  } catch {
+    // The device's code can have replaced it with a function that throws, as node:domain does. The
+    // exception still ends a Worker whose code has no callback.
+  }
+  try {
+    process.removeAllListeners("uncaughtException");
+  } catch {
+    // As above, for a Worker whose code has no listener.
+  }
 }
 
 async function boot(request: BootRequest): Promise<Fru> {

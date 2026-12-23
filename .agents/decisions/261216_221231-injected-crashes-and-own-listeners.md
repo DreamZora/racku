@@ -437,3 +437,11 @@ They run on Linux, macOS, and Windows on Bun's minimum, and on Linux on the late
   - Rejecting it would leave `injectFault("crash")` doing nothing, without a word, in a device whose code takes its uncaught exceptions.
 
   The changes that round 3 brought remain read by no round, as "Not checked so far" lists them.
+
+## Implementation
+
+- Built on 2026-12-23, on `chassis-form`.
+- `src/worker.ts`: `injectFault()` calls `leaveUncaught()` right before it throws. That function schedules the follow-up, then clears the callback and removes the listeners.
+- `test/fixtures/devices/own-listeners.ts` has the settings `capture`, `setterThrows`, `removalThrows`, `keep`, `mute`, and `exitFile`, and the member `wait` of `OwnListeners`.
+- Tests: `test/chassis.test.ts`, "an injected crash ends a chassis device whose own code has %s, …", in four cases, and "an injected crash that a chassis device's own code still takes, …"; `test/bench.test.ts`, "an injected crash of a %s device under test whose own code takes uncaught exceptions …", in both forms; `test/reset.test.ts`, "outside bun test, an injected crash ends a device whose own code takes uncaught exceptions, …"; and `test/safety.test.ts`, "an injected crash during probation falls back also when the update's own code takes uncaught exceptions". With the call of `leaveUncaught()`, its clear, its removal, or its follow-up's exit taken out, tests of these fail.
+- `docs/guides/testing.md#crashes-and-hangs`, `docs/reference/api.md#the-rack-handle`, and the JSDoc of `RackHandle.injectFault()`.

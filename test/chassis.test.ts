@@ -748,6 +748,77 @@ describe("crashes", () => {
     expect(await running.call("probe.probe", "echo", "back")).toBe("back");
   });
 
+  /**
+   * Injects a crash into the own-listeners device, `chassis`, with `config`, while a call to it is
+   * in flight, and tells what the log and its `exit` listener hold once it serves again.
+   */
+  async function crashOwn(config: Record<string, unknown>) {
+    const dir = await mkdtemp(join(tmpdir(), "racku-own-"));
+    try {
+      const exitFile = join(dir, "exit");
+      const spec = { name: "own", form: "chassis", config: { ...config, exitFile } } as const;
+      const { running, rec } = await startRack(
+        { slots: { 1: slot("./devices/own-listeners.ts", spec) } },
+        { faultInjection: true },
+      );
+      const inFlight = codeOf(running.call("own.echo", "wait", undefined));
+      await running.injectFault("own", "crash");
+      expect(await inFlight).toBe("RACK_DEVICE_FAULT");
+      await waitFor(() => rec.events.filter(poweredOn).length === 1);
+      expect(await running.call("own.echo", "echo", "back")).toBe("back");
+      expect(running.status()[0]).toMatchObject({ state: "online", crashes: 1 });
+      return {
+        // What the device's code took, the follow-up's warning, and the crash, in their order.
+        lines: entries(rec, /^took |^code of the device took |^own crashed: /).map(
+          (entry) => entry.message,
+        ),
+        exit: await readFile(exitFile, "utf8"),
+      };
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  // No warning comes where the throw ends the Worker, since a Worker that it ends runs no later
+  // task. Bun's code gives that, and its documentation doesn't promise it, so a Bun release that
+  // breaks it fails here.
+  // @doc docs/guides/testing.md#crashes-and-hangs
+  // @doc docs/reference/api.md#the-rack-handle
+  // @decision .agents/decisions/261216_221231-injected-crashes-and-own-listeners.md#what-an-injected-crash-does
+  test.each([
+    ["a listener of uncaught exceptions", {}],
+    ["a capture callback", { capture: true }],
+    ["a listener, beside a capture setter that throws", { setterThrows: true }],
+    [
+      "no listener, but a removeAllListeners() that throws",
+      { listeners: false, removalThrows: true },
+    ],
+  ])(
+    "an injected crash ends a chassis device whose own code has %s, which takes nothing of it",
+    async (_label, config) => {
+      const { lines, exit } = await crashOwn(config);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toStartWith("own crashed: exited with code 1: ");
+      expect(lines[0]).toContain("error: injected crash");
+      expect(exit).toBe("1");
+    },
+  );
+
+  // @doc docs/guides/testing.md#crashes-and-hangs
+  // @doc docs/reference/api.md#the-rack-handle
+  // @decision .agents/decisions/261216_221231-injected-crashes-and-own-listeners.md#what-an-injected-crash-does
+  test("an injected crash that a chassis device's own code still takes, by a way that racku doesn't undo, ends the device all the same, after a warning, or without one when posting fails", async () => {
+    const took = "took an uncaught exception: injected crash";
+    const crashed = "own crashed: exited with code 1";
+    const warned =
+      "code of the device took the injected crash, by a way that racku doesn't undo, so racku ends its Worker with exit code 1";
+    expect(await crashOwn({ keep: true })).toEqual({ lines: [took, warned, crashed], exit: "1" });
+    expect(await crashOwn({ keep: true, mute: true })).toEqual({
+      lines: [took, crashed],
+      exit: "1",
+    });
+  });
+
   // A system that holds a crash's exit back, as GitHub's Ubuntu runners do, gives a bite of the
   // event-loop watchdog first; Windows gives exit code 134.
   // @doc docs/reference/reports.md#the-log
