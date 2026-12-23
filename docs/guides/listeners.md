@@ -64,7 +64,7 @@ A device may still open sockets with `Bun.listen`, `Bun.connect`, `Bun.udpSocket
 
 ## Bodies in memory
 
-When a handler answers after an `await`, Bun 1.4.4 writes the head of a body of 15 KiB or more in many small writes, several times slower than a smaller one. `wholeResponse(request, body, init?)` from `racku` builds the `Response` for a body of bytes or text in the form Bun sends in one write, with its `Content-Length` at every size, its answer to `HEAD` included, and the `Content-Type` Bun would give the body; use it in place of `new Response(body, init)`. A stream goes out chunked either way.
+When a handler answers after an `await`, Bun, up to 1.5.0, writes the head of a body of 15 KiB or more in many small writes, several times slower than a smaller one. `wholeResponse(request, body, init?)` from `racku` builds the `Response` for a body of bytes or text in the form Bun sends in one write, with its `Content-Length` at every size, its answer to `HEAD` included, and the `Content-Type` Bun would give the body; use it in place of `new Response(body, init)`. A stream goes out chunked either way.
 
 ## Files
 

@@ -280,7 +280,7 @@ export function openDashboard(options: DashboardOptions): Dashboard {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: options.port,
-    // A port that another server holds is refused, not shared. A bug of Bun 1.4.4 sets
+    // A port that another server holds is refused, not shared. A bug of Bun before 1.5.0 sets
     // SO_REUSEPORT for a server with `development: false` unless told not to, so the dashboard
     // would share the port with another dashboard, or with a device's listener, which binds with
     // reusePort: each would take part of the other's connections.

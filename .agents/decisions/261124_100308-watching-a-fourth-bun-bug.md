@@ -110,6 +110,9 @@ The same with and without `NODE_ENV=production`:
 - `src/dashboard/server.ts`: the comment on `reusePort: false` names this bug and the release. No other change to the code or the tests.
 - `AGENTS.md`: the line on Bun's bugs under "Current state" names this record.
 - Follow-up: the watch, until 2027-01-19.
+## Implementation
+
+- **Bun 1.5.0**, released on 2026-12-18, doesn't have the bug, as the Agent found on 2026-12-23 with the reproduction above, on the Linux workstation: it refuses the second server with `development: false` too. `src/runtime/server/ServerConfig.rs` of `bun-v1.5.0` sets `reuse_port` from `reusePort` alone. The comment of `src/dashboard/server.ts` names the release, by [The workaround stays](#the-workaround-stays).
 
 ## Confirmation
 

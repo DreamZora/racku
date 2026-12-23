@@ -240,6 +240,9 @@ Throughput, measured on 2026-11-18 with the server on 6 pinned cores answering a
 
 - `AGENTS.md` names this record under "Current state", after the minimum Bun version.
 - The first bug fails builds too: `Bun.build` resolves imports through the same cache, so a relative import of a file written after its directory was cached could fail with "Could not resolve", as the installer workflow found on 2026-11-21. `retryMissedImports` in `src/firmware.ts` builds again, as [the P0 decision's implementation](261115_232410-p0-scope-and-toolchain-bun-1-4-4.md#implementation) records. A report to Bun can add the case.
+- **Bun 1.5.0**, released on 2026-12-18, has both bugs, as the Agent found on 2026-12-23 with the reproductions above, on the Linux workstation:
+  - The first is far more frequent: it failed 559 of 8,000 imports, where Bun 1.4.4 failed 12 on that day. With the attempts of `importFirmware`, up to 4, 10 ms apart, no import failed in two runs of 8,000 with Bun 1.5.0, and none took more than two attempts.
+  - The second is as it was: 20 responses of 15 360 bytes or more take 300 `sendto` calls, and those of 15 359 bytes 20.
 
 ## Confirmation
 
