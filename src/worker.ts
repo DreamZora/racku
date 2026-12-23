@@ -116,6 +116,7 @@ import {
   SHARED_WATCHDOGS,
   type ToConsumer,
   type ToProvider,
+  takeWaiting,
   WATCHDOG_LIMIT,
   WATCHDOG_MIN,
 } from "./protocol.ts";
@@ -1325,6 +1326,8 @@ function downNeed({ need: name, link: id, error }: NeedDownRequest): void {
   const state = need(name);
   const link = state.links.get(id);
   if (link === undefined) return;
+  // The calls that the provider answered before its end have their results.
+  for (const message of takeWaiting(link.port)) onNeedLink(state, link, message);
   state.links.delete(id);
   if (state.current === link) state.current = undefined;
   // The link's streams fail with the code its pending calls get.

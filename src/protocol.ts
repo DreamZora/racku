@@ -27,6 +27,7 @@
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
  * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
  */
+import { receiveMessageOnPort } from "node:worker_threads";
 import type { ChassisStart } from "./chassis/entries.ts";
 import type { ConnectorInfo } from "./connector.ts";
 import type { HookName, LogLevel } from "./device.ts";
@@ -988,6 +989,27 @@ export type DataToWorker = CallToProvider | Cancel | StreamMessage;
 
 /** Data-channel messages a Worker sends. */
 export type DataFromWorker = CallResult | StreamMessage;
+
+/**
+ * Takes what waits in a port that this thread listens on, in the order in which it was sent, for a
+ * message on another port that ends what this one brings, such as the end of a link.
+ *
+ * Each port keeps its order, but a thread can come to a message on one port before earlier ones on
+ * another: Bun takes at most 1,024 messages of a port in a row, and then what waits on the others,
+ * before it takes the rest.
+ *
+ * @param port A started port of this thread.
+ * @returns The messages, which the port's listeners then don't get. The bounds of what a link or a
+ *   data channel has unfinished bound them.
+ */
+export function takeWaiting(port: MessagePort): unknown[] {
+  const messages: unknown[] = [];
+  for (;;) {
+    const next = receiveMessageOnPort(port);
+    if (next === undefined) return messages;
+    messages.push(next.message);
+  }
+}
 
 // ---- Checks of what data channels and links carry ----
 // Each part of racku that reads a message from a device's thread checks it first: the main

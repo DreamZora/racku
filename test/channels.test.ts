@@ -22,15 +22,18 @@ import { pathToFileURL } from "node:url";
 import { type RackHandle, type SlotStatus, slot } from "racku";
 import { memkv } from "racku/std";
 import { buildFirmware } from "../src/firmware.ts";
-import { Instance, type InstanceHost } from "../src/instance.ts";
+import { type Form, Instance, type InstanceHost } from "../src/instance.ts";
 import {
+  type ControlPayload,
   type DataFromWorker,
   type DataToWorker,
   isDataFromWorker,
   isDataToWorker,
   isToConsumer,
   isToProvider,
+  type LinkCall,
   type LogNotice,
+  QUEUE_LIMIT,
   SHARED_LENGTH,
 } from "../src/protocol.ts";
 import { STREAM_PIECE, STREAM_WINDOW } from "../src/streams.ts";
@@ -326,6 +329,7 @@ interface Lone {
 async function powerOn(
   model: string,
   onLog?: (instance: Instance, notice: LogNotice) => void,
+  form?: Form,
 ): Promise<Lone> {
   const firmware = await buildFirmware(join(FIXTURES, "devices", `${model}.ts`), FIXTURES);
   const lone: Omit<Lone, "instance"> = { logs: [], data: [], exits: [] };
@@ -339,7 +343,7 @@ async function powerOn(
     onBite: () => {},
     onAsk: () => Promise.resolve(undefined),
   };
-  const instance = new Instance(firmware, model, host);
+  const instance = new Instance(firmware, model, host, form);
   try {
     await instance.boot({
       name: model,
@@ -348,7 +352,7 @@ async function powerOn(
       baseDir: FIXTURES,
       callTimeout: 5_000,
       watchdog: 0,
-      queueLimit: 100,
+      queueLimit: QUEUE_LIMIT,
       timeout: 10_000,
     });
     await instance.hook("powerOn", 10_000, { listeners: [] });
@@ -506,6 +510,48 @@ describe("malformed messages on links", () => {
     expect(malformed(rec).map((entry) => entry.device)).toEqual(["low", "low"]);
     expect(statusOf(running, "low")).toMatchObject({ state: "online", crashes: 0 });
   });
+});
+
+describe("the end of a link", () => {
+  // Bun takes at most 1,024 messages of a port in a row, so a busy thread comes to the end of a
+  // link, on its control port, before the rest of what the provider sent on the link.
+  // @decision .agents/decisions/261116_024226-backplane-links.md#wiring-and-routing
+  test.each(["sled", "chassis"] as const)(
+    "a %s consumer takes every result that its provider sent before the link went down",
+    async (form) => {
+      const times = 3_000;
+      const { instance, data } = await powerOn("caller", undefined, form);
+      const request = (message: ControlPayload, transfer?: Bun.Transferable[]) =>
+        void instance.request(message, 5_000, undefined, transfer).catch(() => undefined);
+      const { port1: end, port2 } = new MessageChannel();
+      try {
+        const calls: number[] = [];
+        end.addEventListener("message", (event) => {
+          const message = (event as MessageEvent<LinkCall>).data;
+          if (message.t === "call") calls.push(message.id);
+        });
+        end.start();
+        const link = { need: "burst", link: 1 };
+        request({ op: "link", ...link, end: port2, provider: "burst.burst", hold: undefined }, [
+          port2,
+        ]);
+        instance.post(outsideCall(1, "caller", "waitAll", { ms: 0, times }));
+        await waitFor(() => calls.length === times);
+        // The provider answers all of them and ends, while the device's thread does nothing else.
+        instance.post(outsideCall(2, "caller", "block", { ms: 200 }));
+        for (const id of calls) end.postMessage({ t: "result", id, ok: true, value: "done" });
+        const error = { code: "RACK_LINK_DOWN", message: "the provider has ended" };
+        request({ op: "down", ...link, error });
+        const answer = await waitFor(() =>
+          data.find((message) => message.t === "result" && message.id === 1),
+        );
+        expect(answer).toMatchObject({ ok: true, value: { done: times } });
+      } finally {
+        end.close();
+        await instance.end(5_000);
+      }
+    },
+  );
 });
 
 describe("malformed messages on data channels", () => {

@@ -604,6 +604,29 @@ describe("streams through swaps, faults, and holds", () => {
     expect({ code, total: sum(sizes) }).toEqual({ code: null, total: size });
   });
 
+  // Bun takes at most 1,024 messages of a port in a row, so a busy main thread comes to the answer
+  // of the drain, on the control port, before the rest of what waits on the data channel.
+  test("the last pieces of a stream reach a busy main thread before their instance ends", async () => {
+    const { running } = await startRack(RACK);
+    const chunk = 16;
+    const rest = 8_000 * chunk;
+    const { bytes } = await produce(running, { size: WINDOW + rest, chunk });
+    const swapped = running.swap("streamer");
+    // The new instance has made nothing: once it answers, the old one waits for its stream alone.
+    await waitFor(async () => (await report(running)).produced === 0);
+    const reader = bytes.getReader();
+    let total = 0;
+    while (total < rest) total += (await reader.read()).value?.byteLength ?? rest;
+    const until = performance.now() + 300;
+    while (performance.now() < until) {
+      // Busy on purpose: the source sends the rest and ends meanwhile, and its instance drains.
+    }
+    reader.releaseLock();
+    const { sizes, code } = await readAll(bytes);
+    expect({ code, total: total + sum(sizes) }).toEqual({ code: null, total: WINDOW + rest });
+    await swapped;
+  });
+
   test("a state handover isn't held by an open stream", async () => {
     const { running } = await startRack(RACK, { drainTimeout: 2_000 });
     const opened = await client(running, "open", { args: { size: 8 * MiB, chunk: 64 * KiB } });

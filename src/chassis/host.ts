@@ -8,9 +8,10 @@
  * It relays the Worker host's messages to the bridge over the child's IPC channel, walked by the
  * relays' outcomes, so that a message that can't cross gets the outcome of its kind: it drops a
  * log notice whose message passes the bound of a log entry's message, and any notice that can't
- * cross, with its warning for the control port. It sends the Worker's counters every 100 ms after
- * the boot, and reports the Worker's end with its close code and its last uncaught error, cut to
- * the bound of a log entry's message.
+ * cross, with its warning for the control port. What the Worker sent on its other channels before
+ * it answered a request crosses before the answer. It sends the Worker's counters every 100 ms
+ * after the boot, and reports the Worker's end with its close code and its last uncaught error,
+ * cut to the bound of a log entry's message.
  *
  * Before anything else it checks that it runs as a bridge's child: with an IPC channel, the
  * channel's token, and on Linux and macOS at the head of a process group of its own; otherwise it
@@ -44,7 +45,12 @@
  * @decision .agents/decisions/261217_044107-chassis-children-on-windows.md#a-host-whose-job-object-cant-be-made
  */
 import { cutMessage } from "../errors.ts";
-import type { ControlHandOver, ControlRequest, LogNotice } from "../protocol.ts";
+import {
+  type ControlHandOver,
+  type ControlRequest,
+  type LogNotice,
+  takeWaiting,
+} from "../protocol.ts";
 import { leadsOwnGroup } from "./group.ts";
 import {
   droppedEvent,
@@ -369,7 +375,22 @@ class Host {
 
   /** A message of the device's Worker on its control port, data channel, or a link. */
   #relay(message: unknown, source: Source): void {
+    // What the Worker sent before it answered a request crosses before the answer does: the rack
+    // ends the instance after some, such as a drain's, and with it what still waits here.
+    if (source.kind === "control" && isReply(message)) this.#relayWaiting();
     this.#act(outbound(message, this.#laneOf(source)), source);
+  }
+
+  /** Relays what waits on the data channel and on each link, each in its order. */
+  #relayWaiting(): void {
+    if (this.#data !== undefined) {
+      const source: Source = { kind: "data", port: this.#data };
+      for (const message of takeWaiting(this.#data)) this.#relay(message, source);
+    }
+    for (const link of this.#links.values()) {
+      const source: Source = { kind: "link", link };
+      for (const message of takeWaiting(link.end)) this.#relay(message, source);
+    }
   }
 
   #laneOf(source: Source): Lane {
@@ -445,7 +466,7 @@ class Host {
 
   /** A reply that went to the rack: its request waits no more, and a boot's names the device. */
   #replied(message: unknown): void {
-    if (!isRecord(message) || "op" in message || typeof message.id !== "number") return;
+    if (!isReply(message)) return;
     this.#requested.delete(message.id);
     if (message.id !== this.#bootId || message.ok !== true) return;
     const fru = message.value;
@@ -487,6 +508,11 @@ class Host {
   #up(envelope: ToBridge): void {
     this.#send(envelope);
   }
+}
+
+/** Whether a message of the Worker's control port answers a request, rather than tells the rack. */
+function isReply(message: unknown): message is Record<string, unknown> & { id: number } {
+  return isRecord(message) && !("op" in message) && typeof message.id === "number";
 }
 
 /** The buffers that an envelope lists to move, or none. */

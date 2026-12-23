@@ -45,6 +45,19 @@ export const Probe = connector("test.probe/v1", {
   pinged: event(v.object({ n: v.number() })),
 });
 
+/** Answers all the calls that wait at one moment, so that their results leave its thread together. */
+export const Burst = connector("test.burst/v1", {
+  /** Answers `ms` after the first of the calls that wait. */
+  wait: rpc(v.object({ ms: v.number() }), v.string()),
+});
+
+/** Makes many calls at once, and blocks its thread, so that what reaches it waits in its ports. */
+export const Caller = connector("test.caller/v1", {
+  /** Calls `wait` of a burst `times` times at once; answers how often each result or code came. */
+  waitAll: rpc(v.object({ ms: v.number(), times: v.number() }), v.record(v.string(), v.number())),
+  block: rpc(v.object({ ms: v.number() }), v.undefined()),
+});
+
 /** Forwards calls to a needed probe and records the events it receives. */
 export const Relay = connector("test.relay/v1", {
   call: rpc(

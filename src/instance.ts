@@ -66,6 +66,7 @@ import {
   SHARED_LOOP,
   SHARED_SERVING,
   SHARED_WATCHDOGS,
+  takeWaiting,
   WATCHDOG_LIMIT,
   type WatchdogNotice,
 } from "./protocol.ts";
@@ -390,14 +391,7 @@ export class Instance {
     });
     this.#data.addEventListener("message", (event) => {
       const data = (event as MessageEvent<unknown>).data;
-      relay.run(() => {
-        if (this.dead) return;
-        // Code of the device that took its host's end can post here too, so the backplane reads
-        // only what passes the check, and a throw while it does is a fault of racku's own.
-        // @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
-        if (isDataFromWorker(data)) this.#host.onData(this, data);
-        else this.#dropMalformedData();
-      });
+      relay.run(() => this.#takeData(data));
     });
     this.#data.start();
   }
@@ -644,6 +638,7 @@ export class Instance {
     const drained = (async () => {
       try {
         await this.request({ op: "drain", markers, streams }, timeout);
+        await this.#dataTaken();
       } catch {
         // The instance died, which ends its calls too, or it did not answer in time.
         if (!this.dead) return false;
@@ -716,6 +711,25 @@ export class Instance {
     } finally {
       timer?.clear();
     }
+  }
+
+  /** Takes a message of the data channel. */
+  #takeData(message: unknown): void {
+    if (this.dead) return;
+    // Code of the device that took its host's end can post here too, so the backplane reads only
+    // what passes the check, and a throw while it does is a fault of racku's own.
+    // @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
+    if (isDataFromWorker(message)) this.#host.onData(this, message);
+    else this.#dropMalformedData();
+  }
+
+  /**
+   * Resolves once the results and the pieces of streams that wait on the data channel are taken,
+   * behind those that the relay still holds: what the Worker sent before it answered a drain.
+   */
+  #dataTaken(): Promise<void> {
+    for (const message of takeWaiting(this.#data)) relay.run(() => this.#takeData(message));
+    return new Promise((resolve) => relay.run(resolve));
   }
 
   #externalDrained(): Promise<void> {

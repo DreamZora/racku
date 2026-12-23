@@ -19,7 +19,8 @@
  * Each channel stays first in, first out: the bridge forwards each message from its source's
  * handler at once, sends a request that hands over a port before it listens on the port, and holds
  * everything that it would send in one queue until the child's first message, which must carry
- * the channel's token and the rack's build.
+ * the channel's token and the rack's build. What a provider sent on a link crosses before the
+ * request that ends the link, which comes on the control port.
  *
  * The bridge doesn't trust the host: code in the child can write to the channel's descriptor. A
  * host message whose envelope, counters, or report fails the bridge's check is a failure of the
@@ -56,6 +57,7 @@ import {
   isControlNotice,
   type LogNotice,
   SHARED_LENGTH,
+  takeWaiting,
 } from "../protocol.ts";
 import { childEnvironment } from "./child.ts";
 import type { ChassisStart } from "./entries.ts";
@@ -285,6 +287,12 @@ function takeRequest(request: ControlRequest): void {
     bootId = request.id;
   } else if (request.op === "describe") {
     name = request.source;
+  } else if (request.op === "down") {
+    // What the provider sent on the link before its end crosses before the request does.
+    const link = links.get(request.link);
+    if (link !== undefined) {
+      for (const waiting of takeWaiting(link.end)) relay(waiting, { kind: "link", link });
+    }
   }
   const { message, held } = stripPorts(request);
   const outcome = outbound(message, laneOf(CONTROL));

@@ -649,6 +649,28 @@ describe("calls, events, and streams", () => {
     expect(await running.call("counter.counter", "get", undefined)).toMatchObject({ n: 101 });
     expect(running.status()[1]?.pid).not.toBe(before);
   });
+
+  // Bun takes at most 1,024 messages of a port in a row, so the child's host comes to the answer of
+  // the drain, on the control port, before most of the results that wait on the link.
+  // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
+  // @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
+  test("a chassis provider that a hot swap retires passes on every result that it gives at the end of its drain", async () => {
+    const times = 9_500;
+    const { running } = await startRack({
+      slots: {
+        1: slot("./devices/burst.ts", { form: "chassis" }),
+        2: slot("./devices/caller.ts"),
+      },
+    });
+    const outcomes = running.call("caller.caller", "waitAll", { ms: 1_500, times });
+    await waitFor(async () => {
+      const { devices } = await running.metrics();
+      const wait = devices[0]?.provides.burst?.wait as ServedRpcMetrics;
+      return wait.active === times;
+    });
+    await running.swap("burst");
+    expect(await outcomes).toEqual({ done: times });
+  });
 });
 
 describe("standard devices", () => {
