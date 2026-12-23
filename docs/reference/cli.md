@@ -93,7 +93,7 @@ dashboard of /srv/shop-api at http://127.0.0.1:43117/#token=<token>
 ```
 
 - It reaches the rack through its management endpoint, as `rack ctl` does, and finds the endpoint again for each request. So it starts while no rack runs, and follows a rack that stops and starts again for the same base directory.
-- Through the page, whoever has the URL can read the rack, and reload, swap, restart, roll back, and stop it, as `rack ctl` does. A swap there rebuilds the device's own file: plugging, unplugging, and a swap to another file stay with `rack ctl` and code.
+- Through the page, whoever has the URL can read the rack, and reload, swap, restart, roll back, and stop it, as `rack ctl` does. A swap there rebuilds the device's own file: a swap to another file stays with `rack ctl` and code, and plugging and unplugging with code and the management endpoint.
 - It also prints a line when the rack stops answering, and when it answers again, and one line per operation it forwards, with `ok`, or the error's code and message. It prints the token nowhere else.
 - It closes on `SIGINT` and `SIGTERM`, and on Windows `SIGBREAK`, with exit code 0.
 
