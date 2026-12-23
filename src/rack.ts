@@ -2252,8 +2252,13 @@ class Rack implements InstanceHost {
       }
       const candidates: { slot: Slot; port: string; info: ConnectorInfo }[] = [];
       let above: string | undefined;
+      // The plan of a scanned rack patches each need but one that a swap or a restart adds, which
+      // reaches no hot-plug device either: every needs alone do.
+      // @decision .agents/decisions/261121_065823-hot-plug-directories.md#hot-plug-directories
+      const copies = this.#owners();
       for (const slot of this.#slots.values()) {
         if (slot.removed || slot.name === name) continue;
+        if (slot.hotplug && !copies.has(slot.name)) continue;
         for (const [port, portInfo] of Object.entries(fruOf(slot).provides)) {
           if (portInfo.id !== info.id) continue;
           if (slot.u < u) candidates.push({ slot, port, info: portInfo });

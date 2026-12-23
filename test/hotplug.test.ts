@@ -478,6 +478,49 @@ export default device({
     expect(await host(running).names()).toEqual(["zeta", "lower", "upper"]);
   });
 
+  // The plan patches every need of its devices, but not one that a swap or a restart adds, which
+  // took the one device below that provided its connector, a hot-plug device too, whose later
+  // changes and whose unplug then failed, since the host used it.
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#hot-plug-directories
+  test.each([
+    ["swap", (running: RackHandle) => running.swap("host")],
+    ["restart", (running: RackHandle) => running.restart("host")],
+  ])(
+    "a need that a %s adds to a fixed device is wired to no hot-plug device: it fails while only one provides it, and takes a fixed device beside one",
+    async (_, update) => {
+      const app = await auxApp();
+      await app.write(
+        "plugins/both.ts",
+        tool("both", "text")
+          .replace("{ Tool }", "{ Aux, Tool }")
+          .replace("provides: { tool: Tool }", "provides: { tool: Tool, aux: Aux }")
+          .replace("tool: {\n", 'aux: { version: () => "hot-plug" },\n    tool: {\n'),
+      );
+      const adding = HOST.replace("{ Host, Tool }", "{ Aux, Host, Tool }")
+        .replace("needs: { tools: every(Tool) },", "needs: { tools: every(Tool), aux: Aux },")
+        .replace(
+          "names: () =>",
+          "names: async () => [await ctx.ports.aux.version(undefined)],\n        others: () =>",
+        );
+      for (const roots of [["host"], ["host", "aux"]]) {
+        await app.write("devices/host.ts", HOST);
+        const { running } = await startRack({ ...SPEC, roots }, { baseDir: app.dir, plan: false });
+        expect(names(running)).toEqual([...roots.slice(1), "both", "lower", "upper", "host"]);
+        await app.write("devices/host.ts", adding);
+        if (roots.length === 1) {
+          const error = await errorOf(update(running));
+          expect(error.code).toBe("RACK_MANIFEST");
+          expect(error.message).toContain("host.aux (test.aux/v1): no device below U4 provides it");
+          expect(await host(running).names()).toEqual(["both", "lower", "upper"]);
+        } else {
+          await update(running);
+          expect(await host(running).names()).toEqual(["v1"]);
+        }
+        await running.stop();
+      }
+    },
+  );
+
   test("a hot-plug device that crashes fails only the calls to it", async () => {
     const app = await hotplugApp();
     const { running } = await startRack(SPEC, { baseDir: app.dir, faultInjection: true });
