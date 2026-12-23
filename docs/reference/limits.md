@@ -88,6 +88,7 @@ See [Changed plans and edited manifests](../guides/updates.md#changed-plans-and-
 | Crashes, watchdog bites included | more than 3 within 60 s, or within four times the longest watchdog timeout when that is longer than 15 s | The slot is `faulted` until a swap succeeds. |
 | Armed watchdogs of a device | 16 | `scope.watchdog()` throws a `RangeError`. |
 | Fallbacks per update, a start in an executable included | 1 | |
+| Tries of a change of configuration that an edited manifest makes | One at each reload that compares the devices with the manifest, each reload of a scanned rack and each reload of a placed rack that brings a manifest, and one at each swap, restart, and rollback of the device | A change that fails leaves the device serving with the configuration that it runs, `degraded`, and the operation reports the failure. |
 | `historyLimit`, a `start()` option: update records | 256 | The oldest records go. A record whose error is at its bound takes up to about 16 KiB of memory, so the history takes about 4 MiB at most by default, and about 16 KiB more for each record of a larger `historyLimit`. |
 | An error in a report, as JSON: in `status()`, `history()`, `events()`, an event, or a result | 4 096 characters | It loses its data, then a code longer than 256 characters is cut to 256, and then the end of its message, and it carries `cut: true`. |
 | Records of the feed of recent events, which `events()` reads | 1 000 | The oldest records go. A reader sees how many by the gap in `seq`. |

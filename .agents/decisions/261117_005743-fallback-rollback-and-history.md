@@ -135,6 +135,7 @@ Status: accepted
 - **Tests:** `test/safety.test.ts`. Ten parts of the implementation were each taken out in turn, and each time at least one test failed.
 - **The form of earlier firmware**, since 2026-12-23, by [the decision on the code that the manifest or a plug puts in a child process](261222_235822-new-instances-in-the-declared-form.md#which-form-a-new-instance-starts-in): the known-good firmware of a device has the form in which the device ran it last, `KnownGood` in `src/rack.ts`, in which a fallback starts it, and a rollback starts firmware in the form that it was given with its device.
 - **The wires of a fallback**, since 2026-12-23, by [the decision on where the devices sit](261223_010700-where-devices-sit.md): `#wireFallback()` in `src/rack.ts` gives each need of the known-good firmware the first provider that [Wires](261223_010700-where-devices-sit.md#wires) lists, wherever that sits, and the devices then move to where what runs fits. A group starts its known-good firmware in the order of those wires, and so does one whose cold replacement failed.
+- **The configuration of a fallback**, since 2026-12-23, by [the decision on the configurations that ran](261223_052414-configurations-that-ran.md): a fallback, of one device or of a group, starts the known-good firmware with the configuration with which that ran last, `KnownGood` in `src/rack.ts`. A rollback still starts the earlier firmware with the manifest's, but for firmware of another file than the manifest's, which gets the one that the device runs.
 
 ## Confirmation
 

@@ -38,6 +38,7 @@
  * @decision .agents/decisions/261223_010700-where-devices-sit.md#when-the-devices-move
  * @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
  * @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
+ * @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Dirent } from "node:fs";
@@ -494,10 +495,11 @@ interface Slot extends BaseSlot {
 
 /**
  * What the manifest, or the spec that plugged it, gives a device, whatever its instance runs, as
- * after a change that failed.
+ * after a change that failed, or after a fallback.
  */
 interface Declared {
   form: Form;
+  config: unknown;
   /** The device's file; `undefined` for a device that the manifest leaves out and that stays. */
   source: string | undefined;
 }
@@ -507,6 +509,9 @@ interface Layout {
   u: number;
   height: number;
 }
+
+/** A device that is to be wired: where it sits, what it runs or is to start, and its wires so far. */
+type Wirable = Pick<Slot, "name" | "u" | "fru" | "config" | "wiring">;
 
 /** A device with its FRU and the wires of its needs. */
 interface Wired {
@@ -2222,7 +2227,7 @@ class Rack implements InstanceHost {
     }
     this.#checkLayout(this.#layout());
     for (const slot of this.#ordered()) {
-      slot.wiring = this.#wire(slot.name, slot.u, slot.fru, new Map());
+      slot.wiring = this.#wire(slot);
       (slot.installed as Instance).wiring = slot.wiring;
     }
     const shared = this.#ownershipProblem();
@@ -2271,6 +2276,7 @@ class Rack implements InstanceHost {
    * Wires the needs of a device. Needs that keep a compatible wire keep it; the rest follow a
    * patch, or the only port with the same connector among the devices below.
    *
+   * @param frus What the devices that start together with it give.
    * @param running What the device runs, when it stays wired as that is: when a restart reloads it,
    *   and at a rollback. The patches of the last change can be for firmware that failed or fell
    *   back, so the wires that run come before them, and a need that runs without a provider stays
@@ -2278,10 +2284,7 @@ class Rack implements InstanceHost {
    * @throws RackError `RACK_MANIFEST` when a need cannot be wired.
    */
   #wire(
-    name: string,
-    u: number,
-    fru: Fru,
-    previous: ReadonlyMap<string, Wire>,
+    { name, u, fru, config, wiring: previous }: Wirable,
     frus: ReadonlyMap<string, Fru> = new Map(),
     running?: Fru,
   ): Map<string, Wire> {
@@ -2304,7 +2307,7 @@ class Rack implements InstanceHost {
       // A patch decides first: when a plan or a manifest changes, its wiring wins. A need that
       // patched() wires carries a patch of its own, which a patch of the manifest overrides.
       // @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
-      const patch = this.#patchFor(name, need, info);
+      const patch = this.#patchFor(name, need, info, config);
       const had = previous.get(need);
       const ran = running?.needs[need];
       const stays = ran !== undefined && ran.patched === info.patched;
@@ -2378,17 +2381,41 @@ class Rack implements InstanceHost {
     return wiring;
   }
 
-  /** The patch that decides a need: the manifest's or the plan's, or the need's own. */
+  /**
+   * The patch that decides a need: the manifest's or the plan's, or the need's own. The plan wires
+   * a need whose port the configuration names for the manifest's configuration, so with another
+   * one the need's own comes first, unless the manifest wires the need itself.
+   *
+   * @param config The configuration with which the device runs, or is to start.
+   * @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
+   */
   #patchFor(
     name: string,
     need: string,
     info: NeedInfo,
+    config: unknown,
   ): readonly [need: string, port: string] | undefined {
     const address = `${name}.${need}`;
-    return (
-      this.#patch.find(([consumer]) => consumer === address) ??
-      (info.patched === undefined ? undefined : [address, info.patched])
-    );
+    const own = info.patched === undefined ? undefined : ([address, info.patched] as const);
+    if (own !== undefined && !this.#entryFor(name, need)) {
+      const slot = this.#slots.get(name);
+      if (slot !== undefined && !sameConfig(config, slot.declared.config)) return own;
+    }
+    return this.#patch.find(([consumer]) => consumer === address) ?? own;
+  }
+
+  /**
+   * Whether the manifest wires a need itself, by a patch or a `use` entry for it, which comes
+   * before the port that the device's configuration names by `patched()`.
+   *
+   * @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
+   */
+  #entryFor(name: string, need: string): boolean {
+    const { scan, patch } = this.#manifest;
+    if (scan === undefined) return patch.some(([consumer]) => consumer === `${name}.${need}`);
+    // The plan's name of the model, which a spec in `devices` can give, and not the firmware's.
+    const model = this.#plan?.instances.find((instance) => instance.name === name)?.model;
+    return model !== undefined && Object.hasOwn(scan.use, `${model}.${need}`);
   }
 
   /**
@@ -2668,6 +2695,12 @@ class Rack implements InstanceHost {
     // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
     // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
     const keeps = (slot: Slot) => change !== undefined && !change.compared.has(slot.name);
+    // A device that the reload compares with the manifest gets what that gives when its turn comes:
+    // until then, it can have fallen back to another file, form, or configuration.
+    // @decision .agents/decisions/261223_052414-configurations-that-ran.md#when-a-change-is-tried-again
+    const compares = (slot: Slot) => change?.compared.has(slot.name) === true;
+    const sourceOf = (slot: Slot) =>
+      (compares(slot) ? slot.declared.source : undefined) ?? slot.source;
     for (const slot of slots) {
       if (!keeps(slot) && !builds.has(slot.source)) {
         builds.set(slot.source, this.#build(slot.source));
@@ -2684,12 +2717,12 @@ class Rack implements InstanceHost {
     for (const slot of slots) {
       if (slot.removed || this.#phase !== "running" || done.has(slot.name)) continue;
       const from = slot.installed?.firmware.hash ?? null;
+      const source = sourceOf(slot);
       let firmware: Firmware;
       try {
-        // A device that fell back during the reload may run another file, which is built now.
-        firmware = keeps(slot)
-          ? slot.firmware
-          : await (builds.get(slot.source) ?? this.#build(slot.source));
+        // Without a manifest to compare it with, a device that fell back during the reload may run
+        // another file, which is built now.
+        firmware = keeps(slot) ? slot.firmware : await (builds.get(source) ?? this.#build(source));
       } catch (error) {
         if (slot.installed !== null && !slot.busy) slot.state = "degraded";
         const failure = new RackError("RACK_SWAP_REJECTED", messageOf(error));
@@ -2703,9 +2736,10 @@ class Rack implements InstanceHost {
         });
         continue;
       }
-      if (firmware.hash === slot.firmware.hash && !change?.forced.has(slot.name)) continue;
+      const changed = compares(slot) && (change?.forced.has(slot.name) || differs(slot));
+      if (firmware.hash === slot.firmware.hash && !changed) continue;
       const alone = running !== undefined;
-      const replaced = await this.#replace(slot, firmware, slot.source, others, done, alone);
+      const replaced = await this.#replace(slot, firmware, source, others, done, alone);
       results.push(...replaced.results);
     }
     if (change !== undefined) results.push(...(await this.#finishChange(change, done, results)));
@@ -2891,7 +2925,8 @@ class Rack implements InstanceHost {
       // A reload of the hot-plug devices alone gives it nothing.
       if (target.running !== undefined) continue;
       const model = models.find(({ source }) => source === slot.source);
-      slot.declared = { form: model?.form ?? slot.declared.form, source: model?.source };
+      const { form, config } = slot.declared;
+      slot.declared = { form: model?.form ?? form, config, source: model?.source };
     }
     this.#patch = target.patch;
     const forced = new Set<string>();
@@ -2903,19 +2938,20 @@ class Rack implements InstanceHost {
       slot.u = next.u;
       slot.source = next.source;
       slot.owner = next.owner;
-      if (!Bun.deepEquals(next.config, slot.config, true)) {
-        slot.config = next.config;
-        forced.add(slot.name);
-      }
       if (!compares(next)) continue;
       compared.add(slot.name);
-      // A changed form replaces the device, as a changed configuration does. The slot also keeps
-      // the form of the instance that it runs until the replacement installs one in the new form,
-      // so that one that fails leaves the device, and its resets, in the form that serves.
+      // A changed configuration and a changed form replace the device. The slot also keeps those of
+      // the instance that it runs until the replacement installs one with the new ones, so that one
+      // that fails leaves the device, and its resets, with what serves.
       // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
-      const form = next.form ?? "sled";
-      slot.declared = { form, source: next.source };
-      if (form !== slot.form) forced.add(slot.name);
+      const { form = "sled", config, source } = next;
+      const { declared } = slot;
+      slot.declared = { form, config, source };
+      // One that is down starts again when the manifest changes either, also back to what it ran
+      // with last.
+      // @decision .agents/decisions/261223_052414-configurations-that-ran.md#when-a-change-is-tried-again
+      const down = slot.installed === null && !slot.busy;
+      if (down && differs({ ...declared, declared: slot.declared })) forced.add(slot.name);
     }
     // Each device is given its form with its file, and with the firmware built from it, also when
     // it isn't replaced, or doesn't plug: the history can name that firmware all the same.
@@ -3026,7 +3062,7 @@ class Rack implements InstanceHost {
       const hash = instance.firmware.hash;
       let wiring: Map<string, Wire>;
       try {
-        wiring = this.#wire(slot.name, slot.u, slot.fru, slot.wiring);
+        wiring = this.#wire(slot);
         const shared = this.#ownershipProblem({ name: slot.name, fru: slot.fru, wiring });
         if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
       } catch (error) {
@@ -3333,8 +3369,9 @@ class Rack implements InstanceHost {
     let members: Member[];
     let cold: boolean;
     try {
-      const fru = await this.#describeForSwap(firmware, slot.config, form);
-      members = await this.#groupFor({ slot, firmware, source, form }, fru, builds, alone);
+      const config = nextConfig(slot, source);
+      const fru = await this.#describeForSwap(firmware, config, form);
+      members = await this.#groupFor({ slot, firmware, source, form, config }, fru, builds, alone);
       cold = members.length > 1 || slot.fru.swap === "cold" || fru.swap === "cold";
     } catch (error) {
       if (slot.installed !== null && !slot.busy) slot.state = "degraded";
@@ -3357,7 +3394,7 @@ class Rack implements InstanceHost {
     for (const member of members) done.add(member.slot.name);
     if (!cold) {
       try {
-        await this.#swapSlot(slot, firmware, source, form);
+        await this.#swapSlot(members[0] as Member);
         return { results: [{ device: slot.name, from, to: firmware.hash, mode: "hot" }] };
       } catch (error) {
         const failure = asRackError(error);
@@ -3434,7 +3471,8 @@ class Rack implements InstanceHost {
     const members = [first];
     const frus = new Map<string, Fru>([[first.slot.name, fru]]);
     for (let index = 0; index < members.length; index++) {
-      const provider = (members[index] as Member).slot;
+      const member = members[index] as Member;
+      const provider = member.slot;
       const provides = (frus.get(provider.name) as Fru).provides;
       for (const consumer of this.#ordered()) {
         if (consumer.removed || frus.has(consumer.name)) continue;
@@ -3471,13 +3509,14 @@ class Rack implements InstanceHost {
             `${why}; ${consumer.name} has no new firmware to replace with it`,
           );
         }
-        const { source, config } = consumer;
+        const { source } = consumer;
+        const config = nextConfig(consumer, source);
         const form = await this.#formFor(consumer, next);
-        members.push({ slot: consumer, firmware: next, source, form });
+        members.push({ slot: consumer, firmware: next, source, form, config });
         frus.set(consumer.name, await this.#describeForSwap(next, config, form));
       }
       // @decision .agents/decisions/261121_065823-hot-plug-directories.md#when-changes-apply
-      if (!alone) await this.#takeProviders(provider, members, frus, builds);
+      if (!alone) await this.#takeProviders(member, members, frus, builds);
     }
     return members;
   }
@@ -3489,7 +3528,7 @@ class Rack implements InstanceHost {
    * a consumer of both, and neither provider can change without the other then.
    */
   async #takeProviders(
-    member: Slot,
+    { slot: member, config }: Member,
     members: Member[],
     frus: Map<string, Fru>,
     builds: ReadonlyMap<string, Promise<Firmware>>,
@@ -3497,7 +3536,7 @@ class Rack implements InstanceHost {
     for (const [need, info] of Object.entries((frus.get(member.name) as Fru).needs)) {
       if (info.every) continue;
       // The need's patch names its port; without one, any port of a device below can serve it.
-      const patch = this.#patchFor(member.name, need, info);
+      const patch = this.#patchFor(member.name, need, info, config);
       const target = patch && parseAddress(patch[1]);
       const near = this.#ordered().filter(
         (slot) =>
@@ -3513,9 +3552,10 @@ class Rack implements InstanceHost {
         if (next === undefined || next.hash === slot.firmware.hash || frus.has(slot.name)) continue;
         const form = await this.#formFor(slot, next);
         // One whose new firmware can't be read gives nothing; its own replacement says why.
-        const fru = await this.#describeForSwap(next, slot.config, form).catch(() => undefined);
+        const config = nextConfig(slot, slot.source);
+        const fru = await this.#describeForSwap(next, config, form).catch(() => undefined);
         if (fru === undefined || !serves(fru)) continue;
-        members.push({ slot, firmware: next, source: slot.source, form });
+        members.push({ slot, firmware: next, source: slot.source, form, config });
         frus.set(slot.name, fru);
         break;
       }
@@ -3597,7 +3637,7 @@ class Rack implements InstanceHost {
             m.firmware,
             m.slot.name,
             m.slot.u,
-            m.slot.config,
+            m.config,
             "RACK_SWAP_REJECTED",
             m.form,
           ),
@@ -3612,12 +3652,13 @@ class Rack implements InstanceHost {
       );
       for (const m of ordered) {
         const neo = neos.get(m.slot) as Instance;
-        const { name, u } = m.slot;
+        const { config } = m;
+        const { name, u, wiring } = m.slot;
         const fru = frus.get(name) as Fru;
         if (crash === undefined) {
           if (fru.height !== m.slot.height) this.#checkPlace({ name, u, height: fru.height });
           const running = m.staysWired ? m.slot.fru : undefined;
-          neo.wiring = this.#wire(name, u, fru, m.slot.wiring, frus, running);
+          neo.wiring = this.#wire({ name, u, fru, config, wiring }, frus, running);
           const shared = this.#ownershipProblem({ name, fru, wiring: neo.wiring });
           if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
         } else {
@@ -3773,6 +3814,7 @@ class Rack implements InstanceHost {
     this.#keepGoodRun(slot);
     slot.installed = instance;
     slot.form = instance.form;
+    slot.config = instance.config;
     slot.firmware = firmware;
     slot.fru = instance.fru as Fru;
     slot.model = slot.fru.model;
@@ -3819,14 +3861,15 @@ class Rack implements InstanceHost {
         continue;
       }
       try {
-        // The slot's form, put back with the rest, is the one that served, not the one that a
-        // change of form failed to start.
+        // The slot's form and configuration, put back with the rest, are the ones that served, not
+        // those that a change failed to start.
         // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
+        // @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
         const instance = await this.#boot(
           was.fields.firmware,
           m.slot.name,
           m.slot.u,
-          m.slot.config,
+          was.fields.config,
           "RACK_SWAP_REJECTED",
           was.fields.form,
         );
@@ -3869,8 +3912,13 @@ class Rack implements InstanceHost {
         throw new RackError("RACK_SWAP_REJECTED", messageOf(error));
       });
       const form = await this.#formFor(slot, firmware);
-      const fru = await this.#describeForSwap(firmware, slot.config, form);
-      members = await this.#groupFor({ slot, firmware, source: slot.source, form }, fru, builds);
+      const config = nextConfig(slot, slot.source);
+      const fru = await this.#describeForSwap(firmware, config, form);
+      members = await this.#groupFor(
+        { slot, firmware, source: slot.source, form, config },
+        fru,
+        builds,
+      );
     } catch (error) {
       throw this.#swapFailed(name, "swap", from, null, asRackError(error), slot, "restart");
     }
@@ -3881,16 +3929,15 @@ class Rack implements InstanceHost {
     for (const consumer of this.#ordered()) {
       if (consumer.removed || replaced.has(consumer.name)) continue;
       if (![...consumer.wiring.values()].some((wire) => wire.provider === name)) continue;
-      const current = consumer.firmware;
+      const { firmware: current, source, form, config } = consumer;
+      const member = { slot: consumer, firmware: current, source, form, config, staysWired: true };
       if (consumer.fru.swap === "cold") {
-        const { source, form } = consumer;
-        const member = { slot: consumer, firmware: current, source, form, staysWired: true };
         results.push(...(await this.#replaceAll([member], new Set())).results);
         continue;
       }
       const hash = consumer.installed?.firmware.hash ?? null;
       try {
-        await this.#swapSlot(consumer, current, consumer.source, consumer.form, true);
+        await this.#swapSlot(member);
         results.push({ device: consumer.name, from: hash, to: current.hash, mode: "hot" });
       } catch (failure) {
         results.push({
@@ -3909,18 +3956,12 @@ class Rack implements InstanceHost {
    * Runs the swap sequence: standby instance, compatibility check, `powerOn` and `selfTest`,
    * handover, one-step switch, and retirement of the old instance; rolls back on failure.
    *
-   * @param form The form in which the new instance starts. The slot takes it only when the new
-   *   instance is installed, so a swap that fails leaves the old instance serving in its form.
-   * @param staysWired Whether it stays wired as it runs, whatever the last change planned for it.
+   * The slot takes the form and the configuration of the new instance only when that is
+   * installed, so a swap that fails leaves the old instance serving, and its resets, with its own.
+   *
    * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
    */
-  async #swapSlot(
-    slot: Slot,
-    firmware: Firmware,
-    source: string,
-    form: Form,
-    staysWired = false,
-  ): Promise<void> {
+  async #swapSlot({ slot, firmware, source, form, config, staysWired }: Member): Promise<void> {
     const from = slot.installed?.firmware.hash ?? null;
     if (slot.busy) {
       const busy = new RackError(
@@ -3966,13 +4007,12 @@ class Rack implements InstanceHost {
       handover = { bound, stopped };
     };
     try {
-      neo = await this.#boot(firmware, slot.name, slot.u, slot.config, "RACK_SWAP_REJECTED", form);
+      neo = await this.#boot(firmware, slot.name, slot.u, config, "RACK_SWAP_REJECTED", form);
       const fru = neo.fru as Fru;
-      if (fru.height !== slot.height) {
-        this.#checkPlace({ name: slot.name, u: slot.u, height: fru.height });
-      }
+      const { name, u, wiring } = slot;
+      if (fru.height !== slot.height) this.#checkPlace({ name, u, height: fru.height });
       const running = staysWired ? slot.fru : undefined;
-      neo.wiring = this.#wire(slot.name, slot.u, fru, slot.wiring, undefined, running);
+      neo.wiring = this.#wire({ name, u, fru, config, wiring }, undefined, running);
       const shared = this.#ownershipProblem({ name: slot.name, fru, wiring: neo.wiring });
       if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
       this.#checkCompatibility(slot, fru);
@@ -4096,6 +4136,7 @@ class Rack implements InstanceHost {
     this.#keepGoodRun(slot);
     slot.installed = neo;
     slot.form = neo.form;
+    slot.config = neo.config;
     slot.firmware = firmware;
     slot.fru = neo.fru as Fru;
     slot.model = slot.fru.model;
@@ -4206,6 +4247,7 @@ class Rack implements InstanceHost {
   ): Promise<void> {
     const declared = {
       form: spec.form ?? "sled",
+      config: spec.config,
       source: resolveSource(spec.source, this.#baseDir),
     };
     const { hotplug, owner, form = declared.form } = kind;
@@ -4219,7 +4261,8 @@ class Rack implements InstanceHost {
       }
       await this.#give(fru.name, form, firmware.source, firmware.hash);
       this.#checkPlace({ name: fru.name, u, height: fru.height });
-      instance.wiring = this.#wire(fru.name, u, fru, new Map());
+      const { config } = spec;
+      instance.wiring = this.#wire({ name: fru.name, u, fru, config, wiring: new Map() });
       const shared = this.#ownershipProblem({ name: fru.name, fru, wiring: instance.wiring });
       if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
       await this.#backplane.connect(instance);
@@ -4382,7 +4425,8 @@ class Rack implements InstanceHost {
         throw reject(`firmware ${record.from} of ${record.device} is no longer kept`);
       }
       const form = await this.#formFor(member, firmware, false);
-      const fru = await this.#describeForSwap(firmware, member.config, form);
+      const config = nextConfig(member, firmware.source);
+      const fru = await this.#describeForSwap(firmware, config, form);
       // A rollback restores code only: the plan, with every need and its wire, stays as it runs.
       // Connectors may differ, as when a group undoes a contract change; the replacement checks them.
       const needs = (info: Fru) => Object.keys(info.needs).sort().join(",");
@@ -4391,14 +4435,21 @@ class Rack implements InstanceHost {
           `firmware ${firmware.hash} of ${record.device} has other needs than the running plan`,
         );
       }
-      members.push({ slot: member, firmware, source: firmware.source, form, staysWired: true });
+      members.push({
+        slot: member,
+        firmware,
+        source: firmware.source,
+        form,
+        config,
+        staysWired: true,
+      });
     }
     const only = members[0] as Member;
     if (members.length === 1 && only.slot.fru.swap !== "cold") {
-      const fru = await this.#describeForSwap(only.firmware, only.slot.config, only.form);
+      const fru = await this.#describeForSwap(only.firmware, only.config, only.form);
       if (fru.swap !== "cold") {
         const from = only.slot.installed?.firmware.hash ?? null;
-        await this.#swapSlot(only.slot, only.firmware, only.source, only.form, true);
+        await this.#swapSlot(only);
         return [{ device: name, from, to: only.firmware.hash, mode: "hot" }];
       }
     }
@@ -4420,7 +4471,8 @@ class Rack implements InstanceHost {
       await this.#reset(slot);
       return;
     }
-    const { firmware, form = slot.declared.form } = good;
+    const { firmware, ran = slot.declared } = good;
+    const { form, config } = ran;
     const to = firmware.hash;
     this.#log(
       "warn",
@@ -4430,6 +4482,7 @@ class Rack implements InstanceHost {
     slot.firmware = firmware;
     slot.source = firmware.source;
     slot.form = form;
+    slot.config = config;
     const installed = await this.#reset(slot, crash);
     // Its ports can differ, which the every needs above it learn at once. Firmware with other
     // needs, ports, or height can also need another layout. A change that runs wires its devices
@@ -4463,14 +4516,20 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Keeps how a device runs its known-good firmware, if it runs that. The firmware of the record
-   * stays, which can be an executable's packaged one, with the same hash.
+   * Keeps how a device runs its known-good firmware, if it runs that, before anything replaces its
+   * instance. The firmware of the record stays, which can be an executable's packaged one, with the
+   * same hash. While another device of its probation is still on trial, what their update gave it
+   * goes back with that one, so the run before the update stays, but for the form.
+   *
+   * @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
    */
   #keepGoodRun(slot: Slot): void {
     const good = this.#knownGood.get(slot.name);
     if (good?.firmware.hash !== slot.firmware.hash) return;
-    good.form = slot.form;
-    good.wiring = slot.wiring;
+    const others = this.#probation.get(slot.name)?.group ?? [];
+    const tried = others.some((other) => !gone(other) && !this.#runsKnownGood(other));
+    const before = tried ? good.ran : undefined;
+    good.ran = before === undefined ? ranAs(slot).ran : { ...before, form: slot.form };
   }
 
   /**
@@ -4478,11 +4537,15 @@ class Rack implements InstanceHost {
    * after. Each need takes the first of these that provides its connector: what a patch or the
    * plan gives it, the wire that it has, the one that it had with this firmware, and the only
    * fixed device that provides the connector. None breaks the rule of `own` needs, and a need that
-   * isn't `own` takes a copy of the device's only when nothing else serves it. A need that nothing
+   * isn't `own` takes a copy of the device's only when nothing else serves it. A need whose port the
+   * configuration names, by `patched()`, and no entry of the manifest's for the need itself, takes
+   * the wire that it had with that configuration alone, or the port that this names when it had
+   * none: another device with the same connector isn't the one that it means. A need that nothing
    * serves stays without a link.
    *
    * @param group The devices that fall back with it, with their FRUs, and the wires found so far.
    * @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
+   * @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
    * @decision .agents/decisions/261116_233919-automatic-assembly.md#shared-and-own-needs
    */
   #wireFallback(
@@ -4519,17 +4582,23 @@ class Rack implements InstanceHost {
         );
       return wires.length === 1 ? wires[0] : undefined;
     };
+    const ran = this.#knownGood.get(slot.name)?.ran;
     for (const [need, info] of Object.entries(fru.needs)) {
       if (info.every) continue;
-      const patch = this.#patchFor(slot.name, need, info);
-      const target = patch && parseAddress(patch[1]);
-      const known = [
-        target && { provider: target.device, port: target.port },
-        slot.wiring.get(need),
-        this.#knownGood.get(slot.name)?.wiring?.get(need),
-      ].filter((wire) => providerOf(wire, info) !== undefined);
+      const patch = this.#patchFor(slot.name, need, info, slot.declared.config);
+      const given = patch && wireTo(patch[1]);
+      const had = ran?.wiring.get(need);
+      const named = this.#entryFor(slot.name, need) ? undefined : info.patched;
+      // The plan's wire and the crashed firmware's can be those of another configuration. Firmware
+      // that never ran in this rack, as in an executable, had none.
+      const wires =
+        named === undefined
+          ? [given, slot.wiring.get(need), had]
+          : [had ?? (ran === undefined ? given : wireTo(named))];
+      const known = wires.filter((wire) => providerOf(wire, info) !== undefined);
       const shared = (wire: Wire | undefined) => providerOf(wire, info)?.owner === undefined;
-      const wire = info.own ? known[0] : (known.find(shared) ?? only(info) ?? known[0]);
+      const wire =
+        info.own || named !== undefined ? known[0] : (known.find(shared) ?? only(info) ?? known[0]);
       if (wire !== undefined) wiring.set(need, wire);
       else {
         this.#log(
@@ -4569,8 +4638,9 @@ class Rack implements InstanceHost {
     for (const member of probation.group) {
       const good = this.#knownGood.get(member.name);
       if (member.removed || good === undefined) continue;
-      const { firmware, form = member.declared.form } = good;
-      members.push({ slot: member, firmware, source: firmware.source, form });
+      const { firmware, ran = member.declared } = good;
+      const { form, config } = ran;
+      members.push({ slot: member, firmware, source: firmware.source, form, config });
     }
     try {
       const context = { cause: "fallback" as const, started: Date.now(), crash };
@@ -4608,8 +4678,8 @@ class Rack implements InstanceHost {
     const group = [...devices];
     const tried = new Map<Slot, string>();
     for (const slot of group) {
-      if (this.#runsKnownGood(slot)) this.#keepGoodRun(slot);
-      else if (this.#probationMs === 0) this.#knownGood.set(slot.name, ranAs(slot));
+      if (this.#runsKnownGood(slot)) continue;
+      if (this.#probationMs === 0) this.#knownGood.set(slot.name, ranAs(slot));
       else tried.set(slot, slot.firmware.hash);
     }
     if (tried.size === 0) return;
@@ -4631,7 +4701,10 @@ class Rack implements InstanceHost {
     });
     timer?.unref();
     const probation: Probation = { until: Date.now() + this.#probationMs, timer, group };
-    for (const { name } of group) this.#probation.set(name, probation);
+    for (const slot of group) {
+      this.#probation.set(slot.name, probation);
+      this.#keepGoodRun(slot);
+    }
   }
 
   #runsKnownGood(slot: Slot): boolean {
@@ -5727,22 +5800,42 @@ interface Booted {
 }
 
 /**
- * A device's known-good firmware, with the form in which the device ran it last, in which it falls
- * back to it. Firmware that never ran in this rack, as an executable's packaged one, has none, and
- * starts in the form that the device has by then.
+ * A device's known-good firmware, with how the device ran it last, as which it falls back to it.
+ * Firmware that never ran in this rack, as an executable's packaged one, starts with what the
+ * device was given last.
  *
  * @decision .agents/decisions/261222_235822-new-instances-in-the-declared-form.md#which-form-a-new-instance-starts-in
+ * @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
  */
 interface KnownGood {
   readonly firmware: Firmware;
-  form?: Form;
-  /** The wires that the device had as it last ran it. */
-  wiring?: ReadonlyMap<string, Wire>;
+  ran?: Pick<Slot, "form" | "config" | "wiring">;
+}
+
+/**
+ * The configuration with which a reload, a swap, a restart, or a rollback starts a device from a
+ * file: the manifest's for the manifest's file, and the one that the device runs for any other, to
+ * which the manifest gave none, such as the one that a fallback brought back.
+ *
+ * @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
+ */
+function nextConfig({ declared, config }: Slot, source: string): unknown {
+  return source === declared.source ? declared.config : config;
+}
+
+/** Whether two configurations are the same, by their contents. */
+function sameConfig(one: unknown, other: unknown): boolean {
+  return Bun.deepEquals(one, other, true);
+}
+
+/** Whether a device has another form, or another configuration, than the manifest gives it. */
+function differs({ form, config, declared }: Pick<Slot, "form" | "config" | "declared">): boolean {
+  return form !== declared.form || !sameConfig(config, declared.config);
 }
 
 /** What a device runs, as its known-good firmware. */
-function ranAs({ firmware, form, wiring }: Slot): KnownGood {
-  return { firmware, form, wiring };
+function ranAs({ firmware, form, config, wiring }: Slot): KnownGood {
+  return { firmware, ran: { form, config, wiring } };
 }
 
 /** A probation, which the devices that fall back together share. */
@@ -5823,6 +5916,8 @@ interface Member {
   source: string;
   /** The form in which its new instance starts; the slot takes it once it installs that one. */
   form: Form;
+  /** The configuration with which it starts; the slot takes it as it takes the form. */
+  config: unknown;
   /** Whether it stays wired as it runs, whatever the last change planned for it. */
   staysWired?: boolean;
 }
@@ -5831,7 +5926,10 @@ interface Member {
 interface SlotRecord {
   /** It had an instance, alive or not, to start again. */
   running: boolean;
-  fields: Pick<Slot, "firmware" | "fru" | "model" | "height" | "wiring" | "source" | "form">;
+  fields: Pick<
+    Slot,
+    "firmware" | "fru" | "model" | "height" | "wiring" | "source" | "form" | "config"
+  >;
 }
 
 /** A stuck `chassis` child, as the rack's messages name it: by its process id, when known. */
@@ -5870,10 +5968,10 @@ function startOrder(
 }
 
 function snapshotOf(slot: Slot): SlotRecord {
-  const { firmware, fru, model, height, wiring, source, form } = slot;
+  const { firmware, fru, model, height, wiring, source, form, config } = slot;
   return {
     running: slot.installed !== null,
-    fields: { firmware, fru, model, height, wiring, source, form },
+    fields: { firmware, fru, model, height, wiring, source, form, config },
   };
 }
 
@@ -5935,7 +6033,7 @@ interface Target {
 /** A change of layout in progress. */
 interface Change {
   target: Target;
-  /** Devices whose configuration or form changed, replaced even when their firmware did not. */
+  /** Devices that are down, and start again since the manifest changed their configuration or form. */
   forced: Set<string>;
   /** Devices that stay, and whose firmware and form the reload compares with the manifest's. */
   compared: Set<string>;
@@ -6180,7 +6278,7 @@ function newSlot({ u, config, firmware, instance, hotplug, owner, declared }: Bo
   const fru = instance.fru as Fru;
   return {
     form: instance.form,
-    declared: declared ?? { form: instance.form, source: firmware.source },
+    declared: declared ?? { form: instance.form, config, source: firmware.source },
     name: fru.name,
     u,
     height: fru.height,
@@ -6217,6 +6315,12 @@ function gone(slot: Slot): boolean {
 /** The address of the port that a wire leads to. */
 function addressOf(wire: Wire | undefined): string | undefined {
   return wire && `${wire.provider}.${wire.port}`;
+}
+
+/** The wire to the port at an address. */
+function wireTo(address: string): Wire {
+  const { device, port } = parseAddress(address);
+  return { provider: device, port };
 }
 
 /** The ports of a device that a need of `info` can use. */

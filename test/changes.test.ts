@@ -9,6 +9,7 @@
  * @decision .agents/decisions/261223_010700-where-devices-sit.md#where-they-go
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { type RackHandle, type RackSpec, rack, type SlotStatus, slot } from "racku";
@@ -128,6 +129,55 @@ export default device({
   powerOn: (ctx) => ({ label: { label: () => ctx.config.label } }),
 });
 `;
+
+/** What a device's `powerOn` does to tell the test that it starts, and to wait for the file `go`. */
+const STARTS = `writeFileSync(import.meta.dir + "/../starting", "");
+    while (!existsSync(import.meta.dir + "/../go")) await Bun.sleep(5);`;
+/** What a device's `powerOn` does so that the device ends, as a crash does, once the app has a file `crash`. */
+const ENDS = `setInterval(() => {
+      if (existsSync(import.meta.dir + "/../crash")) process.exit(7);
+    }, 5).unref();`;
+
+interface Labelled {
+  v?: number;
+  cold?: boolean;
+  refuses?: string | undefined;
+  under?: boolean;
+  port?: string;
+  first?: string;
+}
+
+/**
+ * A device that answers with its version and its configured label, at its port `port`, and that
+ * doesn't start with the label `refuses`, or while the app has a file named `held`. With `under`,
+ * its needs, which its configuration computes, have one at the address `under` there, whose answer
+ * it adds. Its `powerOn` does `first` before anything else.
+ */
+function labelled(model: string, options: Labelled = {}): string {
+  const { v = 1, cold = false, refuses, under = false, port = "label", first = "" } = options;
+  return `import { existsSync, writeFileSync } from "node:fs";
+import { device, patched } from "racku";
+import { Label } from "../connectors.ts";
+
+export default device({
+  model: "${model}",
+  swap: "${cold ? "cold" : "hot"}",
+  needs: ${under ? "(config) => ({ under: patched(Label, config.under) })" : "{}"},
+  provides: { ${port}: Label },
+  async powerOn(ctx) {
+    ${first}
+    const own = "${model}${v} " + ctx.config.label;
+    if (ctx.config.label === ${JSON.stringify(refuses)}) throw new Error(own + " doesn't start");
+    if (existsSync(new URL("../held", import.meta.url))) throw new Error(own + " is held");
+    return {
+      ${port}: {
+        label: async () => ${under ? 'own + " over " + (await ctx.ports.under.label(undefined))' : "own"},
+      },
+    };
+  },
+});
+`;
+}
 
 async function app(files: Record<string, string>): Promise<TempApp> {
   const created = await tempApp();
@@ -960,6 +1010,548 @@ describe("where devices sit after a change", () => {
   });
 });
 
+// @doc docs/guides/updates.md#changed-plans-and-edited-manifests
+// @doc docs/reference/api.md#the-rack-handle
+// @doc docs/reference/limits.md#supervision-and-history
+// @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
+// @decision .agents/decisions/261223_052414-configurations-that-ran.md#when-a-change-is-tried-again
+describe("changes of configuration", () => {
+  /** The devices that `labels` names, each with its label, from the bottom up. */
+  const placed = (labels: Record<string, string>): RackSpec => ({
+    slots: Object.fromEntries(
+      Object.entries(labels).map(([name, label], index) => [
+        index + 1,
+        slot(`./devices/${name}.ts`, { config: { label, under: "a.label" } }),
+      ]),
+    ),
+  });
+  const reload = async (running: RackHandle, labels: Record<string, string>) =>
+    summary(await running.reload(rack("test", placed(labels))));
+  const statusOf = (running: RackHandle, name: string) =>
+    running.status().find((status) => status.name === name) as SlotStatus;
+  /** A device's state, and what it answers. */
+  const seen = async (running: RackHandle, name: string) => {
+    const answer = running.call(`${name}.label`, "label", undefined);
+    return [statusOf(running, name).state, await answer.catch((error) => error.code)];
+  };
+  /** Crashes a device, and waits until another instance serves, or the device has faulted. */
+  const crash = async (running: RackHandle, name: string) => {
+    const newest = running.events().at(-1)?.seq ?? 0;
+    await running.injectFault(name, "crash");
+    await waitFor(() => {
+      const { state, firmware } = statusOf(running, name);
+      const crashed = running
+        .events(newest)
+        .some((event) => event.type === "fault" && event.device === name);
+      const serves = firmware !== null && (state === "online" || state === "degraded");
+      return crashed && (serves || state === "faulted");
+    }, 20_000);
+  };
+
+  test.each(["hot", "cold"] as const)(
+    "a configuration with which the new instance can't start, by a %s swap, leaves the device serving with the one that it ran, which its resets keep, and each reload that brings the manifest tries it again",
+    async (swap) => {
+      const created = await app({
+        "devices/a.ts": labelled("a", { cold: swap === "cold", refuses: "two" }),
+      });
+      const { running } = await startRack(placed({ a: "one" }), {
+        baseDir: created.dir,
+        faultInjection: true,
+      });
+      const failed = [["a", swap, "RACK_HOOK_FAILED"]];
+      expect(await reload(running, { a: "two" })).toEqual(failed);
+      expect(await seen(running, "a")).toEqual(["degraded", "a1 one"]);
+      await crash(running, "a");
+      expect(await seen(running, "a")).toEqual(["online", "a1 one"]);
+      // A reload without a manifest compares the configurations with none.
+      expect(await running.reload()).toEqual([]);
+      expect(await reload(running, { a: "two" })).toEqual(failed);
+      expect(await seen(running, "a")).toEqual(["degraded", "a1 one"]);
+      // The configuration that runs needs no new instance, and another one replaces it.
+      expect(await reload(running, { a: "one" })).toEqual([]);
+      expect(await reload(running, { a: "three" })).toEqual([["a", swap, null]]);
+      expect(await seen(running, "a")).toEqual(["online", "a1 three"]);
+    },
+  );
+
+  test.each(["hot", "cold"] as const)(
+    "after a change of configuration that failed, a restart of the device's provider with cascade starts it, by a %s swap, with the configuration that it runs, and a restart, a swap, and a rollback of the device try the new one again",
+    async (swap) => {
+      const of = (v: number) =>
+        labelled("b", { v, cold: swap === "cold", refuses: "two", under: true });
+      const created = await app({ "devices/a.ts": labelled("a"), "devices/b.ts": of(1) });
+      const { running } = await startRack(placed({ a: "one", b: "one" }), {
+        baseDir: created.dir,
+      });
+      await created.write("devices/b.ts", of(2));
+      expect(summary(await running.reload())).toEqual([["b", swap, null]]);
+      expect(await reload(running, { a: "one", b: "two" })).toEqual([
+        ["b", swap, "RACK_HOOK_FAILED"],
+      ]);
+      expect(summary(await running.restart("a", { cascade: true }))).toEqual([
+        ["a", "restart", null],
+        ["b", swap, null],
+      ]);
+      expect(await seen(running, "b")).toEqual(["online", "b2 one over a1 one"]);
+      for (const again of [
+        () => running.restart("b"),
+        () => running.swap("b"),
+        () => running.rollback("b"),
+      ]) {
+        expect((await errorOf(again())).code).toBe("RACK_HOOK_FAILED");
+        expect(await seen(running, "b")).toEqual(["degraded", "b2 one over a1 one"]);
+      }
+    },
+  );
+
+  // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
+  test("a faulted device that doesn't start either at the reload whose manifest takes its configuration back starts at a later restart", async () => {
+    const created = await app({ "devices/a.ts": labelled("a", { refuses: "two" }) });
+    const { running } = await startRack(placed({ a: "one" }), {
+      baseDir: created.dir,
+      faultInjection: true,
+    });
+    const failed = [["a", "hot", "RACK_HOOK_FAILED"]];
+    expect(await reload(running, { a: "two" })).toEqual(failed);
+    await created.write("held", "");
+    await crash(running, "a");
+    expect(statusOf(running, "a").state).toBe("faulted");
+    expect(await reload(running, { a: "one" })).toEqual(failed);
+    await rm(join(created.dir, "held"));
+    expect(await reload(running, { a: "one" })).toEqual([]);
+    expect(statusOf(running, "a").state).toBe("faulted");
+    expect(summary(await running.restart("a"))).toEqual([["a", "restart", null]]);
+    expect(await seen(running, "a")).toEqual(["online", "a1 one"]);
+  });
+
+  // Each configuration of `b` gives it a need of its own, on `a` or on `c`.
+  // @doc docs/guides/devices.md#needs-from-configuration
+  test("a device whose configuration computes its needs keeps them with the configuration that it runs, while a change that failed gives it others", async () => {
+    const created = await app({
+      "devices/a.ts": labelled("a"),
+      "devices/b.ts": labelled("b", { refuses: "two", under: true }),
+      "devices/c.ts": labelled("c"),
+    });
+    const configured = (label: string, under: string): RackSpec => ({
+      slots: {
+        1: slot("./devices/a.ts", { config: { label: "one" } }),
+        2: slot("./devices/c.ts", { config: { label: "one" } }),
+        3: slot("./devices/b.ts", { config: { label, under } }),
+      },
+    });
+    const { running } = await startRack(configured("one", "a.label"), {
+      baseDir: created.dir,
+      faultInjection: true,
+    });
+    const edited = rack("test", configured("two", "c.label"));
+    expect(summary(await running.reload(edited))).toEqual([["b", "hot", "RACK_HOOK_FAILED"]]);
+    await crash(running, "b");
+    expect(await seen(running, "b")).toEqual(["online", "b1 one over a1 one"]);
+    const three = rack("test", configured("three", "c.label"));
+    expect(summary(await running.reload(three))).toEqual([["b", "hot", null]]);
+    expect(await seen(running, "b")).toEqual(["online", "b1 three over c1 one"]);
+  });
+
+  test("each reload of a scanned rack tries a configuration that failed again, and a reload of its hot-plug devices alone doesn't", async () => {
+    const created = await app({ "devices/a.ts": labelled("a", { refuses: "two" }) });
+    await created.write("plugins/b.ts", labelled("b"));
+    const scanned = (label: string): RackSpec => ({
+      devices: ["./devices"],
+      hotplug: ["./plugins"],
+      roots: ["a"],
+      config: { a: { label }, b: { label: "one" }, c: { label: "one" } },
+    });
+    const { running } = await startRack(scanned("one"), { baseDir: created.dir });
+    const failed = [["a", "hot", "RACK_HOOK_FAILED"]];
+    expect(summary(await running.reload(rack("test", scanned("two"))))).toEqual(failed);
+    await created.write("plugins/c.ts", labelled("c"));
+    expect(summary(await reloadHotplug(running))).toEqual([["c", "plug", null]]);
+    expect(running.history("a")).toHaveLength(1);
+    expect(summary(await running.reload())).toEqual(failed);
+    expect(await seen(running, "a")).toEqual(["degraded", "a1 one"]);
+  });
+
+  /** Edits the contract of `a` and `b`, and both devices, so that they are replaced together. */
+  const second = async (created: TempApp, refuses?: string) => {
+    await created.write("connectors.ts", CONNECTORS.replace("demo.label/v1", "demo.label/v2"));
+    await created.write("devices/a.ts", labelled("a", { v: 2 }));
+    await created.write("devices/b.ts", labelled("b", { v: 2, refuses, under: true }));
+  };
+
+  test("devices whose contract and configurations change together, one of which can't start, all go back to the configurations that they ran", async () => {
+    const created = await app({
+      "devices/a.ts": labelled("a", { refuses: "two" }),
+      "devices/b.ts": labelled("b", { under: true }),
+    });
+    const { running } = await startRack(placed({ a: "one", b: "one" }), {
+      baseDir: created.dir,
+      faultInjection: true,
+    });
+    await second(created, "two");
+    expect(await reload(running, { a: "two", b: "two" })).toEqual([
+      ["a", "cold", "RACK_HOOK_FAILED"],
+      ["b", "cold", "RACK_HOOK_FAILED"],
+    ]);
+    expect(await seen(running, "b")).toEqual(["degraded", "b1 one over a1 one"]);
+    for (const name of ["a", "b"]) await crash(running, name);
+    expect(await seen(running, "b")).toEqual(["online", "b1 one over a1 one"]);
+  });
+
+  // The known-good firmware of `a` doesn't start with the configuration that its new version gets.
+  // @doc docs/guides/updates.md#fallback
+  test("new firmware that crashes on probation falls back to the known-good firmware with the configuration that this last ran with, for one device and for devices replaced together, and the next reload tries both again", async () => {
+    const created = await app({
+      "devices/a.ts": labelled("a", { refuses: "two" }),
+      "devices/b.ts": labelled("b", { refuses: "two", under: true }),
+    });
+    const { running } = await startRack(placed({ a: "one", b: "one" }), {
+      baseDir: created.dir,
+      faultInjection: true,
+    });
+    await created.write("devices/b.ts", labelled("b", { v: 2, under: true }));
+    expect(await reload(running, { a: "one", b: "two" })).toEqual([["b", "hot", null]]);
+    await crash(running, "b");
+    expect(await seen(running, "b")).toEqual(["degraded", "b1 one over a1 one"]);
+    expect(await reload(running, { a: "one", b: "two" })).toEqual([["b", "hot", null]]);
+    expect(await seen(running, "b")).toEqual(["online", "b2 two over a1 one"]);
+    await crash(running, "b");
+    await second(created);
+    const both = [
+      ["a", "cold", null],
+      ["b", "cold", null],
+    ];
+    expect(await reload(running, { a: "two", b: "two" })).toEqual(both);
+    expect(await seen(running, "b")).toEqual(["online", "b2 two over a2 two"]);
+    await crash(running, "a");
+    expect(await seen(running, "a")).toEqual(["degraded", "a1 one"]);
+    // `b` starts after `a`, which it uses.
+    await waitFor(() => statusOf(running, "b").state !== "swapping");
+    expect(await seen(running, "b")).toEqual(["online", "b1 one over a1 one"]);
+    expect(await reload(running, { a: "two", b: "two" })).toEqual(both);
+    expect(await seen(running, "b")).toEqual(["online", "b2 two over a2 two"]);
+  });
+
+  // @doc docs/guides/updates.md#fallback
+  test("after a fallback, the device keeps the configuration that came back when its file is put back and a reload brings no manifest, and a restart gives it the manifest's", async () => {
+    const created = await app({ "devices/a.ts": labelled("a") });
+    const { running } = await startRack(placed({ a: "one" }), {
+      baseDir: created.dir,
+      faultInjection: true,
+    });
+    await created.write("devices/a.ts", labelled("a", { v: 2 }));
+    expect(await reload(running, { a: "two" })).toEqual([["a", "hot", null]]);
+    await crash(running, "a");
+    await created.write("devices/a.ts", labelled("a"));
+    expect(await running.reload()).toEqual([]);
+    expect(await seen(running, "a")).toEqual(["degraded", "a1 one"]);
+    expect(summary(await running.restart("a"))).toEqual([["a", "restart", null]]);
+    expect(await seen(running, "a")).toEqual(["online", "a1 two"]);
+  });
+
+  // The plan of a scanned rack has the wires of the manifest's configuration.
+  // @doc docs/guides/devices.md#needs-from-configuration
+  test("a device that falls back with another configuration than the manifest's takes the port that this one names, alone and with its group", async () => {
+    const created = await app({
+      "devices/a.ts": labelled("a"),
+      "devices/b.ts": labelled("b", { under: true }),
+      "devices/c.ts": labelled("c"),
+    });
+    const scanned = (label: string, under: string): RackSpec => ({
+      devices: ["./devices"],
+      roots: ["a", "b", "c"],
+      config: { a: { label: "one" }, b: { label, under }, c: { label: "one" } },
+    });
+    const { running } = await startRack(scanned("one", "a.label"), {
+      baseDir: created.dir,
+      plan: false,
+      faultInjection: true,
+    });
+    const edited = rack("test", scanned("two", "c.label"));
+    await created.write("devices/b.ts", labelled("b", { v: 2, under: true }));
+    expect(summary(await running.reload(edited))).toEqual([["b", "hot", null]]);
+    expect(await seen(running, "b")).toEqual(["online", "b2 two over c1 one"]);
+    await crash(running, "b");
+    expect(await seen(running, "b")).toEqual(["degraded", "b1 one over a1 one"]);
+    // Now the contract between them changes too, so that they fall back together.
+    await second(created);
+    const results = await running.reload(edited);
+    expect(results.map(({ device, error }) => [device, error]).sort()).toEqual([
+      ["a", undefined],
+      ["b", undefined],
+      ["c", undefined],
+    ]);
+    expect(await seen(running, "b")).toEqual(["online", "b2 two over c1 one"]);
+    await crash(running, "b");
+    expect(await seen(running, "b")).toEqual(["degraded", "b1 one over a1 one"]);
+  });
+
+  describe.each(["placed by hand", "scanned"] as const)("in a rack %s", (kind) => {
+    /**
+     * The devices that `under` names, from the bottom up, each with the address that it uses. With
+     * `entry`, the manifest gives the need of `b` that device itself. With `file`, `b` has that file.
+     */
+    const spec = (
+      label: string,
+      under: Record<string, string>,
+      { entry, file = "b" }: { entry?: string; file?: string } = {},
+    ): RackSpec => {
+      const names = Object.keys(under);
+      const of = (name: string) => ({ label, under: under[name] });
+      const path = (name: string) => `./devices/${name === "b" ? file : name}.ts`;
+      if (kind === "scanned") {
+        const config = Object.fromEntries(names.map((name) => [name, of(name)]));
+        const devices = names.map((name) => slot(path(name)));
+        const use: Record<string, string> = entry === undefined ? {} : { "b.under": entry };
+        return { devices, roots: names, config, use };
+      }
+      const slots = names.map((name, index) => [index + 1, slot(path(name), { config: of(name) })]);
+      const patch: [string, string][] = entry === undefined ? [] : [["b.under", `${entry}.label`]];
+      return { slots: Object.fromEntries(slots), patch };
+    };
+    const options = { plan: false, faultInjection: true } as const;
+
+    // The other provider of the connector isn't the one that the configuration names.
+    // @doc docs/guides/updates.md#fallback
+    test("a device that falls back to a configuration whose port the update took away goes without it, though another device provides the connector", async () => {
+      const created = await app({
+        "devices/a.ts": labelled("a"),
+        "devices/c.ts": labelled("c"),
+        "devices/b.ts": labelled("b", { under: true }),
+      });
+      const { running, rec } = await startRack(spec("one", { a: "", c: "", b: "a.label" }), {
+        baseDir: created.dir,
+        ...options,
+      });
+      await created.write("devices/b.ts", labelled("b", { v: 2, under: true }));
+      const edited = rack("test", spec("one", { c: "", b: "c.label" }));
+      expect(summary(await running.reload(edited))).toEqual([
+        ["b", "hot", null],
+        ["a", "unplug", null],
+      ]);
+      expect(await seen(running, "b")).toEqual(["online", "b2 one over c1 one"]);
+      await crash(running, "b");
+      expect(await seen(running, "b")).toEqual(["degraded", "RACK_LINK_DOWN"]);
+      expect(placeWarnings(rec)).toEqual([
+        "b fell back without a provider for b.under (demo.label/v1)",
+      ]);
+      // Once a device gives the port again, the need takes it, at the next fallback too.
+      await created.write("devices/b.ts", labelled("b", { v: 3, under: true }));
+      const again = rack("test", spec("one", { a: "", c: "", b: "a.label" }));
+      expect(summary(await running.reload(again))).toEqual([
+        ["a", "plug", null],
+        ["b", "hot", null],
+      ]);
+      await crash(running, "b");
+      expect(await seen(running, "b")).toEqual(["degraded", "b1 one over a1 one"]);
+    });
+
+    test("a device falls back to the configuration that it ran last once the device that changed with it has left the rack", async () => {
+      const created = await app({
+        "devices/a.ts": labelled("a"),
+        "devices/c.ts": labelled("c"),
+        "devices/b.ts": labelled("b", { under: true }),
+      });
+      const { running } = await startRack(spec("one", { a: "", c: "", b: "a.label" }), {
+        baseDir: created.dir,
+        ...options,
+      });
+      await created.write("devices/a.ts", labelled("a", { v: 2, port: "web" }));
+      await running.reload(rack("test", spec("one", { a: "", c: "", b: "a.web" })));
+      expect(await seen(running, "b")).toEqual(["online", "b1 one over a2 one"]);
+      const left = rack("test", spec("one", { c: "", b: "c.label" }));
+      expect(summary(await running.reload(left))).toEqual([
+        ["b", "hot", null],
+        ["a", "unplug", null],
+      ]);
+      await created.write("devices/b.ts", labelled("b", { v: 2, under: true }));
+      expect(summary(await running.reload(left))).toEqual([["b", "hot", null]]);
+      await crash(running, "b");
+      expect(await seen(running, "b")).toEqual(["degraded", "b1 one over c1 one"]);
+    });
+
+    describe("a version of a device that names another port, and crashes on probation", () => {
+      /**
+       * Starts `b` on the port of `a`, beside `c`, with `s` above it, and replaces it by a version
+       * in `file` that names the port of `c`.
+       */
+      const replaced = async (file: string) => {
+        const created = await app({
+          "devices/a.ts": labelled("a"),
+          "devices/c.ts": labelled("c"),
+          "devices/b.ts": labelled("b", { under: true }),
+          "devices/s.ts": labelled("s", { under: true }),
+        });
+        const layout = { a: "", c: "", b: "a.label", s: "b.label" };
+        const { running } = await startRack(spec("one", layout), {
+          baseDir: created.dir,
+          ...options,
+        });
+        const next = labelled("b", { v: 2, under: true, first: ENDS });
+        await created.write(`devices/${file}.ts`, next);
+        const edited = rack("test", spec("one", { ...layout, b: "c.label" }, { file }));
+        expect(summary(await running.reload(edited))).toEqual([["b", "hot", null]]);
+        expect(await seen(running, "b")).toEqual(["online", "b2 one over c1 one"]);
+        /** Has a reload replace `name` with `source`, and `b` crash and fall back meanwhile. */
+        const meanwhile = async (name: string, source: string) => {
+          await created.write(`devices/${name}.ts`, source);
+          const reloading = running.reload(edited);
+          await waitFor(() => existsSync(join(created.dir, "starting")));
+          await created.write("crash", "");
+          await waitFor(() => running.history("b")[0]?.cause === "fallback");
+          await rm(join(created.dir, "crash"));
+          await created.write("go", "");
+          return summary(await reloading);
+        };
+        return { created, running, meanwhile };
+      };
+
+      // @decision .agents/decisions/261223_052414-configurations-that-ran.md#when-a-change-is-tried-again
+      test.each([
+        ["whose file is as it was before", "b", "b1 one over c1 one"],
+        ["in another file", "next", "b2 one over c1 one"],
+      ])(
+        "during a reload that comes to it later: it gets what the manifest gives it, %s",
+        async (_, file, expected) => {
+          const { created, running, meanwhile } = await replaced(file);
+          if (file === "b") await created.write("devices/b.ts", labelled("b", { under: true }));
+          const results = await meanwhile("a", labelled("a", { v: 2, first: STARTS }));
+          expect(results).toEqual([
+            ["a", "hot", null],
+            ["b", "hot", null],
+          ]);
+          expect(await seen(running, "b")).toEqual(["online", expected]);
+        },
+      );
+
+      test("during a reload that has passed it: it keeps the configuration that came back, with the port that this names", async () => {
+        const { running, meanwhile } = await replaced("b");
+        const results = await meanwhile("s", labelled("s", { v: 2, under: true, first: STARTS }));
+        expect(results).toEqual([["s", "hot", null]]);
+        expect(await seen(running, "b")).toEqual(["degraded", "b1 one over a1 one"]);
+      });
+
+      test("in another file: a restart and a swap keep the configuration that came back, with the port that this names", async () => {
+        const { running } = await replaced("next");
+        await crash(running, "b");
+        for (const again of [() => running.restart("b"), () => running.swap("b")]) {
+          await again();
+          expect(await seen(running, "b")).toEqual(["online", "b1 one over a1 one"]);
+        }
+      });
+    });
+
+    // @doc docs/guides/updates.md#fallback
+    test("a need that the manifest itself wires keeps to the manifest through a fallback, whatever port the configuration names", async () => {
+      const created = await app({
+        "devices/a.ts": labelled("a"),
+        "devices/c.ts": labelled("c"),
+        "devices/d.ts": labelled("d"),
+        "devices/b.ts": labelled("b", { under: true }),
+      });
+      const { running } = await startRack(
+        spec("one", { a: "", c: "", b: "a.label" }, { entry: "c" }),
+        {
+          baseDir: created.dir,
+          ...options,
+        },
+      );
+      expect(await seen(running, "b")).toEqual(["online", "b1 one over c1 one"]);
+      await created.write("devices/b.ts", labelled("b", { v: 2, under: true }));
+      const edited = rack("test", spec("one", { a: "", d: "", b: "a.label" }, { entry: "d" }));
+      for (const { error } of await running.reload(edited)) expect(error).toBeUndefined();
+      expect(await seen(running, "b")).toEqual(["online", "b2 one over d1 one"]);
+      await crash(running, "b");
+      expect(await seen(running, "b")).toEqual(["degraded", "b1 one over d1 one"]);
+    });
+
+    // `b` keeps its firmware: the port that its configuration names is renamed.
+    // @doc docs/guides/updates.md#fallback
+    test("devices replaced together fall back to the configurations from before that update, also one whose configuration alone changed, and one that proves itself keeps the new ones", async () => {
+      const created = await app({
+        "devices/a.ts": labelled("a"),
+        "devices/b.ts": labelled("b", { under: true }),
+      });
+      const { running } = await startRack(spec("one", { a: "", b: "a.label" }), {
+        baseDir: created.dir,
+        ...options,
+        probation: 1500,
+      });
+      await created.write("devices/a.ts", labelled("a", { v: 2, port: "web" }));
+      const edited = rack("test", spec("two", { a: "", b: "a.web" }));
+      await running.reload(edited);
+      expect(await seen(running, "b")).toEqual(["online", "b1 two over a2 two"]);
+      await crash(running, "a");
+      await waitFor(() => statusOf(running, "b").state !== "swapping");
+      expect(await seen(running, "b")).toEqual(["online", "b1 one over a1 one"]);
+      await running.reload(edited);
+      expect(await seen(running, "b")).toEqual(["online", "b1 two over a2 two"]);
+      await waitFor(() => statusOf(running, "a").probationUntil === undefined, 20_000);
+      // Its next version falls back to the run of now.
+      await created.write("devices/b.ts", labelled("b", { v: 2, under: true }));
+      expect(summary(await running.reload(edited))).toEqual([["b", "hot", null]]);
+      await crash(running, "b");
+      expect(await seen(running, "b")).toEqual(["degraded", "b1 two over a2 two"]);
+    });
+  });
+
+  // @doc docs/guides/updates.md#fallback
+  test("in a scanned rack, a need that a use entry wires for a model by the name that the manifest gives it keeps to that entry through a fallback", async () => {
+    const created = await app({
+      "devices/a.ts": labelled("a"),
+      "devices/c.ts": labelled("c"),
+      "own/b.ts": labelled("b", { under: true }),
+    });
+    const config = { label: "one", under: "a.label" };
+    const spec = (entry: string): RackSpec => ({
+      devices: ["./devices", slot("./own/b.ts", { name: "front", config })],
+      roots: ["a", "c", "front"],
+      config: { a: { label: "one" }, c: { label: "one" } },
+      use: { "front.under": entry },
+    });
+    const { running } = await startRack(spec("a"), {
+      baseDir: created.dir,
+      plan: false,
+      faultInjection: true,
+    });
+    await created.write("own/b.ts", labelled("b", { v: 2, under: true }));
+    const edited = rack("test", spec("c"));
+    expect(summary(await running.reload(edited))).toEqual([["front", "hot", null]]);
+    await crash(running, "front");
+    expect(await seen(running, "front")).toEqual(["degraded", "b1 one over c1 one"]);
+  });
+
+  // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
+  // @doc docs/guides/updates.md#fallback
+  test("after a fallback from a version in another file, a restart, a swap, and a reload without a manifest keep the file and the configuration that came back, and a reload with the manifest and a rollback try both again", async () => {
+    const created = await app({
+      "devices/a.ts": labelled("a", { refuses: "two" }),
+      "devices/next.ts": labelled("a", { v: 2 }),
+    });
+    const of = (file: string, label: string): RackSpec => ({
+      slots: { 1: slot(`./devices/${file}.ts`, { config: { label } }) },
+    });
+    const { running } = await startRack(of("a", "one"), {
+      baseDir: created.dir,
+      faultInjection: true,
+    });
+    const edited = rack("test", of("next", "two"));
+    expect(summary(await running.reload(edited))).toEqual([["a", "hot", null]]);
+    expect(await seen(running, "a")).toEqual(["online", "a2 two"]);
+    await crash(running, "a");
+    expect(await seen(running, "a")).toEqual(["degraded", "a1 one"]);
+    expect(summary(await running.restart("a"))).toEqual([["a", "restart", null]]);
+    await running.swap("a");
+    expect(await running.reload()).toEqual([]);
+    expect(await seen(running, "a")).toEqual(["online", "a1 one"]);
+    for (const again of [() => running.reload(edited), () => running.rollback("a")]) {
+      expect(summary(await again())).toEqual([["a", "hot", null]]);
+      expect(await seen(running, "a")).toEqual(["online", "a2 two"]);
+      await crash(running, "a");
+      expect(await seen(running, "a")).toEqual(["degraded", "a1 one"]);
+    }
+  });
+});
+
 // A change of form alone keeps the firmware, so reload() reports it as a replacement whose
 // firmware stays the same, and the history records the same firmware before and after.
 // @doc docs/reference/reports.md#status
@@ -1078,6 +1670,60 @@ describe("changes of form", () => {
       expect(await running.reload(sled)).toEqual([]);
       expect("form" in statusOf(running)).toBe(false);
       expect(await keep(running)).toEqual({ n: 2, pid: process.pid });
+    },
+  );
+
+  // The new version's configuration can't enter a child process, so the known-good firmware comes
+  // back into its own only with the configuration that it had there.
+  // @doc docs/guides/updates.md#fallback
+  test("a version that comes with another form and configuration, and crashes on probation, falls back to the firmware, the form, and the configuration before", async () => {
+    const created = await app({ "devices/keeper.ts": keeper() });
+    const { running } = await startRack(placed("chassis", { label: "one" }), {
+      baseDir: created.dir,
+      faultInjection: true,
+    });
+    const before = statusOf(running).firmware;
+    await created.write("devices/keeper.ts", `${keeper()}\nexport const version = 2;\n`);
+    const edited = rack("test", placed("sled", { shared: new SharedArrayBuffer(8) }));
+    expect(summary(await running.reload(edited))).toEqual([["keeper", "hot", null]]);
+    expect((await keep(running)).pid).toBe(process.pid);
+    await running.injectFault("keeper", "crash");
+    await waitFor(() => statusOf(running).state === "degraded");
+    const back = statusOf(running);
+    expect([back.form, back.firmware]).toEqual(["chassis", before]);
+    expect((await keep(running)).pid).toBe(back.pid as number);
+    expect(summary(await running.reload(edited))).toEqual([["keeper", "hot", null]]);
+    expect((await keep(running)).pid).toBe(process.pid);
+  });
+
+  // The keeper powers on only in the process that its configuration names.
+  test.each([
+    ["configuration", placed("sled", { onlyIn: 0 })],
+    ["form", placed("chassis", { onlyIn: process.pid })],
+  ] as const)(
+    "a device that reaches its crash limit while the %s that the manifest gives it can't start stays faulted, through a restart and a swap too, until a reload whose manifest takes that back",
+    async (_, edited) => {
+      const created = await app({ "devices/keeper.ts": keeper() });
+      const serving = placed("sled", { onlyIn: process.pid });
+      const { running } = await startRack(serving, { baseDir: created.dir, faultInjection: true });
+      const failed = [["keeper", "hot", "RACK_HOOK_FAILED"]];
+      expect(summary(await running.reload(rack("test", edited)))).toEqual(failed);
+      for (const crashes of [1, 2, 3, 4]) {
+        await running.injectFault("keeper", "crash");
+        const state = crashes < 4 ? "online" : "faulted";
+        await waitFor(() => {
+          const now = statusOf(running);
+          return now.crashes === crashes && now.state === state;
+        });
+      }
+      expect(await codeOf(running.restart("keeper"))).toBe("RACK_HOOK_FAILED");
+      expect(await codeOf(running.swap("keeper"))).toBe("RACK_HOOK_FAILED");
+      expect(summary(await running.reload(rack("test", edited)))).toEqual(failed);
+      expect(statusOf(running).state).toBe("faulted");
+      expect(summary(await running.reload(rack("test", serving)))).toEqual([
+        ["keeper", "hot", null],
+      ]);
+      expect(await keep(running)).toEqual({ n: 1, pid: process.pid });
     },
   );
 

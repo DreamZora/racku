@@ -437,6 +437,7 @@ The tests run on Linux, macOS, and Windows:
     - `test/fixtures/net.ts`;
     - a third test certificate, `certs/three.crt` and `certs/three.key`.
 - **A body that crosses `maxBodySize`, on Bun 1.5.0**, as the Agent fixed on 2026-12-23: that release, which came on 2026-12-18, aborts the request's signal with `Request body exceeded maxRequestBodySize` just before it fails the read of the body, where 1.4.4 only fails the read, as a probe on the workstation found. The panel took the abort for a client that went away, and cancelled the call, so the device's read of a streamed body failed with `RACK_CANCELLED`, against [Requests](#requests). `clientLeft()` in `src/std/http-panel.ts` now lets the call go on for that reason, and the read's error reaches the device as on 1.4.4. The test that a body over `maxBodySize` gets 413, in `test/http-panel.test.ts`, failed on 1.5.0 without the fix in each of 5 runs, and passes on both releases with it.
+- **Needs from a configuration that the manifest has changed since**, since 2026-12-23, by [the decision on the configurations that ran](261223_052414-configurations-that-ran.md): a device keeps the needs of the configuration that it runs until an instance with the new one serves, and one that falls back with its earlier configuration takes the ports that this one names.
 
 ## Confirmation
 

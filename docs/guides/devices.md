@@ -154,4 +154,4 @@ needs: (config) =>
 - **Placed by hand:** a need that `patched()` wires acts as a patch to its address, and a patch in the manifest for the same need wins. Needs without `patched()` are wired as any need.
 - **Scanned:** the address names a model, which the plan pulls in and wires the need to. A `use` entry keyed `<model>.<need>` wins, while one keyed by a connector id doesn't change the need. The plan computes the needs from the configuration of the model's shared instance: its entry in `config`, or else its spec's.
 - **Failures:** a function that throws, or returns something that isn't needs, fails the device's configuration with `RACK_INVALID_CONFIG`.
-- **Changes:** a reload with new configuration replaces the device, whose new instance gets the needs the function computes from it.
+- **Changes:** a reload with new configuration replaces the device, whose new instance gets the needs the function computes from it. When that fails, the device keeps its configuration, and its needs with it.

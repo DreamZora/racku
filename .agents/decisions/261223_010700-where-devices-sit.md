@@ -252,3 +252,4 @@ The rack runs these as they are, with a warning, until a change ends them. In a 
 - `src/backplane.ts`: `connect()` links an instance to a device that is to leave, until that is unplugged.
 - Tests: the 51 of the files that [Tests](#tests) names, most of them on the devices of `test/fixtures/parts.ts`, which tell what they reach, and one of the switch in `test/forms.test.ts`.
 - The documentation that [Tests](#tests) lists, with a section of its own in `docs/reference/limits.md`, on slots.
+- **The wire of a need whose port the configuration names**, since 2026-12-23, by [the decision on the configurations that ran](261223_052414-configurations-that-ran.md): when a device falls back, `#wireFallback()` takes the wire that such a need had with the configuration that comes back, or the port that this names, instead of those of [Wires](#wires).

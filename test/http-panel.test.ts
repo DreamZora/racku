@@ -1330,6 +1330,35 @@ describe("http-panel configuration", () => {
       }),
     );
   });
+
+  test("a panel whose new port another program holds serves on at its old port and routes, also after a crash", async () => {
+    const holder = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    try {
+      const port = await freePort();
+      const { running } = await startRack(
+        { slots: { 1: WEB, 2: httpPanel({ port, routes: { "/web/*": "web.http" } }) } },
+        { faultInjection: true },
+      );
+      const greeting = async () =>
+        (await fetch(`http://127.0.0.1:${port}/web/greeting`, { keepalive: false })).text();
+      const results = await running.reload(
+        rack("test", {
+          slots: { 1: WEB, 2: httpPanel({ port: holder.port, routes: { "/other": "web.http" } }) },
+        }),
+      );
+      expect(results.map(({ device, error }) => [device, error?.code])).toEqual([
+        ["http-panel", "RACK_HOOK_FAILED"],
+      ]);
+      expect(await greeting()).toBe("hello");
+      await running.injectFault("http-panel", "crash");
+      const status = () => running.status().find(({ name }) => name === "http-panel");
+      await waitFor(() => status()?.crashes === 1 && status()?.state !== "resetting", 20_000);
+      expect(status()?.state).toBe("online");
+      expect(await greeting()).toBe("hello");
+    } finally {
+      holder.stop(true);
+    }
+  });
 });
 
 // @doc docs/guides/http.md#observation

@@ -261,6 +261,8 @@ export class Instance {
   listenerReports: ListenerReport[] = [];
   /** How the instance runs: in a Worker of the rack's process, or in a child process. */
   readonly form: Form;
+  /** The configuration with which it boots. */
+  config: unknown;
   /**
    * The process id of a `chassis` instance's child, the first that its bridge reported, which on
    * Linux and macOS is also its process group's; `undefined` until then, and for `sled`.
@@ -445,6 +447,7 @@ export class Instance {
     queueLimit: number;
     timeout: number;
   }): Promise<Fru> {
+    this.config = options.config;
     this.#loopTimeout = options.watchdog;
     if (options.watchdog > 0) this.#addWatchdog(SHARED_LOOP, "event loop", options.watchdog);
     const value = await this.request(

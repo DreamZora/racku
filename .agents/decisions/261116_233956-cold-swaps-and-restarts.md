@@ -192,6 +192,7 @@ Status: accepted
   - Twelve parts of the implementation were each taken out in turn, and each time at least one test failed.
   - Two earlier expectations changed with this decision: a reload result now carries `mode`, and `rack dev` applies an edited manifest instead of warning that it needs a restart.
 - **Where the devices sit after a change, and what a device that leaves does until then**, since 2026-12-23, by [the decision on where the devices sit](261223_010700-where-devices-sit.md): `#settle()` in `src/rack.ts` moves the devices once the change has ended, in place of `#placeKept()`, which found a slot for a device that stays in some cases. A device that the change leaves out serves the devices wired to it until it is unplugged, and each step is checked by the heights that the change gives.
+- **A change of configuration that fails**, since 2026-12-23, by [the decision on the configurations that ran](261223_052414-configurations-that-ran.md): the old instance, also one that a failed cold swap starts again, and its resets keep the configuration that they ran with, and each later reload that compares the device with the manifest tries the change again.
 
 ## Confirmation
 

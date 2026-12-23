@@ -170,3 +170,16 @@ Why:
 - **Open questions:** none.
 - **Not checked:** macOS and Windows, though no part of the change reads a system; the table of [Evidence](#evidence) at `041ce93` and `v1.1.0` since the first draft; and an executable beyond `n13.ts` and the test that [Tests](#tests) names.
 - **Accepted by the Agent, 2026-12-23**, by [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md#who-accepts). Three rounds reviewed it, and every finding is resolved. The third asked only for wording here, which the fourth draft has; what it held blocking was in the prototype, and the build has it right. No question is open, and nothing in the decision is left for the user. It breaks no documented API, changes no security rule, and its tradeoffs are clear: what the rack brings back on its own starts with the configuration that served, and what an operator asks for with the manifest's.
+
+## Implementation
+
+- Built on 2026-12-23, on `chassis-form`.
+- `src/rack.ts`:
+  - `Slot.config` is the configuration of the instance that a slot runs, which it takes with each instance that it installs, and `Slot.declared` has the one that the manifest, or a plug's spec, gave the device last. A `Member` carries the one with which its new instance starts: the declared one at a reload, a swap, a restart, and a rollback, and for the devices that a contract change takes along; the slot's for the consumers of a restart's `cascade`.
+  - `#reload()` replaces a device that it compares with the manifest when its file, its configuration, or its form isn't what that gives, `differs()`, by the time its turn comes; `#beginChange()` also has one start that is down when the manifest changes what it had given.
+  - `KnownGood.ran` holds how the device last ran its known-good firmware: its form, its configuration, and its wires. `#keepGoodRun()` brings it up to date, and `#fallBack()` and `#fallBackGroup()` start the firmware so.
+  - A need whose port the configuration names, by `patched()`: `#patchFor()` has its own address come before the plan's wire while the configuration isn't the manifest's, and `#wireFallback()` takes the wire that it had, or that address. `#entryFor()` says whether the manifest wires the need itself, which comes before both.
+  - `snapshotOf()` keeps the old configuration for a cold replacement that fails, with which `#rollBackCold()` starts the old firmware.
+- `src/instance.ts`: `Instance.config` is the configuration with which an instance boots.
+- Tests: "changes of configuration" in `test/changes.test.ts`, and the tests of the two other files that [Tests](#tests) names.
+- The documentation that [Impact](#impact) lists.
