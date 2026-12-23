@@ -1039,6 +1039,9 @@ describe("http-panel swaps", () => {
         await get("/chat/crash");
         await waitFor(() => rec.events.some((e) => e.type === "fault" && e.device === "chat"));
         await waitFor(() => statusOf(running, "chat").state === "online");
+        // The panel's link to the new instance comes after its state. A message sent before it
+        // fails with RACK_LINK_DOWN, for which the panel closes the socket with 1013.
+        await waitFor(async () => (await get("/chat/state")).ok);
       } else {
         await running.restart("chat", { cascade: false });
       }
