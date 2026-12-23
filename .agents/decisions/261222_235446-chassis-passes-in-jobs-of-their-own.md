@@ -122,3 +122,12 @@ Status: accepted
 - **Not checked:** the jobs in a run of `check.yml`, which the first run on `chassis-form` measures; the passes with the stated forms on macOS and Windows; the times under Bun 1.5.0, which came on 2026-12-18 and which the jobs on the latest Bun now take; and what a pass does after an install that failed.
 - **Accepted by the Agent, 2026-12-23**, under [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md), after round 3, whose reviewer held that its findings change no rule, bound, or test, so that no further round is needed.
   - Grounds: with the passes as steps, three of the four jobs passed the 15 minutes at which the parity decision calls for this one, before the tests to come. In jobs of their own, no job takes more than about 13 of its 20 minutes, and a failure names its form in the list of a run's jobs. And the list of the tests left out holds only what `chassis` makes differ, so that a pass runs every other test of the set.
+
+## Implementation
+
+- Built on 2026-12-23 on `chassis-form`, as the entry "Prototype" has it, with the comparison of each job's keys that round 3 proposed.
+- `.github/workflows/check.yml`: the seven jobs, `linux`, `linux-chassis`, `macos`, `windows`, `windows-chassis`, `linux-latest`, and `linux-latest-chassis`.
+- `test/fixtures/forms.ts`: `convertRack()` leaves a rack whose spec has `chassis`, empty or not, as its test wrote it, and `CheckedRack` throws in `plug()` and `reload()` for a rack that states a form only there, through `#statedLate()`, in place of its `#leave()`.
+- `scripts/test-chassis.ts`: `LEFT_OUT` holds the nine entries, and `each`, `fillsOf()`, `isCaseOf()`, `tableBefore()`, and `writesFill()` are gone.
+- The tests that state a form where their racks start: seven of a change of form and the one of a contract change in `test/changes.test.ts`, three in `test/safety.test.ts`, and one in `test/listeners.test.ts`, each `form: "sled"`, or `chassis: []` in a scanned rack; and of a `sled` device, the one of `test/control-channel.test.ts` and the three cases of the one of `test/reset.test.ts`, whose comments name their counterparts in `test/chassis.test.ts`.
+- Tests: `test/bun-version.test.ts` holds the jobs' names, runners, and Bun versions; the `describe` "CI" of `test/test-chassis.test.ts` their keys, steps, conditions, and bounds, under `@doc README.md#development`; and `test/forms.test.ts` the empty `chassis` and the refusal of a form stated late.

@@ -49,11 +49,11 @@ Status: accepted
 
 ## Implementation
 
-- `.github/workflows/check.yml` holds the three jobs, on the minimum Bun that it names once as `BUN_MINIMUM`, and the job on the latest Bun release that [Informal versions until the first release, and the Bun versions rack42u follows](261119_054816-versions-and-bun.md#what-ci-tests) adds, none with `continue-on-error`.
+- `.github/workflows/check.yml` holds the three jobs, `linux`, `macos`, and `windows`, on the minimum Bun that it names once as `BUN_MINIMUM`, and the job on the latest Bun release that [Informal versions until the first release, and the Bun versions rack42u follows](261119_054816-versions-and-bun.md#what-ci-tests) adds, none with `continue-on-error`.
   - It runs on `push` to `main` and on `workflow_dispatch`.
   - Its concurrency group is `check-${{ github.ref }}`, with `cancel-in-progress`.
   - It pins `actions/checkout` v7.0.1 and `oven-sh/setup-bun` v2.2.0 by commit hash.
-- [CI runs the suites again with chassis devices](261211_024803-chassis-parity-in-ci.md#ci), which the user accepted on 2026-12-16, comes first where they differ once its steps are built. They aren't yet: on 2026-12-17, on the local branch `impl/chassis-p4`, the jobs with them took longer than their bounds in runs of a probe workflow, so `check.yml` keeps the steps and the 15 minutes above until a decision moves the passes to jobs of their own or splits them, as [its Impact](261211_024803-chassis-parity-in-ci.md#impact) has it, and [its Implementation](261211_024803-chassis-parity-in-ci.md#implementation) records.
+- Since 2026-12-23, [The chassis passes run in CI jobs of their own](261222_235446-chassis-passes-in-jobs-of-their-own.md#jobs) comes first where they differ, on the jobs, their steps, and their bounds: three more jobs, on Linux, on Windows, and on Linux with the latest Bun, run the suites again with `chassis` devices, the macOS job does so after `bun test`, and each job's bound is 20 minutes.
 - `test/control.test.ts` skips the Unix socket tests and the file-mode check on Windows. Its test of the Windows defaults runs only on Windows.
 - `CONTROL_DIR` in `test/fixtures/app.ts` sits in `/tmp` outside Windows, which keeps the test sockets within the 103 characters that macOS allows.
 
