@@ -2531,7 +2531,10 @@ class Rack implements InstanceHost {
       const from = slot.installed?.firmware.hash ?? null;
       let firmware: Firmware;
       try {
-        firmware = keeps(slot) ? slot.firmware : ((await builds.get(slot.source)) as Firmware);
+        // A device that fell back during the reload may run another file, which is built now.
+        firmware = keeps(slot)
+          ? slot.firmware
+          : await (builds.get(slot.source) ?? this.#build(slot.source));
       } catch (error) {
         if (slot.installed !== null && !slot.busy) slot.state = "degraded";
         const failure = new RackError("RACK_SWAP_REJECTED", messageOf(error));

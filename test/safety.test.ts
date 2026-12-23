@@ -8,6 +8,7 @@
  * @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#update-history
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -212,6 +213,46 @@ describe("passive fallback", () => {
       ok: true,
       error: { code: "RACK_DEVICE_FAULT" },
     });
+  });
+
+  // The reload has built the file that the device ran as it started, and not the one that the
+  // fallback brings back.
+  test("a device that falls back to another file during a reload stays on it, and the reload applies the rest", async () => {
+    const created = await app({
+      "devices/base.ts": BASE,
+      "devices/counter.ts": counter("v1"),
+      "devices/next.ts": counter("v2"),
+    });
+    const { running } = await startRack(COUNTER_RACK, { baseDir: created.dir });
+    await running.swap("counter", "./devices/next.ts");
+    expect((await inc(running)).version).toBe("v2");
+    // The base's new instance holds the reload in its powerOn until the test lets it go on.
+    const powerOn = "powerOn: () => ({";
+    expect(BASE).toContain(powerOn);
+    await created.write(
+      "devices/base.ts",
+      `import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+${BASE.replace(powerOn, "powerOn: async () => (await held(), {")}
+async function held() {
+  writeFileSync(join(import.meta.dir, "holds"), "");
+  while (!existsSync(join(import.meta.dir, "go"))) await Bun.sleep(5);
+}
+`,
+    );
+    const reloading = running.reload();
+    await waitFor(() => existsSync(join(created.dir, "devices/holds")));
+    await running.call("counter.count", "crash", undefined);
+    await waitFor(() => running.history("counter")[0]?.cause === "fallback");
+    await created.write("devices/go", "");
+    expect((await reloading).map(({ device, error }) => [device, error?.code])).toEqual([
+      ["base", undefined],
+    ]);
+    expect(counterStatus(running)).toMatchObject({
+      state: "degraded",
+      source: join(created.dir, "devices/counter.ts"),
+    });
+    expect((await inc(running)).version).toBe("v1");
   });
 
   // @doc docs/guides/testing.md#crashes-and-hangs
