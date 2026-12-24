@@ -23,7 +23,7 @@ Every timeout of the table but `idleTimeout`, which Bun applies in seconds from 
 
 | Bound | Default | Beyond it |
 |---|---|---|
-| `queueLimit`, a `start()` option: calls a need has unfinished, calls from outside the rack per device, and events waiting for one subscriber | 10 000 | A call fails at once with `RACK_OVERLOADED`, which the HTTP panel answers with 503. A subscriber misses the next events, which its provider counts as `dropped`. |
+| `queueLimit`, a `start()` option: calls a need has unfinished, with those it gave up until the provider has taken them; calls from outside the rack per device, counted the same way; and events waiting for one subscriber | 10 000 | A call fails at once with `RACK_OVERLOADED`, which the HTTP panel answers with 503. A subscriber misses the next events, which its provider counts as `dropped`. |
 | Requests that wait for a listener's instance | `queueLimit` per listener | They get 503. |
 | Unfinished calls of one WebSocket at the HTTP panel | 16 | The panel stops reading the socket, so the client sees backpressure. |
 

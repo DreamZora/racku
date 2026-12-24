@@ -97,6 +97,7 @@ slots: {
 A device that falls behind can't take the rack down with it: every backlog between devices has a limit, and what goes beyond the limit fails at once.
 
 - **Calls.** A need has at most `queueLimit` calls unfinished, 10 000 by default: calls on their way, being served, and held while the provider swaps.
+  - Calls that timed out or were cancelled count too until the provider has taken them, which it can't while its event loop is blocked.
   - Calls from outside the rack, through `call()`, are counted per device the same way. The HTTP panel's calls are calls of its needs, bounded as any.
   - A call beyond the limit fails at once with `RACK_OVERLOADED`, without reaching the provider. The HTTP panel answers it with 503.
 - **Events.** A subscriber that falls `queueLimit` events behind misses the next ones. The provider counts them in `dropped`, and `emit` doesn't fail. Subscribers that keep up get every event.
@@ -104,6 +105,6 @@ A device that falls behind can't take the rack down with it: every backlog betwe
 - **Observing it.**
   - A refused call counts under `RACK_OVERLOADED` among the errors of its need in `metrics()`, and an expired call under `RACK_TIMEOUT` among the errors of the provider's member.
   - A refused call from outside the rack counts in the `outside` counters of `metrics()`, under its port and member.
-  - `pending`, `active`, and the event-loop delay `loop` show load building up.
+  - `pending`, `active`, and the event-loop delay `loop` show load building up. A call that timed out or was cancelled is finished, so `pending` doesn't count it, also while it still waits at its provider and counts toward `queueLimit`.
 - **Log entries.** An instance logs at most `logLimit` entries of each level in each window of 10 seconds, 1 000 by default. The rest are dropped, and the log says so, and how many, as [The log](../reference/reports.md#the-log) describes. Raise the limit, also with `--log-limit` for `rack start` and `rack dev`, for devices whose normal work logs more.
 - **Policy stays in devices.** The rack doesn't retry, open circuit breakers, or limit the rate of calls on its own, since whether to retry, wait, or degrade depends on the device. A device can refuse work for a limit of its own, such as a pool of connections, by throwing `RACK_OVERLOADED`; callers and the HTTP panel treat it the same way.

@@ -305,6 +305,36 @@ describe("swap", () => {
     expect(await running.call("counter.counter", "inc", undefined)).toBe(2);
   });
 
+  // Bun hands the messages of one port on in runs of at most 1,024, so the old instance reads the
+  // drain, on the control port, while calls from outside the rack still wait on the data channel.
+  test("a state handover waits for calls that go on after their callers gave them up, also those that the old instance takes last", async () => {
+    const app = await fixtureApp();
+    // The calls pile up while the old instance's event loop is blocked, before the handover.
+    await edit(
+      app,
+      "devices/counter.ts",
+      "  snapshot:",
+      '  deactivate(ctx) {\n    ctx.log.info("deactivates");\n    Bun.sleepSync(500);\n  },\n  snapshot:',
+    );
+    const { running, rec } = await startRack(
+      { slots: { 1: slot("./devices/counter.ts") } },
+      { baseDir: app.dir },
+    );
+    const swapped = running.swap("counter");
+    await waitFor(() => rec.logs.some((entry) => entry.message === "deactivates"));
+    const quick = Array.from({ length: 3_000 }, () =>
+      running.call("counter.counter", "inc", undefined),
+    );
+    const givenUp = Array.from({ length: 5 }, () =>
+      codeOf(running.call("counter.counter", "slowInc", 400, { signal: AbortSignal.timeout(10) })),
+    );
+    expect(await Promise.all(givenUp)).toEqual(Array(5).fill("RACK_CANCELLED"));
+    await Promise.all([swapped, ...quick]);
+    // The state that was handed over holds what each call did, those of the five included.
+    expect(((await running.call("counter.counter", "get", undefined)) as Count).n).toBe(3_005);
+    expect(running.status()[0]?.state).toBe("online");
+  });
+
   // A timer runs a longer delay after 1 ms, which failed such a handover, and cut the calls of
   // such a retirement.
   // @doc docs/reference/limits.md#timeouts

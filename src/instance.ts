@@ -251,7 +251,10 @@ export class Instance {
   everyWiring = new Map<string, Wire>();
   /** The devices that each every need reaches, as the instance last heard, by need name. */
   everyMembers = new Map<string, MemberInfo[]>();
-  /** Calls from outside the rack this instance is serving, keyed by backplane call id. */
+  /**
+   * Calls from outside the rack that this instance hasn't answered, keyed by backplane call id. One
+   * that timed out, or that was cancelled, stays until the instance has taken that.
+   */
   readonly inFlight = new Map<number, RoutedCall>();
   /** Set once the Worker has exited, or the rack has terminated it. */
   dead = false;
@@ -629,7 +632,7 @@ export class Instance {
 
   /**
    * Waits until every hold marker in `markers` has reached the instance and it serves no call,
-   * from links or from outside the rack.
+   * from links or from outside the rack, from where no more calls may come to it.
    *
    * @param streams Wait until no stream is open at the instance, too.
    * @returns `true` once drained, `false` after `timeout` ms.
@@ -642,6 +645,10 @@ export class Instance {
       timer = armTimer(timeout, () => resolve(false));
     });
     const drained = (async () => {
+      // The instance tells only of the calls that it has taken, and those from outside the rack come
+      // on another port than this request. Once it has answered each, or taken its cancel, it has
+      // taken them all, and counts those whose implementations still run.
+      await this.#externalDrained();
       try {
         await this.request({ op: "drain", markers, streams }, timeout);
         await this.#dataTaken();
@@ -649,7 +656,6 @@ export class Instance {
         // The instance died, which ends its calls too, or it did not answer in time.
         if (!this.dead) return false;
       }
-      await this.#externalDrained();
       return true;
     })();
     try {

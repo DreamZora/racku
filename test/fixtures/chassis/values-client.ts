@@ -36,11 +36,11 @@ export default device({
     });
     return {
       client: {
-        async call({ member, input, spec, move, stream }) {
+        async call({ member, input, spec, move, stream, timeout }) {
           const method = (ctx.ports.values as unknown as Record<string, AnyMethod>)[member];
           if (method === undefined) throw new RackError("VALUES_NO_MEMBER", member);
           const value = spec === undefined ? input : build(spec);
-          const options: CallOptions = {};
+          const options: CallOptions = { timeout };
           let bytes: Uint8Array<ArrayBuffer> | undefined;
           let cancelled: string | null = null;
           let pulled = 0;

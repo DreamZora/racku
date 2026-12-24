@@ -200,7 +200,10 @@ interface NeedLink {
   readonly from: string;
   /** A message on the link failed its check, and the log said so. */
   warned: boolean;
-  /** Calls that went out on the link and have no result yet, by their id on the link. */
+  /**
+   * Calls that went out on the link and that nothing has answered yet, by their id on the link. One
+   * that timed out, or that was cancelled, stays until the provider has taken that.
+   */
   readonly pending: Map<number, Outgoing>;
   nextId: number;
   /** Events taken off the link; the provider learns the count in batches. */
@@ -1126,7 +1129,9 @@ function callOut(
       settle(call, failure("RACK_CANCELLED", `${where}: call cancelled`));
       return;
     }
-    if (state.unfinished > queueLimit) {
+    // A call that timed out, or that was cancelled, is finished here, but its messages wait at a
+    // provider that takes none, such as one whose event loop is blocked, and it stays pending.
+    if (state.unfinished > queueLimit || (state.current?.pending.size ?? 0) >= queueLimit) {
       const message = `${where}: ${state.name} has ${queueLimit} unfinished calls already`;
       settle(call, failure("RACK_OVERLOADED", message));
       return;
@@ -1229,6 +1234,7 @@ function send(state: NeedState, call: Outgoing): void {
     settle(call, failure("RACK_LINK_DOWN", `${where}: the provider is not online`));
     return;
   }
+  // Taken before the input is cloned, which can run a getter of it that makes a call as well.
   const id = link.nextId++;
   const message: LinkCall = {
     t: "call",
@@ -1276,7 +1282,6 @@ function settle(call: Outgoing, outcome: Outcome): void {
   call.settled = true;
   stopTimer(call);
   if (call.transfer !== undefined) detach(call.transfer);
-  call.link?.pending.delete(call.id);
   const { stats } = call;
   if (call.queued) {
     call.queued = false;
@@ -1391,8 +1396,9 @@ function onNeedLink(state: NeedState, link: NeedLink, message: unknown): void {
   switch (message.t) {
     case "result": {
       const call = link.pending.get(message.id);
+      link.pending.delete(message.id);
       const slot = message.ok ? message.stream : undefined;
-      if (call === undefined) {
+      if (call === undefined || call.settled) {
         // Nobody waits for the result any more, so its stream is cancelled at its source.
         if (slot !== undefined) {
           link.streams.refuse(slot[1], new RackError("RACK_CANCELLED", "the caller gave up"));
@@ -1586,7 +1592,9 @@ function onConsumerLink(link: ConsumerLink, message: unknown): void {
       link.streams.onMessage(message);
       return;
     case "cancel":
-      link.serving.get(message.id)?.abort(new RackError("RACK_CANCELLED", "call cancelled"));
+      cancelServed(message.id, link.serving, (reply) =>
+        link.port.postMessage(reply satisfies ToConsumer),
+      );
       return;
     case "sub":
       link.subscriptions.add(message.event);
@@ -1668,8 +1676,27 @@ function onData(data: MessagePort, streams: StreamChannel, message: unknown): vo
   } else if (message.t === "stream") {
     streams.onMessage(message);
   } else {
-    external.get(message.id)?.abort(new RackError("RACK_CANCELLED", "call cancelled"));
+    cancelServed(message.id, external, (reply) => data.postMessage(reply));
   }
+}
+
+/**
+ * Cancels a call that is being served, at its caller's word. The caller gets an answer at once,
+ * which tells it that the call was taken, since the implementation can go on for long, or for
+ * good. What that one returns later finds nobody who waits for it, but a drain waits for it.
+ *
+ * @decision .agents/decisions/261117_063228-bounded-backlogs.md#bounded-calls
+ */
+function cancelServed(
+  id: number,
+  registry: ReadonlyMap<number, AbortController>,
+  reply: (result: CallResult) => void,
+): void {
+  const call = registry.get(id);
+  if (call === undefined) return;
+  const error = new RackError("RACK_CANCELLED", "call cancelled");
+  call.abort(error);
+  reply({ t: "result", id, ok: false, error: toWireError(error) });
 }
 
 /** A call to serve, from a link or from outside the rack. */

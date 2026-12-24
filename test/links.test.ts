@@ -46,6 +46,39 @@ interface Relayed {
   code?: string;
 }
 
+/**
+ * A consumer whose call has an input that makes another call through the same need each time it is
+ * read, as the rack looks for a stream in it and as the call goes out. It answers what each got.
+ */
+const NESTING = `import { device } from "racku";
+import { Probe, Relay } from "../connectors.ts";
+
+const outcome = (call: Promise<unknown>) => call.catch((error: { code: string }) => error.code);
+
+export default device({
+  model: "nesting",
+  needs: { target: Probe },
+  provides: { relay: Relay },
+  powerOn: (ctx) => ({
+    relay: {
+      async call({ timeout }) {
+        const inner: Promise<unknown>[] = [];
+        const input = {
+          get read() {
+            const name = \`inner \${inner.length + 1}\`;
+            inner.push(outcome(ctx.ports.target.echo(name, { timeout })));
+            return "outer";
+          },
+        };
+        const outer = await outcome(ctx.ports.target.echo(input, { timeout }));
+        return { ok: true, value: { outer, inner: await Promise.all(inner) } };
+      },
+      received: () => [],
+    },
+  }),
+});
+`;
+
 const PUMP_RACK = {
   slots: {
     1: slot("./devices/probe.ts"),
@@ -94,6 +127,23 @@ describe("links", () => {
     expect(arrivals).toHaveLength(1);
     expect(arrivals[0] as number).toBeGreaterThanOrEqual(blockedAt);
     expect(arrivals[0] as number).toBeLessThan(releasedAt);
+  });
+
+  // Each call has an id of its own on the link, by which its result finds it.
+  // @decision .agents/decisions/261116_024226-backplane-links.md#rpc
+  test("a call whose input makes other calls through the same need as it is read gets its own result, and so do they", async () => {
+    const app = await tempApp(["connectors.ts", "devices"], FIXTURES);
+    apps.push(app);
+    await app.write("devices/nesting.ts", NESTING);
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/probe.ts"), 2: slot("./devices/nesting.ts") } },
+      { baseDir: app.dir },
+    );
+    const input = { member: "echo", input: null, timeout: 2_000 };
+    expect(await running.call("nesting.relay", "call", input)).toEqual({
+      ok: true,
+      value: { outer: { read: "outer" }, inner: ["inner 1", "inner 2"] },
+    });
   });
 
   // @doc docs/guides/updates.md#the-swap-sequence

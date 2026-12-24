@@ -33,6 +33,7 @@ export const Slow = connector("demo.slow/v1", {
 });
 export const Fan = connector("demo.fan/v1", {
   fanout: rpc(v.object({ n: v.number(), ms: v.number() }), v.array(v.string())),
+  retry: rpc(v.object({ n: v.number(), how: v.string() }), v.array(v.string())),
   block: rpc(v.number(), v.number()),
   received: rpc(v.undefined(), v.number()),
 });
@@ -93,6 +94,23 @@ export default device({
           ),
         );
         return Promise.all(calls);
+      },
+      // Each call takes a minute, and is given up after 10 ms, as the next one goes out, or has an
+      // input that can't be cloned.
+      async retry({ n, how }) {
+        const codes: string[] = [];
+        for (let i = 0; i < n; i++) {
+          const options =
+            how === "timeout" ? { timeout: 10 } : { signal: AbortSignal.timeout(10) };
+          const input = how === "uncloneable" ? ((() => {}) as never) : 60_000;
+          codes.push(
+            await ctx.ports.slow.wait(input, options).then(
+              () => "ok",
+              (error: { code: string }) => error.code,
+            ),
+          );
+        }
+        return codes;
       },
       block(ms) {
         const until = performance.now() + ms;
@@ -235,6 +253,75 @@ describe("bounded calls", () => {
     expect(after.outside.ports["web.http"]).toBeUndefined();
   });
 
+  // @doc docs/guides/faults.md#overload
+  test.each([
+    ["time out", "timeout", "RACK_TIMEOUT"],
+    ["are cancelled", "signal", "RACK_CANCELLED"],
+  ])(
+    "calls that %s count toward the limit while their provider takes none",
+    async (_, how, code) => {
+      const created = await app();
+      const options = { baseDir: created.dir, queueLimit: 3, drainTimeout: 100 };
+      const { running } = await startRack(FANNED, options);
+      const blocked = running.call("slow.slow", "block", 1_000);
+      expect(await running.call("fan.fan", "retry", { n: 5, how })).toEqual([
+        ...[code, code, code],
+        ...["RACK_OVERLOADED", "RACK_OVERLOADED"],
+      ]);
+      await blocked;
+      // The provider has taken them by then, though those that were cancelled run on there.
+      await waitFor(async () => {
+        const results = await running.call("fan.fan", "fanout", { n: 3, ms: 10 });
+        return (results as string[]).every((result) => result.startsWith("ok"));
+      });
+    },
+  );
+
+  // @doc docs/guides/faults.md#overload
+  test("calls from outside the rack that time out count toward the limit while the device takes none", async () => {
+    const created = await app();
+    const { running } = await startRack(FANNED, { baseDir: created.dir, queueLimit: 3 });
+    const wait = async (ms: number, timeout: number) =>
+      running.call("slow.slow", "wait", ms, { timeout }).then(
+        () => "ok",
+        (error: { code: string }) => error.code,
+      );
+    const blocked = running.call("slow.slow", "block", 1_000);
+    const codes = [];
+    for (let i = 0; i < 4; i++) codes.push(await wait(60_000, 10));
+    expect(codes).toEqual(["RACK_TIMEOUT", "RACK_TIMEOUT", "RACK_OVERLOADED", "RACK_OVERLOADED"]);
+    await blocked;
+    await waitFor(async () => (await wait(1, 1_000)) === "ok");
+  });
+
+  test("calls that are given up make room for others at a provider that runs, also where it goes on with them", async () => {
+    const created = await app();
+    const options = { baseDir: created.dir, queueLimit: 10, drainTimeout: 100 };
+    const { running } = await startRack(FANNED, options);
+    const between = running.call(
+      "fan.fan",
+      "retry",
+      { n: 25, how: "timeout" },
+      { timeout: 20_000 },
+    );
+    const outside = [];
+    for (let i = 0; i < 25; i++) {
+      const call = running.call("slow.slow", "wait", 60_000, { timeout: 10 });
+      outside.push(await errorOf(call).then((error) => error.code));
+    }
+    expect(new Set(outside)).toEqual(new Set(["RACK_TIMEOUT"]));
+    expect(new Set((await between) as string[])).toEqual(new Set(["RACK_TIMEOUT"]));
+  });
+
+  test("calls that never go out, since their input can't be cloned, don't count toward the limit", async () => {
+    const created = await app();
+    const { running } = await startRack(FANNED, { baseDir: created.dir, queueLimit: 3 });
+    const codes = await running.call("fan.fan", "retry", { n: 5, how: "uncloneable" });
+    expect(new Set(codes as string[])).toEqual(new Set(["RACK_INVALID_INPUT"]));
+    const [after] = (await running.call("fan.fan", "fanout", { n: 1, ms: 1 })) as string[];
+    expect(after).toStartWith("ok");
+  });
+
   test("calls held while their provider swaps count toward the limit, and the ones beyond it fail with RACK_OVERLOADED", async () => {
     const cold = (ms: number) =>
       `\n  swap: "cold",\n  async selfTest() {\n    await Bun.sleep(${ms});\n  },`;
@@ -251,13 +338,16 @@ describe("bounded calls", () => {
         ),
       5_000,
     );
+    const outside = Array.from({ length: 4 }, () =>
+      running.call("slow.slow", "wait", 10).then(
+        () => "ok",
+        (error: { code: string }) => error.code,
+      ),
+    );
     const held = await running.call("fan.fan", "fanout", { n: 4, ms: 10 });
-    expect((held as string[]).map((result) => result.split(" after ")[0])).toEqual([
-      "ok",
-      "ok",
-      "RACK_OVERLOADED",
-      "RACK_OVERLOADED",
-    ]);
+    const codes = ["ok", "ok", "RACK_OVERLOADED", "RACK_OVERLOADED"];
+    expect((held as string[]).map((result) => result.split(" after ")[0])).toEqual(codes);
+    expect(await Promise.all(outside)).toEqual(codes);
     expect((await reload)[0]?.error).toBeUndefined();
     expect(stateOf(running, "slow")).toBe("online");
   });

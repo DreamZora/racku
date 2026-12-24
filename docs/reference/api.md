@@ -119,7 +119,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 | `probation` | 60 000 ms | How long a new instance may crash before it falls back to known-good firmware; 0 turns fallback off. |
 | `historyLimit` | 256 | Most update records `history()` keeps. |
 | `watchdog` | 10 000 ms | Timeout of every device's event-loop watchdog, at least 1 000; 0 turns off every watchdog. See [Hangs and watchdogs](../guides/faults.md#hangs-and-watchdogs). |
-| `queueLimit` | 10 000 | Most calls a need has unfinished, and most events that wait for one subscriber. See [Overload](../guides/faults.md#overload). |
+| `queueLimit` | 10 000 | Most calls a need has unfinished, with those it gave up until the provider has taken them, and most events that wait for one subscriber. See [Overload](../guides/faults.md#overload). |
 | `logLimit` | 1 000 | Most entries of one level that an instance of a device logs in each window of 10 seconds, an integer of at least 1 000. Together, their messages and data hold at most 250 characters for each entry of the limit. See [The log](reports.md#the-log). |
 | `control` | off | Open the management endpoint: `true` for the platform's default, or `{ port, token? }` for loopback TCP. |
 | `plan` | `true` | How a scanned rack uses its plan file: `true` follows it, `"update"` rewrites it as `rack dev` does, and `false` neither reads nor writes it. |

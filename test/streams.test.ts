@@ -487,6 +487,17 @@ describe("streams in calls", () => {
     );
   });
 
+  test("a stream that comes with the result of a call given up just before is cancelled at its source, and never opens at the caller", async () => {
+    const { running } = await startRack(RACK);
+    expect(await client(running, "giveUp", undefined)).toBe("RACK_CANCELLED");
+    await waitFor(async () => (await report(running)).cancelled.length > 0);
+    expect((await report(running)).cancelled).toEqual(["RACK_CANCELLED"]);
+    const { devices } = await running.metrics();
+    const counters = devices.find((d) => d.device === "stream-client")?.needs.streams?.produce;
+    expect(counters).toMatchObject({ calls: 1, ok: 0, errors: { RACK_CANCELLED: 1 }, pending: 0 });
+    expect(counters).not.toHaveProperty("streams");
+  });
+
   test("the streams counters, and active and pending while a stream is open", async () => {
     const { running } = await startRack(RACK);
     const opened = await client(running, "open", { args: { size: MiB, chunk: 64 * KiB } });

@@ -77,7 +77,14 @@ const PAIRS = {
 const viaClient = (
   running: RackHandle,
   name: string,
-  input: { member: string; input?: unknown; spec?: Spec; move?: boolean; stream?: boolean },
+  input: {
+    member: string;
+    input?: unknown;
+    spec?: Spec;
+    move?: boolean;
+    stream?: boolean;
+    timeout?: number;
+  },
 ) => running.call(`${name}.client`, "call", input) as Promise<Outcome>;
 
 /** What `values-client` on `name` received of `value`. */
@@ -233,6 +240,26 @@ describe("values that can't cross a process", () => {
       expect(health(running)).toEqual(SERVING);
     },
   );
+
+  // The bridge answers such a call itself, which tells nothing about what the provider has taken.
+  // @doc docs/guides/faults.md#overload
+  // @decision .agents/decisions/261117_063228-bounded-backlogs.md#bounded-calls
+  test("calls given up at a chassis provider whose event loop is blocked count toward queueLimit, also after its bridge refused one that can't cross", async () => {
+    const { running } = await startRack(PAIRS, { queueLimit: 3, drainTimeout: 100 });
+    const blocked = running.call("cp.values", "spin", 1_000);
+    const giveUp = { member: "slow", input: 60_000, timeout: 20 };
+    const refused = { member: "take", spec: { kind: "shared" } as Spec };
+    const codes = [];
+    for (const input of [giveUp, giveUp, refused, giveUp, giveUp]) {
+      codes.push((await viaClient(running, "sc", input)).code);
+    }
+    expect(codes).toEqual([
+      ...["RACK_TIMEOUT", "RACK_TIMEOUT", "RACK_INVALID_INPUT"],
+      ...["RACK_TIMEOUT", "RACK_OVERLOADED"],
+    ]);
+    await blocked;
+    await waitFor(async () => (await viaClient(running, "sc", { member: "slow", input: 1 })).ok);
+  });
 });
 
 describe("buffers that move, and streams, beside a value that can't cross", () => {

@@ -364,6 +364,11 @@ export const StreamClient = connector("test.stream-client/v1", {
     v.object({ id: v.number(), delay: v.optional(v.number()), cancelAt: v.optional(v.number()) }),
     Outcome,
   ),
+  /**
+   * Calls `produce`, and gives the call up while its result waits to be taken. Returns the code
+   * with which the call failed.
+   */
+  giveUp: rpc(v.undefined(), v.string()),
   /** Exits the Worker 10 ms after it answers. */
   crash: rpc(v.undefined(), v.undefined()),
 });
@@ -641,10 +646,11 @@ export const ValuesClient = connector("test.values-client/v1", {
   /**
    * Calls `member` of its need with `input`, or with the value that `spec` names, made in its
    * thread: with `move`, as `{ v, bytes }`, beside bytes whose buffer it lists to move, and with
-   * `stream`, as `{ v, bytes }`, beside a stream of 4 KiB whose cancel it records. Answers the
-   * outcome: `value`, as `summary()` tells it, or as `take` and `takeStream` answer it, a summary
-   * already; or the error's code, message, and data; with `move`, whether the moved buffer is
-   * detached; with `stream`, the code with which its source was cancelled, or `null`.
+   * `stream`, as `{ v, bytes }`, beside a stream of 4 KiB whose cancel it records; and gives it up
+   * after `timeout` ms. Answers the outcome: `value`, as `summary()` tells it, or as `take` and
+   * `takeStream` answer it, a summary already; or the error's code, message, and data; with `move`,
+   * whether the moved buffer is detached; with `stream`, the code with which its source was
+   * cancelled, or `null`.
    */
   call: rpc(
     v.object({
@@ -653,6 +659,7 @@ export const ValuesClient = connector("test.values-client/v1", {
       spec: v.optional(ValueSpec),
       move: v.optional(v.boolean()),
       stream: v.optional(v.boolean()),
+      timeout: v.optional(v.number()),
     }),
     v.object({
       ok: v.boolean(),

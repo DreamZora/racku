@@ -127,6 +127,15 @@ export default device({
         }
         return { ok: true, code: null, total, chunks, largest };
       },
+      async giveUp() {
+        const controller = new AbortController();
+        const { signal } = controller;
+        const call = ctx.ports.streams.produce({ size: 8, chunk: 4 }, { signal });
+        // Busy on purpose: the result comes meanwhile, and waits.
+        Bun.sleepSync(300);
+        controller.abort();
+        return call.then(() => "answered", codeOf);
+      },
       crash() {
         setTimeout(() => process.exit(3), 10);
       },

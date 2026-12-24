@@ -618,8 +618,11 @@ export class Backplane {
         refuse(new RackError("RACK_CANCELLED", `${where}: call cancelled`));
         return;
       }
-      // Calls from outside the rack are bounded per device, like the calls of a need.
-      if (slot !== undefined && slot.unfinished >= this.#queueLimit) {
+      // Calls from outside the rack are bounded per device, like the calls of a need. One that timed
+      // out, or that was cancelled, is finished, but its messages wait at an instance that takes
+      // none, such as one whose event loop is blocked, and it stays in flight there until then.
+      const waiting = Math.max(slot?.unfinished ?? 0, slot?.installed?.inFlight.size ?? 0);
+      if (waiting >= this.#queueLimit) {
         const message = `${where}: ${device} has ${this.#queueLimit} unfinished calls from outside the rack already`;
         refuse(new RackError("RACK_OVERLOADED", message));
         return;
@@ -887,9 +890,8 @@ export class Backplane {
 
   /**
    * Settles a call once: its outcome is counted and delivered. A call that fails takes its input
-   * stream with it. A call stays in its provider's in-flight set until the provider answers, so
-   * draining still waits for work the provider has not finished, and it stays unfinished until
-   * its streams end.
+   * stream with it. A call stays in its provider's in-flight set until the provider answers it, or
+   * has taken its cancel, and it stays unfinished until its streams end.
    */
   #finish(call: Call, outcome: Outcome | undefined, cancelProvider: boolean): void {
     if (call.settled) return;
