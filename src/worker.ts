@@ -226,6 +226,13 @@ interface NeedState {
   unfinished: number;
   /** Event handlers by event name; a name is present while it has handlers. */
   readonly handlers: Map<string, Set<{ handler: EventHandler }>>;
+  /**
+   * The events that the provider at the current link was asked for: those with handlers, and those
+   * without any for a moment; see {@link subscribe}.
+   */
+  readonly subscribed: Set<string>;
+  /** A timer runs that ends the subscriptions without handlers. */
+  leaving: boolean;
   readonly calls: Map<string, CalledRpcMetrics>;
   readonly events: Map<string, ReceivedEventMetrics>;
   /** For the link of an every need to one device, that device's name, which events carry. */
@@ -805,6 +812,8 @@ function prepare(def: DeviceDefinition): void {
       queue: [],
       unfinished: 0,
       handlers: new Map(),
+      subscribed: new Set(),
+      leaving: false,
       calls: new Map(),
       events: new Map(),
     };
@@ -920,7 +929,7 @@ function memberState(name: string, device: string): NeedState {
   }
   let state = set.members.get(device);
   if (state === undefined) {
-    const { handlers, calls, events } = set.shared;
+    const { handlers, subscribed, calls, events } = set.shared;
     state = {
       name: `${name}[${device}]`,
       current: undefined,
@@ -929,6 +938,8 @@ function memberState(name: string, device: string): NeedState {
       queue: [],
       unfinished: 0,
       handlers,
+      subscribed,
+      leaving: false,
       calls,
       events,
       from: device,
@@ -1008,39 +1019,11 @@ function everyEvents(
   const events: Record<string, unknown> = {};
   for (const [member, spec] of Object.entries(c.members)) {
     if (spec.kind === "event") {
-      events[member] = (handler: EventHandler) => subscribeEvery(set, member, handler);
+      events[member] = (handler: EventHandler) =>
+        subscribe(set.shared, member, handler, set.members);
     }
   }
   return Object.freeze(events);
-}
-
-function subscribeEvery(set: EveryState, event: string, handler: EventHandler): () => void {
-  if (typeof handler !== "function") {
-    throw new RackError(
-      "RACK_INVALID_INPUT",
-      `${set.name}.${event}: the handler must be a function`,
-    );
-  }
-  const handlers = set.shared.handlers;
-  let entries = handlers.get(event);
-  if (entries === undefined) {
-    entries = new Set();
-    handlers.set(event, entries);
-    // The links made later learn the subscription when they are made.
-    for (const state of set.members.values()) {
-      state.current?.port.postMessage({ t: "sub", event } satisfies ToProvider);
-    }
-  }
-  const entry = { handler };
-  const own = entries;
-  own.add(entry);
-  return () => {
-    if (!own.delete(entry) || own.size > 0 || handlers.get(event) !== own) return;
-    handlers.delete(event);
-    for (const state of set.members.values()) {
-      state.current?.port.postMessage({ t: "unsub", event } satisfies ToProvider);
-    }
-  };
 }
 
 // ---- Calls the device makes ----
@@ -1345,7 +1328,7 @@ function linkNeed({ need: name, link: id, end, provider, hold }: NeedLinkRequest
   );
   end.start();
   // The provider instance learns the subscriptions before any queued call reaches it.
-  for (const event of state.handlers.keys()) {
+  for (const event of state.subscribed) {
     end.postMessage({ t: "sub", event } satisfies ToProvider);
   }
   if (hold === undefined) {
@@ -1442,26 +1425,52 @@ function onNeedLink(state: NeedState, link: NeedLink, message: unknown): void {
   }
 }
 
-function subscribe(state: NeedState, event: string, handler: EventHandler): () => void {
+/**
+ * Adds a handler of an event of a need. Its provider sends the event from the first handler on, and
+ * hears that the last one has left only from a timer: a loop that subscribes and leaves without a
+ * pause would otherwise fill the provider's queue with that.
+ *
+ * @param members For an every need, the need states of the devices that it reaches. A link that is
+ *   made later learns the subscriptions as it is made.
+ * @returns Removes the handler.
+ */
+function subscribe(
+  state: NeedState,
+  event: string,
+  handler: EventHandler,
+  members?: ReadonlyMap<string, NeedState>,
+): () => void {
   if (typeof handler !== "function") {
     throw new RackError(
       "RACK_INVALID_INPUT",
       `${state.name}.${event}: the handler must be a function`,
     );
   }
-  let set = state.handlers.get(event);
+  const tell = (message: ToProvider) => {
+    for (const { current } of members?.values() ?? [state]) current?.port.postMessage(message);
+  };
+  const { handlers, subscribed } = state;
+  let set = handlers.get(event);
   if (set === undefined) {
     set = new Set();
-    state.handlers.set(event, set);
-    state.current?.port.postMessage({ t: "sub", event } satisfies ToProvider);
+    handlers.set(event, set);
+    if (!subscribed.has(event)) tell({ t: "sub", event });
+    subscribed.add(event);
   }
   const entry = { handler };
   const own = set;
   own.add(entry);
   return () => {
-    if (!own.delete(entry) || own.size > 0 || state.handlers.get(event) !== own) return;
-    state.handlers.delete(event);
-    state.current?.port.postMessage({ t: "unsub", event } satisfies ToProvider);
+    if (!own.delete(entry) || own.size > 0 || handlers.get(event) !== own) return;
+    handlers.delete(event);
+    if (state.leaving) return;
+    state.leaving = true;
+    setTimeout(() => {
+      state.leaving = false;
+      for (const event of subscribed) {
+        if (!handlers.has(event) && subscribed.delete(event)) tell({ t: "unsub", event });
+      }
+    });
   };
 }
 

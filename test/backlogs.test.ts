@@ -37,6 +37,10 @@ export const Fan = connector("demo.fan/v1", {
   block: rpc(v.number(), v.number()),
   received: rpc(v.undefined(), v.number()),
 });
+export const Churn = connector("demo.churn/v1", {
+  churn: rpc(v.number(), v.array(v.array(v.string()))),
+  received: rpc(v.undefined(), v.number()),
+});
 `;
 
 /** A provider that answers after a while, blocks its event loop, counts work, and emits. */
@@ -125,6 +129,50 @@ export default device({
       received++;
     });
   },
+});
+`;
+
+/**
+ * A consumer that subscribes to the provider's event and leaves at once, n times without a pause,
+ * and then subscribes and stays. It answers with what its Worker host sent of that: during the
+ * loop, and in all.
+ */
+const CHURN = `import { device } from "racku";
+import { Churn, Slow } from "../connectors.ts";
+
+let received = 0;
+const sent: string[] = [];
+const { postMessage } = MessagePort.prototype;
+MessagePort.prototype.postMessage = function (this: MessagePort, ...args: [never]) {
+  const { t } = args[0] as { t?: string };
+  if (t === "sub" || t === "unsub") sent.push(t);
+  postMessage.apply(this, args);
+};
+
+export default device({
+  model: "churn",
+  needs: { slow: Slow },
+  provides: { churn: Churn },
+  powerOn: (ctx) => ({
+    churn: {
+      async churn(n) {
+        for (let i = 0; i < n; i++) {
+          ctx.on.slow.tick(() => {})();
+          // Which lets no timer run.
+          if (i % 2 === 0) await undefined;
+        }
+        const looped = [...sent];
+        await Bun.sleep(20);
+        ctx.on.slow.tick(() => {})();
+        ctx.on.slow.tick(() => {
+          received++;
+        });
+        await Bun.sleep(20);
+        return [looped, sent];
+      },
+      received: () => received,
+    },
+  }),
 });
 `;
 
@@ -397,6 +445,21 @@ describe("stale calls", () => {
 });
 
 describe("bounded events", () => {
+  test("a device that subscribes and leaves over and over without a pause asks its provider once, and one that stays gets the events", async () => {
+    const created = await app();
+    await created.write("devices/churn.ts", CHURN);
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/slow.ts"), 2: slot("./devices/churn.ts") } },
+      { baseDir: created.dir },
+    );
+    expect(await running.call("churn.churn", "churn", 1_000)).toEqual([
+      ["sub"],
+      ["sub", "unsub", "sub"],
+    ]);
+    expect(await running.call("slow.slow", "burst", 5)).toBe(5);
+    await waitFor(async () => (await running.call("churn.churn", "received", undefined)) === 5);
+  });
+
   // @doc docs/guides/faults.md#overload
   test("a subscriber queueLimit events behind misses the next ones, counted as dropped, while one that keeps up gets them all", async () => {
     const created = await app();
