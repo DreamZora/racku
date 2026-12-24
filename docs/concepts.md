@@ -53,7 +53,7 @@ Data that crosses the backplane is copied, unless a call moves or shares its buf
 
 A device may depend only on devices in lower slots. So the rack powers devices on from the bottom up and off from the top down: storage sits low, entry points such as panels sit high, and a provider is always running before its consumers start and after they stop. A lower device that has news for an upper one emits events, which the upper one subscribes to. In a scanned rack, the plan places each device above what it needs, and a cycle fails at startup, as [Racks](guides/racks.md#shared-instances-and-own-copies) describes.
 
-Only a change of the running rack can leave devices that break the rule: while its steps run, and after one of which a step failed, when devices that need each other are left. Those go on serving, with a warning in the log, until a later change ends that, as [Updates](guides/updates.md#changed-plans-and-edited-manifests) describes.
+A running rack can hold devices that break the rule: while the steps of a change run, and when a change of which a step failed, or a fallback, leaves devices that need each other. Those go on serving, with a warning in the log, until a later change ends that, as [Updates](guides/updates.md#changed-plans-and-edited-manifests) describes.
 
 ## Firmware
 

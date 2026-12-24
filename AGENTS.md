@@ -180,7 +180,7 @@ These constraints come from the two architecture decisions above. Breaking any o
 3. Ports carry only structured-cloneable data, errors must be serializable, and timeouts and cancellation must cross the backplane.
 4. Background tasks start only after `activate` and stop in `deactivate`.
 5. Panels are devices. The rack's main thread holds no external connections except the management endpoint; devices open listeners with `ctx.serve`, which the rack hands over across swaps.
-6. A device may depend only on devices in lower slots. Only a change of the running rack can leave others: while its steps run, and in what a change that failed in part leaves, by [What no order holds](.agents/decisions/261223_010700-where-devices-sit.md#what-no-order-holds).
+6. A device may depend only on devices in lower slots. A running rack can hold others: while the steps of a change run, and in what a change that failed in part, or a fallback, leaves, by [What no order holds](.agents/decisions/261223_010700-where-devices-sit.md#what-no-order-holds).
 7. Hot reload goes through the swap process only; `bun --hot` or reloading modules in-process is not a substitute.
 8. The core contains no logic for a specific application type.
 

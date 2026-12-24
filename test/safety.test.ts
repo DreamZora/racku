@@ -26,6 +26,7 @@ import { reloadHotplug } from "../src/rack.ts";
 import {
   codeOf,
   errorOf,
+  type Recorder,
   type TempApp,
   tempApp,
   useRacks,
@@ -923,6 +924,50 @@ describe("what a device needs after a fallback", () => {
     await waitFor(() => state("x") === "degraded");
     expect(await reaches("x")).toEqual({ d: "RACK_LINK_DOWN" });
     expect(placeWarnings(rec)).toEqual(["x fell back without a provider for x.d (demo.d/v1)"]);
+  });
+
+  // @doc docs/concepts.md#the-gravity-rule
+  // @doc docs/design.md#the-gravity-rule
+  // @doc docs/reference/limits.md#slots
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#what-no-order-holds
+  test("a fallback can leave devices that need each other, or more than the rack holds, which all serve, with a warning", async () => {
+    const cycle = await updated(
+      { p: part("p", { gives: "P" }), x: part("x", { needs: ["P"], gives: "E" }) },
+      { devices: ["./devices"], roots: ["p", "x"] },
+      part("x", { v: 2, gives: "E" }),
+      [],
+      { p: part("p", { v: 2, needs: ["E"], gives: "P" }) },
+    );
+    expect(cycle.results.sort()).toEqual(["p hot", "x hot"]);
+    await cycle.crash("x");
+    const warned = (rec: Recorder) => waitFor(() => placeWarnings(rec).length > 0);
+    await warned(cycle.rec);
+    expect(placeWarnings(cycle.rec)).toEqual([
+      "no order of slots puts every device above what it needs: p → x → p",
+    ]);
+    expect([await cycle.reaches("x"), await cycle.reaches("p")]).toEqual([
+      { p: "p2" },
+      { e: "x1" },
+    ]);
+
+    const full: RackSpec = {
+      size: 2,
+      slots: { 1: slot("./devices/x.ts"), 2: slot("./devices/y.ts") },
+    };
+    const tall = await updated(
+      { x: part("x", { height: 2 }), y: part("y") },
+      { size: 2, slots: { 1: slot("./devices/x.ts") } },
+      part("x", { v: 2 }),
+      [full],
+    );
+    expect(tall.results.sort()).toEqual(["x hot", "y plug"]);
+    await tall.crash("x");
+    await warned(tall.rec);
+    expect([tall.sit(), placeWarnings(tall.rec)]).toEqual([
+      ["U1 x", "U3 y"],
+      ["y: U2 -> U3", "the devices end at U3, past the rack's 2U"],
+    ]);
   });
 
   // A fallback waits for no operation, and brings back needs and ports that a running one doesn't
