@@ -48,10 +48,16 @@ export interface PartOptions {
   cold?: boolean;
   /** Whether its `powerOn` calls each need, so that it fails while one doesn't answer. */
   calls?: boolean;
-  /** Whether its `powerOn` waits until the app has a file `go`, for at most 10 seconds. */
+  /**
+   * Whether its `powerOn` waits until the app has a file `go`, for at most 10 seconds. A part that
+   * waits, for this or for the end of `stall`, logs `held`.
+   */
   waits?: boolean;
-  /** Whether its `powerOn` waits while the app has a file `stall`, for at most 10 seconds. */
-  stalls?: boolean;
+  /**
+   * Whether its `powerOn`, or its file as it loads, waits while the app has a file `stall`, for at
+   * most 10 seconds.
+   */
+  stalls?: boolean | "load";
   /** Whether its `powerOn` throws. */
   fails?: boolean;
 }
@@ -71,6 +77,10 @@ export function part(model: string, options: PartOptions = {}): string {
 import { existsSync, rmSync } from "node:fs";
 import * as C from "../connectors.ts";
 
+const stalled = () => existsSync(import.meta.dir + "/../stall");
+const until = Date.now() + 10_000;
+while (${options.stalls === "load"} && stalled() && Date.now() < until) await Bun.sleep(5);
+
 const crash = import.meta.dir + "/../crash-${model}";
 setInterval(() => {
   if (!existsSync(crash)) return;
@@ -89,7 +99,8 @@ export default device({
     const until = Date.now() + 10_000;
     const held = () =>
       (${options.waits ?? false} && !existsSync(import.meta.dir + "/../go")) ||
-      (${options.stalls ?? false} && existsSync(import.meta.dir + "/../stall"));
+      (${options.stalls === true} && stalled());
+    if (held()) ctx.log.info("held");
     while (held() && Date.now() < until) await Bun.sleep(5);
     if (${host}) {
       ctx.ports.tools.changed(() => {

@@ -924,6 +924,75 @@ describe("what a device needs after a fallback", () => {
     expect(placeWarnings(rec)).toEqual(["x fell back without a provider for x.d (demo.d/v1)"]);
   });
 
+  // A fallback waits for no operation, and brings back needs that a running one doesn't know of.
+  // @decision .agents/decisions/261112_035943-hot-swap.md#the-swap-sequence
+  describe("beside an operation", () => {
+    const placed: RackSpec = {
+      slots: { 1: slot("./devices/d.ts"), 2: slot("./devices/x.ts"), 3: slot("./devices/y.ts") },
+    };
+    const OWN = part("x", { owns: ["D"] });
+    const drops = { v: 2, waits: true };
+    const uses = { ...drops, needs: ["D" as const] };
+    const swap = (name: string) => (running: RackHandle) => running.swap(name);
+
+    test.each<
+      [what: string, x: string, file: [string, string], (running: RackHandle) => Promise<unknown>]
+    >([
+      ["a hot swap that drops the port", X, ["d", part("d", drops)], swap("d")],
+      ["a cold swap that drops the port", X, ["d", part("d", { ...drops, cold: true })], swap("d")],
+      ["a hot swap that uses its own device", OWN, ["y", part("y", uses)], swap("y")],
+      [
+        "a cold swap that uses its own device",
+        OWN,
+        ["y", part("y", { ...uses, cold: true })],
+        swap("y"),
+      ],
+      [
+        "a plug that uses its own device",
+        OWN,
+        ["z", part("z", uses)],
+        (running) => running.plug(4, slot("./devices/z.ts")),
+      ],
+    ])(
+      "a device that falls back keeps what it needs from %s meanwhile",
+      async (_, x, file, start) => {
+        const { created, running, rec, state, crash, reaches } = await updated(
+          { d: D, x, y: part("y") },
+          placed,
+          part("x", { v: 2 }),
+        );
+        await created.write(`devices/${file[0]}.ts`, file[1]);
+        const operation = start(running).catch((error) => error.code);
+        await waitFor(() => rec.logs.some(({ message }) => message === "held"));
+        await crash("x");
+        await waitFor(() => state("x") === "degraded");
+        await created.write("go", "");
+        expect(await operation).toBe("RACK_SWAP_REJECTED");
+        expect(await reaches("x")).toEqual({ d: "d1" });
+      },
+    );
+
+    test.each([
+      ["loads", "load"],
+      ["powers on", true],
+    ] as const)("it keeps that also while its earlier firmware %s", async (_, stalls) => {
+      const { created, running, rec, state, crash, reaches } = await updated(
+        { d: D, x: part("x", { needs: ["D"], stalls }), y: part("y") },
+        placed,
+        part("x", { v: 2 }),
+      );
+      await created.write("stall", "");
+      await created.write("devices/d.ts", part("d", { v: 2 }));
+      await crash("x");
+      await waitFor(() => state("x") === "resetting");
+      if (stalls === true) await waitFor(() => rec.logs.some(({ message }) => message === "held"));
+      await expect(running.swap("d")).rejects.toMatchObject({ code: "RACK_SWAP_REJECTED" });
+      await rm(join(created.dir, "stall"));
+      await waitFor(() => state("x") === "degraded");
+      expect(await reaches("x")).toEqual({ d: "d1" });
+    });
+  });
+
   test("a fallback uses the provider that the manifest gave its need last, not the one with which its firmware started", async () => {
     const files = { d: D, d2: part("d2", { gives: "D" }), x: X };
     const placed = (target?: string): RackSpec => ({

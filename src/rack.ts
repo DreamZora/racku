@@ -2514,21 +2514,37 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Checks that the new FRU still provides every port that other devices use.
+   * Checks that a new instance fits the devices around it as they are now: that it breaks no rule
+   * of `own` needs, and still provides every port that they use. One of them can fall back while
+   * the instance starts, to firmware that needs what its newer one didn't, so the check comes
+   * before the start, and again right before the switch.
+   *
+   * @param group The devices that are replaced together with it.
+   * @throws RackError `RACK_SWAP_REJECTED` otherwise.
+   * @decision .agents/decisions/261112_035943-hot-swap.md#the-swap-sequence
+   */
+  #checkFit(neo: Wired, group?: ReadonlySet<string>): void {
+    const shared = this.#ownershipProblem(neo);
+    if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
+    this.#checkCompatibility(neo.name, neo.fru, group);
+  }
+
+  /**
+   * Checks that the new FRU of a device still provides every port that other devices use.
    *
    * @throws RackError `RACK_SWAP_REJECTED` otherwise.
    */
-  #checkCompatibility(slot: Slot, fru: Fru, group: ReadonlySet<string> = new Set()): void {
+  #checkCompatibility(name: string, fru: Fru, group: ReadonlySet<string> = new Set()): void {
     for (const consumer of this.#slots.values()) {
-      if (consumer === slot || consumer.removed || group.has(consumer.name)) continue;
+      if (consumer.name === name || consumer.removed || group.has(consumer.name)) continue;
       for (const [need, wire] of consumer.wiring) {
-        if (wire.provider !== slot.name) continue;
+        if (wire.provider !== name) continue;
         const needInfo = consumer.fru.needs[need];
         const port = fru.provides[wire.port];
         if (!fits(port, needInfo)) {
           throw new RackError(
             "RACK_SWAP_REJECTED",
-            misfit(`${consumer.name}.${need}`, slot.name, wire.port, port, needInfo),
+            misfit(`${consumer.name}.${need}`, name, wire.port, port, needInfo),
           );
         }
       }
@@ -3628,6 +3644,7 @@ class Rack implements InstanceHost {
       m.slot.state = "swapping";
     }
     const neos = new Map<Slot, Instance>();
+    const names = new Set(ordered.map((m) => m.slot.name));
     let starting = ordered;
     try {
       for (const m of ordered) {
@@ -3646,7 +3663,6 @@ class Rack implements InstanceHost {
       const frus = new Map(
         ordered.map((m) => [m.slot.name, (neos.get(m.slot) as Instance).fru as Fru]),
       );
-      const group = new Set(frus.keys());
       const wired = new Map<string, Wired>(
         [...frus].map(([name, fru]) => [name, { name, fru, wiring: new Map() }]),
       );
@@ -3659,13 +3675,12 @@ class Rack implements InstanceHost {
           if (fru.height !== m.slot.height) this.#checkPlace({ name, u, height: fru.height });
           const running = m.staysWired ? m.slot.fru : undefined;
           neo.wiring = this.#wire({ name, u, fru, config, wiring }, frus, running);
-          const shared = this.#ownershipProblem({ name, fru, wiring: neo.wiring });
-          if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
+          this.#checkFit({ name, fru, wiring: neo.wiring }, names);
         } else {
           neo.wiring = this.#wireFallback(m.slot, fru, wired);
           wired.set(name, { name, fru, wiring: neo.wiring });
+          this.#checkCompatibility(name, fru, names);
         }
-        this.#checkCompatibility(m.slot, fru, group);
       }
       if (crash !== undefined) {
         starting = startOrder(ordered, (m) => (neos.get(m.slot) as Instance).wiring);
@@ -3710,7 +3725,11 @@ class Rack implements InstanceHost {
         const neo = neos.get(m.slot) as Instance;
         try {
           await this.#startReplacement(m.slot, neo, states.get(m.slot));
-          const crashed = crash !== undefined && crash.device === m.slot.name;
+          const { name } = m.slot;
+          if (crash === undefined) {
+            this.#checkFit({ name, fru: neo.fru as Fru, wiring: neo.wiring }, names);
+          }
+          const crashed = crash !== undefined && crash.device === name;
           await this.#installReplacement(
             m.slot,
             neo,
@@ -4013,9 +4032,7 @@ class Rack implements InstanceHost {
       if (fru.height !== slot.height) this.#checkPlace({ name, u, height: fru.height });
       const running = staysWired ? slot.fru : undefined;
       neo.wiring = this.#wire({ name, u, fru, config, wiring }, undefined, running);
-      const shared = this.#ownershipProblem({ name: slot.name, fru, wiring: neo.wiring });
-      if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
-      this.#checkCompatibility(slot, fru);
+      this.#checkFit({ name, fru, wiring: neo.wiring });
       // A standby instance can call its needs from powerOn on; events reach it once installed.
       await this.#backplane.connect(neo);
       await this.#powerOnHook(neo);
@@ -4060,6 +4077,7 @@ class Rack implements InstanceHost {
           `${slot.name}: the new instance exited before the switch`,
         );
       }
+      this.#checkFit({ name, fru, wiring: neo.wiring });
     } catch (error) {
       // A switch goes back: the old instance listens again while the new one still holds the
       // ports, then the new one answers the requests it held with 503.
@@ -4263,11 +4281,12 @@ class Rack implements InstanceHost {
       this.#checkPlace({ name: fru.name, u, height: fru.height });
       const { config } = spec;
       instance.wiring = this.#wire({ name: fru.name, u, fru, config, wiring: new Map() });
-      const shared = this.#ownershipProblem({ name: fru.name, fru, wiring: instance.wiring });
-      if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
+      const wired = { name: fru.name, fru, wiring: instance.wiring };
+      this.#checkFit(wired);
       await this.#backplane.connect(instance);
       await this.#powerOn(instance);
       this.#requireRunning();
+      this.#checkFit(wired);
     } catch (error) {
       if (instance !== undefined) await this.#end(instance, instance.fru?.name ?? spec.name);
       const name = instance?.fru?.name ?? label;
@@ -4471,8 +4490,8 @@ class Rack implements InstanceHost {
       await this.#reset(slot);
       return;
     }
-    const { firmware, ran = slot.declared } = good;
-    const { form, config } = ran;
+    const { firmware, ran } = good;
+    const { form, config } = ran ?? slot.declared;
     const to = firmware.hash;
     this.#log(
       "warn",
@@ -4483,6 +4502,11 @@ class Rack implements InstanceHost {
     slot.source = firmware.source;
     slot.form = form;
     slot.config = config;
+    // What it needs and uses counts from now on, for an operation that runs beside it.
+    if (ran !== undefined) {
+      slot.fru = ran.fru;
+      slot.wiring = this.#fallbackWires(slot, ran.fru);
+    }
     const installed = await this.#reset(slot, crash);
     // Its ports can differ, which the every needs above it learn at once. Firmware with other
     // needs, ports, or height can also need another layout. A change that runs wires its devices
@@ -4541,14 +4565,14 @@ class Rack implements InstanceHost {
    * configuration names, by `patched()`, and no entry of the manifest's for the need itself, takes
    * the wire that it had with that configuration alone, or the port that this names when it had
    * none: another device with the same connector isn't the one that it means. A need that nothing
-   * serves stays without a link.
+   * serves is left out.
    *
    * @param group The devices that fall back with it, with their FRUs, and the wires found so far.
    * @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
    * @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
    * @decision .agents/decisions/261116_233919-automatic-assembly.md#shared-and-own-needs
    */
-  #wireFallback(
+  #fallbackWires(
     slot: Slot,
     fru: Fru,
     group: ReadonlyMap<string, Wired> = new Map(),
@@ -4600,12 +4624,19 @@ class Rack implements InstanceHost {
       const wire =
         info.own || named !== undefined ? known[0] : (known.find(shared) ?? only(info) ?? known[0]);
       if (wire !== undefined) wiring.set(need, wire);
-      else {
-        this.#log(
-          "warn",
-          `${slot.name} fell back without a provider for ${slot.name}.${need} (${info.id})`,
-        );
-      }
+    }
+    return wiring;
+  }
+
+  /** Wires a device that falls back by {@link Rack.#fallbackWires}, and warns of what it lacks. */
+  #wireFallback(slot: Slot, fru: Fru, group?: ReadonlyMap<string, Wired>): Map<string, Wire> {
+    const wiring = this.#fallbackWires(slot, fru, group);
+    for (const [need, info] of Object.entries(fru.needs)) {
+      if (info.every || wiring.has(need)) continue;
+      this.#log(
+        "warn",
+        `${slot.name} fell back without a provider for ${slot.name}.${need} (${info.id})`,
+      );
     }
     return wiring;
   }
@@ -5240,7 +5271,10 @@ class Rack implements InstanceHost {
             slot.form,
           );
           if (!over()) {
-            if (fallback !== undefined) slot.wiring = this.#wireFallback(slot, instance.fru as Fru);
+            if (fallback !== undefined) {
+              slot.fru = instance.fru as Fru;
+              slot.wiring = this.#wireFallback(slot, slot.fru);
+            }
             instance.wiring = slot.wiring;
             await this.#backplane.connect(instance);
             await this.#powerOn(instance);
@@ -5809,7 +5843,7 @@ interface Booted {
  */
 interface KnownGood {
   readonly firmware: Firmware;
-  ran?: Pick<Slot, "form" | "config" | "wiring">;
+  ran?: Pick<Slot, "form" | "config" | "fru" | "wiring">;
 }
 
 /**
@@ -5834,8 +5868,8 @@ function differs({ form, config, declared }: Pick<Slot, "form" | "config" | "dec
 }
 
 /** What a device runs, as its known-good firmware. */
-function ranAs({ firmware, form, config, wiring }: Slot): KnownGood {
-  return { firmware, ran: { form, config, wiring } };
+function ranAs({ firmware, form, config, fru, wiring }: Slot): KnownGood {
+  return { firmware, ran: { form, config, fru, wiring } };
 }
 
 /** A probation, which the devices that fall back together share. */
