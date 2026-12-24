@@ -3652,6 +3652,17 @@ class Rack implements InstanceHost {
         new RackError("RACK_SWAP_REJECTED", `${busy.slot.name} is resetting; try again later`),
       );
     }
+    // A crash while a slot was busy, of its old firmware's instance, was counted but not reset; the
+    // reset starts now.
+    // @decision .agents/decisions/261115_222025-p0-api-details.md#resets
+    const giveUp = (failure: RackError): RackError => {
+      for (const { slot } of ordered) slot.busy = false;
+      report(failure);
+      for (const { slot } of ordered) {
+        if (slot.installed === null && slot.state !== "faulted") this.#recover(slot);
+      }
+      return failure;
+    };
     const before = new Map(ordered.map((m) => [m.slot, snapshotOf(m.slot)]));
     for (const m of ordered) {
       m.slot.busy = true;
@@ -3701,14 +3712,11 @@ class Rack implements InstanceHost {
       }
     } catch (error) {
       await Promise.all([...neos].map(([slot, neo]) => this.#end(neo, slot.name)));
-      for (const m of ordered) {
-        m.slot.busy = false;
-        const old = m.slot.installed;
-        if (old === null) m.slot.state = "faulted";
-        else if (old.dead) this.#recover(m.slot);
-        else m.slot.state = "degraded";
+      for (const { slot } of ordered) {
+        if (slot.installed !== null) slot.state = "degraded";
+        else if (!(before.get(slot) as SlotRecord).running) slot.state = "faulted";
       }
-      throw report(asRackError(error));
+      throw giveUp(asRackError(error));
     }
     // Requests are break-before-make here: the old instances stop before the new ones start.
     // @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#three-ways-to-replace-an-instance
@@ -3760,8 +3768,7 @@ class Rack implements InstanceHost {
     }
     if (failure !== undefined) {
       await this.#rollBackCold(ordered, neos, before, states, started);
-      for (const m of ordered) m.slot.busy = false;
-      throw report(failure);
+      throw giveUp(failure);
     }
     for (const m of ordered) {
       m.slot.busy = false;

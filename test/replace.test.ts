@@ -9,9 +9,11 @@
  * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#contract-changes
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { basename } from "node:path";
+import { rm } from "node:fs/promises";
+import { basename, join } from "node:path";
 import { rack, slot } from "racku";
-import { errorOf, type TempApp, tempApp, useRacks } from "./fixtures/app.ts";
+import { codeOf, errorOf, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
+import { type PartOptions, part, parts, partsApp, steps } from "./fixtures/parts.ts";
 
 const startRack = useRacks();
 
@@ -209,6 +211,62 @@ describe("cold swaps", () => {
     await cold.write("devices/printer.ts", printer({ cold: true, version: "v2", extra: failing }));
     await running.reload();
     expect(seen).toEqual(["v1 degraded"]);
+  });
+});
+
+// @decision .agents/decisions/261115_222025-p0-api-details.md#resets
+describe("a crash during a replacement that fails", () => {
+  /** A rack of `x`, which uses `d`. */
+  const start = async (x: PartOptions = {}) => {
+    const created = await partsApp(apps, {
+      "devices/d.ts": part("d", { gives: "D" }),
+      "devices/x.ts": part("x", { needs: ["D"], ...x }),
+    });
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/d.ts"), 2: slot("./devices/x.ts") } },
+      { baseDir: created.dir },
+    );
+    return { created, running, ...parts(created, running) };
+  };
+
+  test.each([
+    ["hot", false],
+    ["cold", true],
+  ])(
+    "the device starts again when it crashes while the new firmware of a %s swap loads",
+    async (_, cold) => {
+      const { created, running, state, crashes, crash, reaches } = await start();
+      // Nothing gives the new firmware what it needs. The rack reads that once, so that the second
+      // swap waits for `stall` only as it starts the new instance.
+      const next = part("x", { v: 2, needs: ["E"], cold, stalls: "load" });
+      await created.write("devices/x.ts", next);
+      expect(await codeOf(running.swap("x"))).toBe("RACK_MANIFEST");
+      await created.write("stall", "");
+      const swapping = codeOf(running.swap("x"));
+      await waitFor(() => state("x") === "swapping");
+      await crash("x");
+      await waitFor(() => crashes("x") === 1);
+      await rm(join(created.dir, "stall"));
+      expect(await swapping).toBe("RACK_MANIFEST");
+      await waitFor(() => state("x") === "online");
+      expect(await reaches("x")).toEqual({ d: "d1" });
+    },
+  );
+
+  test("a device of a group that went back starts again when it crashes while another one still starts", async () => {
+    const { created, running, state, crashes, crash, reaches } = await start({ stalls: true });
+    await created.write("devices/d.ts", part("d", { v: 2, gives: "D2" }));
+    await created.write("devices/x.ts", part("x", { v: 2, needs: ["D2"], fails: true }));
+    await created.write("stall", "");
+    const reloading = running.reload();
+    // The old d serves again, and the old x waits in its powerOn.
+    await waitFor(() => state("d") === "degraded");
+    await crash("d");
+    await waitFor(() => crashes("d") === 1);
+    await rm(join(created.dir, "stall"));
+    expect(steps(await reloading)).toEqual(["d cold RACK_HOOK_FAILED", "x cold RACK_HOOK_FAILED"]);
+    await waitFor(() => state("d") === "online");
+    expect(await reaches("x")).toEqual({ d: "d1" });
   });
 });
 
