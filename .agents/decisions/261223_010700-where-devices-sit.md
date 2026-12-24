@@ -248,6 +248,7 @@ The rack runs these as they are, with a warning, until a change ends them. In a 
   - `Slot.reset` is the reset or the fallback that runs, whose end `#unplugSlot()` waits for, after it ended the instance that this was starting.
   - `#wireFallback()` gives a fallback its wires, and `#rollBackCold()` and a group's fallback start the devices in the order of the wires that they get, with `startOrder()`. `#turnedOver()` tells `#wire()` that a manifest put a provider above its user.
   - `#ownershipProblem()` refuses only what a change adds to `#ownedAndUsed()`, and `Slot.owner` keeps the owner of a copy.
+  - `#record()` ends the probation of a device only once it is unplugged. A failed unplug ended it at first, so that a device which a change left out, and which stayed, ran on with the firmware that crashed, against [During a change](#during-a-change), as the same review found; so does a refused `unplug()` in 1.1.0.
   - `#runningPlan()` and `#runningModels()` are the plan and the models of what runs, by which a reload of the hot-plug devices alone places them.
 - `src/backplane.ts`: `connect()` links an instance to a device that is to leave, until that is unplugged.
 - Tests: the 51 of the files that [Tests](#tests) names, most of them on the devices of `test/fixtures/parts.ts`, which tell what they reach, and one of the switch in `test/forms.test.ts`.

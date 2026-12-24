@@ -24,6 +24,7 @@ import {
 } from "racku";
 import { reloadHotplug } from "../src/rack.ts";
 import {
+  codeOf,
   errorOf,
   type TempApp,
   tempApp,
@@ -1123,6 +1124,35 @@ describe("what a device needs after a fallback", () => {
     await crash("y");
     await waitFor(() => state("y") === "degraded");
     expect([await reaches("x"), await reaches("y")]).toEqual([{ d: "d1" }, { d: "d1" }]);
+  });
+
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
+  test("a device whose unplug is refused, or that a manifest leaves out and that stays, is still on probation, and falls back when it crashes", async () => {
+    const start = () =>
+      updated(
+        { d: D, x: X },
+        { slots: { 1: slot("./devices/d.ts"), 2: slot("./devices/x.ts") } },
+        X,
+        [],
+        { d: part("d", { v: 2, gives: "D" }) },
+      );
+    const refused = await start();
+    expect(refused.results).toEqual(["d hot"]);
+    expect(await codeOf(refused.running.unplug("d"))).toBe("RACK_SWAP_REJECTED");
+    await refused.crash("d");
+    await waitFor(() => refused.state("d") === "degraded");
+    expect(await refused.reaches("x")).toEqual({ d: "d1" });
+
+    const stays = await start();
+    await stays.created.write("devices/x.ts", part("x", { v: 2, fails: true }));
+    const without = rack("test", { slots: { 2: slot("./devices/x.ts") } });
+    expect(steps(await stays.running.reload(without))).toEqual([
+      "x hot RACK_HOOK_FAILED",
+      "d unplug RACK_SWAP_REJECTED",
+    ]);
+    await stays.crash("d");
+    await waitFor(() => stays.state("d") === "degraded");
+    expect(await stays.reaches("x")).toEqual({ d: "d1" });
   });
 
   test("a fallback takes no device that another device's own need took over, and an own need none that another need uses; neither holds back another operation", async () => {

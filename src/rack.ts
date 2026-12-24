@@ -4857,9 +4857,12 @@ class Rack implements InstanceHost {
     this.#history.push(record);
     if (this.#history.length > this.#historyLimit) this.#history.shift();
     if (event.mode === "unplug") {
-      // Those that would have fallen back with it stay on probation without it.
-      this.#probation.delete(event.device);
-      if (record.ok) this.#knownGood.delete(event.device);
+      // Those that would have fallen back with it stay on probation without it. One whose unplug
+      // failed stays in the rack, and on its probation.
+      if (record.ok) {
+        this.#probation.delete(event.device);
+        this.#knownGood.delete(event.device);
+      }
     } else if (event.mode === "plug" && record.ok) {
       const slot = this.#slots.get(event.device);
       if (slot !== undefined) this.#knownGood.set(event.device, ranAs(slot));
