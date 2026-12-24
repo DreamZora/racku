@@ -5881,7 +5881,6 @@ interface Probation {
   group: readonly Slot[];
 }
 
-/** What an update runs for: its cause and start time, and for a fallback, the crash. */
 /**
  * A failure while an executable's rack starts that a device's outside file caused, which its
  * packaged firmware may not have.
@@ -5922,6 +5921,7 @@ function sameDeclarations(a: Fru, b: Fru): boolean {
   return Bun.deepEquals(declared(a), declared(b));
 }
 
+/** What an update runs for: its cause and start time, and for a fallback, the crash. */
 interface UpdateContext {
   cause: UpdateCause;
   started: number;
