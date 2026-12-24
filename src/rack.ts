@@ -368,16 +368,6 @@ export function crashWindow(longestWatchdog: number): number {
   return Math.max(CRASH_WINDOW, 4 * longestWatchdog);
 }
 
-/**
- * Starts a rack: builds the firmware, boots and checks every device, and powers them on from the
- * bottom up; each device's listeners listen once it is active.
- *
- * @param manifest A manifest created by `rack()`.
- * @param options Base directory, logger, and timeouts.
- * @returns The rack handle.
- * @throws RackError `RACK_MANIFEST`, `RACK_INVALID_CONFIG`, or `RACK_HOOK_FAILED`; devices
- *   that were already powered on are powered off again first.
- */
 /** The key of the handle's reload of hot-plug devices alone; not part of the public API. */
 const RELOAD_HOTPLUG: unique symbol = Symbol("racku.reloadHotplug");
 /** The key of the handle's sweep of firmware that nothing needs; not part of the public API. */
@@ -444,6 +434,16 @@ export function reloadHotplug(running: RackHandle): Promise<ReloadResult[]> {
   return reload();
 }
 
+/**
+ * Starts a rack: builds the firmware, boots and checks every device, and powers them on from the
+ * bottom up; each device's listeners listen once it is active.
+ *
+ * @param manifest A manifest created by `rack()`.
+ * @param options Base directory, logger, and timeouts.
+ * @returns The rack handle.
+ * @throws RackError `RACK_MANIFEST`, `RACK_INVALID_CONFIG`, or `RACK_HOOK_FAILED`; devices
+ *   that were already powered on are powered off again first.
+ */
 export async function start(
   manifest: RackManifest,
   options: StartOptions = {},
@@ -2899,12 +2899,13 @@ class Rack implements InstanceHost {
    * Starts moving the running rack to a target layout:
    * - marks the devices that leave, which keep serving until nothing uses them;
    * - moves the devices that stay to their new slots, which restarts nothing;
-   * - adopts the new wiring, records changed sources and configurations, and notes the devices
-   *   whose form changes, which their replacements, and not this step, give the new form;
+   * - adopts the new wiring, and records the file, the form, and the configuration that the
+   *   manifest gives each device, which its replacement, and not this step, starts it with;
    * - plugs the devices that arrive, from the bottom up.
    *
-   * Replacements follow in the caller, and rewiring and unplugging in {@link #finishChange}.
-   * Each step leaves a valid rack.
+   * Replacements follow in the caller, and rewiring and unplugging in {@link #finishChange}. Until
+   * the change ends, two devices can share a slot, or one lie below what it needs, and
+   * {@link #settle} then moves the devices to where what runs fits.
    *
    * @throws RackError `RACK_SWAP_REJECTED` when the devices that stay do not fit their new slots;
    *   nothing changes then.
@@ -6103,7 +6104,10 @@ interface Change {
   target: Target;
   /** Devices that are down, and start again since the manifest changed their configuration or form. */
   forced: Set<string>;
-  /** Devices that stay, and whose firmware and form the reload compares with the manifest's. */
+  /**
+   * Devices that stay, and whose firmware, form, and configuration the reload compares with the
+   * manifest's.
+   */
   compared: Set<string>;
   /** Devices that leave, unplugged once nothing uses them. */
   leaving: Slot[];
@@ -6326,11 +6330,10 @@ function coveringPath(key: string, chassis: readonly string[]): string | undefin
 
 /**
  * Fails a call from outside the rack while the rack is not running. The call still takes the
- * buffers it transfers, as every call does whatever its outcome.
+ * buffers that it transfers and its streams, as every call does whatever its outcome.
  *
  * @decision .agents/decisions/261116_213839-transfer-and-shared-buffers.md#transfer
  */
-/** Fails a call to a rack that isn't running; the call still takes its buffers and its stream. */
 function refuse(where: string, input: unknown, options: CallOptions): Promise<never> {
   cancelStreams(input, new RackError("RACK_CANCELLED", `${where}: the rack is not running`));
   try {

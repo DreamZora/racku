@@ -15,7 +15,7 @@ export const PATHS_KEPT = 2_000;
 export type FilePaths = readonly [named: string, real: string];
 
 /** What the manifest, or the spec of a plug, last gave a device. */
-interface Declared {
+interface Given {
   form: Form;
   /** The device's file; `undefined` when the manifest gives it none. */
   file: FilePaths | undefined;
@@ -60,7 +60,7 @@ export class CodeForms {
    *
    * @param built Whether the firmware is just built from its file, and not one of the history.
    */
-  choose(device: string, declared: Declared, file: FilePaths, hash: string, built: boolean): Form {
+  choose(device: string, declared: Given, file: FilePaths, hash: string, built: boolean): Form {
     const known = this.#firmware.get(device)?.get(hash);
     const own = built && file.some((path, kind) => path === declared.file?.[kind]);
     const given = known ?? (own ? declared.form : undefined);
