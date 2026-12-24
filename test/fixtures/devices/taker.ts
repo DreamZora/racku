@@ -26,6 +26,8 @@ const Taker = connector("test.taker/v1", {
     v.object({ on: v.picklist(["data", "link"]), messages: v.array(v.unknown()) }),
     v.null(),
   ),
+  /** Logs so many warnings. */
+  warn: rpc(v.number(), v.null()),
   /** Calls `echo` of its peer through its need. */
   peer: rpc(v.unknown(), v.unknown()),
   /**
@@ -104,6 +106,10 @@ export default device({
         post({ on, messages }) {
           const port = end(on);
           for (const message of messages) port.postMessage(revive(message));
+          return null;
+        },
+        warn(count) {
+          for (let i = 0; i < count; i++) ctx.log.warn(`${i}`);
           return null;
         },
         peer(input) {

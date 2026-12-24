@@ -17,7 +17,7 @@
 |---|---|
 | 0 | The rack shut down in order, or `rack dashboard` closed on a signal. |
 | 1 | The rack failed to start, or a second stop came during the shutdown and ended it at once. `rack dashboard` couldn't start, such as on a `--port` that is taken, or a `--token-file` that it can't read. An executable got `--racku-chassis-host` as its first argument without the channel, or the token, of its rack's chassis bridge, such as by hand, as [The command line of an executable](#the-command-line-of-an-executable) describes. |
-| 2 | The command line is wrong, such as an unknown command or flag, or a `--port` that isn't a port number. |
+| 2 | The command line is wrong, such as an unknown command or flag, a `--port` that isn't a port number, or a `--log-limit` below 1 000. |
 
 ## Flags of rack start and rack dev
 
@@ -29,6 +29,7 @@
 | `--no-watchdog` | Turn off every watchdog, as the `start()` option `watchdog: 0` does, such as while a debugger holds devices at breakpoints. |
 | `--control-port <port>` | Open the management endpoint on loopback TCP at this port, with a token, in place of the Unix socket. See [Who can connect](../guides/managing.md#who-can-connect). |
 | `--log text`, `--log json` | `text`, the default, prints one line per entry, `[device] level message data`, with warnings and errors on stderr. It writes details that JSON can't hold, such as circular ones, as their `String()` in quotes, as it writes any string, and `(data cut)` in place of a device's details that the rack cut. `json` prints each entry as one line of JSON on stdout, warnings and errors included: `{ time, level, device?, message, data?, cut? }`, with `cut: true`, and no `data`, for a device's details that the rack cut. A `bigint` in `data`, boxed or not, is written as a string ending in `n`, and details that JSON can't hold, such as circular ones, as their `String()`. A device's details are cut when they take more than 4 096 characters as JSON, and are what JSON writes of the values themselves, written in the device's own thread: a `Buffer` by its own `toJSON`, as `{ "type": "Buffer", "data": [...] }`, and an `Error` by its own fields, without its message, as [The log](reports.md#the-log) describes. An error in the `data` of the rack's own entries, such as `<device>: deactivate failed`, is in its reported form, so its code and message stay whatever its data holds. Both write at most 16 384 characters of an entry's message, also of the entries that `rack start` and `rack dev` log without the rack: a longer one is its first 16 383 characters and `…`, as [The log](reports.md#the-log) describes. The text log escapes the message's control characters, so its line can be longer. |
+| `--log-limit <entries>` | The most entries of one level that an instance of a device logs in each window of 10 seconds, as the `start()` option `logLimit`: an integer of at least 1 000, which is the default. See [The log](reports.md#the-log). |
 | `--stop-on-stdin-close` | Read standard input, drop what arrives, and shut down in order when it closes, as on `SIGTERM`. Signals and `rack ctl stop` work as before: whichever comes first starts the shutdown, and a second one ends it at once. |
 
 ## Flags of rack plan

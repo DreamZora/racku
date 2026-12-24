@@ -304,6 +304,19 @@ describe("an executable from rack compile", () => {
     expect(await greet(url)).toEqual({ text: "Hi, Grace", from: "packaged" });
   }, 30_000);
 
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261223_192543-log-budget.md#the-option
+  test("takes --log-limit, as rack start does", async () => {
+    const chatty = 'selfTest(ctx) { for (let i = 0; i < 1_600; i++) ctx.log.info("line " + i); },';
+    const dir = await baseDir({ "devices/hello.ts": helloSource("outside", { members: chatty }) });
+    const { cli } = await run(dir, { flags: ["--log-limit", "1500"] });
+    const lines = cli.output.split("\n").filter((line) => line.startsWith("[hello] info line "));
+    expect(lines).toHaveLength(1_500);
+    const wrong = new Cli([], dir, {}, [exe, "--base-dir", dir, "--log-limit", "999"]);
+    expect(await wrong.exited()).toBe(2);
+    expect(wrong.output).toContain("[--log-limit <entries>]");
+  }, 30_000);
+
   test("runs a device file in the base directory in place of the packaged one, on probation", async () => {
     const dir = await baseDir({
       "devices/hello.ts": helloSource("outside", {

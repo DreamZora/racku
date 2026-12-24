@@ -445,6 +445,8 @@ export class Instance {
     watchdog: number;
     /** The most unfinished calls of each need, and the most events waiting on each link. */
     queueLimit: number;
+    /** The most entries of one level that the instance logs in a window. */
+    logLimit: number;
     timeout: number;
   }): Promise<Fru> {
     this.config = options.config;
@@ -464,6 +466,7 @@ export class Instance {
         gauge: this.#gauge.buffer as SharedArrayBuffer,
         watchdog: options.watchdog,
         queueLimit: options.queueLimit,
+        logLimit: options.logLimit,
         port: this.#bootPort,
       },
       options.timeout,

@@ -22,6 +22,7 @@ import { alive, type Control, type ControlFile, controlPaths, openControl } from
 import { isDeviceFileOrJson, type WatchOptions, watchAndReload } from "./dev.ts";
 import { RackError } from "./errors.ts";
 import { consoleLogger, jsonLogger, type LogEntry } from "./log.ts";
+import { isLogLimit } from "./logbudget.ts";
 import { isRackManifest, type RackManifest } from "./manifest.ts";
 import {
   planRack,
@@ -543,6 +544,10 @@ export async function runRack(options: RunOptions): Promise<void> {
   if (port !== undefined && !(Number.isInteger(port) && port >= 0 && port <= 65535)) usage();
   const format = flags.get("--log") ?? "text";
   if (format !== "text" && format !== "json") usage();
+  // @decision .agents/decisions/261223_192543-log-budget.md#the-option
+  const limitFlag = flags.get("--log-limit");
+  const logLimit = limitFlag === undefined ? undefined : Number(limitFlag);
+  if (logLimit !== undefined && !isLogLimit(logLimit)) usage();
   // @decision .agents/decisions/261118_173838-running-under-another-program.md#logs-as-json
   const logger = format === "json" ? jsonLogger : consoleLogger;
 
@@ -643,6 +648,7 @@ export async function runRack(options: RunOptions): Promise<void> {
       logger,
       plan: planMode,
       ...watchdog,
+      ...(logLimit === undefined ? {} : { logLimit }),
     });
   } catch (error) {
     fail(describeError(error));

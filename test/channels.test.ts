@@ -353,6 +353,7 @@ async function powerOn(
       callTimeout: 5_000,
       watchdog: 0,
       queueLimit: QUEUE_LIMIT,
+      logLimit: 1_000,
       timeout: 10_000,
     });
     await instance.hook("powerOn", 10_000, { listeners: [] });
@@ -883,6 +884,7 @@ describe("the control port", () => {
           gauge: new SharedArrayBuffer(SHARED_LENGTH * Int32Array.BYTES_PER_ELEMENT),
           watchdog: 0,
           queueLimit: 100,
+          logLimit: 1_000,
           port: data.port2,
         },
         [data.port2],

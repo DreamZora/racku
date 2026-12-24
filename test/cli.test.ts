@@ -230,6 +230,23 @@ export default device({
 });
 `;
 
+/** A rack of {@link CHATTY} alone. */
+const CHATTY_MANIFEST = `import { rack, slot } from "racku";
+
+export default rack("chatty", { slots: { 1: slot("./devices/chatty.ts") } });
+`;
+
+/** A device that logs 1,600 entries at `info` as it powers on. */
+const CHATTY = `import { device } from "racku";
+
+export default device({
+  model: "chatty",
+  powerOn(ctx) {
+    for (let i = 0; i < 1_600; i++) ctx.log.info(\`line \${i}\`);
+  },
+});
+`;
+
 /**
  * A device that logs a boxed BigInt, and whose deactivate fails with data that JSON can't write,
  * which the rack's entry `<device>: deactivate failed` carries.
@@ -459,6 +476,37 @@ describe("running under another program", () => {
     expect(await cli.exited()).toBe(2);
     expect(cli.output).toContain("usage: rack");
     expect(cli.stdout).toBe("");
+  });
+
+  // @doc docs/reference/cli.md#flags-of-rack-start-and-rack-dev
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261223_192543-log-budget.md#the-option
+  test.each(["start", "dev"])(
+    "rack %s takes from --log-limit how many entries of one level an instance logs in 10 seconds",
+    async (command) => {
+      const created = await app(CHATTY_MANIFEST);
+      await created.write("devices/chatty.ts", CHATTY);
+      const cli = run([command, "--log-limit", "1500"], created.dir);
+      await cli.waitFor(/control listening/);
+      cli.kill("SIGINT");
+      expect(await cli.exited()).toBe(0);
+      const lines = cli.output.split("\n").filter((line) => line.startsWith("[chatty] "));
+      expect(lines.filter((line) => line.startsWith("[chatty] info line "))).toHaveLength(1_500);
+      expect(lines.at(-1)).toBe(
+        '[chatty] warn dropped 100 info entries {"level":"info","entries":100}',
+      );
+    },
+  );
+
+  // @doc docs/reference/cli.md#exit-codes
+  test("a --log-limit below 1,000, or one that isn't an integer, is a usage error, with code 2", async () => {
+    const { dir } = await app();
+    for (const limit of ["999", "1000.5", "many"]) {
+      const cli = run(["start", `--log-limit=${limit}`], dir);
+      expect(await cli.exited()).toBe(2);
+      expect(cli.output).toContain("[--log-limit <entries>]");
+      expect(cli.stdout).toBe("");
+    }
   });
 
   // @doc docs/reference/cli.md#flags-of-rack-start-and-rack-dev

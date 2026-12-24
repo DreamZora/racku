@@ -191,6 +191,8 @@ export interface BootRequest {
   watchdog: number;
   /** The most unfinished calls of each need, and the most events waiting on each link. */
   queueLimit: number;
+  /** The most entries of one level that the instance logs in a window. */
+  logLimit: number;
   port: MessagePort;
 }
 

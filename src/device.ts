@@ -349,7 +349,9 @@ export type { LogLevel } from "./log.ts";
  */
 export interface DeviceLog {
   /**
-   * Logs an entry. It doesn't throw, whatever the data does.
+   * Logs an entry. It doesn't throw, whatever the data does. An instance logs at most `logLimit`
+   * entries of each level in each window of 10 seconds, 1,000 by default, with 250 characters for
+   * each of them, all together; the log says when it drops those beyond, and how many.
    *
    * @param message Human-readable message, which the device's own thread takes as its `String()`,
    *   of at most 16,384 characters: a longer one keeps its start, its first 16,383 characters and

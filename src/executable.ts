@@ -29,6 +29,7 @@ const START_FLAGS = [
   "--no-watchdog",
   "--control-port",
   "--log",
+  "--log-limit",
   "--stop-on-stdin-close",
 ];
 
@@ -41,6 +42,7 @@ const VALUE_FLAGS = new Set([
   "--base-dir",
   "--control-port",
   "--log",
+  "--log-limit",
   "--url",
   "--token-file",
   "--to",
@@ -76,7 +78,8 @@ export async function runExecutable(
     console.error(
       [
         `usage: ${name} [--base-dir <dir>] [--watch] [--no-plan] [--no-watchdog]`,
-        "         [--control-port <port>] [--log text|json] [--stop-on-stdin-close]",
+        "         [--control-port <port>] [--log text|json] [--log-limit <entries>]",
+        "         [--stop-on-stdin-close]",
         `       ${name} ctl status | metrics | reload | stop`,
         `       ${name} ctl swap <device> [source] | restart <device> [--no-cascade]`,
         `       ${name} ctl rollback <device> [--to <firmware>] | history [device]`,

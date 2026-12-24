@@ -820,6 +820,7 @@ describe("the ports and counters of a control request", () => {
     gauge: new SharedArrayBuffer(SHARED_LENGTH * 4),
     watchdog: 1000,
     queueLimit: 10_000,
+    logLimit: 1_000,
     port: port(),
   });
   const link = (): NeedLinkRequest => ({

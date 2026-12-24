@@ -133,6 +133,8 @@ test("the defaults of start() in the reference are the ones the code has", async
   const limit =
     /export const QUEUE_LIMIT = ([\d_]+);/.exec(await read("src/protocol.ts"))?.[1] ?? "";
   defaults.queueLimit = Number(limit.replaceAll("_", ""));
+  expect(body).toContain("options.logLimit ?? LOG_LIMIT");
+  defaults.logLimit = (await import("../src/logbudget.ts")).LOG_LIMIT;
 
   const api = await read("docs/reference/api.md");
   const listed: Record<string, number> = {};
@@ -146,6 +148,7 @@ test("the defaults of start() in the reference are the ones the code has", async
     "drainTimeout",
     "historyLimit",
     "hookTimeout",
+    "logLimit",
     "probation",
     "queueLimit",
     "watchdog",
@@ -230,6 +233,27 @@ test("the bound of a log entry's message, and of a device's text in the rack's o
     .map(([, value = ""]) => value);
   const bound = `${String(LOG_MESSAGE_MAX).replace(/\B(?=(\d{3})+$)/g, " ")} characters`;
   expect(values).toEqual([bound, bound]);
+});
+
+// @doc docs/reference/limits.md#supervision-and-history
+// @decision .agents/decisions/261223_192543-log-budget.md#the-budget
+test("the bounds of what an instance logs in a window, in the reference, are the ones the code has", async () => {
+  const { LOG_ENTRY_CHARACTERS, LOG_LIMIT, LOG_WINDOW } = await import("../src/logbudget.ts");
+  const spaced = (count: number) => String(count).replace(/\B(?=(\d{3})+$)/g, " ");
+  const bounds = rows(await read("docs/reference/limits.md"), "| Bound | Value | Beyond it |");
+  expect(
+    bounds.filter(([bound = ""]) =>
+      bound.includes(
+        `: entries of one level that an instance logs in a window of ${LOG_WINDOW / 1_000} s,`,
+      ),
+    ),
+  ).toEqual([
+    [
+      expect.any(String),
+      `${spaced(LOG_LIMIT)}, also the least that it takes. Their messages and data, as JSON, hold at most ${LOG_ENTRY_CHARACTERS} characters for each entry of the limit, all together, so ${spaced(LOG_LIMIT * LOG_ENTRY_CHARACTERS)} by default`,
+      expect.any(String),
+    ],
+  ]);
 });
 
 // @doc docs/reference/api.md#the-rack-handle

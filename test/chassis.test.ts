@@ -292,6 +292,7 @@ async function chassisTaker(): Promise<{ instance: Instance; logs: LogNotice[] }
       callTimeout: 5_000,
       watchdog: 0,
       queueLimit: 100,
+      logLimit: 1_000,
       timeout: 10_000,
     });
     await instance.hook("powerOn", 10_000, { listeners: [] });

@@ -70,6 +70,7 @@ import {
 } from "./errors.ts";
 import { importFirmware } from "./firmware.ts";
 import { ListenerHost } from "./listeners.ts";
+import { LogBudget } from "./logbudget.ts";
 import type {
   CalledRpcMetrics,
   EmittedEventMetrics,
@@ -102,6 +103,7 @@ import {
   isToProvider,
   type LinkCall,
   type LiveRequest,
+  type LogNotice,
   type Marker,
   type NeedDownRequest,
   type NeedHoldRequest,
@@ -361,7 +363,7 @@ function post(message: ControlNotice): void {
 }
 
 /**
- * Posts a log entry: one that the device gave `ctx.log`, or one of the host's own. Its data is
+ * Writes a log entry: one that the device gave `ctx.log`, or one of the host's own. Its data is
  * written here, in the device's thread, from the values themselves, by the rule of the reported
  * form within 4,096 characters of JSON, and goes as that text, or as `cut: true` without data, so
  * that the rack's main thread neither clones nor writes more than the bound; the device's
@@ -372,9 +374,34 @@ function post(message: ControlNotice): void {
  * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
  */
-function log(level: LogLevel, message: string, data?: unknown): void {
-  post({ op: "log", level, message: cutMessage(String(message)), ...writeLogData(data) });
+function entryOf(level: LogLevel, message: string, data: unknown): LogNotice {
+  return { op: "log", level, message: cutMessage(String(message)), ...writeLogData(data) };
 }
+
+/**
+ * Logs an entry that the device gave `ctx.log`, or one of the host's own whose number the device's
+ * code decides. One past the budget of its level is dropped here.
+ *
+ * @decision .agents/decisions/261223_192543-log-budget.md#the-budget
+ */
+function log(level: LogLevel, message: string, data?: unknown): void {
+  if (logBudget.drops(level)) return;
+  const entry = entryOf(level, message, data);
+  if (logBudget.takes(level, entry.message.length + (entry.data?.length ?? 0))) post(entry);
+}
+
+/**
+ * Logs an entry of the host's own whatever the instance logged before: one that comes at most once
+ * for a link or an instance, or that says what the budget drops.
+ *
+ * @decision .agents/decisions/261223_192543-log-budget.md#the-budget
+ */
+function note(level: LogLevel, message: string, data?: unknown): void {
+  post(entryOf(level, message, data));
+}
+
+/** What the instance may still log. */
+const logBudget = new LogBudget(note);
 
 /**
  * Reports an error from a timer task or an event handler without crashing the device. The error's
@@ -429,7 +456,7 @@ function channelOn(port: MessagePort): StreamChannel {
 function dropMalformed(link: NeedLink | ConsumerLink, from: string): void {
   if (link.warned) return;
   link.warned = true;
-  log("warn", `dropped a malformed message from ${from}`, { from });
+  note("warn", `dropped a malformed message from ${from}`, { from });
 }
 
 /** The device that a `<device>.<port>` address names; device names hold no dot. */
@@ -588,7 +615,7 @@ function leaveUncaught(): void {
   // Scheduled first, so that nothing that the steps below throw keeps it from running.
   setTimeout(() => {
     try {
-      log(
+      note(
         "warn",
         "code of the device took the injected crash, by a way that racku doesn't undo, so racku ends its Worker with exit code 1",
       );
@@ -626,6 +653,7 @@ async function boot(request: BootRequest): Promise<Fru> {
   declared = needsFor(def, config, name);
   callTimeout = request.callTimeout;
   queueLimit = request.queueLimit;
+  logBudget.limit = request.logLimit;
   takenBatch = Math.max(1, Math.min(256, Math.floor(queueLimit / 4)));
   gauge = new Int32Array(request.gauge);
   feedLoop(request.watchdog);
@@ -1622,7 +1650,7 @@ function onData(data: MessagePort, streams: StreamChannel, message: unknown): vo
   if (!isDataToWorker(message)) {
     if (malformedData) return;
     malformedData = true;
-    log("error", "dropped a malformed message that the rack sent on the device's data channel");
+    note("error", "dropped a malformed message that the rack sent on the device's data channel");
     return;
   }
   if (message.t === "call") {
@@ -2021,6 +2049,7 @@ async function runHook(request: HookRequest): Promise<unknown> {
         await def.powerOff?.(ctx);
       } finally {
         powered.abort(new RackError("RACK_LINK_DOWN", `${state.name} powered off`));
+        logBudget.finish();
       }
       return undefined;
     default:

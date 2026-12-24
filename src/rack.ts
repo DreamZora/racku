@@ -72,6 +72,7 @@ import {
 import { CodeForms, type FilePaths } from "./forms.ts";
 import { type Form, Instance, type InstanceHost, timedOut, type Wire } from "./instance.ts";
 import { consoleLogger, type LogEntry, type Logger } from "./log.ts";
+import { isLogLimit, LOG_LIMIT } from "./logbudget.ts";
 import {
   checkDeviceName,
   checkForm,
@@ -168,8 +169,8 @@ export interface StartOptions {
   /** Base directory: relative slot paths resolve against it; defaults to the working directory. */
   baseDir?: string;
   /**
-   * Receives every log entry, each with a message of at most 16,384 characters; defaults to one
-   * console line per entry.
+   * Receives every log entry but those that a device's instance drops past `logLimit`, each with a
+   * message of at most 16,384 characters; defaults to one console line per entry.
    */
   logger?: Logger;
   /** Timeout of calls that set none, in ms; default 30 000. */
@@ -203,6 +204,13 @@ export interface StartOptions {
    * beyond it is dropped for that subscriber and counted in `dropped`.
    */
   queueLimit?: number;
+  /**
+   * The most entries of one level that an instance of a device logs in each window of 10 seconds,
+   * an integer of at least 1 000; default 1 000. Together, their messages and data hold at most 250
+   * characters for each entry of the limit, so 250 000 by default. The instance's further entries
+   * of that level are dropped until the window ends, and the log says so, and how many.
+   */
+  logLimit?: number;
   /**
    * Timeout of every device's event-loop watchdog, in ms, at least 1 000; default 10 000. A
    * device whose event loop stays blocked that long, or whose own watchdog goes unfed for its
@@ -546,6 +554,7 @@ class Rack implements InstanceHost {
   readonly #faultInjection: boolean;
   /** The most unfinished calls of a need, or from outside the rack to a device. */
   readonly #queueLimit: number;
+  readonly #logLimit: number;
   /** Update records, oldest first, at most `#historyLimit`, each error as its kept text. */
   readonly #history: KeptRecord[] = [];
   #seq = 0;
@@ -685,6 +694,13 @@ class Rack implements InstanceHost {
     this.#queueLimit = options.queueLimit ?? QUEUE_LIMIT;
     if (!(Number.isSafeInteger(this.#queueLimit) && this.#queueLimit >= 1)) {
       throw new RackError("RACK_MANIFEST", "start option queueLimit must be a positive integer");
+    }
+    this.#logLimit = options.logLimit ?? LOG_LIMIT;
+    if (!isLogLimit(this.#logLimit)) {
+      throw new RackError(
+        "RACK_MANIFEST",
+        `start option logLimit must be an integer of at least ${LOG_LIMIT}`,
+      );
     }
     this.#backplane = new Backplane(
       this.#slots,
@@ -4921,6 +4937,7 @@ class Rack implements InstanceHost {
         callTimeout: this.#callTimeout,
         watchdog: this.#watchdog,
         queueLimit: this.#queueLimit,
+        logLimit: this.#logLimit,
         timeout: this.#hookTimeout,
       });
       return instance;

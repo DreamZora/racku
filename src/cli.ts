@@ -34,7 +34,8 @@ import { runDashboard } from "./dashboard/server.ts";
 
 const USAGE = [
   "usage: rack <start|dev> [manifest path, default rack.ts] [--no-plan] [--no-watchdog]",
-  "         [--control-port <port>] [--log text|json] [--stop-on-stdin-close]",
+  "         [--control-port <port>] [--log text|json] [--log-limit <entries>]",
+  "         [--stop-on-stdin-close]",
   "       rack plan [manifest path, default rack.ts] [--write | --check]",
   "       rack compile [manifest path, default rack.ts] [--outfile <file>] [--target <target>]",
   "       rack ctl status | metrics | reload | stop",
@@ -47,8 +48,22 @@ const USAGE = [
 ].join("\n");
 
 const FLAGS: Record<string, readonly string[]> = {
-  start: ["--no-plan", "--no-watchdog", "--control-port", "--log", "--stop-on-stdin-close"],
-  dev: ["--no-plan", "--no-watchdog", "--control-port", "--log", "--stop-on-stdin-close"],
+  start: [
+    "--no-plan",
+    "--no-watchdog",
+    "--control-port",
+    "--log",
+    "--log-limit",
+    "--stop-on-stdin-close",
+  ],
+  dev: [
+    "--no-plan",
+    "--no-watchdog",
+    "--control-port",
+    "--log",
+    "--log-limit",
+    "--stop-on-stdin-close",
+  ],
   plan: ["--write", "--check"],
   compile: ["--outfile", "--target"],
   ctl: ["--dir", "--url", "--token-file", "--no-cascade", "--to", "--after"],
@@ -65,6 +80,7 @@ const VALUE_FLAGS = new Set([
   "--after",
   "--port",
   "--log",
+  "--log-limit",
   "--outfile",
   "--target",
 ]);

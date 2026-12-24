@@ -45,8 +45,9 @@ export interface LogEntry {
 }
 
 /**
- * Receives every log entry of a rack, each an object of its own, with a message of at most 16,384
- * characters and data within the bound of its kind.
+ * Receives every log entry of a rack but those that a device's instance drops past the start option
+ * `logLimit`, each an object of its own, with a message of at most 16,384 characters and data within
+ * the bound of its kind.
  */
 export type Logger = (entry: LogEntry) => void;
 

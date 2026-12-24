@@ -45,7 +45,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 | `CallContext` | type | `call`, the second argument of an RPC implementation: its signal, its deadline, and `transfer()` for its result. |
 | `CallOptions` | type | The options of an outgoing call: `timeout`, `streamTimeout`, `signal`, and `transfer`. |
 | `ConfigOf` | type | The configuration type that a device sees for its configuration schema. |
-| `DeviceLog` | type | `ctx.log`: `debug`, `info`, `warn`, and `error`, which reach the rack's log, with a message that the device's own thread cuts to 16 384 characters, and details that it writes as JSON, within 4 096 characters. See [The log](reports.md#the-log). |
+| `DeviceLog` | type | `ctx.log`: `debug`, `info`, `warn`, and `error`, which reach the rack's log, at most `logLimit` entries of each level from an instance in each window of 10 seconds, 1 000 by default, with a message that the device's own thread cuts to 16 384 characters, and details that it writes as JSON, within 4 096 characters. See [The log](reports.md#the-log). |
 | `LogLevel` | type | `"debug"`, `"info"`, `"warn"`, or `"error"`. |
 | `Need` | type | One need: a connector, which shares its provider, an `own()` need, a `patched()` need, or an `every()` need. |
 | `Needs` | type | A device's needs, by name. |
@@ -112,7 +112,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 | `start` option | Default | Meaning |
 |---|---|---|
 | `baseDir` | working directory | Where relative paths resolve and `.rack/` is written. It lies inside the app, below the `node_modules` that holds racku: firmware in `.rack/firmware/` imports racku and the app's packages from there, and one outside the app fails to load with `RACK_MANIFEST`. |
-| `logger` | one line per entry on the console | Receives every log entry. |
+| `logger` | one line per entry on the console | Receives every log entry but those that a device's instance drops past `logLimit`. |
 | `callTimeout` | 30 000 ms | Timeout of calls that set none. |
 | `hookTimeout` | 30 000 ms | Timeout of boot, each lifecycle hook, and each `metrics()` request. |
 | `drainTimeout` | 10 000 ms | How long a retiring instance may finish its calls. |
@@ -120,6 +120,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 | `historyLimit` | 256 | Most update records `history()` keeps. |
 | `watchdog` | 10 000 ms | Timeout of every device's event-loop watchdog, at least 1 000; 0 turns off every watchdog. See [Hangs and watchdogs](../guides/faults.md#hangs-and-watchdogs). |
 | `queueLimit` | 10 000 | Most calls a need has unfinished, and most events that wait for one subscriber. See [Overload](../guides/faults.md#overload). |
+| `logLimit` | 1 000 | Most entries of one level that an instance of a device logs in each window of 10 seconds, an integer of at least 1 000. Together, their messages and data hold at most 250 characters for each entry of the limit. See [The log](reports.md#the-log). |
 | `control` | off | Open the management endpoint: `true` for the platform's default, or `{ port, token? }` for loopback TCP. |
 | `plan` | `true` | How a scanned rack uses its plan file: `true` follows it, `"update"` rewrites it as `rack dev` does, and `false` neither reads nor writes it. |
 | `faultInjection` | `false` | Let `injectFault()` make devices crash or hang on purpose, for tests. See [Crashes and hangs](../guides/testing.md#crashes-and-hangs). |
@@ -192,7 +193,7 @@ The types of what the methods take and return:
 | Export | Kind | What it is |
 |---|---|---|
 | `LogEntry` | type | One entry of the log: its time, level, message of at most 16 384 characters, data, the device that wrote it, if one did, and `cut` when the rack cut that device's data. See [Reports](reports.md#the-log). |
-| `Logger` | type | A function that receives every log entry of a rack, as the `logger` option of `start()`. |
+| `Logger` | type | A function that receives every log entry of a rack but those that a device's instance drops past `logLimit`, as the `logger` option of `start()`. |
 
 ### Schemas
 

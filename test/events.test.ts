@@ -261,7 +261,7 @@ describe("the records", () => {
   });
 
   test("debug entries stay out of the feed, so that a device's debugging pushes no record out", async () => {
-    const { running, rec } = await talkerRack();
+    const { running, rec } = await talkerRack({ logLimit: 2_000 });
     const newest = running.events().at(-1)?.seq ?? 0;
     await say(running, { level: "debug", message: "tick", times: 2_000 });
     await waitFor(() => rec.logs.filter((entry) => entry.level === "debug").length === 2_000);
@@ -413,7 +413,7 @@ describe("details and errors by the rule of the reports", () => {
 // @doc docs/reference/reports.md#events
 describe("the bounds", () => {
   test("the feed keeps the last 1 000 records, and a reader sees how many dropped out after the seq it read", async () => {
-    const { running } = await talkerRack();
+    const { running } = await talkerRack({ logLimit: 2_000 });
     const read = running.events().at(-1)?.seq ?? 0;
     await say(running, { level: "info", message: "entry", times: 1_100 });
     await logRecord(running, (message) => message === "entry 1100");
