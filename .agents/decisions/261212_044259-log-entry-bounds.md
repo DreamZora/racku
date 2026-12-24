@@ -590,6 +590,7 @@ Lines are those of commit `82b6bca`, the head of `chassis-form` before round 2. 
   - in [Impact](#impact), under what stays as it is: "They stay whole in `device`, in the rack's own data, and in the rack's errors".
 
   Everywhere else, the names that a device declares stay as this decision has them, and the rest of this decision stands.
+- **2026-12-23, added by the Agent: the decision on how much a device logs.** [An instance logs at most 1,000 entries of each level in each window of 10 seconds, of 250,000 characters together, unless the start option logLimit raises both, and the log says what it lacks](261223_192543-log-budget.md), accepted by the Agent on 2026-12-23, bounds the rate of a device's entries, which this decision leaves as it was, and comes first over the row of [Failure modes](#failure-modes) on a device that logs many entries.
 
 ## Implementation
 
