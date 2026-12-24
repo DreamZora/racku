@@ -25,6 +25,13 @@ A device can hang without crashing: its event loop stays blocked, or one of its 
 
   - `scope.watchdog(ms, name?)` bites when `feed()` isn't called for `ms` milliseconds, at least 1 000. `name` defaults to `watchdog 1`, `watchdog 2`, and so on.
   - `cancel()` disarms the watchdog, and `deactivate` disarms them all. A device can have 16 armed at once.
+  - A device can arm one for each job, and cancel it as the job ends. The rack hears at once of the first 100 that an instance arms in a second, and of a later one as that second ends. So such a one appears in `status()`, and bites, up to 1 s later, and counts only then for the window of the [crash limit](#crashes). While the device blocks its event loop, the rack may not hear of it, so only the watchdogs that it knows already are sure to bite. A device that arms so many, and whose blocks have to be caught sooner than the event-loop watchdog catches them, arms one more as it starts, and feeds it from a timer:
+
+    ```ts
+    const loop = scope.watchdog(1_000, "loop");
+    scope.every(250, () => loop.feed());
+    ```
+
 - **What a bite does.** A watchdog bites between 1 and 1.25 times its timeout after its last feed.
   - The device's calls in flight fail with `RACK_DEVICE_FAULT`, and the rack resets the device as after a crash, or falls back to its known-good firmware during probation. Bites count toward the crash limit.
   - The slot's error names the watchdog in its `data`: `{ watchdog: "poller", timeout: 5000 }`, or `{ watchdog: "event loop", timeout: 10000 }`.

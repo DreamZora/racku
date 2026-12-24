@@ -256,6 +256,22 @@ test("the bounds of what an instance logs in a window, in the reference, are the
   ]);
 });
 
+// @doc docs/reference/limits.md#supervision-and-history
+// @doc docs/guides/faults.md#hangs-and-watchdogs
+// @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+test("the bounds of a device's watchdogs, in the reference and the guide, are the ones the code has", async () => {
+  const { WATCHDOG_LIMIT, WATCHDOG_RATE } = await import("../src/protocol.ts");
+  const bounds = rows(await read("docs/reference/limits.md"), "| Bound | Value | Beyond it |");
+  const value = (name: string) => bounds.find(([bound = ""]) => bound === name)?.[1];
+  expect(value("Armed watchdogs of a device")).toBe(String(WATCHDOG_LIMIT));
+  expect(
+    value("Watchdogs that an instance arms in a second and of which the rack hears at once"),
+  ).toBe(String(WATCHDOG_RATE));
+  const guide = await read("docs/guides/faults.md");
+  expect(guide).toContain(`A device can have ${WATCHDOG_LIMIT} armed at once.`);
+  expect(guide).toContain(`of the first ${WATCHDOG_RATE} that an instance arms in a second`);
+});
+
 // @doc docs/reference/api.md#the-rack-handle
 test("the rack handle's table lists every method of RackHandle, with the type it returns", async () => {
   const source = await read("src/rack.ts");

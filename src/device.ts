@@ -416,6 +416,10 @@ export interface ActivateScope {
    * disarms on `deactivate`, or with `cancel()`. Once the scope has stopped, it returns a
    * watchdog that does nothing.
    *
+   * The rack hears of one that the instance arms after 100 others in the same second only as that
+   * second ends, and may not hear of it while the device blocks its event loop. That one bites as
+   * much later.
+   *
    * @param ms Timeout in milliseconds, at least 1 000.
    * @param name Name in status, errors, and logs; by default `watchdog <n>`, numbered in the
    *   order the instance armed its watchdogs.

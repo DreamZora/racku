@@ -12,7 +12,7 @@ Every queue, backlog, retry, record, and wait in racku has a fixed bound, and ev
 | `drainTimeout`, a `start()` option | 10 000 ms | Calls still running on a retired instance fail with `RACK_LINK_DOWN`. |
 | `probation`, a `start()` option | 60 000 ms | A new instance that crashes or hangs within it falls back to known-good firmware; 0 turns fallback off. |
 | `watchdog`, a `start()` option | 10 000 ms, at least 1 000 | A device whose event loop stays blocked for so long is reset; 0 turns off every watchdog. |
-| `scope.watchdog(ms)` | at least 1 000 ms | A work loop that doesn't call `feed()` for so long gets its device reset. A watchdog bites between 1 and 1.25 times its timeout after its last feed. |
+| `scope.watchdog(ms)` | at least 1 000 ms | A work loop that doesn't call `feed()` for so long gets its device reset. A watchdog bites between 1 and 1.25 times its timeout after its last feed. One that the instance arms after 100 others in the same second can bite later, as [Supervision and history](#supervision-and-history) says. |
 | `idleTimeout` of a listener | 10 s, from 1 to 255 | The connection closes. Bun applies it in steps of 4 s. |
 
 Every timeout of the table but `idleTimeout`, which Bun applies in seconds from 1 to 255, has no maximum, and the rack waits its whole value, also one longer than 2 147 483 647 ms, about 24.8 days, which Bun's own timers run after 1 ms. So do the delays of `scope.every()` and `scope.after()`, such as a task every 30 days.
@@ -85,8 +85,9 @@ See [Changed plans and edited manifests](../guides/updates.md#changed-plans-and-
 
 | Bound | Value | Beyond it |
 |---|---|---|
-| Crashes, watchdog bites included | more than 3 within 60 s, or within four times the longest watchdog timeout when that is longer than 15 s | The slot is `faulted` until a swap succeeds. |
+| Crashes, watchdog bites included | more than 3 within 60 s, or within four times the longest timeout of the device's watchdogs that the rack knows, when that is longer than 15 s | The slot is `faulted` until a swap succeeds. |
 | Armed watchdogs of a device | 16 | `scope.watchdog()` throws a `RangeError`. |
+| Watchdogs that an instance arms in a second and of which the rack hears at once | 100 | The rack hears of a later one as the second ends, if it is still armed. So that one appears in `status()`, and bites, up to 1 s later, and counts only then for the window of the crash limit. While the device blocks its event loop, the rack may not hear of it, so only the watchdogs that it knows already are sure to bite. A second starts with the first watchdog that the instance arms after the last one has ended, or with those that waited for that end, which count in its 100. |
 | Fallbacks per update, a start in an executable included | 1 | |
 | Tries of a change of configuration that an edited manifest makes | One at each reload that compares the devices with the manifest, each reload of a scanned rack and each reload of a placed rack that brings a manifest, and one at each swap, restart, and rollback of the device | A change that fails leaves the device serving with the configuration that it runs, `degraded`, and the operation reports the failure. |
 | `historyLimit`, a `start()` option: update records | 256 | The oldest records go. A record whose error is at its bound takes up to about 16 KiB of memory, so the history takes about 4 MiB at most by default, and about 16 KiB more for each record of a larger `historyLimit`. |

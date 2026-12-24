@@ -6,6 +6,7 @@
  * @decision .agents/decisions/261117_062959-watchdog.md#feeding-and-checking
  * @decision .agents/decisions/261117_062959-watchdog.md#biting
  * @decision .agents/decisions/261117_062959-watchdog.md#configuration-and-observation
+ * @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { type RackHandle, slot } from "racku";
@@ -237,6 +238,198 @@ describe("device watchdogs", () => {
     expect(names).toHaveLength(17);
   });
 
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+  test("a device that arms and cancels watchdogs without a pause tells the rack of the first 100 in a second, and of one that stays armed as that ends", async () => {
+    // The device counts what its Worker host posts on the control port, and the timers it starts.
+    const activate = `    const told = { armed: 0, cancelled: 0, timers: 0 };
+    const send = MessagePort.prototype.postMessage;
+    MessagePort.prototype.postMessage = function (...args) {
+      if (args[0]?.op === "watchdog") told[args[0].armed ? "armed" : "cancelled"]++;
+      return send.apply(this, args);
+    };
+    const start = setTimeout;
+    globalThis.setTimeout = (...args) => {
+      told.timers++;
+      return start(...args);
+    };
+    for (let i = 0; i < 10_000; i++) scope.watchdog(60_000, "job").cancel();
+    scope.watchdog(60_000, "stays");
+    notes.push(JSON.stringify(told));`;
+    const created = await app(probe({ activate }));
+    const { running } = await startRack(RACK, { baseDir: created.dir });
+    expect(await running.call("probe.probe", "notes", undefined)).toEqual([
+      JSON.stringify({ armed: 100, cancelled: 100, timers: 1 }),
+    ]);
+    const names = () => probeStatus(running).watchdogs.map((watchdog) => watchdog.name);
+    await waitFor(() => names().length > 1, 5_000);
+    expect(names()).toEqual(["event loop", "stays"]);
+  });
+
+  // @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+  test("a watchdog that waits for a second's end comes first in the next one, while the device goes on arming others", async () => {
+    // The loop spans the end of a second, so the rack hears of 100 twice, of the 101st first among
+    // the later ones, and of the last as the next second ends.
+    const activate = `    const begun = performance.now();
+    const told = [];
+    const at = { waits: 0, stays: 0 };
+    const send = MessagePort.prototype.postMessage;
+    MessagePort.prototype.postMessage = function (...args) {
+      const armed = args[0]?.op === "watchdog" ? args[0].armed : undefined;
+      if (armed !== undefined) told.push(armed.name);
+      if (armed?.name in at) at[armed.name] = performance.now() - begun;
+      if (armed?.name === "stays") notes.push(JSON.stringify({ first: told.indexOf("waits"), told: told.length, at }));
+      return send.apply(this, args);
+    };
+    for (let i = 0; i < 100; i++) scope.watchdog(60_000, "job").cancel();
+    scope.watchdog(60_000, "waits");
+    while (performance.now() < begun + 1_500) scope.watchdog(60_000, "job").cancel();
+    scope.watchdog(60_000, "stays");`;
+    const created = await app(probe({ activate }));
+    const { running } = await startRack(RACK, { baseDir: created.dir });
+    const notes = async () => (await running.call("probe.probe", "notes", undefined)) as string[];
+    await waitFor(async () => (await notes()).length > 0, 5_000);
+    const { first, told, at } = JSON.parse((await notes())[0] as string);
+    expect({ first, told }).toEqual({ first: 100, told: 201 });
+    expect(at.waits).toBeGreaterThan(990);
+    expect(at.stays).toBeGreaterThan(1_990);
+  });
+
+  // @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+  test("a watchdog armed after 100 others in the same second bites too, and while the device blocks its event loop, only once that runs again", async () => {
+    const activate = `    scope.after(50, () => {
+      for (let i = 0; i < 100; i++) scope.watchdog(1_000, "job").cancel();
+      scope.watchdog(1_000, "late");
+      const until = performance.now() + 1_400;
+      while (performance.now() < until) {}
+      ctx.log.info("runs again");
+    });`;
+    const created = await app(probe({ activate }));
+    const { running, rec } = await startRack(RACK, { baseDir: created.dir });
+    await waitFor(() => probeStatus(running).crashes === 1, 5_000);
+    expect(probeStatus(running).error?.data).toEqual({ watchdog: "late", timeout: 1_000 });
+    const ran = rec.logs.find((entry) => entry.message === "runs again")?.time;
+    expect(Date.now() - (ran ?? Number.NaN)).toBeGreaterThan(990);
+  });
+
+  // @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+  test("a device that cancels its watchdogs, and then blocks for longer than their timeout, isn't reset", async () => {
+    const activate = `    scope.after(50, () => {
+      for (let i = 0; i < 101; i++) scope.watchdog(1_000, "job").cancel();
+      const until = performance.now() + 1_400;
+      while (performance.now() < until) {}
+      notes.push("blocked");
+    });`;
+    const created = await app(probe({ activate }));
+    const { running } = await startRack(RACK, { baseDir: created.dir });
+    await Bun.sleep(100);
+    expect(await running.call("probe.probe", "notes", undefined)).toEqual(["blocked"]);
+    await Bun.sleep(100);
+    expect(probeStatus(running)).toMatchObject({ state: "online", crashes: 0 });
+    expect(probeStatus(running).watchdogs.map((watchdog) => watchdog.name)).toEqual(["event loop"]);
+  });
+
+  // The guide's example.
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+  test("while the device blocks its event loop, a watchdog bites that the rack knows already, such as one fed from a timer, and not one that waits", async () => {
+    const activate = `    const loop = scope.watchdog(1_000, "loop");
+    scope.every(250, () => loop.feed());
+    scope.after(600, () => {
+      for (let i = 0; i < 100; i++) scope.watchdog(1_000, "job").cancel();
+      scope.watchdog(1_000, "blocking job");
+      ctx.log.info("blocks");
+      for (;;) {}
+    });`;
+    const created = await app(probe({ activate }));
+    const { running, rec } = await startRack(RACK, { baseDir: created.dir });
+    await waitFor(() => rec.logs.some((entry) => entry.message === "blocks"), 5_000);
+    expect(probeStatus(running).watchdogs.map((watchdog) => watchdog.name)).toEqual([
+      "event loop",
+      "loop",
+    ]);
+    await waitFor(() => probeStatus(running).crashes === 1, 5_000);
+    expect(probeStatus(running).error?.data).toEqual({ watchdog: "loop", timeout: 1_000 });
+  });
+
+  // @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+  test("the rack hears of a watchdog that waits also when the timer for the second's end runs early", async () => {
+    // The device makes the first timer that its Worker host starts for a watchdog run 900 ms early.
+    // Nothing waits then, and "late" waits after it, for the end of the same second.
+    const activate = `    const ends = [];
+    let arming = false;
+    const start = setTimeout;
+    globalThis.setTimeout = (task, ms, ...rest) => {
+      if (arming) ends.push(performance.now() + ms);
+      return start(task, arming && ends.length === 1 ? ms - 900 : ms, ...rest);
+    };
+    const arm = (name) => {
+      arming = true;
+      const watchdog = scope.watchdog(60_000, name);
+      arming = false;
+      return watchdog;
+    };
+    for (let i = 0; i < 101; i++) arm("job").cancel();
+    start(() => {
+      arm("late");
+      notes.push(JSON.stringify({ timers: ends.length, apart: ends[1] - ends[0] }));
+    }, 200);`;
+    const created = await app(probe({ activate }));
+    const { running } = await startRack(RACK, { baseDir: created.dir });
+    const names = () => probeStatus(running).watchdogs.map((watchdog) => watchdog.name);
+    await waitFor(() => names().length > 1, 5_000);
+    expect(names()).toEqual(["event loop", "late"]);
+    const [note] = (await running.call("probe.probe", "notes", undefined)) as string[];
+    const { timers, apart } = JSON.parse(note as string);
+    expect(timers).toBe(2);
+    expect(Math.abs(apart)).toBeLessThan(100);
+  });
+
+  // @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+  test("the rack hears at once of every watchdog of a device that arms fewer than 100 in each second", async () => {
+    const activate = `    let told = 0;
+    const { postMessage } = MessagePort.prototype;
+    MessagePort.prototype.postMessage = function (...args) {
+      if (args[0]?.op === "watchdog" && args[0].armed) told++;
+      return postMessage.apply(this, args);
+    };
+    const jobs = (count) => {
+      for (let i = 0; i < count; i++) scope.watchdog(60_000, "job").cancel();
+    };
+    jobs(60);
+    scope.after(800, () => jobs(39));
+    // In the next second, though less than one after the second jobs.
+    scope.after(1_200, () => {
+      jobs(60);
+      notes.push(String(told));
+    });`;
+    const created = await app(probe({ activate }));
+    const { running } = await startRack(RACK, { baseDir: created.dir });
+    const notes = async () => (await running.call("probe.probe", "notes", undefined)) as string[];
+    await waitFor(async () => (await notes()).length > 0, 5_000);
+    expect(await notes()).toEqual(["159"]);
+  });
+
+  // @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+  test("a device that cancels a watchdog that the rack knows, while another one waits, and then blocks for longer than its timeout isn't reset", async () => {
+    const activate = `    scope.after(50, () => {
+      const known = scope.watchdog(1_000, "known");
+      for (let i = 0; i < 100; i++) scope.watchdog(1_000, "job").cancel();
+      const waits = scope.watchdog(1_000, "waits");
+      known.cancel();
+      const until = performance.now() + 1_400;
+      while (performance.now() < until) {}
+      waits.cancel();
+      notes.push("blocked");
+    });`;
+    const created = await app(probe({ activate }));
+    const { running } = await startRack(RACK, { baseDir: created.dir });
+    const notes = async () => (await running.call("probe.probe", "notes", undefined)) as string[];
+    await waitFor(async () => (await notes()).length > 0, 5_000);
+    expect(probeStatus(running)).toMatchObject({ state: "online", crashes: 0 });
+    expect(probeStatus(running).watchdogs.map((watchdog) => watchdog.name)).toEqual(["event loop"]);
+  });
+
   test("cancel() disarms a watchdog", async () => {
     const activate = `    scope.watchdog(1_000, "job").cancel();`;
     const created = await app(probe({ activate }));
@@ -358,6 +551,29 @@ describe("biting", () => {
     ]);
     expect(crashWindow(20_000)).toBe(80_000);
   });
+
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @doc docs/reference/reports.md#status
+  // @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+  test("a watchdog of 20 s widens the window of the crash limit once the rack knows it, and not while it waits", async () => {
+    // Each instance crashes 50 ms after it armed one, past 100 others or not.
+    const crashes = (others: number) => `    scope.after(0, () => {
+      for (let i = 0; i < ${others}; i++) scope.watchdog(1_000, "job").cancel();
+      scope.watchdog(20_000, "long job");
+      setTimeout(() => { throw new Error("a crash"); }, 50);
+    });`;
+    const windows = [0, 100].map(async (others) => {
+      const created = await app(probe({ activate: crashes(others) }));
+      const { running, rec } = await startRack(RACK, { baseDir: created.dir });
+      await waitFor(() => probeStatus(running).state === "faulted", 10_000);
+      const messages = rec.logs.map((entry) => entry.message);
+      return messages.filter((message) => message.includes(" faulted after "));
+    });
+    expect(await Promise.all(windows)).toEqual([
+      ["probe faulted after 4 crashes within 80 s"],
+      ["probe faulted after 4 crashes within 60 s"],
+    ]);
+  }, 20_000);
 });
 
 // @doc docs/guides/faults.md#hangs-and-watchdogs

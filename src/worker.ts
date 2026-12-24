@@ -121,6 +121,8 @@ import {
   takeWaiting,
   WATCHDOG_LIMIT,
   WATCHDOG_MIN,
+  WATCHDOG_RATE,
+  type WatchdogNotice,
 } from "./protocol.ts";
 import { validate } from "./schema.ts";
 import {
@@ -300,6 +302,12 @@ const loop: LoopMetrics = { delayMs: 0, maxDelayMs: 0 };
 const armed: boolean[] = new Array<boolean>(WATCHDOG_LIMIT).fill(false);
 /** Device watchdogs armed so far, for their default names. */
 let watchdogsArmed = 0;
+/** The second that runs for {@link tellArmed}: when it ends, and how many watchdogs it told of. */
+const second = { ends: 0, told: 0 };
+/** The timer for that second's end, while a watchdog waits for it. */
+let secondTimer: Timer | undefined;
+/** The device watchdogs that wait for that second to end, by their counter. */
+const untold = new Map<number, WatchdogNotice>();
 /** Whether this instance is the one installed in its slot; only then do its events go out. */
 let installed = false;
 let since = Date.now();
@@ -1976,6 +1984,39 @@ function feedLoop(timeout: number): void {
   setTimeout(tick, interval);
 }
 
+/**
+ * Tells the main thread of a watchdog that the device armed: at once, or, past
+ * {@link WATCHDOG_RATE} in a second, as the second ends, unless the device has cancelled it by
+ * then. So a device that arms and cancels watchdogs without a pause can't fill the main thread's
+ * memory with its messages.
+ *
+ * @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+ */
+function tellArmed(notice: WatchdogNotice): void {
+  const now = performance.now();
+  if (now >= second.ends) startSecond();
+  if (second.told < WATCHDOG_RATE) {
+    second.told++;
+    post(notice);
+    return;
+  }
+  untold.set(notice.index, notice);
+  secondTimer ??= setTimeout(() => {
+    secondTimer = undefined;
+    if (untold.size > 0) startSecond();
+  }, second.ends - now);
+}
+
+/** Starts a second, first of all with the watchdogs that waited for the last one to end. */
+function startSecond(): void {
+  clearTimeout(secondTimer);
+  secondTimer = undefined;
+  second.ends = performance.now() + 1_000;
+  second.told = untold.size;
+  for (const notice of untold.values()) post(notice);
+  untold.clear();
+}
+
 /** Arms a device watchdog for `scope.watchdog()`; see {@link ActivateScope.watchdog}. */
 function armWatchdog(ms: number, name: string | undefined, cancels: Set<() => void>): Watchdog {
   const index = armed.indexOf(false);
@@ -1991,10 +2032,11 @@ function armWatchdog(ms: number, name: string | undefined, cancels: Set<() => vo
     cancelled = true;
     armed[index] = false;
     cancels.delete(cancel);
-    post({ op: "watchdog", index });
+    // At once, whatever the second holds: one that the device has cancelled must not bite.
+    if (!untold.delete(index)) post({ op: "watchdog", index });
   };
   cancels.add(cancel);
-  post({ op: "watchdog", index, armed: { name: label, timeout: ms } });
+  tellArmed({ op: "watchdog", index, armed: { name: label, timeout: ms } });
   return Object.freeze({
     feed() {
       if (!cancelled) Atomics.add(gauge, SHARED_WATCHDOGS + index, 1);

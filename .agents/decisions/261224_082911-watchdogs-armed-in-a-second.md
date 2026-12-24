@@ -141,3 +141,9 @@ Why:
 - **Open questions.** None.
 - **Not checked so far:** macOS and Windows, though no part of the change reads a system.
 - **Accepted by the Agent, 2026-12-24**, by [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md#who-accepts). Three rounds reviewed it, each by a fresh agent, and every finding is resolved. The third accepted it after changes of wording and of the build only, which it proposed, and which are made. No question is open, and nothing in the decision is left for the user. It breaks no documented API, changes no security rule, and its tradeoff is clear: a watchdog that a device arms after 100 others in the same second bites up to 1 s later, in place of a rack whose memory one device can fill.
+
+## Implementation
+
+- Built on 2026-12-24: `tellArmed()` in `src/worker.ts`, through which `armWatchdog()` tells the main thread of a watchdog, and `startSecond()`, which first tells of those that wait, with the bound `WATCHDOG_RATE` in `src/protocol.ts`.
+- Tests: `test/watchdog.test.ts` and `test/reference.test.ts`, as [Tests](#tests) has them.
+- The documentation: `docs/reference/limits.md#timeouts`, `docs/reference/limits.md#supervision-and-history`, `docs/reference/reports.md#status`, `docs/guides/faults.md#hangs-and-watchdogs`, and the JSDoc of `ActivateScope.watchdog()` in `src/device.ts`.

@@ -58,6 +58,12 @@ export const SHARED_WATCHDOGS = 2;
 export const WATCHDOG_LIMIT = 16;
 /** Shortest timeout of a device watchdog, in ms; shorter ones would trip on garbage collection. */
 export const WATCHDOG_MIN = 1_000;
+/**
+ * The most watchdogs that an instance arms in a second and of which the main thread hears at once.
+ *
+ * @decision .agents/decisions/261224_082911-watchdogs-armed-in-a-second.md#decision
+ */
+export const WATCHDOG_RATE = 100;
 /** The most listeners one instance may have. */
 export const LISTENER_LIMIT = 16;
 /**

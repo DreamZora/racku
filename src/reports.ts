@@ -84,8 +84,8 @@ export interface SlotStatus {
   /** While the installed instance is on probation: when probation ends, a millisecond timestamp. */
   probationUntil?: number;
   /**
-   * The installed instance's watchdogs, the event loop's first; empty when watchdogs are off or
-   * no instance is installed.
+   * The installed instance's watchdogs that the rack knows, the event loop's first; empty when
+   * watchdogs are off or no instance is installed.
    */
   watchdogs: WatchdogStatus[];
   /**
