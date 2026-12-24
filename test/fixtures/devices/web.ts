@@ -65,7 +65,7 @@ const app = httpHandler(async (request) => {
     case "/web/boom":
       throw new Error("boom");
     case "/web/refuse":
-      throw new RackError("WEB_REFUSED", "refused on purpose");
+      throw new RackError(url.searchParams.get("code") ?? "WEB_REFUSED", "refused on purpose");
     case "/web/crash":
       process.exit(3);
       break;

@@ -330,7 +330,8 @@ const warned = new Map<string, { at: number; since: number }>();
 
 /**
  * Logs a warning at most once a minute for each `key`, with `since`, how many came after the last
- * one that the log got. The keys are few: kinds of warning, and the rack's codes per route target.
+ * one that the log got. The keys are few: kinds of warning, and the codes of {@link GENERAL} per
+ * route target.
  */
 function warnSampled(ctx: Ctx, key: string, message: string, data: Record<string, unknown>): void {
   const now = Date.now();
@@ -368,12 +369,15 @@ function statusFor(
   }
   if (stalled.device) return json(504, "RACK_TIMEOUT", "the device stopped reading the body");
   const code = codeOf(error);
-  const general = GENERAL[code] ?? (code.startsWith("RACK_") ? "the request failed" : undefined);
-  if (general === undefined) {
+  const known = Object.hasOwn(GENERAL, code) ? GENERAL[code] : undefined;
+  if (known === undefined && !code.startsWith("RACK_")) {
     // A code that the device defines keeps the message that the device chose to send.
     return json(502, code, messageOf(error));
   }
-  warnSampled(ctx, `call ${code} ${target.address}`, "a request failed", {
+  const general = known ?? "the request failed";
+  // Codes that the panel doesn't know share a key, since a device can make up any number of them.
+  const kind = known === undefined ? "other" : code;
+  warnSampled(ctx, `call ${kind} ${target.address}`, "a request failed", {
     route: target.address,
     code,
     error: messageOf(error),

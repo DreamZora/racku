@@ -247,10 +247,32 @@ describe("http-panel requests", () => {
 
   test("a code that the device defines keeps its message", async () => {
     const { get } = await panelRack();
-    const refused = await get("/web/refuse");
-    expect([refused.status, await refused.json()]).toEqual([
-      502,
-      { code: "WEB_REFUSED", message: "refused on purpose" },
+    for (const code of ["WEB_REFUSED", "toString"]) {
+      const refused = await get(`/web/refuse?code=${code}`);
+      expect([refused.status, await refused.json()]).toEqual([
+        502,
+        { code, message: "refused on purpose" },
+      ]);
+    }
+  });
+
+  // @doc docs/guides/http.md#requests
+  test("codes that a device makes up with the rack's prefix share one warning a minute for each route", async () => {
+    process.env.RACKU_TEST_PANEL_WARN_MS = "400";
+    const { running, get, rec } = await panelRack();
+    const refuse = async (code: string) => (await get(`/web/refuse?code=${code}`)).json();
+    for (const id of [1, 2, 3]) {
+      const code = `RACK_ORDER_${id}`;
+      expect(await refuse(code)).toEqual({ code, message: "the request failed" });
+    }
+    await Bun.sleep(500);
+    await refuse("RACK_ORDER_4");
+    await handled(running);
+    const failures = rec.logs.filter((e) => e.message === "a request failed").map((e) => e.data);
+    const [route, error] = ["web.http", "refused on purpose"];
+    expect(failures).toEqual([
+      { route, code: "RACK_ORDER_1", error },
+      { route, code: "RACK_ORDER_4", error, since: 2 },
     ]);
   });
 
