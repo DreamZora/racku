@@ -787,6 +787,27 @@ describe("where devices sit after a change", () => {
     expect(sit()).toEqual(["U1 x", "U2 z"]);
   });
 
+  // @doc docs/reference/limits.md#slots
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
+  test("in a rack placed by hand, an edited manifest doesn't take new firmware whose height ends past the rack's size", async () => {
+    const { created, running, rec, sit, reaches } = await startParts(
+      { d: D, x: X },
+      placed({ 1: "d", 2: "x" }, 2),
+    );
+    await created.write("devices/x.ts", part("x", { v: 2, needs: ["D"], height: 2 }));
+    const [result] = await running.reload(rack("test", placed({ 1: "d", 2: "x" }, 2)));
+    expect(result?.error).toMatchObject({
+      code: "RACK_MANIFEST",
+      message: "x at U2 with height 2 exceeds the 2U rack",
+    });
+    expect([sit(), placeWarnings(rec)]).toEqual([["U1 d", "U2 x"], []]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
+    // A larger rack has the room for it.
+    expect(steps(await running.reload(rack("test", placed({ 1: "d", 2: "x" }, 3))))).toEqual([
+      "x hot",
+    ]);
+  });
+
   test("devices that a change left out keep their places from then on, also past the rack's size", async () => {
     const { created, running, rec, sit, reaches } = await startParts(
       { d: D, e: part("e", { gives: "E" }), x: part("x", { needs: ["D", "E"] }), n: part("n") },

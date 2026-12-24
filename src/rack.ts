@@ -3250,9 +3250,14 @@ class Rack implements InstanceHost {
     this.#unsettled = warnings.map(({ message }) => message);
   }
 
-  /** The slots that devices have: the rack's size, or up to where they end, when that is past it. */
+  /**
+   * The slots that devices have: the rack's size, or up to where they end, when that is past it.
+   * Their heights are the ones that run, not those that a change gives them: its steps are checked
+   * against this.
+   */
   #room(): number {
-    return Math.max(this.#manifest.size, ...this.#layout().map(({ u, height }) => u + height - 1));
+    const there = this.#ordered().filter((slot) => !slot.removed);
+    return Math.max(this.#manifest.size, ...there.map(({ u, height }) => u + height - 1));
   }
 
   /**
