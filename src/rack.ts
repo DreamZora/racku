@@ -3079,36 +3079,46 @@ class Rack implements InstanceHost {
   ): Promise<ReloadResult[]> {
     const results: ReloadResult[] = [];
     for (const slot of this.#ordered()) {
-      const instance = slot.installed;
-      if (slot.removed || replaced.has(slot.name) || instance === null) continue;
+      if (slot.removed || replaced.has(slot.name)) continue;
       // The plan of a reload of the hot-plug devices alone has the wires that the fixed ones run
       // with, so that a need without a provider, as after a fallback, stays as it is.
       if (change.target.running !== undefined && !slot.hotplug) continue;
-      const hash = instance.firmware.hash;
+      const instance = slot.installed;
+      const from = instance?.firmware.hash ?? null;
+      const to = slot.firmware.hash;
       let wiring: Map<string, Wire>;
+      let changed: [need: string, wire: Wire][];
       try {
         wiring = this.#wire(slot);
         const shared = this.#ownershipProblem({ name: slot.name, fru: slot.fru, wiring });
         if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
-      } catch (error) {
-        const failure = this.#swapFailed(slot.name, "swap", hash, hash, asRackError(error), slot);
-        results.push({
-          device: slot.name,
-          from: hash,
-          to: hash,
-          mode: "hot",
-          error: freshError(failure),
+        changed = [...wiring].filter(([need, wire]) => {
+          const before = slot.wiring.get(need);
+          return before?.provider !== wire.provider || before?.port !== wire.port;
         });
+        // The instance that a reset starts can have its wires already.
+        if (changed.length > 0 && slot.busy) {
+          throw new RackError("RACK_SWAP_REJECTED", `${slot.name} is resetting; try again later`);
+        }
+      } catch (error) {
+        const failure = this.#swapFailed(
+          slot.name,
+          "swap",
+          from,
+          to,
+          asRackError(error),
+          slot.busy ? undefined : slot,
+        );
+        results.push({ device: slot.name, from, to, mode: "hot", error: freshError(failure) });
         continue;
       }
-      const changed = [...wiring].filter(([need, wire]) => {
-        const before = slot.wiring.get(need);
-        return before?.provider !== wire.provider || before?.port !== wire.port;
-      });
       if (changed.length === 0) continue;
+      // A device that is down has them from its next start on.
       slot.wiring = wiring;
-      instance.wiring = wiring;
-      for (const [need, wire] of changed) await this.#backplane.relink(instance, need, wire);
+      if (instance !== null) {
+        instance.wiring = wiring;
+        for (const [need, wire] of changed) await this.#backplane.relink(instance, need, wire);
+      }
       this.#log("info", `${slot.name} rewired`, {
         needs: changed.map(([need, wire]) => `${need} -> ${wire.provider}.${wire.port}`),
       });

@@ -1000,6 +1000,44 @@ describe("where devices sit after a change", () => {
     expect([state("d"), crashes("d"), await reaches("x")]).toEqual(["online", 1, { d: "d1" }]);
   });
 
+  // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
+  // @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#applying-a-changed-plan
+  test("a changed wire of a device that resets is reported as failed, and comes with the next reload; a device that is down starts again with its changed wire", async () => {
+    const wired = (provider: string): RackSpec => ({
+      slots: { 1: slot("./devices/d.ts"), 2: slot("./devices/d2.ts"), 3: slot("./devices/x.ts") },
+      patch: [["x.d", `${provider}.main`]],
+    });
+    const { created, running, rec, state, crashes, crash, reaches } = await startParts(
+      { d: D, d2: part("d2", { gives: "D" }), x: part("x", { needs: ["D"], stalls: true }) },
+      wired("d"),
+    );
+    await created.write("stall", "");
+    await crash("x");
+    await waitFor(() => rec.logs.some(({ message }) => message === "held"));
+    const turned = rack("test", wired("d2"));
+    const results = await running.reload(turned);
+    expect(results.map(({ device, error }) => [device, error?.code, error?.message])).toEqual([
+      ["x", "RACK_SWAP_REJECTED", "x is resetting; try again later"],
+    ]);
+    await rm(join(created.dir, "stall"));
+    await waitFor(() => state("x") === "online");
+    expect(await reaches("x")).toEqual({ d: "d1" });
+    expect(steps(await running.reload(turned))).toEqual([]);
+    expect(await reaches("x")).toEqual({ d: "d21" });
+
+    // The fourth crash within a minute.
+    for (const count of [2, 3, 4]) {
+      await crash("x");
+      await waitFor(
+        () => crashes("x") === count && state("x") === (count === 4 ? "faulted" : "online"),
+      );
+    }
+    const without = placed({ 1: "d", 3: "x" });
+    expect(steps(await running.reload(rack("test", without)))).toEqual(["d2 unplug"]);
+    expect(steps(await running.restart("x"))).toEqual(["x restart"]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+
   test("a device whose new version is shorter lets the devices above it move down, and one that fails leaves them where they were", async () => {
     const tall = part("a", { height: 2, priority: 10 });
     const failing = await startParts({ a: tall, b: part("b") }, scanned(["a", "b"]));
