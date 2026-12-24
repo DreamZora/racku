@@ -6,7 +6,7 @@ Every change of a device's firmware, configuration, or place in a running rack g
 
 Every swap follows the same sequence:
 
-1. The new firmware boots in a standby instance, and the rack checks that ports other devices use, a panel's routes included, still exist with the same connector. If not, the swap is rejected with `RACK_SWAP_REJECTED`.
+1. The new firmware boots in a standby instance, and the rack checks that ports other devices use, a panel's routes included, still exist with the same connector. If not, the swap is rejected with `RACK_SWAP_REJECTED`. The rack checks it again right before the calls switch in step 4: another device can [fall back](#fallback) meanwhile, to firmware that uses such a port, or that lacks a port which the new instance uses.
 2. The new instance runs `powerOn` and `selfTest` while the old one keeps serving.
 3. The old instance runs `deactivate`. If the device has `snapshot`/`restore`, calls to the slot are held while the old instance finishes its calls, and its snapshot is restored into the new instance.
 4. The new instance runs `activate`. Calls to the slot are held for a moment and then switch to it in one step; held calls go to the new instance, and none are lost.

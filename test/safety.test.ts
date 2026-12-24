@@ -924,7 +924,9 @@ describe("what a device needs after a fallback", () => {
     expect(placeWarnings(rec)).toEqual(["x fell back without a provider for x.d (demo.d/v1)"]);
   });
 
-  // A fallback waits for no operation, and brings back needs that a running one doesn't know of.
+  // A fallback waits for no operation, and brings back needs and ports that a running one doesn't
+  // know of.
+  // @doc docs/guides/updates.md#the-swap-sequence
   // @decision .agents/decisions/261112_035943-hot-swap.md#the-swap-sequence
   describe("beside an operation", () => {
     const placed: RackSpec = {
@@ -969,6 +971,40 @@ describe("what a device needs after a fallback", () => {
         await created.write("go", "");
         expect(await operation).toBe("RACK_SWAP_REJECTED");
         expect(await reaches("x")).toEqual({ d: "d1" });
+      },
+    );
+
+    test.each<[what: string, file: [string, string], (running: RackHandle) => Promise<unknown>]>([
+      ["a hot swap", ["x", part("x", { ...drops, needs: ["E"] })], swap("x")],
+      ["a cold swap", ["x", part("x", { ...drops, needs: ["E"], cold: true })], swap("x")],
+      [
+        "a plug",
+        ["z", part("z", { ...drops, needs: ["E"] })],
+        (running) => running.plug(4, slot("./devices/z.ts")),
+      ],
+    ])(
+      "%s is refused whose device needs what a fallback takes away meanwhile",
+      async (_, file, start) => {
+        const { created, running, rec, results, sit, state, crash, reaches } = await updated(
+          { d: D, x: part("x"), y: part("y") },
+          placed,
+          part("x"),
+          [],
+          { d: part("d", { v: 2, gives: "E" }) },
+        );
+        expect(results).toEqual(["d hot"]);
+        await created.write(`devices/${file[0]}.ts`, file[1]);
+        const operation = start(running).catch((error) => error);
+        await waitFor(() => rec.logs.some(({ message }) => message === "held"));
+        await crash("d");
+        await waitFor(() => state("d") === "degraded");
+        await created.write("go", "");
+        expect(await operation).toMatchObject({
+          code: "RACK_SWAP_REJECTED",
+          message: `${file[0]}.e needs demo.e/v1, which d.main does not provide now`,
+        });
+        expect(sit()).toEqual(["U1 d", "U2 x", "U3 y"]);
+        expect(await reaches("x")).toEqual({});
       },
     );
 

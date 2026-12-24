@@ -2514,16 +2514,25 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Checks that a new instance fits the devices around it as they are now: that it breaks no rule
-   * of `own` needs, and still provides every port that they use. One of them can fall back while
-   * the instance starts, to firmware that needs what its newer one didn't, so the check comes
-   * before the start, and again right before the switch.
+   * Checks that a new instance fits the devices around it as they are now: that they provide what
+   * its wires lead to, that it breaks no rule of `own` needs, and that it still provides every port
+   * that they use. One of them can fall back while the instance starts, to firmware with other
+   * needs and ports, so the check comes before the start, and again right before the switch.
    *
    * @param group The devices that are replaced together with it.
    * @throws RackError `RACK_SWAP_REJECTED` otherwise.
    * @decision .agents/decisions/261112_035943-hot-swap.md#the-swap-sequence
    */
   #checkFit(neo: Wired, group?: ReadonlySet<string>): void {
+    for (const [need, { provider, port }] of neo.wiring) {
+      const info = neo.fru.needs[need];
+      if (group?.has(provider) || fits(this.#slots.get(provider)?.fru.provides[port], info))
+        continue;
+      throw new RackError(
+        "RACK_SWAP_REJECTED",
+        `${neo.name}.${need} needs ${info?.id}, which ${provider}.${port} does not provide now`,
+      );
+    }
     const shared = this.#ownershipProblem(neo);
     if (shared !== undefined) throw new RackError("RACK_SWAP_REJECTED", shared);
     this.#checkCompatibility(neo.name, neo.fru, group);
