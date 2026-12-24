@@ -136,6 +136,18 @@ export function fromWireError(wire: WireError): RackError {
 }
 
 /**
+ * The code under which the caller's side of a call counts its failure: that of a `RackError`, and
+ * `RACK_INVALID_INPUT` for anything else, since only reading the call's input threw that, as a
+ * getter does, before the call went out.
+ *
+ * @param error What the caller gets.
+ * @returns The code.
+ */
+export function failureCode(error: unknown): string {
+  return error instanceof RackError ? error.code : "RACK_INVALID_INPUT";
+}
+
+/**
  * Reports whether a value survives `structuredClone`.
  *
  * @param value The value to test.

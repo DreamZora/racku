@@ -18,7 +18,7 @@
  * @decision .agents/decisions/261118_071155-backplane-streams.md#observation
  */
 import type { CallOptions } from "./device.ts";
-import { fromWireError, RackError, type WireError } from "./errors.ts";
+import { failureCode, fromWireError, RackError, type WireError } from "./errors.ts";
 import type { Firmware } from "./firmware.ts";
 import type { Instance, RoutedCall, Wire } from "./instance.ts";
 import { parseAddress } from "./manifest.ts";
@@ -564,7 +564,7 @@ export class Backplane {
       // A call that ends before it is routed counts here; a routed one counts as it settles.
       const end = (error: unknown) => {
         if (counter !== undefined) {
-          counted(counter, started, failure(codeOf(error), ""));
+          counted(counter, started, failure(failureCode(error), ""));
           counter.pending--;
         }
         reject(error);
@@ -1035,9 +1035,4 @@ function streamCounters(counter: CalledRpcMetrics | undefined): StreamMetrics {
  */
 function errorCounts(): Record<string, number> {
   return Object.create(null) as Record<string, number>;
-}
-
-/** The code of an error that ends a call, as its caller receives it. */
-function codeOf(error: unknown): string {
-  return error instanceof RackError ? error.code : "RACK_INVALID_INPUT";
 }

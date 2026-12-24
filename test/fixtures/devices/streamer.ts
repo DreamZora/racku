@@ -123,7 +123,14 @@ export default device({
       }),
       bad(how) {
         const one = () => source({ size: 4, chunk: 4 });
-        return how === "two" ? { a: one(), b: one() } : { inner: { bytes: one() } };
+        if (how === "two") return { a: one(), b: one() };
+        if (how === "nested") return { inner: { bytes: one() } };
+        return {
+          get first() {
+            throw new Error("unreadable");
+          },
+          bytes: one(),
+        };
       },
       async publish() {
         await ctx.emit.streams.streamed(source({ size: 4, chunk: 4 }));

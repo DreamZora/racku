@@ -78,6 +78,28 @@ export default device({
         return id;
       },
       pulled: (id) => uploads.get(id)?.pulled ?? -1,
+      async unreadable() {
+        const seen: string[] = [];
+        const { proxy, revoke } = Proxy.revocable({}, {});
+        revoke();
+        const beside = {
+          get first() {
+            throw new Error("unreadable");
+          },
+          bytes: new ReadableStream<Uint8Array>({
+            cancel: (reason) => void seen.push(codeOf(reason)),
+          }),
+        };
+        const nothing = {
+          get first() {
+            throw null;
+          },
+        };
+        for (const input of [proxy, beside, nothing]) {
+          await ctx.ports.streams.consume(input as never).catch((e) => void seen.push(String(e)));
+        }
+        return seen;
+      },
       async finished(id) {
         const entry = uploads.get(id);
         if (entry === undefined) throw new RackError("NO_UPLOAD", `no upload ${id}`);

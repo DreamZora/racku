@@ -61,6 +61,7 @@ import {
 } from "./device.ts";
 import {
   cutMessage,
+  failureCode,
   fromWireError,
   isCloneable,
   RackError,
@@ -140,7 +141,8 @@ import { detach, moveInto, transferList, untransferable } from "./transfer.ts";
 // Untyped on purpose: implementations come from device code and are checked at powerOn.
 type Impl = (input: unknown, call: CallContext) => unknown;
 type EventHandler = (payload: unknown, from?: string) => void | Promise<void>;
-type Outcome = { ok: true; value: unknown } | { ok: false; error: RackError };
+/** What a call ended with; its error is what its caller gets, as {@link failureCode} says. */
+type Outcome = { ok: true; value: unknown } | { ok: false; error: unknown };
 
 interface Booted {
   def: DeviceDefinition;
@@ -1091,13 +1093,13 @@ function callOut(
       }
     } catch (error) {
       cancelStreams(input, new RackError("RACK_CANCELLED", `${where}: the call failed`));
-      settle(call, { ok: false, error: error as RackError });
+      settle(call, { ok: false, error });
       return;
     }
     try {
       call.transfer = transferList(transfer, where);
     } catch (error) {
-      settle(call, { ok: false, error: error as RackError });
+      settle(call, { ok: false, error });
       return;
     }
     if (!valid) {
@@ -1276,7 +1278,7 @@ function settle(call: Outgoing, outcome: Outcome): void {
   stats.timeMs += performance.now() - call.started;
   if (outcome.ok) stats.ok++;
   else {
-    const { code } = outcome.error;
+    const code = failureCode(outcome.error);
     stats.errors[code] = (stats.errors[code] ?? 0) + 1;
     const where = `${call.need.name}.${call.member}`;
     call.sender?.cancel(new RackError("RACK_CANCELLED", `${where}: the call failed`));

@@ -18,7 +18,7 @@ import {
   type ServedRpcMetrics,
   slot,
 } from "racku";
-import { codeOf, useRacks, useTimerWarnings, waitFor } from "./fixtures/app.ts";
+import { codeOf, errorOf, useRacks, useTimerWarnings, waitFor } from "./fixtures/app.ts";
 
 const startRack = useRacks();
 const timerWarnings = useTimerWarnings();
@@ -496,6 +496,41 @@ describe("streams in calls", () => {
     const counters = devices.find((d) => d.device === "stream-client")?.needs.streams?.produce;
     expect(counters).toMatchObject({ calls: 1, ok: 0, errors: { RACK_CANCELLED: 1 }, pending: 0 });
     expect(counters).not.toHaveProperty("streams");
+  });
+
+  test("a call whose input or result can't be read fails alone, and ends", async () => {
+    // With a queueLimit of 1, a call that hadn't ended would keep the next one out.
+    const { running } = await startRack(RACK, { queueLimit: 1 });
+    expect(await client(running, "unreadable", undefined)).toEqual([
+      expect.stringContaining("revoked"),
+      "RACK_CANCELLED",
+      "Error: unreadable",
+      "null",
+    ]);
+    const id = await client(running, "open", { args: { size: 8, chunk: 4 } });
+    expect(await client(running, "read", { id })).toMatchObject({ code: null, total: 8 });
+    const beside = source(MiB, 64 * KiB);
+    const input = {
+      get first() {
+        throw new Error("unreadable");
+      },
+      bytes: beside.stream,
+    };
+    const refused = await consume(running, input as never).catch((error: unknown) => error);
+    expect(String(refused)).toBe("Error: unreadable");
+    expect(beside.seen.cancelled).toBe("RACK_CANCELLED");
+    // Each counts as a call whose input wasn't valid, at a need as from outside the rack.
+    const { devices, outside } = await running.metrics();
+    const need = devices.find((d) => d.device === "stream-client")?.needs.streams;
+    const errors = { RACK_INVALID_INPUT: 3 };
+    expect(need?.consume).toMatchObject({ calls: 3, ok: 0, errors, pending: 0 });
+    expect(outside.ports["streamer.streams"]?.consume).toMatchObject({
+      ...{ calls: 1, ok: 0, errors: { RACK_INVALID_INPUT: 1 }, pending: 0 },
+    });
+    const failed = await errorOf(running.call("streamer.streams", "bad", "unreadable"));
+    expect([failed.code, failed.message]).toEqual(["RACK_DEVICE_FAULT", "unreadable"]);
+    expect((await report(running)).cancelled).toEqual(["RACK_CANCELLED"]);
+    expect(running.status().find((s) => s.name === "streamer")?.crashes).toBe(0);
   });
 
   test("the streams counters, and active and pending while a stream is open", async () => {

@@ -295,8 +295,8 @@ export const Streams = connector("test.streams/v1", {
       consumeErrors: v.array(v.string()),
     }),
   ),
-  /** Returns two streams at the top level, or one nested deeper. */
-  bad: rpc(v.picklist(["two", "nested"]), v.unknown()),
+  /** Returns two streams at the top level, one nested deeper, or one beside a getter that throws. */
+  bad: rpc(v.picklist(["two", "nested", "unreadable"]), v.unknown()),
   /** Emits a stream as the payload of `streamed`. */
   publish: rpc(v.undefined(), v.undefined()),
   /** Makes the next `snapshot` take `ms` ms. */
@@ -331,6 +331,12 @@ export const StreamClient = connector("test.stream-client/v1", {
   ),
   /** Bytes the source of an upload made so far. */
   pulled: rpc(v.number(), v.number()),
+  /**
+   * Calls `consume` with inputs that can't be read: a proxy that was revoked, a getter that throws
+   * beside a stream, and one that throws `null`. Returns how the calls failed, and the code that
+   * the stream was cancelled with.
+   */
+  unreadable: rpc(v.undefined(), v.array(v.string())),
   /**
    * Waits for an upload: the call's outcome, what `consume` read, and the code its source was
    * cancelled with.

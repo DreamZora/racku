@@ -165,15 +165,25 @@ export function putStream(
 
 /**
  * Cancels the streams at the top level of a value, for a call or a result that fails before
- * they can go. A stream that something is reading can't be cancelled, and stays as it is.
+ * they can go. A stream that something is reading can't be cancelled, and stays as it is. It never
+ * throws, since the call has yet to end, though reading the value can, as a getter does.
  */
 export function cancelStreams(value: unknown, error: RackError): void {
-  const cancel = (stream: ReadableStream<unknown>) => {
-    if (!stream.locked) stream.cancel(error).catch(ignore);
+  const cancel = (item: unknown) => {
+    if (item instanceof ReadableStream && !item.locked) item.cancel(error).catch(ignore);
   };
-  if (value instanceof ReadableStream) cancel(value);
-  else if (isPlainObject(value)) {
-    for (const item of Object.values(value)) if (item instanceof ReadableStream) cancel(item);
+  try {
+    cancel(value);
+    if (!isPlainObject(value)) return;
+    for (const key of Object.keys(value)) {
+      try {
+        cancel(value[key]);
+      } catch {
+        // A property that can't be read gives no stream, and those beside it still go.
+      }
+    }
+  } catch {
+    // Nothing of the value can be read, as of a proxy that was revoked.
   }
 }
 
