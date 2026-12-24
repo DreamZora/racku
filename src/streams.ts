@@ -16,7 +16,7 @@
  * @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
  */
 import { fromWireError, RackError, toWireError, type WireError } from "./errors.ts";
-import type { StreamMetrics } from "./metrics.ts";
+import { countError, type StreamMetrics } from "./metrics.ts";
 import { armTimer, type LongTimer } from "./timers.ts";
 
 /** The credit a receiving end grants when a stream opens: the most bytes of a stream in flight. */
@@ -202,7 +202,7 @@ function split(chunk: Uint8Array): Uint8Array<ArrayBuffer>[] {
 
 function countEnd(counters: StreamMetrics, error: RackError | undefined): void {
   counters.open--;
-  if (error !== undefined) counters.errors[error.code] = (counters.errors[error.code] ?? 0) + 1;
+  if (error !== undefined) countError(counters.errors, error.code);
 }
 
 /**

@@ -8,7 +8,7 @@ This file defines the project background, architectural constraints, and working
 
 - P0 is complete as scoped by [P0 scope, repository layout, and toolchain on Bun 1.4.4](.agents/decisions/261115_232410-p0-scope-and-toolchain-bun-1-4-4.md): the `racku` and `racku/std` entry points, the rack runtime with the `sled` form, firmware builds, swaps, crash resets, the HTTP panel, the `memkv` and `sqlite` standard devices, the `rack start` and `rack dev` commands, the example app `examples/shop-api`, and `README.md`.
 - Details that the earlier decisions left open are fixed by [P0 standard connectors, rack handle shapes, and test fixtures](.agents/decisions/261115_222025-p0-api-details.md).
-- Calls and events between devices travel on direct links between Workers, as [Backplane protocol with direct links between devices](.agents/decisions/261116_024226-backplane-links.md) decides; the main thread sets up the links and routes only calls from outside the rack. `rack.metrics()` reads the call and event counters each Worker keeps, as [Call and event metrics](.agents/decisions/261116_035534-call-metrics.md) decides. [Each counter of errors keeps the first 100 error codes apart, and racku's own always, and counts further ones together](.agents/decisions/261224_100858-error-codes-in-counters.md), accepted by the Agent on 2026-12-24; its build follows.
+- Calls and events between devices travel on direct links between Workers, as [Backplane protocol with direct links between devices](.agents/decisions/261116_024226-backplane-links.md) decides; the main thread sets up the links and routes only calls from outside the rack. `rack.metrics()` reads the call and event counters each Worker keeps, as [Call and event metrics](.agents/decisions/261116_035534-call-metrics.md) decides. [Each counter of errors keeps the first 100 error codes apart, and racku's own always, and counts further ones together](.agents/decisions/261224_100858-error-codes-in-counters.md), accepted by the Agent on 2026-12-24, is implemented.
 - Calls and results can move `ArrayBuffer`s instead of copying them, and `SharedArrayBuffer`s are shared under rules the README states, as [Transfer and shared buffers for binary data](.agents/decisions/261116_213839-transfer-and-shared-buffers.md) decides.
 - The four accepted decisions of P1 are implemented:
   - [Automatic assembly from scanned device files](.agents/decisions/261116_233919-automatic-assembly.md): a manifest can name directories of device files, and the rack plans shared instances, `own` copies, wiring, and slots, and keeps the plan in a plan file.
@@ -310,7 +310,7 @@ src/                 framework source
   backplane.ts       links between instances, holds and switches, and calls from outside the rack
   instance.ts        the main thread's handle on one device Worker
   worker.ts          the Worker host: firmware, hooks, link traffic, and counters
-  metrics.ts         the counter shapes rack.metrics() returns
+  metrics.ts         the counter shapes rack.metrics() returns, and the count of errors by code
   reports.ts         the shapes of status(), history(), events(), and the events of subscribe(),
                      without Bun, which the dashboard's page shares
   plan.ts            the planner of scanned racks, and the plan file

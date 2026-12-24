@@ -291,6 +291,25 @@ test("the rack handle's table lists every method of RackHandle, with the type it
   expect(listed).toEqual(methods);
 });
 
+// @doc docs/reference/limits.md#supervision-and-history
+// @doc docs/reference/reports.md#metrics
+// @doc docs/guides/devices.md#data-and-errors
+// @decision .agents/decisions/261224_100858-error-codes-in-counters.md#decision
+test("the bound of a counter's error codes, in the reference, is the one the code has", async () => {
+  const { CODES_MAX, OTHER_CODES } = await import("../src/metrics.ts");
+  const { REPORTED_CODE_MAX } = await import("../src/errors.ts");
+  const bounds = rows(await read("docs/reference/limits.md"), "| Bound | Value | Beyond it |");
+  const row = bounds.find(([bound = ""]) => bound.startsWith("Error codes that each counter"));
+  expect(row?.slice(1)).toEqual([
+    `The first ${CODES_MAX}, and racku's own always, each of at most ${REPORTED_CODE_MAX} characters`,
+    `The failures with further codes count together, under \`${OTHER_CODES}\`.`,
+  ]);
+  expect(await read("docs/guides/devices.md")).toContain(`only the first ${CODES_MAX} codes apart`);
+  const reports = await read("docs/reference/reports.md");
+  expect(reports).toContain(`keeps the first ${CODES_MAX} error codes apart`);
+  expect(reports).toContain(`further ones together, under \`${OTHER_CODES}\`.`);
+});
+
 // @doc docs/reference/errors.md#codes
 // @doc docs/reference/errors.md#codes-of-the-standard-devices
 test("the error codes reference lists every code that the rack and the standard devices raise", async () => {
@@ -299,6 +318,9 @@ test("the error codes reference lists every code that the rack and the standard 
   const rack = [...new Set(code.match(/"RACK_[A-Z_]+"/g) ?? [])].map((c) => c.slice(1, -1)).sort();
   const listed = rows(errors, "| Code | Meaning |").flatMap(([cell = ""]) => names(cell));
   expect(listed.sort()).toEqual(rack);
+  // A counter of errors keeps the codes of this list apart at any time.
+  const { RACK_CODES } = await import("../src/errors.ts");
+  expect([...RACK_CODES].sort() as string[]).toEqual(rack);
   const std =
     (
       await Promise.all(

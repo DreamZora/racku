@@ -17,25 +17,29 @@
  */
 import type { ReportedError } from "./reports.ts";
 
+/** The framework's error codes, which {@link RackErrorCode} names. */
+export const RACK_CODES = [
+  "RACK_TIMEOUT",
+  "RACK_CANCELLED",
+  "RACK_LINK_DOWN",
+  "RACK_NO_ROUTE",
+  "RACK_INVALID_INPUT",
+  "RACK_INVALID_OUTPUT",
+  "RACK_INVALID_CONFIG",
+  "RACK_DEVICE_FAULT",
+  "RACK_OVERLOADED",
+  "RACK_MANIFEST",
+  "RACK_SWAP_REJECTED",
+  "RACK_HOOK_FAILED",
+] as const;
+
 /**
  * Framework error codes. Device-defined codes must not start with `RACK_`, except
  * `RACK_OVERLOADED`, which a device may throw for a limit of its own.
  *
  * @decision .agents/decisions/261117_063228-bounded-backlogs.md#bounded-calls
  */
-export type RackErrorCode =
-  | "RACK_TIMEOUT"
-  | "RACK_CANCELLED"
-  | "RACK_LINK_DOWN"
-  | "RACK_NO_ROUTE"
-  | "RACK_INVALID_INPUT"
-  | "RACK_INVALID_OUTPUT"
-  | "RACK_INVALID_CONFIG"
-  | "RACK_DEVICE_FAULT"
-  | "RACK_OVERLOADED"
-  | "RACK_MANIFEST"
-  | "RACK_SWAP_REJECTED"
-  | "RACK_HOOK_FAILED";
+export type RackErrorCode = (typeof RACK_CODES)[number];
 
 /** Plain-object form of an error as it travels between threads. */
 export interface WireError {

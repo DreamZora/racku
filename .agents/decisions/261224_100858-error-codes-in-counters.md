@@ -86,3 +86,9 @@ Why 100: the codes of one member are the kinds of its failures, of which the dev
 - **Open questions.** None.
 - **Not checked so far:** macOS and Windows, though no part of the change reads a system.
 - **Accepted by the Agent, 2026-12-24**, by [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md#who-accepts). Two rounds reviewed it, each by a fresh agent, and every finding is resolved. The second accepted it after changes of wording and of the build only, which are made. No question is open, and nothing in the decision is left for the user. It breaks no documented API, changes no security rule, and its tradeoff is clear: past the first 100 codes of a counter, only their sum is left, in place of a rack whose memory one device can fill.
+
+## Implementation
+
+- Built on 2026-12-24: `countError()` in `src/metrics.ts` counts an error, in a counter that `errorCounts()` there makes, with the bound `CODES_MAX` and the key `OTHER_CODES`. `src/worker.ts`, `src/backplane.ts`, and `src/streams.ts` call it. `RACK_CODES` in `src/errors.ts` lists racku's own codes, of which `RackErrorCode` is made.
+- Tests: `test/metrics.test.ts` and `test/reference.test.ts`, as [Tests](#tests) has them.
+- The documentation: `docs/reference/reports.md#metrics`, `docs/reference/limits.md#supervision-and-history`, and `docs/guides/devices.md#data-and-errors`.

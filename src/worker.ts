@@ -72,16 +72,18 @@ import {
 import { importFirmware } from "./firmware.ts";
 import { ListenerHost } from "./listeners.ts";
 import { LogBudget } from "./logbudget.ts";
-import type {
-  CalledRpcMetrics,
-  EmittedEventMetrics,
-  InstanceMetrics,
-  LoopMetrics,
-  NeedMetrics,
-  PortMetrics,
-  ReceivedEventMetrics,
-  ServedRpcMetrics,
-  StreamMetrics,
+import {
+  type CalledRpcMetrics,
+  countError,
+  type EmittedEventMetrics,
+  errorCounts,
+  type InstanceMetrics,
+  type LoopMetrics,
+  type NeedMetrics,
+  type PortMetrics,
+  type ReceivedEventMetrics,
+  type ServedRpcMetrics,
+  type StreamMetrics,
 } from "./metrics.ts";
 import { setBaseDir } from "./packaged.ts";
 import {
@@ -445,11 +447,6 @@ function guarded(where: string, task: () => unknown): Promise<void> {
     report(where, error);
     return Promise.resolve();
   }
-}
-
-/** An error-code counter that accepts any code as a key, `__proto__` included. */
-function errorCounts(): Record<string, number> {
-  return Object.create(null) as Record<string, number>;
 }
 
 function failure(code: string, message: string): Outcome {
@@ -1278,8 +1275,7 @@ function settle(call: Outgoing, outcome: Outcome): void {
   stats.timeMs += performance.now() - call.started;
   if (outcome.ok) stats.ok++;
   else {
-    const code = failureCode(outcome.error);
-    stats.errors[code] = (stats.errors[code] ?? 0) + 1;
+    countError(stats.errors, failureCode(outcome.error));
     const where = `${call.need.name}.${call.member}`;
     call.sender?.cancel(new RackError("RACK_CANCELLED", `${where}: the call failed`));
   }
@@ -1906,7 +1902,7 @@ async function serve(
   if (stats !== undefined) {
     stats.timeMs += performance.now() - started;
     if (result.ok) stats.ok++;
-    else stats.errors[result.error.code] = (stats.errors[result.error.code] ?? 0) + 1;
+    else countError(stats.errors, result.error.code);
   }
   answered = true;
   finishIfDone();

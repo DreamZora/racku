@@ -22,7 +22,13 @@ import { failureCode, fromWireError, RackError, type WireError } from "./errors.
 import type { Firmware } from "./firmware.ts";
 import type { Instance, RoutedCall, Wire } from "./instance.ts";
 import { parseAddress } from "./manifest.ts";
-import type { CalledRpcMetrics, OutsideMetrics, StreamMetrics } from "./metrics.ts";
+import {
+  type CalledRpcMetrics,
+  countError,
+  errorCounts,
+  type OutsideMetrics,
+  type StreamMetrics,
+} from "./metrics.ts";
 import type {
   CallResult,
   CallToProvider,
@@ -1015,7 +1021,7 @@ function failure(code: string, message: string): Outcome {
 function counted(counter: CalledRpcMetrics, started: number, outcome: Outcome): void {
   counter.timeMs += performance.now() - started;
   if (outcome.ok) counter.ok++;
-  else counter.errors[outcome.error.code] = (counter.errors[outcome.error.code] ?? 0) + 1;
+  else countError(counter.errors, outcome.error.code);
 }
 
 /** The stream counters of a member, made when its calls first carry a stream. */
@@ -1025,14 +1031,4 @@ function streamCounters(counter: CalledRpcMetrics | undefined): StreamMetrics {
   }
   counter.streams ??= { opened: 0, open: 0, bytesSent: 0, bytesReceived: 0, errors: errorCounts() };
   return counter.streams;
-}
-
-/**
- * An error-code counter that counts any code as a key of its own, `toString`, `constructor`, and
- * `__proto__` included, as the Worker's counters do.
- *
- * @decision .agents/decisions/261117_185225-outside-call-metrics.md#decision
- */
-function errorCounts(): Record<string, number> {
-  return Object.create(null) as Record<string, number>;
 }

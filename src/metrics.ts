@@ -4,6 +4,7 @@
  *
  * @decision .agents/decisions/261116_035534-call-metrics.md#reading
  */
+import { cutText, RACK_CODES, REPORTED_CODE_MAX } from "./errors.ts";
 
 /**
  * Counters of the byte streams that one RPC member's calls carried, at one end of them.
@@ -19,7 +20,7 @@ export interface StreamMetrics {
   bytesSent: number;
   /** Bytes this side received on them. */
   bytesReceived: number;
-  /** Streams that failed or were cancelled, by error code. */
+  /** Streams that failed or were cancelled, by error code, as {@link countError} keeps them. */
   errors: Record<string, number>;
 }
 
@@ -30,7 +31,7 @@ export interface ServedRpcMetrics {
   calls: number;
   /** Calls that succeeded. */
   ok: number;
-  /** Failed calls by error code. */
+  /** Failed calls by error code, as {@link countError} keeps them. */
   errors: Record<string, number>;
   /** Calls received and not finished yet: not answered, or answered with streams still open. */
   active: number;
@@ -56,7 +57,10 @@ export interface CalledRpcMetrics {
   calls: number;
   /** Calls that succeeded. */
   ok: number;
-  /** Failed calls by error code, `RACK_TIMEOUT` and `RACK_CANCELLED` included. */
+  /**
+   * Failed calls by error code, `RACK_TIMEOUT` and `RACK_CANCELLED` included, as
+   * {@link countError} keeps them.
+   */
   errors: Record<string, number>;
   /**
    * Calls started and not finished yet, queued ones included; a call with streams finishes once
@@ -134,3 +138,46 @@ export interface RackMetrics {
 
 /** What an instance reports; the rack adds the device name and firmware hash. */
 export type InstanceMetrics = Omit<DeviceMetrics, "device" | "firmware">;
+
+/**
+ * How many error codes a counter keeps apart, the first that it counts; racku's own count apart
+ * past that too. It counts further ones together, under {@link OTHER_CODES}, so that a device
+ * whose errors each have a code of their own fills neither its callers' memory nor the main
+ * thread's.
+ *
+ * @decision .agents/decisions/261224_100858-error-codes-in-counters.md#decision
+ */
+export const CODES_MAX = 100;
+
+/** What a counter counts the codes past {@link CODES_MAX} under. */
+export const OTHER_CODES = "other";
+
+/**
+ * A counter of errors by code, which takes any code as a key of its own, `toString`,
+ * `constructor`, and `__proto__` included.
+ *
+ * @decision .agents/decisions/261117_185225-outside-call-metrics.md#decision
+ */
+export function errorCounts(): Record<string, number> {
+  return Object.create(null) as Record<string, number>;
+}
+
+/**
+ * Counts an error by its code, a long one cut as a report cuts it: the first {@link CODES_MAX}
+ * codes and racku's own apart, and further ones together, so that the sum is the number of errors.
+ *
+ * @param errors A counter that {@link errorCounts} made.
+ * @param code The error's code. One that isn't text, as an error of JavaScript code can have,
+ *   counts as `RACK_DEVICE_FAULT`, which such an error becomes on its way to another thread.
+ */
+export function countError(errors: Record<string, number>, code: unknown): void {
+  let key = typeof code === "string" ? cutText(code, REPORTED_CODE_MAX) : "RACK_DEVICE_FAULT";
+  if (
+    errors[key] === undefined &&
+    Object.keys(errors).length >= CODES_MAX &&
+    !(RACK_CODES as readonly string[]).includes(key)
+  ) {
+    key = OTHER_CODES;
+  }
+  errors[key] = (errors[key] ?? 0) + 1;
+}

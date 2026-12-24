@@ -75,8 +75,9 @@ Status: accepted
   - `#finish()` counts every routed call as it settles, and `#dispatch()` and `#resume()` count the calls held while their device swaps or resets.
   - `install()` drops the counters of members that the installed device no longer provides, and `forget()` those of a device that `unplug()` removed.
 - `metrics()` in `src/rack.ts` adds a copy of the counters.
-- The error counters of the members and of their streams are made by `errorCounts()`, with `Object.create(null)`, as the Worker's are, so that the codes `toString`, `constructor`, and `__proto__` count as any other. With `{}`, they added to inherited properties, or were lost, a defect that [Reports keep errors in a form that JSON writes](261210_222701-error-data-in-reports.md#impact) found; `test/metrics.test.ts` checks them against the device's own counters.
+- The error counters of the members and of their streams are made by `errorCounts()` in `src/metrics.ts`, with `Object.create(null)`, as the Worker's are, so that the codes `toString`, `constructor`, and `__proto__` count as any other. With `{}`, they added to inherited properties, or were lost, a defect that [Reports keep errors in a form that JSON writes](261210_222701-error-data-in-reports.md#impact) found; `test/metrics.test.ts` checks them against the device's own counters.
 - `test/metrics.test.ts` holds the tests above, and `test/backlogs.test.ts` checks the counters of the panel and of `call()` at `queueLimit`.
+- The error codes that a counter keeps apart, since 2026-12-24: [Each counter of errors keeps the first 100 error codes apart, and racku's own always, and counts further ones together](261224_100858-error-codes-in-counters.md), by `countError()` in `src/metrics.ts`.
 
 ## Confirmation
 

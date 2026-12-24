@@ -7,7 +7,7 @@
  * @decision .agents/decisions/261117_185225-outside-call-metrics.md#decision
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { type DeviceMetrics, type RackHandle, slot } from "racku";
+import { type DeviceMetrics, RackError, type RackHandle, type ServedRpcMetrics, slot } from "racku";
 import { httpPanel } from "racku/std";
 import { errorOf, FIXTURES, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
 
@@ -443,5 +443,81 @@ export default device({
     const served = devices[0]?.provides.probe?.fail;
     const own = served !== undefined && "errors" in served ? served.errors : {};
     expect(Object.entries(own).sort()).toEqual(counted);
+  });
+
+  // @doc docs/reference/reports.md#metrics
+  // @doc docs/reference/limits.md#supervision-and-history
+  // @decision .agents/decisions/261224_100858-error-codes-in-counters.md#decision
+  test("a counter keeps the first 100 error codes apart, and counts the errors of further ones together", async () => {
+    const { running } = await startRack({
+      slots: {
+        1: slot("./devices/probe.ts"),
+        2: slot("./devices/streamer.ts"),
+        3: slot("./devices/relay.ts"),
+      },
+    });
+    // Codes that each hold an id, and first one longer than a report shows.
+    const codes = ["L".repeat(300), ...Array.from({ length: 119 }, (_, i) => `ORDER_${i}`)];
+    await Promise.all(
+      codes.map(async (code) => {
+        const error = { code, message: "no such order" };
+        await errorOf(running.call("probe.probe", "fail", error));
+        await running.call("relay.relay", "call", { member: "fail", input: error });
+        const bytes = new ReadableStream<Uint8Array>({
+          start: (controller) => controller.error(new RackError(code, "the source failed")),
+        });
+        await running.call("streamer.streams", "consume", { bytes });
+      }),
+    );
+    // One that a counter knows still counts under its own code, and so does racku's own.
+    await errorOf(running.call("probe.probe", "fail", { code: "ORDER_7", message: "again" }));
+    await errorOf(running.call("probe.probe", "fail", "not what the member takes"));
+    const { devices, outside } = await running.metrics();
+    const [probe, streamer, relay] = devices;
+    const kept = (counter: unknown) => {
+      const errors = Object.entries((counter as { errors: Record<string, number> }).errors);
+      const under = (key: string) => errors.find(([code]) => code === key)?.[1] ?? 0;
+      return {
+        keys: errors.length,
+        long: under(`${"L".repeat(255)}…`),
+        known: under("ORDER_7"),
+        invalid: under("RACK_INVALID_INPUT"),
+        other: under("other"),
+      };
+    };
+    const once = { keys: 101, long: 1, known: 1, invalid: 0, other: 20 };
+    const probed = { keys: 102, invalid: 1 };
+    expect(kept(relay?.needs.target?.fail)).toEqual(once);
+    expect(kept(outside.ports["probe.probe"]?.fail)).toEqual({ ...once, ...probed, known: 2 });
+    expect(kept(probe?.provides.probe?.fail)).toEqual({
+      ...once,
+      ...probed,
+      long: 2,
+      known: 3,
+      other: 40,
+    });
+    expect(kept(outside.ports["streamer.streams"]?.consume?.streams)).toEqual(once);
+    const consumed = streamer?.provides.streams?.consume;
+    expect(kept(consumed?.kind === "rpc" ? consumed.streams : undefined)).toEqual(once);
+  });
+
+  // @decision .agents/decisions/261224_100858-error-codes-in-counters.md#decision
+  test("an error whose code isn't text counts as RACK_DEVICE_FAULT at both ends, and its call ends", async () => {
+    const { running } = await startRack({ slots: { 1: slot("./devices/streamer.ts") } });
+    // More than the credit of a stream, so its source waits as the reader cancels.
+    const args = { size: 2 ** 20, chunk: 2 ** 16 };
+    const { bytes } = (await running.call("streamer.streams", "produce", args)) as {
+      bytes: ReadableStream<Uint8Array>;
+    };
+    await bytes.cancel(new RackError(404 as never, "not found"));
+    const ends = async () => {
+      const { devices, outside } = await running.metrics();
+      const served = devices[0]?.provides.streams?.produce as ServedRpcMetrics;
+      const called = outside.ports["streamer.streams"]?.produce;
+      return [called?.pending, called?.streams?.errors, served.active, served.streams?.errors];
+    };
+    await waitFor(async () => (await ends())[2] === 0);
+    const errors = { RACK_DEVICE_FAULT: 1 };
+    expect(await ends()).toEqual([0, errors, 0, errors]);
   });
 });
