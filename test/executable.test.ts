@@ -1481,6 +1481,47 @@ describe("rack compile", () => {
     }
   }, 120_000);
 
+  // The manifest, the Worker host, the chassis bridge, and each device are an entry of the build,
+  // of which Bun by itself finds the common directory of eight at most.
+  test("packages a rack of ten devices, whose executable runs each of them", async () => {
+    const large = await tempApp();
+    try {
+      const names = Array.from({ length: 10 }, (_, index) => `d${index + 1}`);
+      const slots = names.map((name, index) => `${index + 1}: slot("./devices/${name}.ts")`);
+      await large.write(
+        "rack.ts",
+        `import { rack, slot } from "racku";
+
+export default rack("large", { slots: { ${slots.join(", ")} } });
+`,
+      );
+      for (const name of names) {
+        await large.write(
+          `devices/${name}.ts`,
+          `import { device } from "racku";
+
+export default device({ model: "${name}", powerOn: () => ({}) });
+`,
+        );
+      }
+      const compile = new Cli(["compile", "rack.ts", "--outfile", "large"], large.dir);
+      if ((await compile.exited()) !== 0) throw new Error(compile.output);
+      const dir = await baseDir();
+      const executable = join(large.dir, WINDOWS ? "large.exe" : "large");
+      const cli = new Cli([], dir, {}, [executable, "--base-dir", dir]);
+      running.push(cli);
+      await cli.waitFor(/control listening/);
+      const devices = await ctl<SlotStatus[]>(dir, "status");
+      expect(devices.map((slot) => [slot.name, slot.state, slot.packaged])).toEqual(
+        names.map((name) => [name, "online", true]),
+      );
+    } finally {
+      // It runs from the app's directory, which goes with it.
+      await stopRunning();
+      await large.remove();
+    }
+  }, 120_000);
+
   test("packages a scanned rack, whose executable scans the device files it packaged", async () => {
     const scanned = await tempApp();
     try {

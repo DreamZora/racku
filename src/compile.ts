@@ -230,6 +230,10 @@ export async function compileRack(
           ...firmwareFiles,
           ...carriedFiles,
         ],
+        // The table names each entry by its path from here. Bun 1.4.4 and 1.5.0 find the common
+        // directory of eight entries at most, and name those of a larger rack from the directory
+        // where they run, so that the executable would find neither its Worker host nor its devices.
+        root: work,
         target: "bun",
         compile: {
           outfile,
