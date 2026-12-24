@@ -28,6 +28,11 @@ socket.on("data", (chunk: Buffer) => {
     setTimeout(() => socket.resume(), 3_000);
   }
 });
+// The kernel asks a connection that brings nothing for 1 s whether it still stands. Without that,
+// this client can wait for good on macOS once the server has reset the connection: when the reset
+// arrives before the client's kernel has acknowledged the last data, the kernel answers it with an
+// acknowledgment, which a server's kernel on macOS doesn't answer with a reset of its own.
+socket.setKeepAlive(true, 1_000);
 socket.on("close", () => {
   console.log(`closed ${got}`);
   process.exit(0);
