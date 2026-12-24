@@ -514,6 +514,43 @@ describe("edited manifests", () => {
     expect(await running.call("x.poke", "inc", "d")).toBe(1);
   });
 
+  // @doc docs/reference/api.md#the-rack-handle
+  // @decision .agents/decisions/261223_052414-configurations-that-ran.md#what-stays
+  test("a reload sees a changed configuration in a new object, and no change made inside the one that the rack holds, with which the next instance starts", async () => {
+    const created = await app(files());
+    const labelled = (config: { label: string }): RackSpec => ({
+      slots: { 1: slot("./devices/label.ts", { config }) },
+    });
+    const held = { label: "one" };
+    const { running } = await startRack(labelled(held), { baseDir: created.dir });
+    const label = () => running.call("label.label", "label", undefined);
+    held.label = "two";
+    expect(summary(await running.reload(rack("test", labelled(held))))).toEqual([]);
+    expect(await label()).toBe("one");
+    await running.swap("label");
+    expect(await label()).toBe("two");
+    const changed = rack("test", labelled({ label: "three" }));
+    expect(summary(await running.reload(changed))).toEqual([["label", "hot", null]]);
+    expect(await label()).toBe("three");
+  });
+
+  // @doc docs/guides/devices.md#the-context
+  // @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#applying-a-changed-plan
+  test("ctx.slot.u stays the slot in which the instance started when a manifest moves the device, until its next instance", async () => {
+    const created = await app({
+      "devices/label.ts": LABEL.replace("=> ctx.config.label", "=> String(ctx.slot.u)"),
+    });
+    const at = (u: number): RackSpec => ({
+      slots: { [u]: slot("./devices/label.ts", { config: { label: "" } }) },
+    });
+    const { running } = await startRack(at(1), { baseDir: created.dir });
+    expect(summary(await running.reload(rack("test", at(2))))).toEqual([]);
+    expect(running.status().map(({ u }) => u)).toEqual([2]);
+    expect(await running.call("label.label", "label", undefined)).toBe("1");
+    await running.swap("label");
+    expect(await running.call("label.label", "label", undefined)).toBe("2");
+  });
+
   test("a manifest edit that needs a restart is refused, and the rack keeps running", async () => {
     const created = await app(files());
     const placed = { slots: { 1: slot("./devices/d.ts") } };
