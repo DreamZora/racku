@@ -1795,10 +1795,11 @@ export default device({
       const [updated] = both().map(({ firmware }) => firmware);
       /** Crashes `a`, and returns until when it is on probation once it runs again. */
       const crash = async () => {
-        const powered = () => rec.logs.filter(({ message }) => message === "a powered on").length;
-        const before = powered();
+        const crashes = () =>
+          rec.events.filter((event) => event.type === "fault" && event.device === "a").length;
+        const before = crashes();
         await running.injectFault("a", "crash");
-        await waitFor(() => powered() > before && both()[0]?.probationUntil !== undefined);
+        await waitFor(() => crashes() > before && both()[0]?.probationUntil !== undefined);
         await ended(running);
         return both()[0]?.probationUntil ?? 0;
       };
