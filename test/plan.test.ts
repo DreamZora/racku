@@ -246,6 +246,23 @@ describe("cycles", () => {
     );
   });
 
+  // Two devices can come first here, so the planner compares the priorities of all that need them.
+  test("a cycle through an every need fails with its path, also above devices outside it", () => {
+    const all = types({
+      a: {
+        needs: { c: shared("c/v1"), d: shared("d/v1") },
+        provides: { tools: port("tools/v1") },
+      },
+      c: { needs: { all: { ...shared("tools/v1"), every: true } }, provides: { c: port("c/v1") } },
+      d: { provides: { d: port("d/v1") } },
+      e: { provides: { e: port("e/v1") } },
+    });
+    const roots = ["a", "c", "d", "e"];
+    expect(failure(() => makePlan({ types: all, roots, use: {}, size: 42 }))).toBe(
+      "RACK_MANIFEST: cycle: a → c → a",
+    );
+  });
+
   test("a device that needs its own model is a cycle, so own copies cannot recurse forever", () => {
     const all = types({ x: { needs: { next: owned("x/v1") }, provides: { x: port("x/v1") } } });
     expect(failure(() => makePlan({ types: all, roots: ["x"], use: {}, size: 42 }))).toBe(

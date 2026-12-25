@@ -271,6 +271,8 @@ function place(drafts: Draft[], size: number): PlannedInstance[] {
     const known = effective.get(draft.name);
     if (known !== undefined) return known;
     let value = draft.type.priority;
+    // Known before its dependents are asked, so that this ends in a cycle, for which the plan fails.
+    effective.set(draft.name, value);
     for (const dependent of dependents.get(draft.name) ?? []) {
       value = Math.max(value, priority(dependent));
     }
