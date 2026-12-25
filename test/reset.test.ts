@@ -772,7 +772,7 @@ describe("resets while a provider is down", () => {
       );
       await waitFor(() => waits().length === 1 && state("p") === "online");
       const first = n === undefined ? "n" : "c";
-      await created.write("devices/p.ts", part("p", { v: 2, gives: "B" }));
+      await created.write("devices/p.ts", part("p", { v: 2, gives: "B", stalls: true }));
       await created.write("devices/n.ts", part("n", n ?? { gives: "E", waits: true }));
       if (n) await created.write("devices/c.ts", part("c", { v: 2, waits: true }));
       const reloading = running.reload();
@@ -782,10 +782,14 @@ describe("resets while a provider is down", () => {
       // For longer than a start takes.
       await Bun.sleep(300);
       expect([state("p"), state("x"), served("x")]).toEqual(["online", "resetting", 1]);
+      // It starts once that need has turned, while the next step, for `p`, lasts.
+      await created.write("stall", "");
       await created.write("go", "");
-      expect(steps(await reloading)).toEqual(results);
       await waitFor(() => state("x") === "online");
+      expect(state("p")).toBe("swapping");
       expect(await reaches("x")).toEqual({ d: "d1", e: n ? "n2" : "n1" });
+      await goOn();
+      expect(steps(await reloading)).toEqual(results);
     },
   );
 

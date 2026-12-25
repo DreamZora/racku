@@ -3540,6 +3540,8 @@ class Rack implements InstanceHost {
     this.#log("info", `${slot.name} rewired`, {
       needs: changed.map(([need, wire]) => `${need} -> ${wire.provider}.${wire.port}`),
     });
+    // It can have waited for this, as can one that uses it have for its former provider.
+    this.#changed();
   }
 
   /**
