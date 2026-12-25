@@ -977,8 +977,9 @@ describe("resets while a provider is down", () => {
      * firmware. The new `x` needed `q` no more, so the new `p` could need `x`, until `x` alone went
      * back.
      *
-     * @param q What `q` does beside that.
-     * @param more The devices below the three.
+     * @param q What `q` does beside that. When it gives another letter than `B`, one of `more` gives
+     *   `x` that.
+     * @param more The devices below the three, or between `q` and `x`.
      */
     const circle = async (
       p: PartOptions,
@@ -989,7 +990,7 @@ describe("resets while a provider is down", () => {
       const files = {
         ...more,
         p: { gives: "P" } as PartOptions,
-        q: { ...q, needs: ["P", ...(q.needs ?? [])], gives: "B" } as PartOptions,
+        q: { gives: "B", ...q, needs: ["P", ...(q.needs ?? [])] } as PartOptions,
         x: { ...x, needs: ["B", ...(x.needs ?? [])], gives: "E" } as PartOptions,
       };
       const created = await partsApp(
@@ -1032,6 +1033,45 @@ describe("resets while a provider is down", () => {
       await waitFor(() => names.every((name) => state(name) === "online"));
       expect(starts(rec).slice(before)).toEqual(["p", "q", "x", "p", "q"]);
       expect(names.map(crashes)).toEqual([3, 3, 3]);
+    });
+
+    test("one of which a provider has come back starts before one that failed first", async () => {
+      const { created, rec, state, crashes, crash, waits } = await circle(
+        { calls: true, waits: true },
+        { calls: true },
+        { stalls: true },
+      );
+      await rm(join(created.dir, "go"));
+      await created.write("stall", "");
+      for (const name of ["x", "p", "q"]) await crash(name);
+      await waitFor(() => waits().includes("q waits for p before it starts again"));
+      await created.write("go", "");
+      await waitFor(() => waits().includes("p waits for x before it starts again"));
+      const before = starts(rec).length;
+      // Its instance that waits in its `powerOn`, so that it is the last one to fail.
+      await crash("x");
+      await rm(join(created.dir, "stall"));
+      await waitFor(() => names.every((name) => state(name) === "online"));
+      // Without that, `q` would come before `p` again once `x` runs, and end faulted.
+      expect(starts(rec).slice(before)).toEqual(["q", "p", "x", "p", "q"]);
+      expect(names.map(crashes)).toEqual([3, 3, 3]);
+    });
+
+    test("so does one whose provider came back while its start, which had lacked that one, still ended", async () => {
+      const { created, rec, state, crash, waits } = await circle(
+        { calls: true, blocks: 400 },
+        { calls: true },
+        { stalls: true },
+      );
+      await created.write("stall", "");
+      for (const name of ["x", "p"]) await crash(name);
+      await waitFor(() => existsSync(join(created.dir, "blocks")));
+      await crash("q");
+      await waitFor(() => waits().includes("q waits for p before it starts again"));
+      const count = starts(rec).length;
+      await rm(join(created.dir, "stall"));
+      await waitFor(() => names.every((name) => state(name) === "online"));
+      expect(starts(rec).slice(count)).toEqual(["p", "q"]);
     });
 
     test("none of them starts while the one whose turn it is waits for a device outside the circle, and all serve again once that one runs", async () => {
@@ -1077,15 +1117,16 @@ describe("resets while a provider is down", () => {
       expect(starts(rec).slice(count)).toEqual(["q", "x", "p"]);
       await created.write("go", "");
       await waitFor(() => names.every((name) => state(name) === "online"));
-      expect(starts(rec).slice(count + 3)).toEqual(["p", "x", "p"]);
+      expect(starts(rec).slice(count + 3)).toEqual(["x", "p"]);
     });
 
     test("the one whose turn it is starts once the others wait for none outside the circle, though its own wait has begun anew, and its first try from then on doesn't count", async () => {
+      // No provider of `q` comes back, since it uses `d` through `m`, which runs.
       const { created, running, rec, state, crashes, crash, waits } = await circle(
         { calls: true },
         { needs: ["D"], calls: ["D"], waits: true },
         { passes: true },
-        { d: { gives: "D", stalls: true } },
+        { d: { gives: "D2", stalls: true }, m: { needs: ["D2"], gives: "D", passes: true } },
       );
       const before = names.map(crashes);
       await created.write("stall", "");
@@ -1109,10 +1150,12 @@ describe("resets while a provider is down", () => {
     });
 
     test("so it does once one of them that started runs, for which another one waited alone", async () => {
+      // `x` uses `q` through `m`, which runs.
       const { created, running, rec, state, crash, waits } = await circle(
         { calls: true },
-        { waits: true },
+        { gives: "D", waits: true },
         { calls: true, passes: true },
+        { m: { needs: ["D"], gives: "B", passes: true } },
       );
       await rm(join(created.dir, "go"));
       for (const name of ["q", "p"]) await crash(name);

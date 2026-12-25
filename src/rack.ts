@@ -515,6 +515,8 @@ interface Slot extends BaseSlot {
   waits: readonly string[];
   /** When it last crashed or failed to start, or else came into the rack, by `performance.now()`. */
   failed: number;
+  /** When the start of the instance that did so last began, by `performance.now()`. */
+  tried: number;
   /** The needs without a provider that the log has named, until they get one. */
   readonly lacks: Set<string>;
   /** Where the device sat before the change of the layout that runs now moved it. */
@@ -1089,7 +1091,7 @@ class Rack implements InstanceHost {
     this.#keepGoodRun(slot, instance);
     slot.longestWatchdog = instance.longestWatchdog;
     // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
-    this.#countCrash(slot, instance.firmware.hash, error, !this.#lacked(slot, slot.failed));
+    this.#countCrash(slot, instance, error, !this.#lacked(slot, slot.failed));
     slot.startsServed = this.#comingBack(slot).some(({ turned }) => turned < instance.began);
     // A running swap installs its new instance, or recovers the slot when it fails.
     // @decision .agents/decisions/261115_222025-p0-api-details.md#resets
@@ -4378,7 +4380,7 @@ class Rack implements InstanceHost {
     Object.assign(slot, fieldsOf(neo, firmware, source));
     slot.state = "resetting";
     slot.crashes = [];
-    this.#countCrash(slot, firmware.hash, reportedOf(error), false);
+    this.#countCrash(slot, neo, reportedOf(error), false);
     slot.crash = crash;
     slot.startsServed = true;
     await this.#backplane.release(slot);
@@ -4531,7 +4533,7 @@ class Rack implements InstanceHost {
           m.slot.state = "faulted";
         } else {
           m.slot.state = "resetting";
-          this.#countCrash(m.slot, was.fields.firmware.hash, reportedOf(error), counts);
+          this.#countCrash(m.slot, instance, reportedOf(error), counts);
           // It can have come for want of a provider, so a probation doesn't take the device back.
           if (lacked) m.slot.crash = undefined;
           m.slot.startsServed = true;
@@ -6019,10 +6021,11 @@ class Rack implements InstanceHost {
   /**
    * Records a crash; returns whether the slot may reset.
    *
+   * @param instance The instance that crashed or failed to start, if there was one.
    * @param error The crash, as the JSON text of its reported form.
    * @param counts Whether it counts towards the crash limit; see {@link Rack.#lacked}.
    */
-  #countCrash(slot: Slot, firmware: string, error: string, counts: boolean): boolean {
+  #countCrash(slot: Slot, instance: Instance | undefined, error: string, counts: boolean): boolean {
     const now = Date.now();
     const window = crashWindow(slot.longestWatchdog);
     slot.crashes = slot.crashes.filter((time) => now - time < window);
@@ -6030,8 +6033,10 @@ class Rack implements InstanceHost {
     slot.crash = error;
     slot.error = error;
     slot.failed = performance.now();
+    slot.tried = Math.min(instance?.began ?? slot.failed, slot.failed);
     const reset = slot.crashes.length <= CRASH_LIMIT;
     if (!reset) slot.state = "faulted";
+    const { hash: firmware } = instance?.firmware ?? slot.firmware;
     this.#emit({ type: "fault", device: slot.name, firmware, error, reset });
     if (!reset) {
       this.#log(
@@ -6163,7 +6168,7 @@ class Rack implements InstanceHost {
           const lacked = this.#lacked(slot, slot.failed);
           if (instance !== undefined) await this.#end(instance, slot.name);
           if (over()) return false;
-          if (!this.#countCrash(slot, slot.firmware.hash, reportedOf(error), !lacked)) return false;
+          if (!this.#countCrash(slot, instance, reportedOf(error), !lacked)) return false;
           slot.startsServed = true;
         }
       }
@@ -6269,11 +6274,14 @@ class Rack implements InstanceHost {
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
    */
   #lacked(device: Wired, since: number): boolean {
-    const uses = (one: Wired) => this.#uses(one, true);
-    return uses(device).some(
-      (slot) =>
-        (slot.installed === null || slot.turned > since) &&
-        !uses(slot).some(({ name }) => name === device.name),
+    const used = this.#uses(device, true);
+    // The device, and those that use it, directly or through others.
+    const users = new Set([device.name]);
+    for (const user of users) {
+      for (const [{ name }, providers] of used) if (providers.includes(user)) users.add(name);
+    }
+    return [...used.keys()].some(
+      ({ name, installed, turned }) => (installed === null || turned > since) && !users.has(name),
     );
   }
 
@@ -6282,22 +6290,31 @@ class Rack implements InstanceHost {
    * them back.
    */
   #comingBack(device: Wired): Slot[] {
-    return this.#uses(device).filter(({ installed }) => installed === null);
+    return [...this.#uses(device).keys()].filter(({ installed }) => installed === null);
   }
 
   /**
    * Whether a device that waits is to start: it waits for none any more, or each one that it waits
-   * for, directly or through others, failed after it, and waits for it in turn. So one of a circle
-   * starts at a time, and when it fails, it goes behind the others.
+   * for, directly or through others, waits for it in turn, and comes after it. First comes a device
+   * of which a provider has come back since its last start began, as the next one can fare better,
+   * and then the one that failed first. So one of a circle starts at a time, and when it fails, it
+   * goes behind the others.
    *
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
    */
-  #hasTurn({ name, failed }: Slot): boolean {
-    const awaited = [...this.#awaits(name)];
-    return (
-      awaited.every((other) => (this.#slots.get(other)?.failed ?? 0) >= failed) &&
-      awaited.every((other) => this.#awaits(other).has(name))
-    );
+  #hasTurn(slot: Slot): boolean {
+    const renewed = ({ wiring, tried }: Slot) =>
+      [...wiring.values()].some(({ provider }) => {
+        const { installed = null, turned = 0 } = this.#slots.get(provider) ?? {};
+        return installed !== null && turned > tried;
+      });
+    const mine = renewed(slot);
+    return [...this.#awaits(slot.name)].every((name) => {
+      const other = this.#slots.get(name);
+      if (other === undefined) return false;
+      const first = renewed(other) === mine ? slot.failed <= other.failed : mine;
+      return first && this.#awaits(name).has(slot.name);
+    });
   }
 
   /**
@@ -6306,20 +6323,22 @@ class Rack implements InstanceHost {
    * fail for want of it.
    *
    * @param pastDown Whether also what those use that are down.
+   * @returns Each of them with the names of what it uses itself, or with none where that wasn't
+   *   followed.
    */
-  #uses(device: Wired, pastDown = false): Slot[] {
+  #uses(device: Wired, pastDown = false): ReadonlyMap<Slot, readonly string[]> {
     const providersOf = (one: Wired) =>
       [...this.#used(one), ...this.#everyOf({ slot: one.name, fru: one.fru }).wires.values()].map(
         ({ provider }) => provider,
       );
-    const used: Slot[] = [];
+    const used = new Map<Slot, readonly string[]>();
     const names = new Set(providersOf(device));
     for (const name of names) {
       const slot = this.#slots.get(name);
       if (slot === undefined || slot.state === "faulted" || name === device.name) continue;
-      used.push(slot);
-      if (!pastDown && slot.installed === null) continue;
-      for (const next of providersOf(slot)) names.add(next);
+      const providers = pastDown || slot.installed !== null ? providersOf(slot) : [];
+      used.set(slot, providers);
+      for (const next of providers) names.add(next);
     }
     return used;
   }
@@ -7512,6 +7531,7 @@ function newSlot({ u, config, firmware, instance, hotplug, owner, declared }: Bo
     startsServed: false,
     waits: [],
     failed: Math.min(instance.began, performance.now()),
+    tried: 0,
     lacks: new Set(),
     was: undefined,
     next: undefined,
