@@ -861,6 +861,48 @@ describe("resets while a provider is down", () => {
     },
   );
 
+  // The new `x` runs, a swap of it fails while `d` is down, and `p` and `q` exchange what they give.
+  // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#when-the-old-firmware-doesnt-start-either
+  test("a device on probation doesn't fall back for want of a port that a reload is still to bring", async () => {
+    const x: PartOptions = { v: 2, needs: ["D", "E"], calls: true, cold: true };
+    const created = await partsApp(apps, {
+      "devices/d.ts": part("d", { gives: "D", stalls: true }),
+      "devices/p.ts": part("p", { gives: "E" }),
+      "devices/q.ts": part("q", { gives: "B" }),
+      "devices/w.ts": part("w", { needs: ["B"] }),
+      "devices/x.ts": part("x", { ...x, v: 1 }),
+    });
+    const { running, rec } = await startRack(byHand(["d", "p", "q", "w", "x"]), {
+      baseDir: created.dir,
+      hookTimeout: 1_500,
+    });
+    const { state, crash, reaches, waits } = parts(created, running);
+    const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
+    await created.write("devices/x.ts", part("x", x));
+    await running.swap("x");
+    const second = firmware();
+    await created.write("stall", "");
+    await crash("d");
+    await created.write("devices/x.ts", part("x", { v: 3, fails: true }));
+    expect(await codeOf(running.swap("x"))).toBe("RACK_HOOK_FAILED");
+    await waitFor(() => waits().length === 1);
+    await Bun.sleep(500);
+    await created.write("devices/x.ts", part("x", x));
+    await created.write("devices/p.ts", part("p", { v: 2, gives: "B" }));
+    await created.write("devices/q.ts", part("q", { v: 2, gives: "E", waits: true }));
+    const reloading = running.reload();
+    await waitFor(() => rec.logs.some(({ message }) => message === "x rewired"));
+    await rm(join(created.dir, "stall"));
+    // The start that failed as the swap did, and the one once hookTimeout has passed.
+    const faults = () => rec.events.filter((e) => e.type === "fault" && e.device === "x");
+    await waitFor(() => faults().length === 2);
+    expect([state("d"), state("q"), state("x")]).toEqual(["online", "swapping", "resetting"]);
+    await created.write("go", "");
+    expect(steps(await reloading)).toEqual(["p hot", "q hot"]);
+    await waitFor(() => state("x") === "online");
+    expect([firmware(), await reaches("x")]).toEqual([second, { d: "d1", e: "q2" }]);
+  });
+
   test("a device whose start fails while all that it uses runs starts again at once, also while a reload is still to replace it", async () => {
     const { created, running, rec, state, crash, waits, goOn } = await crashed({
       w: {},

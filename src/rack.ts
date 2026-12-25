@@ -6100,7 +6100,7 @@ class Rack implements InstanceHost {
 
   async #runReset(slot: Slot, fallback: string | undefined): Promise<boolean> {
     const over = () => this.#phase !== "running" || gone(slot);
-    let defective = false;
+    let recovers = false;
     slot.busy = true;
     slot.state = "resetting";
     try {
@@ -6176,14 +6176,14 @@ class Rack implements InstanceHost {
           // A probation takes the device back, as after a crash, but not for want of a provider.
           // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#when-the-old-firmware-doesnt-start-either
           if (lacked) slot.crash = crash;
-          defective = !lacked && this.#probationOf(slot) !== undefined;
-          if (defective) return false;
+          recovers = this.#probationOf(slot) !== undefined;
+          if (recovers) return false;
         }
       }
       return false;
     } finally {
       slot.busy = false;
-      if (defective) this.#recover(slot);
+      if (recovers) this.#recover(slot);
       this.#changed();
     }
   }
