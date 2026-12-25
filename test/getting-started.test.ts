@@ -26,9 +26,11 @@ const { version: VERSION, repository: REPOSITORY } = (await Bun.file(
   join(ROOT, "package.json"),
 ).json()) as { version: string; repository: { url: string } };
 const WORK = await mkdtemp(join(tmpdir(), "racku-start-"));
+// The tests leave some 3,400 files, whose removal took a busy runner longer than the 5 s that Bun
+// gives a hook, so it has the minute that the tests have.
 afterAll(async () => {
   await rm(WORK, { recursive: true, force: true });
-});
+}, 60_000);
 
 /** The guide's code blocks in one language, in order. */
 function blocks(language: string): string[] {
