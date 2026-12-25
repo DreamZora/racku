@@ -64,9 +64,12 @@ async function reported(dir: string, seen: () => boolean): Promise<void> {
   if (!seen()) throw new Error(`the watch of ${dir} reported no change`);
 }
 
-/** Waits until 300 ms, longer than a reload waits after a change, have brought no other reload. */
-async function quiet(reloads: () => number): Promise<void> {
-  for (let last = -1; last !== reloads(); await Bun.sleep(300)) last = reloads();
+/**
+ * Waits until 300 ms, longer than a reload waits after a change, have added nothing to what
+ * `count` counts, such as reloads, or changes that the watch reported.
+ */
+async function quiet(count: () => number): Promise<void> {
+  for (let last = -1; last !== count(); await Bun.sleep(300)) last = count();
 }
 
 /** Watches a new directory with a stub rack, which counts its reloads from then on. */
@@ -114,14 +117,18 @@ describe("watchAndReload", () => {
   test("runs one reload at a time, and changes during one start one more after it", async () => {
     const rack = new StubRack();
     rack.hold = true;
-    const { dir } = await watched(rack);
+    const seen: string[] = [];
+    const { dir } = await watched(rack, { counts: (path) => seen.push(path) > 0 });
     await Bun.write(join(dir, "a.ts"), "export {};\n");
     await waitFor(() => rack.starts.length === 1);
-    // Each change's wait ends while the reload runs.
+    // The watch reports each change, and its wait ends, while the reload runs. macOS reports some
+    // writes twice, about 50 ms apart, and the wait begins again with the second report.
     for (const name of ["b.ts", "c.ts", "d.ts"]) {
       await Bun.write(join(dir, name), "export {};\n");
+      await waitFor(() => seen.includes(name));
       await Bun.sleep(150);
     }
+    await quiet(() => seen.length);
     expect(rack.starts.length).toBe(1);
     rack.release();
     await waitFor(() => rack.starts.length === 2);
