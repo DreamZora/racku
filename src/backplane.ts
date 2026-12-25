@@ -177,6 +177,22 @@ function* wiresOf(instance: Instance): Generator<[string, Wire]> {
   yield* instance.everyWiring;
 }
 
+/**
+ * The port of a provider to which a need leads. The provider can have gone back to firmware that
+ * gives another connector on that port. To the need, that is no port, as the name then says: its
+ * calls fail with `RACK_NO_ROUTE`, and it gets no events.
+ *
+ * @param key The need, or `<need>:<device>` for a link of an every need.
+ * @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+ */
+function portFor(consumer: Instance, key: string, provider: Instance, port: string): string {
+  const [need = key] = key.split(":");
+  const wanted = consumer.fru?.needs[need]?.id;
+  const given = provider.fru?.provides[port]?.id;
+  const other = wanted !== undefined && given !== undefined && given !== wanted;
+  return other ? `${port} (${wanted})` : port;
+}
+
 /** Sets up links between instances and routes calls from outside the rack. */
 export class Backplane {
   readonly #slots: ReadonlyMap<string, Slot>;
@@ -469,7 +485,7 @@ export class Backplane {
           op: "attach",
           link: id,
           end: channel.port2,
-          port,
+          port: portFor(consumer, need, provider, port),
           consumer: consumer.slot,
           live: consumerSlot?.installed === consumer,
           held: this.#holds.has(consumer.slot),

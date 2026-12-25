@@ -1486,6 +1486,86 @@ export default device({
     expect(await reaches("y")).toEqual({ d: "RACK_LINK_DOWN" });
   });
 
+  // @doc docs/guides/updates.md#fallback
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  test("a need whose provider fell back to firmware that gives another connector on the port gets neither answers nor events of that one", async () => {
+    const provider = (version: number) => `import { device } from "racku";
+import * as C from "../connectors.ts";
+export default device({
+  model: "p",
+  provides: { q: C.Q${version} },
+  powerOn: (ctx) => ({
+    q: {
+      ask: async () => {
+        await ctx.emit.q.tick("p${version}");
+        return "p${version}";
+      },
+    },
+  }),
+});
+`;
+    const created = await partsApp(apps, {
+      "connectors.ts": `import { connector, event, rpc } from "racku";
+import * as v from "valibot";
+const q = (id: string) =>
+  connector(id, { ask: rpc(v.undefined(), v.string()), tick: event(v.string()) });
+export const Q1 = q("demo.q/v1");
+export const Q2 = q("demo.q/v2");
+export const Seen = connector("demo.seen/v1", { seen: rpc(v.undefined(), v.unknown()) });
+`,
+      "devices/p.ts": provider(1),
+      "devices/x.ts": `import { device, every } from "racku";
+import * as C from "../connectors.ts";
+export default device({
+  model: "x",
+  needs: { q: C.Q2, all: every(C.Q2) },
+  provides: { seen: C.Seen },
+  powerOn(ctx) {
+    const heard = new Set<string>();
+    ctx.on.q.tick((tick) => void heard.add(\`q \${tick}\`));
+    ctx.on.all.tick((tick) => void heard.add(\`all \${tick}\`));
+    const seen = async () => ({
+      asked: await ctx.ports.q.ask(undefined).catch((error) => error.code),
+      heard: [...heard].sort(),
+    });
+    return { seen: { seen } };
+  },
+});
+`,
+    });
+    const { running, rec } = await startRack(byHand(["p"]), {
+      baseDir: created.dir,
+      faultInjection: true,
+    });
+    const seen = () =>
+      running.call("x.seen", "seen", undefined) as Promise<{ asked: string; heard: string[] }>;
+    // Each need has a link of its own, so that the answer can come before the other one's event.
+    const reachesBoth = async () => {
+      await waitFor(async () => (await seen()).heard.length === 2);
+      expect(await seen()).toEqual({ asked: "p2", heard: ["all p2", "q p2"] });
+    };
+    await created.write("devices/p.ts", provider(2));
+    await running.swap("p");
+    await running.plug(2, slot("./devices/x.ts"));
+    await reachesBoth();
+    await running.injectFault("p", "crash");
+    await waitFor(() => placeWarnings(rec).length > 0);
+    expect(placeWarnings(rec)).toEqual(["x runs without a provider for x.q (demo.q/v2)"]);
+    // Its new instance too, whose links are made as it starts.
+    for (const instance of ["installed", "new"]) {
+      expect([instance, await running.call("p.q", "ask", undefined)]).toEqual([instance, "p1"]);
+      const { asked, heard } = await seen();
+      expect([asked, heard.filter((tick) => tick.endsWith("p1"))]).toEqual(["RACK_NO_ROUTE", []]);
+      if (instance === "new") break;
+      await running.injectFault("x", "crash");
+      await waitFor(
+        () => rec.logs.filter(({ message }) => message === "x powered on").length === 2,
+      );
+    }
+    await running.swap("p");
+    await reachesBoth();
+  });
+
   // `d` is down all the time. `y` gets the need that uses it, and then a version that keeps it.
   // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
   // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#the-rest
