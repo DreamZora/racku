@@ -684,24 +684,69 @@ describe("resets while a provider is down", () => {
     expect(await reaches("x")).toEqual({ d: "d1" });
   });
 
-  test("a device waits for hookTimeout at most also while a reload runs", async () => {
-    const { created, running, waits, goOn } = await crashed(
-      { x: { needs: ["D"], calls: true }, y: {}, z: {} },
-      { hookTimeout: 500 },
+  test("a device waits on while a reload is still to replace it, for hookTimeout at most", async () => {
+    const hookTimeout = 800;
+    const { created, running, rec, state, waits, served, goOn } = await crashed(
+      { y: {}, z: {}, x: { needs: ["D"], calls: true } },
+      { hookTimeout },
     );
     await waitFor(() => waits().length === 1);
-    // Each of the two fails after hookTimeout.
+    // Each of the first two fails after hookTimeout, and only then does the turn of `x` come.
     for (const name of ["y", "z"]) {
       await created.write(`devices/${name}.ts`, part(name, { v: 2, waits: true }));
     }
-    const reloading = running.reload().then((results) => ({ results, waited: waits().length }));
-    await waitFor(() => waits().length === 2);
+    await created.write("devices/x.ts", part("x", { v: 2, needs: ["D"], calls: true }));
+    const reloading = running.reload();
+    await waitFor(() => state("y") === "swapping");
     await goOn();
-    const { results, waited } = await reloading;
-    expect([steps(results), waited]).toEqual([
-      ["y hot RACK_HOOK_FAILED", "z hot RACK_HOOK_FAILED"],
-      2,
+    await waitFor(() => served("x") === 2);
+    expect([served("d"), waits()]).toEqual([2, [WAITS]]);
+    expect([state("y"), state("z")]).toContain("swapping");
+    const at = (message: string) => rec.logs.findLast((e) => e.message === message)?.time ?? 0;
+    expect(at("x resetting") - at(WAITS)).toBeGreaterThanOrEqual(hookTimeout - 5);
+    expect(steps(await reloading)).toEqual([
+      "y hot RACK_HOOK_FAILED",
+      "z hot RACK_HOOK_FAILED",
+      "x hot",
     ]);
+  });
+
+  test("a device doesn't wait on for a reload that leaves it alone", async () => {
+    const { created, running, state, waits, goOn } = await crashed({
+      y: {},
+      x: { needs: ["D"], calls: true },
+    });
+    await waitFor(() => waits().length === 1);
+    await created.write("devices/y.ts", part("y", { v: 2, waits: true }));
+    const reloading = running.reload();
+    await waitFor(() => state("y") === "swapping");
+    await goOn();
+    await waitFor(() => state("x") === "online");
+    expect(state("y")).toBe("swapping");
+    await created.write("go", "");
+    expect(steps(await reloading)).toEqual(["y hot"]);
+  });
+
+  test("a device for which a reload has nothing left but a version that doesn't load starts before the reload has ended", async () => {
+    const { created, running, state, waits, served, goOn } = await crashed({
+      w: {},
+      x: { needs: ["D"], calls: true },
+      y: {},
+    });
+    await waitFor(() => waits().length === 1);
+    await created.write("devices/w.ts", part("w", { v: 2, waits: true }));
+    await created.write("devices/x.ts", `throw new Error("doesn't load");`);
+    await created.write("devices/y.ts", part("y", { v: 2, stalls: true }));
+    const reloading = running.reload();
+    await waitFor(() => state("w") === "swapping");
+    await goOn();
+    await waitFor(() => served("d") === 2);
+    await created.write("stall", "");
+    await created.write("go", "");
+    await waitFor(() => state("x") === "online");
+    expect(state("y")).toBe("swapping");
+    await goOn();
+    expect(steps(await reloading)).toEqual(["w hot", "x hot RACK_SWAP_REJECTED", "y hot"]);
   });
 
   test("a host that waits for a hot-plug device starts once that one has left the rack", async () => {
@@ -918,30 +963,53 @@ describe("resets while a provider is down", () => {
       return { created, running, rec, ...asked };
     };
 
-    test("one of them starts without waiting for the others", async () => {
-      const { created, crash, reaches, served, waits } = await circle(
+    const names = ["p", "q", "x"];
+    /** The devices that the rack began to start again, in this order. */
+    const starts = (rec: Recorder) =>
+      rec.logs.flatMap(({ message }) => /^(\w+) resetting$/.exec(message)?.[1] ?? []);
+
+    test("they start one at a time, the one that failed first first, and one that fails goes behind the others", async () => {
+      const { created, rec, state, crashes, crash, waits } = await circle(
+        { calls: true },
+        { calls: true },
         { stalls: true },
-        { calls: true },
-        { calls: true },
       );
       await created.write("stall", "");
-      for (const name of ["p", "q", "x"]) await crash(name);
+      for (const name of ["x", "p", "q"]) await crash(name);
       await waitFor(() => waits().length === 2);
-      // Its instance that waits in its `powerOn`, so that its start fails while `x` is down.
-      await crash("p");
+      const before = starts(rec).length;
+      // Its instance that waits in its `powerOn`, so that it is the last one to fail.
+      await crash("x");
       await rm(join(created.dir, "stall"));
-      await waitFor(() => `${["p", "q", "x"].map(served)}` === "3,2,4");
-      expect(waits().sort()).toEqual([
-        "q waits for p before it starts again",
-        "x waits for q before it starts again",
-      ]);
-      expect([await reaches("x"), await reaches("p")]).toEqual([{ b: "q1" }, { e: "x1" }]);
+      await waitFor(() => names.every((name) => state(name) === "online"));
+      expect(starts(rec).slice(before)).toEqual(["p", "q", "x", "p", "q"]);
+      expect(names.map(crashes)).toEqual([3, 3, 3]);
+    });
+
+    test("none of them starts while the one whose turn it is waits for a device outside the circle, and all serve again once that one runs", async () => {
+      const { created, rec, state, crashes, crash, waits } = await circle(
+        { calls: true },
+        { needs: ["D"], calls: ["D"] },
+        { calls: true },
+        { d: { gives: "D", stalls: true } },
+      );
+      const before = names.map(crashes);
+      await created.write("stall", "");
+      for (const name of ["d", "q", "x", "p"]) await crash(name);
+      const waiting = (name: string) => waits().some((text) => text.startsWith(`${name} waits`));
+      await waitFor(() => names.every(waiting));
+      const count = starts(rec).length;
+      await Bun.sleep(300);
+      expect(starts(rec)).toHaveLength(count);
+      await rm(join(created.dir, "stall"));
+      await waitFor(() => names.every((name) => state(name) === "online"));
+      expect(starts(rec).slice(count)).toEqual(["q", "x", "p"]);
+      expect(names.map(crashes)).toEqual(before);
     });
 
     test("those that fail with each other's calls end faulted, and don't start for ever", async () => {
       const loops = { loops: true };
       const { created, state, crash } = await circle(loops, loops, loops);
-      const names = ["p", "q", "x"];
       const faulted = () => names.some((name) => state(name) === "faulted");
       await created.write("loop", "");
       // They can come to rest before, when none calls another one while that is down.

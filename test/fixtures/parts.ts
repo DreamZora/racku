@@ -45,10 +45,10 @@ export interface PartOptions {
   height?: number;
   cold?: boolean;
   /**
-   * Whether its `powerOn` calls each need, and a host's each of its tools, so that it fails while
-   * one doesn't answer.
+   * Whether its `powerOn` calls each need, and a host's each of its tools, or the needs of these
+   * connectors only, so that it fails while one doesn't answer.
    */
-  calls?: boolean;
+  calls?: boolean | Letter[];
   /**
    * Whether its `powerOn` waits until the app has a file `go`, for at most 10 seconds. A part that
    * waits, for this or for the end of `stall`, logs `held`.
@@ -91,6 +91,7 @@ export function part(model: string, options: PartOptions = {}): string {
     ...(host ? ["tools: every(C.Tool)"] : []),
   ];
   const wired = JSON.stringify([...needs, ...owns].map(low));
+  const { calls = false } = options;
   return `import { device, every, own } from "racku";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import * as C from "../connectors.ts";
@@ -134,7 +135,10 @@ export default device({
     }
     if (${options.fails ?? false}) throw new Error("${model}${v} fails");
     try {
-      if (${options.calls ?? false}) await call(ctx);
+      if (${calls === true}) await call(ctx);
+      for (const need of ${JSON.stringify(Array.isArray(calls) ? calls.map(low) : [])}) {
+        await ctx.ports[need].name(undefined);
+      }
     } catch (error) {
       const block = (turns) => {
         if (turns > 0) return queueMicrotask(() => block(turns - 1));

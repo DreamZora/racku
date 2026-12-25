@@ -481,8 +481,11 @@ interface Slot extends BaseSlot {
   form: Form;
   /** What the manifest, or the spec that plugged it, last gave the device. */
   declared: Declared;
-  /** The last crash that was counted, as the JSON text of its reported form. */
-  crash?: string;
+  /**
+   * The last crash, or failed start, for which a probation takes the device back, as the JSON text
+   * of its reported form.
+   */
+  crash?: string | undefined;
   /**
    * The change of the layout that runs now leaves the device out. It serves the devices wired to
    * it, and resets, until it is unplugged; while a device still uses it, or its thread is stuck,
@@ -510,6 +513,8 @@ interface Slot extends BaseSlot {
   startsServed: boolean;
   /** The providers for which its reset waits; {@link Rack.#endWaits} empties it. */
   waits: readonly string[];
+  /** When it last crashed or failed to start, by `performance.now()`. */
+  failed: number;
   /** The needs without a provider that the log has named, until they get one. */
   readonly lacks: Set<string>;
   /** Where the device sat before the change of the layout that runs now moved it. */
@@ -3899,6 +3904,7 @@ class Rack implements InstanceHost {
     } catch (error) {
       if (readable && how !== "for good") return undefined;
       this.#coming?.delete(slot.name);
+      this.#changed();
       if (slot.installed !== null && !slot.busy) slot.state = "degraded";
       const failure = this.#swapFailed(
         slot.name,
@@ -4323,7 +4329,7 @@ class Rack implements InstanceHost {
           // from going back: it goes back too, and resets from there.
           // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#as-several-devices-go-back
           if (crash !== undefined && this.#lacked(wiredOf(neo), neo.began)) {
-            await this.#goBackLate(m, neo, error);
+            await this.#goBackLate(m, neo, error, crashes.get(m.slot.name));
             started.push(m);
             continue;
           }
@@ -4351,7 +4357,7 @@ class Rack implements InstanceHost {
       // A crash while the slot was busy was counted but not reset; the reset starts now.
       // @decision .agents/decisions/261115_222025-p0-api-details.md#resets
       if ((neos.get(m.slot) as Instance).dead && m.slot.installed === null) {
-        this.#recover(m.slot, crashes.get(m.slot.name));
+        this.#recover(m.slot, crashes.has(m.slot.name) ? m.slot.crash : undefined);
       }
     }
   }
@@ -4359,14 +4365,22 @@ class Rack implements InstanceHost {
   /**
    * Gives a slot the known-good firmware of a group's fallback without an instance, since the one
    * that was to serve failed to start. A reset starts the next one, once the fallback has ended.
+   *
+   * @param crash The crash on probation after which the device goes back, if it had one.
    */
-  async #goBackLate({ slot, firmware, source }: Member, neo: Instance, error: unknown) {
+  async #goBackLate(
+    { slot, firmware, source }: Member,
+    neo: Instance,
+    error: unknown,
+    crash: string | undefined,
+  ): Promise<void> {
     await this.#end(neo, slot.name);
     fill(slot, null);
     Object.assign(slot, fieldsOf(neo, firmware, source));
     slot.state = "resetting";
     slot.crashes = [];
     this.#countCrash(slot, firmware.hash, reportedOf(error), false);
+    slot.crash = crash;
     slot.startsServed = true;
     await this.#backplane.release(slot);
   }
@@ -4512,9 +4526,16 @@ class Rack implements InstanceHost {
         // @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
         if (instance !== undefined) await this.#end(instance, m.slot.name);
         fill(m.slot, null);
-        m.slot.state = "resetting";
-        this.#countCrash(m.slot, was.fields.firmware.hash, reportedOf(error), !lacked);
-        m.slot.startsServed = true;
+        if (this.#stuckDevice(m.slot.name) !== undefined) {
+          // @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
+          m.slot.state = "faulted";
+        } else {
+          m.slot.state = "resetting";
+          this.#countCrash(m.slot, was.fields.firmware.hash, reportedOf(error), !lacked);
+          // It came for want of a provider, so a probation doesn't take the device back for it.
+          if (lacked) m.slot.crash = undefined;
+          m.slot.startsServed = true;
+        }
         await this.#backplane.release(m.slot);
       }
     }
@@ -6008,6 +6029,7 @@ class Rack implements InstanceHost {
     if (counts) slot.crashes.push(now);
     slot.crash = error;
     slot.error = error;
+    slot.failed = performance.now();
     const reset = slot.crashes.length <= CRASH_LIMIT;
     if (!reset) slot.state = "faulted";
     this.#emit({ type: "fault", device: slot.name, firmware, error, reset });
@@ -6021,9 +6043,10 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Brings back a device that is down after a crash that was counted, unless that reached the
-   * crash limit. On probation it falls back to its known-good firmware, together with the devices
-   * on the same probation; otherwise it resets from the firmware that it ran.
+   * Brings back a device that is down after a crash, or after a start of its old firmware that
+   * failed, unless it has reached the crash limit. On probation it falls back to its known-good
+   * firmware, together with the devices on the same probation; otherwise, or when that start failed
+   * for want of a provider, it resets from the firmware that it ran.
    *
    * @param fallback For a device that went back without an instance, as {@link Rack.#reset} has it.
    * @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
@@ -6154,7 +6177,7 @@ class Rack implements InstanceHost {
   /**
    * Waits, at most `hookTimeout`, until each device that one uses at its next start, and that is
    * down until a reset, a fallback, or an operation brings it back, runs again, is faulted, or has
-   * left.
+   * left, or until it is its turn; see {@link Rack.#hasTurn}.
    *
    * @returns `false` when the rack stopped, the device left, or {@link Rack.#endWaits} came first.
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
@@ -6165,15 +6188,21 @@ class Rack implements InstanceHost {
       for (;;) {
         const { name, fru } = slot;
         const next = { name, fru, wiring: this.#nextWires(slot) };
-        const coming = limit.late ? [] : this.#comingBack(next).map((other) => other.name);
-        let down: readonly string[] = coming;
-        // A reload can be to replace it too, or to turn a need of its, so it waits for the end.
-        if (down.length === 0 && this.#coming !== undefined && !limit.late) down = slot.waits;
-        if (down.some((name) => !slot.waits.includes(name))) {
-          this.#log("warn", `${slot.name} waits for ${down.join(", ")} before it starts again`);
-        }
+        let down: readonly string[] = this.#comingBack(next).map((other) => other.name);
+        // A reload that is still to replace it refuses to while it starts.
+        const held = slot.waits.length > 0 && this.#coming?.has(name) === true;
+        if (held && down.length === 0) down = slot.waits;
+        const grew = down.some((other) => !slot.waits.includes(other));
         slot.waits = down;
-        if (down.length === 0) return true;
+        if (limit.late || (!held && this.#hasTurn(slot))) {
+          slot.waits = [];
+          return true;
+        }
+        if (grew) {
+          this.#log("warn", `${name} waits for ${down.join(", ")} before it starts again`);
+          // Now that this one waits for it, it can be the turn of another one of their circle.
+          this.#changed();
+        }
         await this.#change.promise;
         if (over() || slot.waits !== down) return false;
       }
@@ -6248,15 +6277,23 @@ class Rack implements InstanceHost {
 
   /**
    * The devices that one uses and that are down until a reset, a fallback, or an operation brings
-   * them back. One that waits for the device itself isn't among them, so that no two devices wait
-   * for each other.
+   * them back.
+   */
+  #comingBack(device: Wired): Slot[] {
+    return this.#uses(device).filter(({ installed }) => installed === null);
+  }
+
+  /**
+   * Whether a device that waits is to start: it waits for none any more, or only for devices that
+   * wait for it in turn, and of that circle it is the one that failed first. So one of a circle
+   * starts at a time, and when it fails, it goes behind the others.
    *
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
    */
-  #comingBack(device: Wired): Slot[] {
-    return this.#uses(device).filter(
-      ({ installed, name }) => installed === null && !this.#waitsFor(name, device.name),
-    );
+  #hasTurn({ name, waits, failed }: Slot): boolean {
+    const circles = (other: string) => this.#awaits(other).has(name);
+    const later = (other: string) => (this.#slots.get(other)?.failed ?? 0) >= failed;
+    return waits.every(circles) && [...this.#awaits(name)].every((x) => later(x) || !circles(x));
   }
 
   /**
@@ -6283,13 +6320,13 @@ class Rack implements InstanceHost {
     return used;
   }
 
-  /** Whether the reset of a device waits for another one, directly or through others. */
-  #waitsFor(name: string, other: string): boolean {
+  /** The devices for which the reset of one waits, directly or through others. */
+  #awaits(name: string): ReadonlySet<string> {
     const awaited = new Set(this.#slots.get(name)?.waits);
     for (const next of awaited) {
       for (const further of this.#slots.get(next)?.waits ?? []) awaited.add(further);
     }
-    return awaited.has(other);
+    return awaited;
   }
 
   // ---- Reporting ----
@@ -7470,6 +7507,7 @@ function newSlot({ u, config, firmware, instance, hotplug, owner, declared }: Bo
     turned: 0,
     startsServed: false,
     waits: [],
+    failed: 0,
     lacks: new Set(),
     was: undefined,
     next: undefined,

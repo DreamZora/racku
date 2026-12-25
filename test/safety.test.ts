@@ -1758,6 +1758,36 @@ export default device({
     );
   });
 
+  // @doc docs/reference/reports.md#status
+  // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#as-several-devices-go-back
+  test("a device that crashes again before the others of its fallback have started comes back degraded with its last crash", async () => {
+    const exits = (code: number, text: string) => text.replace("exit(7)", `exit(${code})`);
+    const x = (v: number) => part("x", { v, needs: ["D", "E"], stalls: true });
+    const { created, running, results, state, crash } = await updated(
+      {
+        a: part("a", { gives: "D" }),
+        b: exits(8, part("b", { gives: "E" })),
+        x: x(1),
+      },
+      byHand(["a", "b", "x"]),
+      x(2),
+      [],
+      { a: part("a", { v: 2, gives: "E" }), b: part("b", { v: 2, gives: "D" }) },
+    );
+    expect(results).toEqual(["a cold", "b cold", "x cold"]);
+    const error = () => running.status().find(({ name }) => name === "b")?.error?.message;
+    await created.write("stall", "");
+    await crash("b");
+    await waitFor(() => state("b") === "degraded");
+    expect(error()).toEndWith("exited with code 7");
+    // Its known-good firmware, while that of `x` still starts.
+    await crash("b");
+    await rm(join(created.dir, "stall"));
+    await waitFor(() => wentBack(running).length === 3);
+    await waitFor(() => state("b") === "degraded");
+    expect(error()).toEndWith("exited with code 8");
+  });
+
   // `a` crashes as the fallback starts it, so all three run their newer versions again, of which
   // that of `x` can't start either.
   // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#as-several-devices-go-back
