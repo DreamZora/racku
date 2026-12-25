@@ -265,7 +265,7 @@ Read [Decision records](.agents/decisions/261112_035939-decision-records.md) and
 - **Comments**: state only the constraints and reasons a reader needs, never restate the code. Link to the decision when the reason is long.
 - **Errors**: use structured errors with codes that survive the backplane; every empty `catch` explains why it is empty.
 - **Temporary files**: tests remove the temporary files and directories they create promptly. When the files still have value, removal can wait, such as for a directory that later tests of the same run share, or what a failing test leaves for examination.
-- **Scratch files**: agents and scripts do not put files under `/tmp` at will, and never many or large ones. Remove each scratch file and directory as soon as its use ends, not at the end of the task; keeping a task's scratch files in one directory lets one removal clear them. `/tmp` is often held in memory, so what stays there takes memory from the whole machine.
+- **Scratch files**: worktrees, copies, downloaded tools, logs, notes, and every other file of an agent or a script that isn't part of the repository go into `.scratch/` at the repository's root, which Git ignores, such as `git worktree add --detach .scratch/wt/<name> <commit>`. Remove each scratch file and directory as soon as its use ends, not at the end of the task; keeping a task's scratch files in one directory lets one removal clear them. Agents and scripts do not put files under `/tmp` at will, and never many or large ones: it is often held in memory, so what stays there takes memory from the whole machine.
 - **Dependencies**: a new runtime dependency needs a decision first; do not add a third-party package when Bun built-ins suffice.
 - **Naming**: use the words in the glossary; do not invent synonyms.
 
@@ -275,6 +275,7 @@ Read [Decision records](.agents/decisions/261112_035939-decision-records.md) and
 - Do not rewrite the content of an `accepted` decision. Do not accept or reject a decision without its review and its `## Decision process`. Do not accept or reject a decision left for the user before the user's answer is late, as **When the user doesn't answer in time** under [Decision records](#decision-records) says, or one drafted outside the user's sessions: the user decides those.
 - Do not import device code in the rack main thread, and do not let devices import each other or hold each other's instances.
 - Do not modify or delete tests just to make them pass. A test may change only when an `accepted` decision covers the behavior change, or when it is clear that the test itself is wrong; the commit then says what was wrong and how that was shown. See [When a test may change](.agents/decisions/261118_011457-changing-tests.md).
+- Do not create, change, move, or delete anything outside this repository's directory, such as in its parent directory or in a project beside it. Everything that an agent does stays inside, as **Scratch files** under [Coding standards](#coding-standards) says. Only what the tests put into the system's temporary directory, and remove again, and what an agent's own program keeps for it, such as its memory, lie elsewhere.
 - Do not commit files unrelated to the task, such as temporary probe scripts, editor configuration, or build output.
 
 ## Repository structure
@@ -375,6 +376,7 @@ scripts/             project scripts: check-decisions.ts, the decision gate; che
 .agents/decisions/   decision records, stored flat as <YYMMDD>_<hhmmss>-<topic>.md
 .agents/trials/      trial apps that agents build from the skill and the documentation alone;
                      its README.md says how to run a round, and its .gitignore what stays out
+.scratch/            worktrees, copies, logs, and other scratch files of agents, which Git ignores
 ```
 
 - `docs/` holds user documentation only, laid out as [A README that explains racku, and complete documentation that tests hold to the code](.agents/decisions/261119_055008-documentation.md#the-documentation) decides.

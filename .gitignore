@@ -115,6 +115,9 @@ dist
 # racku runtime output (firmware bundles)
 .rack/
 
+# Worktrees, copies, logs, and other scratch files of agents
+/.scratch/
+
 # The net tool's Tauri shell: build output and generated schemas
 examples/net-tool/app/src-tauri/target/
 examples/net-tool/app/src-tauri/gen/
