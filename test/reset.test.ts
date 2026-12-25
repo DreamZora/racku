@@ -801,8 +801,15 @@ describe("resets while a provider is down", () => {
   ])(
     "a device whose need a reload turned to a port still to come, in a rack that is %s",
     (_, more) => {
-      /** @param slow Whether the new `p` or the new `q` starts for as long as there is no file `go`. */
-      const turned = async (slow: "p" | "q", options: StartOptions = {}, before = 0) => {
+      /**
+       * @param slow Whether the new `p` or the new `q` starts for as long as there is no file `go`.
+       * @param fails Whether the new `q` fails then.
+       */
+      const turned = async (
+        slow: "p" | "q",
+        options: StartOptions = {},
+        { before = 0, fails = false } = {},
+      ) => {
         const started = await crashed(
           {
             p: { gives: "E" },
@@ -818,7 +825,8 @@ describe("resets while a provider is down", () => {
         await waitFor(() => ["p", "q", "w"].every((name) => state(name) === "online"));
         await Bun.sleep(before);
         await created.write("devices/p.ts", part("p", { v: 2, gives: "B", waits: slow === "p" }));
-        await created.write("devices/q.ts", part("q", { v: 2, gives: "E", waits: slow === "q" }));
+        const q: PartOptions = { v: 2, gives: "E", waits: slow === "q", fails };
+        await created.write("devices/q.ts", part("q", q));
         const reloading = running.reload();
         await waitFor(() => rec.logs.some(({ message }) => message === "x rewired"));
         await goOn();
@@ -855,12 +863,25 @@ describe("resets while a provider is down", () => {
 
       // Its wait began before the start of the new `q`, for which the reload waits as long.
       test("waits anew after a start that fails for want of it, once hookTimeout has passed, and that start counts as no crash", async () => {
-        const x = await turned("q", { hookTimeout: 1_500 }, 500);
+        const x = await turned("q", { hookTimeout: 1_500 }, { before: 500 });
         const faults = () => x.rec.events.filter((e) => e.type === "fault" && e.device === "x");
         await waitFor(() => faults().length === 3);
         expect([x.state("q"), x.state("x"), x.crashes("x")]).toEqual(["swapping", "resetting", 0]);
         expect(x.waits().at(-1)).toBe("x waits for q before it starts again");
         await ended(x);
+      });
+
+      // The first one after `d` came back doesn't count, as after any outage.
+      test("starts at once as the reload ends without having brought it, and its failed starts count from then on", async () => {
+        const x = await turned("q", {}, { fails: true });
+        await Bun.sleep(100);
+        expect([x.state("x"), x.crashes("x")]).toEqual(["resetting", 0]);
+        await x.created.write("go", "");
+        // A scanned rack also reports `x`, whose need can't turn as the plan has it.
+        const results = steps(await x.reloading).filter((step) => !step.startsWith("x "));
+        expect(results).toEqual(["p hot", "q hot RACK_HOOK_FAILED"]);
+        await waitFor(() => x.state("x") === "faulted");
+        expect(x.crashes("x")).toBe(4);
       });
     },
   );
