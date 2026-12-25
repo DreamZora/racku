@@ -3,8 +3,6 @@
  * connectors of letters, own copies and every needs included, and that report what they reach.
  * A part fails, waits, or crashes as its test asks.
  */
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import type { RackHandle } from "racku";
 import { type Recorder, type TempApp, tempApp, waitFor } from "./app.ts";
 
@@ -46,7 +44,10 @@ export interface PartOptions {
   priority?: number;
   height?: number;
   cold?: boolean;
-  /** Whether its `powerOn` calls each need, so that it fails while one doesn't answer. */
+  /**
+   * Whether its `powerOn` calls each need, and a host's each of its tools, so that it fails while
+   * one doesn't answer.
+   */
   calls?: boolean;
   /**
    * Whether its `powerOn` waits until the app has a file `go`, for at most 10 seconds. A part that
@@ -60,6 +61,23 @@ export interface PartOptions {
   stalls?: boolean | "load";
   /** Whether its `powerOn` throws. */
   fails?: boolean;
+  /**
+   * For how many milliseconds its thread blocks, as native code does, once such a call failed. The
+   * app then has a file `blocks`.
+   */
+  blocks?: number;
+  /**
+   * Whether the rack has the error before its thread blocks, rather than none until hookTimeout. The
+   * rack can end the thread first, now and then.
+   */
+  blocksLate?: boolean;
+  /** Whether it asks each of its needs before it answers, so that a call to it fails with theirs. */
+  passes?: boolean;
+  /**
+   * Whether it calls each of its needs, and a host each of its tools, again and again while the app
+   * has a file `loop`, and crashes with the first call that fails.
+   */
+  loops?: boolean;
 }
 
 /** The device file of a part, for a directory of the app. */
@@ -74,7 +92,7 @@ export function part(model: string, options: PartOptions = {}): string {
   ];
   const wired = JSON.stringify([...needs, ...owns].map(low));
   return `import { device, every, own } from "racku";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import * as C from "../connectors.ts";
 
 const stalled = () => existsSync(import.meta.dir + "/../stall");
@@ -87,6 +105,12 @@ setInterval(() => {
   rmSync(crash);
   process.exit(7);
 }, 10).unref();
+
+const call = async (ctx) => {
+  for (const need of ${wired}) await ctx.ports[need].name(undefined);
+  const tools = ${host} ? ctx.ports.tools.list() : [];
+  for (const { name } of tools) await ctx.ports.tools.get(name).name(undefined);
+};
 
 export default device({
   model: "${model}",
@@ -109,7 +133,17 @@ export default device({
       });
     }
     if (${options.fails ?? false}) throw new Error("${model}${v} fails");
-    if (${options.calls ?? false}) for (const need of ${wired}) await ctx.ports[need].name(undefined);
+    try {
+      if (${options.calls ?? false}) await call(ctx);
+    } catch (error) {
+      const block = (turns) => {
+        if (turns > 0) return queueMicrotask(() => block(turns - 1));
+        writeFileSync(import.meta.dir + "/../blocks", "");
+        Bun.sleepSync(${options.blocks ?? 0});
+      };
+      if (${options.blocks !== undefined}) block(${options.blocksLate ? 20 : 0});
+      throw error;
+    }
     return {
       part: {
         reaches: async () => {
@@ -121,11 +155,22 @@ export default device({
           return reached;
         },
       },
-      ${port}: { name: () => ctx.slot.name + ${v} },
+      ${port}: {
+        name: async () => {
+          if (${options.passes ?? false}) await call(ctx);
+          return ctx.slot.name + ${v};
+        },
+      },
     };
   },
-  activate(ctx) {
+  activate(ctx, scope) {
     ctx.log.info("active");
+    void (async () => {
+      while (${options.loops ?? false} && !scope.signal.aborted) {
+        await Bun.sleep(5);
+        if (existsSync(import.meta.dir + "/../loop")) await call(ctx);
+      }
+    })();
   },
 });
 `;
@@ -146,12 +191,29 @@ export const parts = (app: TempApp, running: RackHandle) => ({
   sit: () => running.status().map((status) => `U${status.u} ${status.name}`),
   state: (name: string) => running.status().find((status) => status.name === name)?.state,
   crashes: (name: string) => running.status().find((status) => status.name === name)?.crashes,
+  /**
+   * How many instances of a device have served. Unlike its state, an instance counts once it is
+   * installed, from when on the devices that need it reach it, and an operation can replace it.
+   */
+  served: (name: string) =>
+    running.events().filter((e) => e.type === "power" && e.device === name && e.state === "on")
+      .length,
+  /** What the log says of devices that wait for others before they start again. */
+  waits: () =>
+    running
+      .events()
+      .flatMap((e) => (e.type === "log" && e.message.includes(" waits for ") ? [e.message] : [])),
   /** The part that answers each need, or the code of its error, and the names of its tools. */
   reaches: (name: string) => running.call(`${name}.part`, "reaches", undefined),
-  /** Ends the instance of a model, as a crash does, and returns once it exits. */
+  /** Ends the instance of a model, as a crash does, and returns once the rack has seen its end. */
   crash: async (model: string) => {
+    // A copy that an `own` need made is named after the need.
+    const crashed = new RegExp(`(^|-)${model} crashed: `);
+    const seen = () =>
+      running.events().filter((event) => event.type === "log" && crashed.test(event.message));
+    const before = seen().length;
     await app.write(`crash-${model}`, "");
-    await waitFor(() => !existsSync(join(app.dir, `crash-${model}`)));
+    await waitFor(() => seen().length > before);
   },
 });
 

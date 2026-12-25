@@ -8,7 +8,7 @@
  * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#restarts
  * @decision .agents/decisions/261116_233956-cold-swaps-and-restarts.md#contract-changes
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { type RackManifest, rack, slot } from "racku";
@@ -19,6 +19,7 @@ const startRack = useRacks();
 
 const apps: TempApp[] = [];
 afterEach(async () => {
+  setSystemTime();
   await Promise.all(apps.splice(0).map((app) => app.remove()));
 });
 
@@ -266,6 +267,115 @@ describe("a crash during a replacement that fails", () => {
     await rm(join(created.dir, "stall"));
     expect(steps(await reloading)).toEqual(["d cold RACK_HOOK_FAILED", "x cold RACK_HOOK_FAILED"]);
     await waitFor(() => state("d") === "online");
+    expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+});
+
+// The replacement stops the old instance before it starts the new one, and `d`, which `x` calls as
+// it starts, is down until the app has no file `stall`.
+// @doc docs/guides/updates.md#hot-swaps-cold-swaps-and-restarts
+// @decision .agents/decisions/261224_055131-starting-once-providers-run.md#when-the-old-firmware-doesnt-start-either
+describe("a replacement that fails while the old firmware can't start either", () => {
+  const X: PartOptions = { needs: ["D"], calls: true, cold: true };
+  const start = async (x: PartOptions, d: PartOptions = {}) => {
+    const created = await partsApp(apps, {
+      "devices/d.ts": part("d", { gives: "D", ...d }),
+      "devices/x.ts": part("x", x),
+    });
+    await created.write("go", "");
+    const { running, rec } = await startRack(
+      { slots: { 1: slot("./devices/d.ts"), 2: slot("./devices/x.ts") } },
+      { baseDir: created.dir },
+    );
+    await rm(join(created.dir, "go"));
+    await created.write("stall", "");
+    const goOn = () => rm(join(created.dir, "stall"));
+    return { created, running, rec, goOn, ...parts(created, running) };
+  };
+
+  test.each(["a restart", "a cold swap"])(
+    "%s of a device whose provider is down fails, and the device runs its old firmware again once the provider runs",
+    async (kind) => {
+      const { created, running, goOn, ...x } = await start(X, { stalls: true });
+      await x.crash("d");
+      await waitFor(() => x.state("d") === "resetting");
+      if (kind === "a cold swap") await created.write("devices/x.ts", part("x", { v: 2, ...X }));
+      const replacing = kind === "a restart" ? running.restart("x") : running.swap("x");
+      expect(await codeOf(replacing)).toBe("RACK_HOOK_FAILED");
+      await waitFor(() => x.waits().includes("x waits for d before it starts again"));
+      expect([x.state("x"), x.crashes("x")]).toEqual(["resetting", 0]);
+      await goOn();
+      await waitFor(() => x.state("x") === "online");
+      expect(await x.reaches("x")).toEqual({ d: "d1" });
+      expect(running.history("x").map(({ ok }) => ok)).toEqual([false]);
+    },
+  );
+
+  test("a device that waits for its provider waits on after a cold swap whose new firmware doesn't even load again", async () => {
+    const { created, running, goOn, state, crash, reaches, waits } = await start(X, {
+      stalls: true,
+    });
+    for (const name of ["d", "x"]) await crash(name);
+    await waitFor(() => waits().length === 1);
+    // It loads for the rack to learn what it declares, and then no more.
+    const loaded = 'import.meta.dir + "/../loaded"';
+    const once = `if (existsSync(${loaded})) throw new Error("loads once");\nawait Bun.write(${loaded}, "");\n`;
+    const source = part("x", { v: 2, ...X });
+    await created.write("devices/x.ts", source.replace("const stalled", `${once}const stalled`));
+    expect(await codeOf(running.swap("x"))).toBe("RACK_SWAP_REJECTED");
+    await waitFor(() => waits().length === 2);
+    await goOn();
+    await waitFor(() => state("x") === "online");
+    expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+
+  test("a device that is faulted stays so after a cold swap that fails, also once its crashes are long past", async () => {
+    const { created, running, state, crash, served } = await start(X);
+    for (let count = 1; count <= 4; count++) {
+      await waitFor(() => served("x") === count);
+      await crash("x");
+    }
+    expect(state("x")).toBe("faulted");
+    setSystemTime(Date.now() + 61_000);
+    await created.write("devices/x.ts", part("x", { v: 2, ...X, fails: true }));
+    expect(await codeOf(running.swap("x"))).toBe("RACK_HOOK_FAILED");
+    expect(state("x")).toBe("faulted");
+  });
+
+  test("a start of the old firmware that fails counts as no crash when the provider was down as it began", async () => {
+    const waiting: PartOptions = { needs: ["D"], cold: true, waits: true };
+    const x = await start(waiting, { stalls: true });
+    const { created, running, rec, goOn, state, crashes, crash, served, reaches } = x;
+    await crash("d");
+    await created.write("devices/x.ts", part("x", { v: 2, cold: true, fails: true }));
+    const swapping = codeOf(running.swap("x"));
+    await waitFor(() => rec.logs.some((e) => e.device === "x" && e.message === "held"));
+    await goOn();
+    await waitFor(() => served("d") === 2);
+    await crash("x");
+    expect(await swapping).toBe("RACK_HOOK_FAILED");
+    expect(crashes("x")).toBe(0);
+    await created.write("go", "");
+    await waitFor(() => state("x") === "online");
+    expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+
+  test("a device whose old firmware fails for another reason resets, up to the crash limit", async () => {
+    const x = await start({ ...X, stalls: true });
+    const { created, running, rec, goOn, state, crashes, crash, reaches } = x;
+    await created.write("devices/x.ts", part("x", { v: 2, ...X, fails: true }));
+    const swapping = codeOf(running.swap("x"));
+    const held = () =>
+      rec.logs.filter(({ device, message }) => device === "x" && message === "held");
+    // The old firmware starts again, and its instance crashes meanwhile, as do two more.
+    for (let count = 1; count <= 3; count++) {
+      await waitFor(() => held().length === count);
+      await crash("x");
+      await waitFor(() => crashes("x") === count);
+    }
+    expect(await swapping).toBe("RACK_HOOK_FAILED");
+    await goOn();
+    await waitFor(() => state("x") === "online");
     expect(await reaches("x")).toEqual({ d: "d1" });
   });
 });

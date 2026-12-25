@@ -647,11 +647,11 @@ describe("devices on probation together", () => {
         3: slot("./devices/client.ts"),
       },
     };
-    const { running } = await startRack(spec, { baseDir: created.dir, ...options });
+    const { running, rec } = await startRack(spec, { baseDir: created.dir, ...options });
     const good = firmwareOf(running);
     await created.write("connectors.ts", SECOND_CONTRACT);
     for (const [path, content] of Object.entries(update)) await created.write(path, content);
-    return { created, running, good };
+    return { created, running, rec, good };
   }
 
   /** Reloads the store and its client for the changed contract. */
@@ -860,7 +860,7 @@ describe("devices on probation together", () => {
     const pipes = await app({});
     const pipe = await blockingPipe(pipes.dir);
     try {
-      const { running, good } = await changedContract(
+      const { running, rec, good } = await changedContract(
         { watchdog: 1_000 },
         {},
         {
@@ -877,7 +877,7 @@ let asked = 0;
       );
       await replaceBoth(running);
       await running.call("client.client", "seen", undefined);
-      await waitFor(() => statusOf(running, "client")?.crashes === 1);
+      await waitFor(() => rec.logs.some(({ message }) => message.startsWith("client crashed")));
       expect(running.history().filter(({ cause }) => cause === "fallback")).toEqual([]);
       await pipe.release();
       await fellBack(running, good);
@@ -891,7 +891,7 @@ let asked = 0;
   // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
   describe("a crash of one while another resets from its known-good firmware", () => {
     async function crashBoth(options: StartOptions = {}) {
-      const { created, running, good } = await changedContract(options, {
+      const { created, running, rec, good } = await changedContract(options, {
         "devices/store.ts": heldPowerOn(STORE),
       });
       await replaceBoth(running);
@@ -905,15 +905,28 @@ let asked = 0;
       await running.call("store.count", "crash", undefined);
       await waitFor(() => existsSync(join(created.dir, "devices/holds")));
       await running.call("client.count", "crash", undefined);
-      await waitFor(() => statusOf(running, "client")?.crashes === 1);
-      return { created, running, good };
+      await waitFor(() => statusOf(running, "client")?.state === "resetting");
+      return { created, running, rec, good };
     }
 
     const fallbacks = (running: RackHandle) =>
       running.history().filter(({ cause }) => cause === "fallback");
 
-    test("takes it back alone once the reset has ended", async () => {
-      const { created, running, good } = await crashBoth();
+    // Its known-good firmware calls the store as it powers on, so it starts once that one runs.
+    // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
+    test.each([
+      ["once the reset has ended", 10_000],
+      [
+        "and starts it once the reset has ended, also when that takes longer than hookTimeout",
+        1_000,
+      ],
+    ])("takes it back alone %s", async (_, hookTimeout) => {
+      const { created, running, rec, good } = await crashBoth({ hookTimeout });
+      if (hookTimeout < 10_000) {
+        const waits = "client waits for store before it starts again";
+        await waitFor(() => rec.logs.some(({ message }) => message === waits));
+        expect([fallbacks(running), statusOf(running, "client")?.state]).toEqual([[], "resetting"]);
+      }
       await rm(join(created.dir, "devices/hold"));
       await waitFor(() => fallbacks(running).length > 0, 10_000);
       expect(fallbacks(running)).toEqual([
@@ -921,26 +934,6 @@ let asked = 0;
       ]);
       expect(firmwareOf(running)).toEqual(good);
       expect(statusOf(running, "client")?.state).toBe("degraded");
-      expect(await running.call("client.client", "seen", undefined)).toBe(
-        await running.call("store.store", "id", undefined),
-      );
-    });
-
-    // Its known-good firmware calls the store as it powers on, and each try counts as a crash.
-    test("starts it without the other when the reset lasts longer than hookTimeout, up to the crash limit", async () => {
-      const { created, running, good } = await crashBoth({ hookTimeout: 1_000 });
-      const [newest] = await waitFor(() => fallbacks(running).length > 0 && fallbacks(running));
-      expect(newest).toMatchObject({
-        device: "client",
-        to: good.client,
-        ok: false,
-        error: { code: "RACK_HOOK_FAILED" },
-      });
-      expect(newest?.error?.message).toContain("store.id: the provider is not online");
-      expect(statusOf(running, "client")?.state).toBe("faulted");
-      await rm(join(created.dir, "devices/hold"));
-      await waitFor(() => statusOf(running, "store")?.state === "online");
-      await running.restart("client");
       expect(await running.call("client.client", "seen", undefined)).toBe(
         await running.call("store.store", "id", undefined),
       );
@@ -953,18 +946,25 @@ let asked = 0;
 // @doc docs/guides/updates.md#fallback
 // @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
 describe("what a device needs after a fallback", () => {
-  /** Starts a rack of parts in `devices`, and reloads it with new versions of `x` and `others`. */
+  /**
+   * Starts a rack of parts in `devices`, and reloads it with new versions of `x` and `others`.
+   *
+   * @param more Files of the app beside the devices, by path.
+   */
   const updated = async (
     files: Record<string, string>,
     spec: RackSpec,
     x: string,
     manifests: RackSpec[] = [],
     others: Record<string, string> = {},
+    more: Record<string, string> = {},
   ) => {
-    const created = await partsApp(
-      apps,
-      Object.fromEntries(Object.entries(files).map(([name, text]) => [`devices/${name}.ts`, text])),
-    );
+    const created = await partsApp(apps, {
+      ...Object.fromEntries(
+        Object.entries(files).map(([name, text]) => [`devices/${name}.ts`, text]),
+      ),
+      ...more,
+    });
     const { running, rec } = await startRack(spec, { baseDir: created.dir, plan: false });
     for (const manifest of manifests.slice(0, -1)) await running.reload(rack("test", manifest));
     await created.write("devices/x.ts", x);
@@ -1654,6 +1654,191 @@ export default device({
     expect(wentBack(running).sort()).toEqual(["d", "x"]);
     expect(await reaches("x")).toEqual({ d: "d1" });
   });
+
+  // `a` and `b` exchange their contracts, so that `x` goes with both, and no update touches `z`,
+  // which starts for as long as the app has a file `stall`.
+  // @doc docs/guides/updates.md#fallback
+  // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#as-several-devices-go-back
+  test.each([
+    ["the device that crashed", "after it", "b", "b z"],
+    ["the device that crashed", "before it", "b", "z b"],
+    ["another one", "after the first", "x", "b z"],
+    ["another one", "before the first", "x", "z b"],
+  ])(
+    "several devices go back also where a device outside them, which %s calls as it starts, crashes %s: that one starts once the other runs",
+    async (_, __, caller, order) => {
+      const both = (v: number): Record<string, string> => ({
+        a: part("a", { v, gives: v === 1 ? "D" : "E" }),
+        b: part("b", {
+          v,
+          gives: v === 1 ? "E" : "D",
+          ...(caller === "b" ? { needs: ["B"], calls: true } : {}),
+        }),
+      });
+      const x = (v: number) =>
+        part("x", { v, needs: caller === "x" ? ["D", "E", "B"] : ["D", "E"], calls: true });
+      const { created, running, rec, results, state, crash, reaches, waits } = await updated(
+        { z: part("z", { gives: "B", stalls: true }), ...both(1), x: x(1) },
+        byHand(["z", "a", "b", "x"]),
+        x(2),
+        [],
+        both(2),
+      );
+      expect(results).toEqual(["a cold", "b cold", "x cold"]);
+      await created.write("stall", "");
+      for (const name of order.split(" ")) await crash(name);
+      await waitFor(() => wentBack(running).length === 3);
+      expect(wentBack(running).sort()).toEqual(["a", "b", "x"]);
+      const waiting = caller === "b" ? ["b waits for z", "x waits for b"] : ["x waits for z"];
+      await waitFor(() => waits().length === waiting.length);
+      expect(waits().sort()).toEqual(waiting.map((text) => `${text} before it starts again`));
+      // The crashes, and one failed start of each that waits.
+      const faults = rec.events.flatMap((e) => (e.type === "fault" ? [e.device] : []));
+      expect(faults.sort()).toEqual([...(caller === "b" ? ["b"] : []), "b", "x", "z"]);
+      expect([state("a"), state("b"), state("x")]).toEqual([
+        "online",
+        caller === "b" ? "resetting" : "degraded",
+        "resetting",
+      ]);
+      // Their crash limits count from the fallback on, and a call fails at once.
+      expect(running.status().map(({ crashes }) => crashes)).toEqual([1, 0, 0, 0]);
+      expect(await codeOf(reaches("x"))).toBe("RACK_LINK_DOWN");
+      await rm(join(created.dir, "stall"));
+      await waitFor(() => state("x") === "online");
+      const own = caller === "x" ? { b: "z1" } : {};
+      expect(await reaches("x")).toEqual({ d: "a1", e: "b1", ...own });
+      const crashed = running.status().find(({ name }) => name === "b");
+      expect(crashed).toMatchObject({ state: "degraded", error: { code: "RACK_DEVICE_FAULT" } });
+      expect(running.status().map(({ firmware, knownGood }) => firmware === knownGood)).toEqual([
+        true,
+        true,
+        true,
+        true,
+      ]);
+    },
+  );
+
+  // The rack is busy as `b` and `x` crash, and then `z`, which `x` calls as it starts.
+  // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#as-several-devices-go-back
+  test("a device that crashed too, and that starts only once a device outside them runs, comes back degraded with its own crash", async () => {
+    const x = (v: number) => part("x", { v, needs: ["D", "E", "B"], calls: true });
+    const { created, running, rec, results, state, crash, waits } = await updated(
+      {
+        z: part("z", { gives: "B", stalls: true }),
+        a: part("a", { gives: "D" }),
+        b: part("b", { gives: "E" }),
+        x: x(1),
+        w: part("w"),
+      },
+      byHand(["z", "a", "b", "x", "w"]),
+      x(2),
+      [],
+      { a: part("a", { v: 2, gives: "E" }), b: part("b", { v: 2, gives: "D" }) },
+    );
+    expect(results).toEqual(["a cold", "b cold", "x cold"]);
+    await created.write("devices/w.ts", part("w", { v: 2, waits: true }));
+    const restarting = running.restart("w");
+    await waitFor(() => rec.logs.some((e) => e.device === "w" && e.message === "held"));
+    await crash("b");
+    await crash("x");
+    await created.write("stall", "");
+    await crash("z");
+    await created.write("go", "");
+    await restarting;
+    await waitFor(() => waits().includes("x waits for z before it starts again"));
+    await rm(join(created.dir, "stall"));
+    await waitFor(() => state("x") === "degraded");
+    const crashed = running.status().filter(({ state }) => state === "degraded");
+    expect(crashed.map(({ name, error }) => [name, error?.code, error?.message])).toEqual(
+      ["b", "x"].map((name) => [
+        name,
+        "RACK_DEVICE_FAULT",
+        expect.stringMatching(new RegExp(`^${name}: `)),
+      ]),
+    );
+  });
+
+  // `a` crashes as the fallback starts it, so all three run their newer versions again, of which
+  // that of `x` can't start either.
+  // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#as-several-devices-go-back
+  test("after a fallback that failed, one of the devices whose newer version can't start while a device outside them is down starts once that one runs", async () => {
+    const x = (v: number) => part("x", { v, needs: ["D", "E", "B"], calls: true });
+    const { created, running, rec, results, state, crash, reaches, waits } = await updated(
+      {
+        z: part("z", { gives: "B", stalls: true }),
+        a: part("a", { gives: "D", stalls: true }),
+        b: part("b", { gives: "E" }),
+        x: x(1),
+      },
+      byHand(["z", "a", "b", "x"]),
+      x(2),
+      [],
+      { a: part("a", { v: 2, gives: "E" }), b: part("b", { v: 2, gives: "D" }) },
+    );
+    expect(results).toEqual(["a cold", "b cold", "x cold"]);
+    await created.write("stall", "");
+    await crash("z");
+    await crash("b");
+    await waitFor(() => rec.logs.some((e) => e.device === "a" && e.message === "held"));
+    await crash("a");
+    // It needs the one that crashed too, which resets once the fallback has failed.
+    await waitFor(() => waits().includes("x waits for b, z before it starts again"));
+    await waitFor(() => state("b") === "online");
+    expect(wentBack(running).sort()).toEqual(["a failed", "b failed", "x failed"]);
+    expect([state("a"), state("x")]).toEqual(["degraded", "resetting"]);
+    await rm(join(created.dir, "stall"));
+    await waitFor(() => state("x") === "online");
+    expect(await reaches("x")).toEqual({ d: "b2", e: "a2", b: "z1" });
+  });
+
+  // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#as-several-devices-go-back
+  test.each(["is down as that one fails to start", "was down as that one began to start"])(
+    "several devices go back also where a device outside them, which only the earlier version of one uses, %s",
+    async (moment) => {
+      const both = (v: number): Record<string, string> => ({
+        a: part("a", { v, gives: v === 1 ? "D" : "E" }),
+        b: part("b", { v, gives: v === 1 ? "E" : "D" }),
+      });
+      const { created, running, rec, results, state, crash, reaches, served } = await updated(
+        {
+          z: part("z", { gives: "B", stalls: true }),
+          ...both(1),
+          x: part("x", { needs: ["D", "E", "B"], waits: true }),
+        },
+        byHand(["z", "a", "b", "x"]),
+        part("x", { v: 2, needs: ["D", "E"] }),
+        [],
+        both(2),
+        { go: "" },
+      );
+      expect(results).toEqual(["a cold", "b cold", "x cold"]);
+      await rm(join(created.dir, "go"));
+      await created.write("stall", "");
+      const held = () =>
+        waitFor(() => rec.logs.some((e) => e.device === "x" && e.message === "held"));
+      const goOn = () => rm(join(created.dir, "stall"));
+      if (moment.startsWith("is")) {
+        await crash("b");
+        await held();
+        await crash("z");
+        await waitFor(() => state("z") === "resetting");
+      } else {
+        await crash("z");
+        await crash("b");
+        await held();
+        await goOn();
+        await waitFor(() => served("z") === 2);
+      }
+      // Its instance that the fallback starts.
+      await crash("x");
+      await waitFor(() => wentBack(running).length === 3);
+      expect(wentBack(running).sort()).toEqual(["a", "b", "x"]);
+      await created.write("go", "");
+      if (moment.startsWith("is")) await goOn();
+      await waitFor(() => state("x") === "online");
+      expect(await reaches("x")).toEqual({ d: "a1", e: "b1", b: "z1" });
+    },
+  );
 
   // @doc docs/concepts.md#the-gravity-rule
   // @doc docs/design.md#the-gravity-rule

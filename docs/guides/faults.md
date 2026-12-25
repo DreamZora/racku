@@ -4,6 +4,15 @@
 
 When a device crashes (an uncaught exception, an unhandled rejection, or `process.exit`, and for a [`chassis` device](#faults-in-native-code) also a crash in native code), its calls in flight fail with `RACK_DEVICE_FAULT` and the rack resets it from the same firmware. Calls during the reset fail with `RACK_LINK_DOWN`. In-memory state does not survive a reset, so keep state that matters in a storage device. A test makes a device crash on purpose with `injectFault()`, as [Crashes and hangs](testing.md#crashes-and-hangs) describes. After more than 3 crashes within 60 seconds, the slot is marked `faulted` until a swap succeeds. When a device's longest watchdog timeout is longer than 15 seconds, the window is four times that timeout instead, so a device that hangs after every reset reaches the limit too.
 
+A device can also be down because another one is, such as when `powerOn` calls a device that crashed about the same time:
+
+- **At once, then once the others run.** The first start after a crash comes at once, whatever else is down, so a device that can start without its provider serves again at once. When that start fails while a device that it uses is down, or the instance that started without that one crashes too, the next one waits until that device runs again. The log then says `<device> waits for <devices> before it starts again`.
+- **What a device uses** are the providers of its needs, the devices that its every needs reach, and what each of these uses in turn, since a call to that one can fail for want of it. A device that is `faulted` isn't among them, since nothing brings it back by itself.
+- **What counts.** A crash, or a start that fails, counts towards the limit only when each device that it uses has been up since that instance began to start. Otherwise the fault can be that device's, and its own crash counts for it. One that uses the crashed device in turn doesn't excuse it.
+- **What ends the wait.** The device starts again once none of the devices that it uses is down any more: each of them runs, is `faulted`, or has left the rack, or a need has another provider by then. From then on, a start that fails counts as a crash, as long as none of them goes down again. While a reload runs, the device waits on, since the reload can replace it too. When all that takes longer than `hookTimeout`, 30 s by default, the device tries again all the same, and waits anew when that fails.
+- **Meanwhile,** its slot is `resetting`, with the last failure as its error. An update of the device, such as a swap, a restart, or a reload of its changed file, replaces it at once, and an unplug takes it out of the rack. When its new instance doesn't start either, the device waits on with the firmware that it had.
+- **Devices that need each other:** all of them but one wait, so that no two wait for each other. Their crashes count, unless a device that they use beside each other was down.
+
 ## Hangs and watchdogs
 
 A device can hang without crashing: its event loop stays blocked, or one of its work loops stops making progress. Watchdogs catch both.
@@ -33,7 +42,7 @@ A device can hang without crashing: its event loop stays blocked, or one of its 
     ```
 
 - **What a bite does.** A watchdog bites between 1 and 1.25 times its timeout after its last feed.
-  - The device's calls in flight fail with `RACK_DEVICE_FAULT`, and the rack resets the device as after a crash, or falls back to its known-good firmware during probation. Bites count toward the crash limit.
+  - The device's calls in flight fail with `RACK_DEVICE_FAULT`, and the rack resets the device as after a crash, or falls back to its known-good firmware during probation. Bites count toward the crash limit as [crashes](#crashes) do.
   - The slot's error names the watchdog in its `data`: `{ watchdog: "poller", timeout: 5000 }`, or `{ watchdog: "event loop", timeout: 10000 }`.
 - **Hangs in native code.** A device blocked inside native code, such as a long SQLite query or a blocking file read, stops only when that call returns. If its thread hasn't stopped within `hookTimeout` of the bite, the thread is stuck, and the slot is `faulted` until the thread stops and a swap or restart succeeds, as [Stuck threads](#stuck-threads) describes. A [`chassis` device](#faults-in-native-code) leaves no such thread: the rack kills its process, and resets the device.
 - **Large messages of a `chassis` device.** The device's process reports every 100 ms that its loops run, and a report waits while a message crosses to or from the device. So a message that takes longer to cross than a watchdog's timeout makes the watchdog bite, though nothing hangs. Send large data as a stream, or raise the timeout, as [What crosses a process](data.md#what-crosses-a-process) describes.

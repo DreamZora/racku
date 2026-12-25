@@ -184,6 +184,8 @@ export class Instance {
   slot: string;
   /** FRU data, set after boot. */
   fru: Fru | undefined;
+  /** When its `powerOn` began, by `performance.now()`. */
+  began = Number.POSITIVE_INFINITY;
   /** `powerOn` succeeded, so `powerOff` is due. */
   poweredOn = false;
   /** `activate` succeeded and `deactivate` has not run. */

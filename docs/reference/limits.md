@@ -85,7 +85,8 @@ See [Changed plans and edited manifests](../guides/updates.md#changed-plans-and-
 
 | Bound | Value | Beyond it |
 |---|---|---|
-| Crashes, watchdog bites included | more than 3 within 60 s, or within four times the longest timeout of the device's watchdogs that the rack knows, when that is longer than 15 s | The slot is `faulted` until a swap succeeds. |
+| Crashes, watchdog bites included | more than 3 within 60 s, or within four times the longest timeout of the device's watchdogs that the rack knows, when that is longer than 15 s | The slot is `faulted` until a swap succeeds. A crash, or a start that fails, doesn't count when a device that this one uses was down meanwhile, as [Crashes](../guides/faults.md#crashes) describes. |
+| The wait of a device that couldn't start for the devices that it uses and that are down | `hookTimeout` | It tries again, and waits anew when that fails. |
 | Armed watchdogs of a device | 16 | `scope.watchdog()` throws a `RangeError`. |
 | Watchdogs that an instance arms in a second and of which the rack hears at once | 100 | The rack hears of a later one as the second ends, if it is still armed. So that one appears in `status()`, and bites, up to 1 s later, and counts only then for the window of the crash limit. While the device blocks its event loop, the rack may not hear of it, so only the watchdogs that it knows already are sure to bite. A second starts with the first watchdog that the instance arms after the last one has ended, or with those that waited for that end, which count in its 100. |
 | Fallbacks per update, a start in an executable included | 1 | |
