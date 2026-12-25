@@ -331,6 +331,25 @@ describe("a replacement that fails while the old firmware can't start either", (
     ]);
   });
 
+  test("a device whose version on probation can't start again for another reason falls back", async () => {
+    const { created, running, rec, goOn, state, crash, reaches } = await start(X);
+    const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
+    const first = firmware();
+    await goOn();
+    await created.write("devices/x.ts", part("x", { v: 2, ...X, stalls: true }));
+    await running.swap("x");
+    await created.write("stall", "");
+    await created.write("devices/x.ts", part("x", { v: 3, ...X, fails: true }));
+    const swapping = codeOf(running.swap("x"));
+    // The second version starts again, and its instance crashes meanwhile.
+    await waitFor(() => rec.logs.some((e) => e.device === "x" && e.message === "held"));
+    await crash("x");
+    expect(await swapping).toBe("RACK_HOOK_FAILED");
+    await waitFor(() => state("x") === "degraded");
+    expect([firmware(), await reaches("x")]).toEqual([first, { d: "d1" }]);
+    expect(running.history("x")[0]?.cause).toBe("fallback");
+  });
+
   test("a device that waits for its provider waits on after a cold swap whose new firmware doesn't even load again", async () => {
     const { created, running, goOn, state, crash, reaches, waits } = await start(X, {
       stalls: true,

@@ -1089,7 +1089,7 @@ class Rack implements InstanceHost {
     this.#keepGoodRun(slot, instance);
     slot.longestWatchdog = instance.longestWatchdog;
     // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
-    this.#countCrash(slot, instance.firmware.hash, error, !this.#lacked(slot, instance.began));
+    this.#countCrash(slot, instance.firmware.hash, error, !this.#lacked(slot, slot.failed));
     slot.startsServed = this.#comingBack(slot).some(({ turned }) => turned < instance.began);
     // A running swap installs its new instance, or recovers the slot when it fails.
     // @decision .agents/decisions/261115_222025-p0-api-details.md#resets
@@ -3904,7 +3904,6 @@ class Rack implements InstanceHost {
     } catch (error) {
       if (readable && how !== "for good") return undefined;
       this.#coming?.delete(slot.name);
-      this.#changed();
       if (slot.installed !== null && !slot.busy) slot.state = "degraded";
       const failure = this.#swapFailed(
         slot.name,
@@ -4521,7 +4520,7 @@ class Rack implements InstanceHost {
           error: reportedError(error),
         });
         // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#when-the-old-firmware-doesnt-start-either
-        const lacked = this.#lacked(m.slot, instance?.began);
+        const lacked = this.#lacked(m.slot, m.slot.failed);
         // Its thread would go on beside the instance that the reset starts.
         // @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
         if (instance !== undefined) await this.#end(instance, m.slot.name);
@@ -6160,7 +6159,7 @@ class Rack implements InstanceHost {
           this.#powered(instance);
           return true;
         } catch (error) {
-          const lacked = this.#lacked(slot, instance?.began);
+          const lacked = this.#lacked(slot, slot.failed);
           if (instance !== undefined) await this.#end(instance, slot.name);
           if (over()) return false;
           if (!this.#countCrash(slot, slot.firmware.hash, reportedOf(error), !lacked)) return false;
@@ -6261,17 +6260,17 @@ class Rack implements InstanceHost {
 
   /**
    * Whether a crash or a failed start of a device can have come for want of one that it uses: that
-   * one is down, or was since then. One that uses the device in turn is no reason, since it can be
-   * down for want of this one, and the two would excuse each other for ever.
+   * one is down, or was since the device last failed. One that uses the device in turn is no
+   * reason, since it can be down for want of this one, and the two would excuse each other for ever.
    *
-   * @param began When the instance began to start, by `performance.now()`.
+   * @param since When the device last failed, or began to start, by `performance.now()`.
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
    */
-  #lacked(device: Wired, began = Number.POSITIVE_INFINITY): boolean {
+  #lacked(device: Wired, since: number): boolean {
     const uses = (one: Wired) => this.#uses(one, true);
     return uses(device).some(
       (slot) =>
-        (slot.installed === null || slot.turned > began) &&
+        (slot.installed === null || slot.turned > since) &&
         !uses(slot).some(({ name }) => name === device.name),
     );
   }
