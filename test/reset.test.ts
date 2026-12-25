@@ -1078,7 +1078,7 @@ describe("resets while a provider is down", () => {
       const { created, rec, state, crashes, crash, waits } = await circle(
         { calls: true },
         { needs: ["D"], calls: ["D"] },
-        { calls: true },
+        { needs: ["D"], calls: true },
         { d: { gives: "D", stalls: true } },
       );
       const before = names.map(crashes);

@@ -383,12 +383,18 @@ describe("a replacement that fails while the old firmware can't start either", (
     expect(state("x")).toBe("faulted");
   });
 
-  test("a start of the old firmware that fails counts as no crash when the provider was down as it began", async () => {
+  test("a start of the old firmware that fails is no crash of its own when the provider was down as it began, and no reason to fall back", async () => {
     const waiting: PartOptions = { needs: ["D"], cold: true, waits: true };
     const x = await start(waiting, { stalls: true });
     const { created, running, rec, goOn, state, crashes, crash, served, reaches } = x;
+    const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
+    await created.write("go", "");
+    await created.write("devices/x.ts", part("x", { v: 2, ...waiting }));
+    await running.swap("x");
+    const second = firmware();
+    await rm(join(created.dir, "go"));
     await crash("d");
-    await created.write("devices/x.ts", part("x", { v: 2, cold: true, fails: true }));
+    await created.write("devices/x.ts", part("x", { v: 3, cold: true, fails: true }));
     const swapping = codeOf(running.swap("x"));
     await waitFor(() => rec.logs.some((e) => e.device === "x" && e.message === "held"));
     await goOn();
@@ -398,29 +404,37 @@ describe("a replacement that fails while the old firmware can't start either", (
     expect(crashes("x")).toBe(0);
     await created.write("go", "");
     await waitFor(() => state("x") === "online");
-    expect(await reaches("x")).toEqual({ d: "d1" });
+    expect([firmware(), await reaches("x")]).toEqual([second, { d: "d1" }]);
   });
 
-  test("a device whose old firmware fails for another reason resets, up to the crash limit, and only its first failure after its provider was down is free", async () => {
-    const x = await start({ ...X, stalls: true });
-    const { created, running, rec, goOn, state, crashes, crash, served, reaches } = x;
-    await crash("d");
-    await waitFor(() => served("d") === 2);
-    await created.write("devices/x.ts", part("x", { v: 2, ...X, fails: true }));
-    const swapping = codeOf(running.swap("x"));
-    const held = () =>
-      rec.logs.filter(({ device, message }) => device === "x" && message === "held");
-    // The old firmware starts again, and its instance crashes meanwhile, as do three more.
-    for (let count = 0; count <= 3; count++) {
-      await waitFor(() => held().length === count + 1);
-      await crash("x");
-      await waitFor(() => crashes("x") === count);
-    }
-    expect(await swapping).toBe("RACK_HOOK_FAILED");
-    await goOn();
-    await waitFor(() => state("x") === "online");
-    expect(await reaches("x")).toEqual({ d: "d1" });
-  });
+  test.each([
+    ["each of its failures counts", 1],
+    ["its first failure after its provider was down doesn't count, and the next ones do", 0],
+  ])(
+    "a device whose old firmware fails for another reason resets, up to the crash limit: %s",
+    async (_, first) => {
+      const x = await start({ ...X, stalls: true });
+      const { created, running, rec, goOn, state, crashes, crash, served, reaches } = x;
+      if (first === 0) {
+        await crash("d");
+        await waitFor(() => served("d") === 2);
+      }
+      await created.write("devices/x.ts", part("x", { v: 2, ...X, fails: true }));
+      const swapping = codeOf(running.swap("x"));
+      const held = () =>
+        rec.logs.filter(({ device, message }) => device === "x" && message === "held");
+      // The old firmware starts again, and its instance crashes meanwhile, as do the next ones.
+      for (let count = first; count <= 3; count++) {
+        await waitFor(() => held().length === count - first + 1);
+        await crash("x");
+        await waitFor(() => crashes("x") === count);
+      }
+      expect(await swapping).toBe("RACK_HOOK_FAILED");
+      await goOn();
+      await waitFor(() => state("x") === "online");
+      expect(await reaches("x")).toEqual({ d: "d1" });
+    },
+  );
 });
 
 // @doc docs/guides/updates.md#hot-swaps-cold-swaps-and-restarts

@@ -515,7 +515,7 @@ interface Slot extends BaseSlot {
   waits: readonly string[];
   /** When it last crashed or failed to start, or else came into the rack, by `performance.now()`. */
   failed: number;
-  /** When the start of the instance that did so last began, by `performance.now()`. */
+  /** When the instance that did so last began its `powerOn`; see {@link Instance.began}. */
   tried: number;
   /** The needs without a provider that the log has named, until they get one. */
   readonly lacks: Set<string>;
@@ -6033,7 +6033,7 @@ class Rack implements InstanceHost {
     slot.crash = error;
     slot.error = error;
     slot.failed = performance.now();
-    slot.tried = Math.min(instance?.began ?? slot.failed, slot.failed);
+    slot.tried = instance?.began ?? Number.POSITIVE_INFINITY;
     const reset = slot.crashes.length <= CRASH_LIMIT;
     if (!reset) slot.state = "faulted";
     const { hash: firmware } = instance?.firmware ?? slot.firmware;
@@ -6303,10 +6303,10 @@ class Rack implements InstanceHost {
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
    */
   #hasTurn(slot: Slot): boolean {
-    const renewed = ({ wiring, tried }: Slot) =>
-      [...wiring.values()].some(({ provider }) => {
-        const { installed = null, turned = 0 } = this.#slots.get(provider) ?? {};
-        return installed !== null && turned > tried;
+    const renewed = (one: Slot) =>
+      this.#providers(one).some((name) => {
+        const { installed = null, turned = 0 } = this.#slots.get(name) ?? {};
+        return installed !== null && turned > one.tried;
       });
     const mine = renewed(slot);
     return [...this.#awaits(slot.name)].every((name) => {
@@ -6318,29 +6318,30 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * The devices that one uses, but for those that are faulted: its providers, the devices that its
-   * every needs reach, and what each of these that runs uses in turn, since a call to that one can
-   * fail for want of it.
+   * The devices that one uses, but for those that are faulted: its providers, and what each of
+   * these that runs uses in turn, since a call to that one can fail for want of it.
    *
    * @param pastDown Whether also what those use that are down.
    * @returns Each of them with the names of what it uses itself, or with none where that wasn't
    *   followed.
    */
   #uses(device: Wired, pastDown = false): ReadonlyMap<Slot, readonly string[]> {
-    const providersOf = (one: Wired) =>
-      [...this.#used(one), ...this.#everyOf({ slot: one.name, fru: one.fru }).wires.values()].map(
-        ({ provider }) => provider,
-      );
     const used = new Map<Slot, readonly string[]>();
-    const names = new Set(providersOf(device));
+    const names = new Set(this.#providers(device));
     for (const name of names) {
       const slot = this.#slots.get(name);
       if (slot === undefined || slot.state === "faulted" || name === device.name) continue;
-      const providers = pastDown || slot.installed !== null ? providersOf(slot) : [];
+      const providers = pastDown || slot.installed !== null ? this.#providers(slot) : [];
       used.set(slot, providers);
       for (const next of providers) names.add(next);
     }
     return used;
+  }
+
+  /** The providers of a device's needs, and the devices that its every needs reach. */
+  #providers(device: Wired): string[] {
+    const { wires } = this.#everyOf({ slot: device.name, fru: device.fru });
+    return [...this.#used(device), ...wires.values()].map(({ provider }) => provider);
   }
 
   /** The devices for which the reset of one waits, directly or through others. */
