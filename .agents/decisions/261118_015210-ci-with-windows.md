@@ -53,7 +53,7 @@ Status: accepted
   - It runs on `push` to `main` and on `workflow_dispatch`.
   - Its concurrency group is `check-${{ github.ref }}`, with `cancel-in-progress`.
   - It pins `actions/checkout` v7.0.1 and `oven-sh/setup-bun` v2.2.0 by commit hash.
-- Since 2026-12-23, [The chassis passes run in CI jobs of their own](261222_235446-chassis-passes-in-jobs-of-their-own.md#jobs) comes first where they differ, on the jobs, their steps, and their bounds: three more jobs, on Linux, on Windows, and on Linux with the latest Bun, run the suites again with `chassis` devices, and the macOS job does so after `bun test`. Each job's bound is 30 minutes, by [Each CI job ends after 30 minutes](261223_200830-ci-jobs-end-after-30-minutes.md#decision).
+- Since 2026-12-23, [The chassis passes run in CI jobs of their own](261222_235446-chassis-passes-in-jobs-of-their-own.md#jobs) comes first where they differ, on the jobs, their steps, and their bounds: three more jobs, on Linux, on Windows, and on Linux with the latest Bun, run the suites again with `chassis` devices, and the macOS job does so after `bun test`. Each job's bound is 45 minutes since 2026-12-24, by [Each CI job ends after 45 minutes](261224_201424-ci-jobs-end-after-45-minutes.md#decision).
 - `test/control.test.ts` skips the Unix socket tests and the file-mode check on Windows. Its test of the Windows defaults runs only on Windows.
 - `CONTROL_DIR` in `test/fixtures/app.ts` sits in `/tmp` outside Windows, which keeps the test sockets within the 103 characters that macOS allows.
 

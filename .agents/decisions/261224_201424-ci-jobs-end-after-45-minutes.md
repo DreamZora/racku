@@ -74,3 +74,7 @@ A job that hangs now ends 15 minutes later. A runner that never comes leaves its
 - **Open questions:** none.
 - **Not checked:** the times of the jobs with the next build, a projection from the workstation's to GitHub's runners. The last one by this method fell short: it gave macOS's job about 24 minutes, and the job took 26 min 4 s.
 - **Accepted by the Agent, 2026-12-24**, by [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md#who-accepts). It follows round 1, whose reviewer accepted the decision after changes of wording, which were made. The grounds: macOS's job took 26 of its 30 minutes, and the next build adds to it; the bound also has to hold a job whose tests fail after long waits, and such a job took 1.65 times as long on Windows; and a second macOS job would fail more runs than it saves, since GitHub gave the one of today no runner at first in six of fourteen runs.
+
+## Implementation
+
+- Built on 2026-12-24: `timeout-minutes: 45` in each of the seven jobs of `.github/workflows/check.yml`, and `test/test-chassis.test.ts`, whose `describe` "CI" holds each job to it.

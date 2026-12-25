@@ -1,6 +1,6 @@
 # Decision: Each CI job ends after 30 minutes instead of 20, and macOS's chassis pass stays in its job
 
-Status: accepted
+Status: superseded — replaced by [Each CI job ends after 45 minutes, a job whose time passes 35 on main gets a decision, and macOS's chassis pass stays in its job](261224_201424-ci-jobs-end-after-45-minutes.md)
 
 ## Background
 

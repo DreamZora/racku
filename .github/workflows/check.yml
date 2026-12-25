@@ -3,8 +3,8 @@
 # .agents/decisions/261119_054816-versions-and-bun.md decides, in the jobs that
 # .agents/decisions/261222_235446-chassis-passes-in-jobs-of-their-own.md decides: the passes of the
 # parity run, bun run test:chassis, have jobs of their own, but for macOS's. The second step of a
-# job runs when its first failed too, so that one run shows both. Each job ends after 30 minutes, as
-# .agents/decisions/261223_200830-ci-jobs-end-after-30-minutes.md decides.
+# job runs when its first failed too, so that one run shows both. Each job ends after 45 minutes, as
+# .agents/decisions/261224_201424-ci-jobs-end-after-45-minutes.md decides.
 name: check
 
 on:
@@ -29,7 +29,7 @@ jobs:
   linux:
     name: Linux
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -44,7 +44,7 @@ jobs:
   linux-chassis:
     name: Linux, chassis
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,7 +61,7 @@ jobs:
   macos:
     name: macOS
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -78,7 +78,7 @@ jobs:
   windows:
     name: Windows
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,7 +93,7 @@ jobs:
   windows-chassis:
     name: Windows, chassis
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,7 +109,7 @@ jobs:
   linux-latest:
     name: Linux, latest Bun
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -124,7 +124,7 @@ jobs:
   linux-latest-chassis:
     name: Linux, latest Bun, chassis
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
