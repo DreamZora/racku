@@ -421,6 +421,42 @@ async function held() {
     ]);
   });
 
+  // Its thread blocks until it crashes, so the rack still waits for it to answer that it serves.
+  test("a fallback brings the device back also when its known-good instance crashes once while the rack installs it", async () => {
+    const snapshot = "snapshot: () => ({ n }),";
+    const activate = `activate() {
+    const trips = import.meta.dir + "/trips";
+    if (!existsSync(trips)) return;
+    rmSync(trips);
+    setImmediate(() => {
+      Bun.sleepSync(100);
+      throw new Error("trips once");
+    });
+  },`;
+    const good = counter("v1").replace(snapshot, `${activate}\n  ${snapshot}`);
+    const created = await app({
+      "devices/base.ts": BASE,
+      "devices/counter.ts": `import { existsSync, rmSync } from "node:fs";\n${good}`,
+    });
+    const { running } = await startRack(COUNTER_RACK, { baseDir: created.dir });
+    const v1 = counterStatus(running)?.firmware;
+    await created.write("devices/counter.ts", counter("v2"));
+    await running.reload();
+    const v2 = counterStatus(running)?.firmware;
+    await created.write("devices/trips", "");
+    await running.call("counter.count", "crash", undefined);
+    await waitFor(() => {
+      const { crashes, state } = counterStatus(running) as SlotStatus;
+      return crashes === 2 && ["online", "degraded"].includes(state);
+    });
+    const newest = await waitFor(() => {
+      const [record] = running.history("counter");
+      return record?.cause === "fallback" && record;
+    });
+    expect(newest).toMatchObject({ from: v2, to: v1, ok: true });
+    expect(await inc(running)).toEqual({ n: 1, version: "v1" });
+  });
+
   test("a fallback reports the slot degraded, with the crash, from the moment the known-good instance is installed", async () => {
     const created = await app({ "devices/base.ts": BASE, "devices/counter.ts": counter("v1") });
     const { running } = await startRack(COUNTER_RACK, { baseDir: created.dir });

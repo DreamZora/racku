@@ -388,9 +388,13 @@ describe("a replacement that fails while the old firmware can't start either", (
     });
     const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
     const first = firmware();
-    // It serves only once.
+    // It serves only once. Later, its thread blocks until it crashes, so the rack still waits for it
+    // to answer that it serves.
     const served = 'import.meta.dir + "/../served"';
-    const boom = 'setImmediate(() => {\n      throw new Error("serves once");\n    })';
+    const boom = `setImmediate(() => {
+      Bun.sleepSync(100);
+      throw new Error("serves once");
+    })`;
     const once = `if (existsSync(${served})) ${boom};\n    writeFileSync(${served}, "");`;
     const source = part("x", { v: 2, ...X });
     const active = 'ctx.log.info("active");';
