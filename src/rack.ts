@@ -513,7 +513,7 @@ interface Slot extends BaseSlot {
   startsServed: boolean;
   /** The providers for which its reset waits; {@link Rack.#endWaits} empties it. */
   waits: readonly string[];
-  /** When it last crashed or failed to start, by `performance.now()`. */
+  /** When it last crashed or failed to start, or else came into the rack, by `performance.now()`. */
   failed: number;
   /** The needs without a provider that the log has named, until they get one. */
   readonly lacks: Set<string>;
@@ -6260,10 +6260,11 @@ class Rack implements InstanceHost {
 
   /**
    * Whether a crash or a failed start of a device can have come for want of one that it uses: that
-   * one is down, or was since the device last failed. One that uses the device in turn is no
-   * reason, since it can be down for want of this one, and the two would excuse each other for ever.
+   * one is down, or was since a moment, such as the last failure of the device. One that uses the
+   * device in turn is no reason, since it can be down for want of this one, and the two would excuse
+   * each other for ever.
    *
-   * @param since When the device last failed, or began to start, by `performance.now()`.
+   * @param since That moment, by `performance.now()`.
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
    */
   #lacked(device: Wired, since: number): boolean {
@@ -7509,7 +7510,7 @@ function newSlot({ u, config, firmware, instance, hotplug, owner, declared }: Bo
     turned: 0,
     startsServed: false,
     waits: [],
-    failed: 0,
+    failed: Math.min(instance.began, performance.now()),
     lacks: new Set(),
     was: undefined,
     next: undefined,

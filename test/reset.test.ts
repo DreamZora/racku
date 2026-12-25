@@ -541,6 +541,14 @@ describe("resets while a provider is down", () => {
     expect(crashes("x")).toBe(1);
   });
 
+  test("a crash counts of a device that came into the rack after its provider had crashed and served again", async () => {
+    const { created, running, again } = await placed({ d: { gives: "D" } });
+    await again("d");
+    await created.write("devices/x.ts", part("x", { needs: ["D"] }));
+    await running.plug(2, slot("./devices/x.ts"));
+    expect(await again("x")).toBe(1);
+  });
+
   test("a hot swap of a provider keeps it up, so a crash after it counts, and one after a cold swap doesn't", async () => {
     const { created, running, again } = await placed({ d: { gives: "D" }, x: { needs: ["D"] } });
     await created.write("devices/d.ts", part("d", { v: 2, gives: "D" }));
