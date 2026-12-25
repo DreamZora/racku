@@ -401,16 +401,18 @@ describe("a replacement that fails while the old firmware can't start either", (
     expect(await reaches("x")).toEqual({ d: "d1" });
   });
 
-  test("a device whose old firmware fails for another reason resets, up to the crash limit", async () => {
+  test("a device whose old firmware fails for another reason resets, up to the crash limit, and only its first failure after its provider was down is free", async () => {
     const x = await start({ ...X, stalls: true });
-    const { created, running, rec, goOn, state, crashes, crash, reaches } = x;
+    const { created, running, rec, goOn, state, crashes, crash, served, reaches } = x;
+    await crash("d");
+    await waitFor(() => served("d") === 2);
     await created.write("devices/x.ts", part("x", { v: 2, ...X, fails: true }));
     const swapping = codeOf(running.swap("x"));
     const held = () =>
       rec.logs.filter(({ device, message }) => device === "x" && message === "held");
-    // The old firmware starts again, and its instance crashes meanwhile, as do two more.
-    for (let count = 1; count <= 3; count++) {
-      await waitFor(() => held().length === count);
+    // The old firmware starts again, and its instance crashes meanwhile, as do three more.
+    for (let count = 0; count <= 3; count++) {
+      await waitFor(() => held().length === count + 1);
       await crash("x");
       await waitFor(() => crashes("x") === count);
     }
