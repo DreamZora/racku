@@ -71,6 +71,11 @@ export interface PartOptions {
    * rack can end the thread first, now and then.
    */
   blocksLate?: boolean;
+  /**
+   * For how many milliseconds its `powerOn` goes on once such a call failed, without blocking its
+   * thread. The app then has a file `lingers`.
+   */
+  lingers?: number;
   /** Whether it asks each of its needs before it answers, so that a call to it fails with theirs. */
   passes?: boolean;
   /**
@@ -146,6 +151,10 @@ export default device({
         Bun.sleepSync(${options.blocks ?? 0});
       };
       if (${options.blocks !== undefined}) block(${options.blocksLate ? 20 : 0});
+      if (${options.lingers !== undefined}) {
+        writeFileSync(import.meta.dir + "/../lingers", "");
+        await Bun.sleep(${options.lingers ?? 0});
+      }
       throw error;
     }
     return {

@@ -6248,7 +6248,9 @@ class Rack implements InstanceHost {
     if (this.#coming === undefined) return false;
     if (this.#coming.has(slot.name)) return true;
     if (slot.next === undefined) {
-      // Without a layout to reach, a reload turns only the needs whose port a replacement takes away.
+      // Without a layout to reach, a reload turns only the needs whose port a replacement takes away,
+      // and, as it ends, those without a provider, whose port a replacement can be still to bring.
+      if (this.#lacking(slot).length > 0) return true;
       return this.#used(slot).some(({ info, provider, port }) => {
         const coming = this.#comingFru(provider);
         return coming !== undefined && !fits(coming.provides[port], info);

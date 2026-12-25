@@ -802,6 +802,38 @@ describe("resets while a provider is down", () => {
     },
   );
 
+  // The new `x` does without `p`, which leaves, and goes back to the old one, whose need of `E` then
+  // has no provider. The new `q` gives `E`, which that need gets as the reload ends.
+  test("a device waits on while a reload without a manifest is still to bring a port for a need of its that has no provider", async () => {
+    const created = await partsApp(apps, {
+      "devices/d.ts": part("d", { gives: "D", stalls: true }),
+      "devices/p.ts": part("p", { gives: "E" }),
+      "devices/q.ts": part("q", { gives: "B" }),
+      "devices/x.ts": part("x", { needs: ["D", "E"], calls: true }),
+    });
+    const { running } = await startRack(byHand(["d", "p", "q", "x"]), { baseDir: created.dir });
+    const { state, crash, crashes, reaches, waits } = parts(created, running);
+    await created.write("devices/x.ts", part("x", { v: 2, needs: ["D"] }));
+    const without = rack("test", byHand(["d", "q", "x"]));
+    expect(steps(await running.reload(without))).toEqual(["x hot", "p unplug"]);
+    await created.write("stall", "");
+    for (const name of ["d", "x"]) await crash(name);
+    await waitFor(() => waits().length === 1);
+    await created.write("devices/x.ts", part("x", { needs: ["D", "E"], calls: true }));
+    await created.write("devices/q.ts", part("q", { v: 2, gives: "E", waits: true }));
+    const reloading = running.reload();
+    await waitFor(() => state("q") === "swapping");
+    await rm(join(created.dir, "stall"));
+    await waitFor(() => state("d") === "online");
+    // For longer than the starts up to the crash limit take.
+    await Bun.sleep(300);
+    expect([state("q"), state("x"), crashes("x")]).toEqual(["swapping", "resetting", 0]);
+    await created.write("go", "");
+    expect(steps(await reloading)).toEqual(["q hot"]);
+    await waitFor(() => state("x") === "degraded");
+    expect(await reaches("x")).toEqual({ d: "d1", e: "q2" });
+  });
+
   // The first reload is to turn a need of `x` from `p` to `q`, whose new version fails, so `x` keeps
   // `p`. The second one has no manifest, so it turns nothing.
   test("a device doesn't wait on for a need that a reload failed to turn before, while another one that turns nothing runs", async () => {
@@ -937,11 +969,12 @@ describe("resets while a provider is down", () => {
     },
   );
 
-  // The new `x` runs, a swap of it fails while `d` is down, and `p` and `q` exchange what they give.
+  // The new `x` runs, a swap of it fails while `d` is down, and `p` and `q` exchange what they give. In
+  // the second case, its thread doesn't block, since the hot swap of `q` would wait for that.
   // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#when-the-old-firmware-doesnt-start-either
   test.each<[string, PartOptions]>([
     ["", {}],
-    [", also when its start fails only once the port is there", { blocks: 400 }],
+    [", also when its start fails only once the port is there", { lingers: 400 }],
   ])(
     "a device on probation doesn't fall back for want of a port that a reload is still to bring%s",
     async (_, late) => {
@@ -971,13 +1004,13 @@ describe("resets while a provider is down", () => {
       await created.write("devices/x.ts", part("x", x));
       await created.write("devices/p.ts", part("p", { v: 2, gives: "B" }));
       await created.write("devices/q.ts", part("q", { v: 2, gives: "E", waits: true }));
-      await rm(join(created.dir, "blocks"), { force: true });
+      await rm(join(created.dir, "lingers"), { force: true });
       const reloading = running.reload();
       await waitFor(() => rec.logs.some(({ message }) => message === "x rewired"));
       await rm(join(created.dir, "stall"));
       // The start that failed as the swap did, and the one once hookTimeout has passed.
       const faults = () => rec.events.filter((e) => e.type === "fault" && e.device === "x");
-      if (late.blocks) await waitFor(() => existsSync(join(created.dir, "blocks")));
+      if (late.lingers) await waitFor(() => existsSync(join(created.dir, "lingers")));
       else await waitFor(() => faults().length === 2);
       expect([state("d"), state("q"), state("x")]).toEqual(["online", "swapping", "resetting"]);
       await created.write("go", "");
@@ -990,7 +1023,7 @@ describe("resets while a provider is down", () => {
         (e) => e.type === "log" && e.device === "q" && e.message === "active",
       );
       const failed = events.findLastIndex((e) => e.type === "fault" && e.device === "x");
-      expect(failed > port).toBe(late.blocks !== undefined);
+      expect(failed > port).toBe(late.lingers !== undefined);
     },
   );
 
