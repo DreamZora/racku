@@ -50,6 +50,7 @@ import {
   WINDOWS,
   waitFor,
 } from "./fixtures/app.ts";
+import { part, parts, partsApp, steps } from "./fixtures/parts.ts";
 import { type BlockingPipe, blockingPipe } from "./fixtures/pipe.ts";
 import { endOwned, NON_BUN, type Owned } from "./fixtures/processes.ts";
 
@@ -2085,6 +2086,36 @@ describe("stuck instances", () => {
       expect(running.status()[0]).toMatchObject({ state: "online", form: "chassis" });
       expect(await running.call("nat.native", "echo", "again")).toBe("again");
     });
+  });
+
+  // @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
+  // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
+  test("devices that fall back together after a crash of a chassis one start only once no process of its group runs any more", async () => {
+    const apps: TempApp[] = [];
+    await withBridge("RACKU_TEST_HOLD_ENDED", false, async (held) => {
+      const created = await partsApp(apps, {
+        "devices/p.ts": part("p", { gives: "D" }),
+        "devices/x.ts": part("x", { needs: ["D"] }),
+      });
+      const chassis = slot("./devices/p.ts", { form: "chassis" });
+      const { running } = await startRack(
+        { slots: { 1: chassis, 2: slot("./devices/x.ts", { form: "sled" }) } },
+        { baseDir: created.dir },
+      );
+      const { state, crash, reaches } = parts(created, running);
+      await created.write("devices/p.ts", part("p", { v: 2, gives: "D2" }));
+      await created.write("devices/x.ts", part("x", { v: 2, needs: ["D2"] }));
+      expect(steps(await running.reload())).toEqual(["p cold", "x cold"]);
+      await Bun.write(held, "held");
+      await crash("p");
+      await waitFor(() => state("p") === "swapping");
+      // For longer than the devices take to start.
+      await Bun.sleep(500);
+      expect([state("p"), state("x")]).toEqual(["swapping", "swapping"]);
+      await rm(held);
+      await waitFor(() => state("p") === "degraded" && state("x") === "online");
+      expect(await reaches("x")).toEqual({ d: "p1" });
+    }).finally(() => Promise.all(apps.map((app) => app.remove())));
   });
 
   test("a chassis device whose process is stuck as a manifest leaves it out goes above the others until the process ends, and a later reload unplugs it", async () => {

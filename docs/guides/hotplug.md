@@ -215,7 +215,7 @@ A file that is left out runs no instance, and the log says why, while the rest o
 | The rack has no room for it | The hot-plug devices that come last in the order of placement are left out. |
 | `powerOn` or `selfTest` fails, or it crashes while the rack starts | It is ended and left out, with its copies, and the rack starts without it. Its slots stay empty until the next reload. |
 | It fails to plug at a reload | The reload reports it, and it is left out, with its copies. |
-| It crashes or hangs while it runs | It is reset, as any device is. Calls to it fail with `RACK_LINK_DOWN` meanwhile, and calls to the other devices of an every need go on. |
+| It crashes or hangs while it runs | It is reset, as any device is. Calls to it fail with `RACK_LINK_DOWN` meanwhile, and calls to the other devices of an every need go on. A host whose own start fails meanwhile starts again once the device runs, as [Crashes](faults.md#crashes) describes. |
 | It is slow | Calls to it reach `queueLimit` and fail with `RACK_OVERLOADED`, while each other device of an every need has its own bound. |
 | Its file changes, and the new version doesn't build or load | The running instance keeps its firmware, `degraded`, as any device does at a failed reload. |
 | A file is still being written when the watch's reload reads it | It is left out, or its running instance keeps its firmware, until the write that ends starts another reload. |

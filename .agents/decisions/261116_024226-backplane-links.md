@@ -240,6 +240,7 @@ Carried over from the earlier backplane protocol decision; measured on 2026-11-1
   | String, 1 MB | `v.unknown()` | 124 → 73 | 27,199 → 35,273 | 0 |
 
   With valibot schemas, pipelined throughput is now bound by validation in the provider's Worker rather than by copies.
+- **A device whose provider is down**, since 2026-12-25, by [the decision on starting once providers run](261224_055131-starting-once-providers-run.md), which comes first over [Faults and resets](#faults-and-resets) there: a crash, or a start that fails, counts toward the crash limit only when each device that this one uses has been up since this one last failed, or came into the rack. After a start that failed, and after a crash of an instance that had started without one that is down still, the next start waits for it, at most `hookTimeout`.
 
 ## Confirmation
 

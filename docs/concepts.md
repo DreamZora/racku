@@ -83,7 +83,7 @@ If a step fails, the device goes back to its old firmware. `rack dev` swaps each
 
 The rack contains a fault to the device that has it, and recovers along a defined path:
 
-- A device that **crashes** is reset from the same firmware. One that crashes more than 3 times within 60 seconds is marked `faulted`, until a swap succeeds.
+- A device that **crashes** is reset from the same firmware. When it can't start while a device that it uses is down, it starts again once that one runs. One that crashes more than 3 times within 60 seconds is marked `faulted`, until a swap succeeds.
 - A device that **hangs** is caught by a watchdog: the rack's own on its event loop, or one the device feeds from a work loop. A bite resets the device as a crash does.
 - A thread **stuck** in native code can't be stopped. The rack waits for it within bounds, and starts no second instance of the device meanwhile.
 - A **crash in native code** ends the rack's process, with every device. A `chassis` device keeps such a crash, and such a hang, in a child process of its own, which the rack can end at any moment.

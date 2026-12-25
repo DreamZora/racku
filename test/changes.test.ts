@@ -1721,25 +1721,26 @@ export default device({
     );
 
     // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
-    test.each([
-      ["goes back alone", ["b", "x"]],
-      ["resets, since the update left it alone", ["b"]],
+    test.each<[string, "x" | "y", string[]]>([
+      ["goes back alone", "x", ["b", "x"]],
+      ["resets, since the update left it alone", "x", ["b"]],
+      ["resets, and uses nothing else of that provider", "y", ["b"]],
     ])(
       `a device that %s, and whose new provider crashes as it starts, starts with the one that it had before, in a rack ${kind}`,
-      async (_, updated) => {
+      async (_, user, updated) => {
         const wires = (provider: string): Wires => [
-          ["x.d", `${provider}.d`],
-          ["y.d", "a.d"],
+          ["x.d", user === "x" ? `${provider}.d` : "a.d"],
+          ["y.d", user === "y" ? `${provider}.d` : "a.d"],
         ];
-        // Once the app has a file `armed`, `x` has its provider crash as it starts, and calls it then.
+        // Once the app has a file `armed`, it has its provider crash as it starts, and calls it then.
         const calls = `if (existsSync(import.meta.dir + "/../armed")) {
       writeFileSync(import.meta.dir + "/../crash", "");
       await Bun.sleep(50);
     }
     await ctx.ports.d.inc(undefined);`;
         const before = { a: "d", b: "e" };
-        const started = await startWith(kind, before, wires("a"), 60_000, { x: calls });
-        const { created, running, serving, state } = started;
+        const started = await startWith(kind, before, wires("a"), 60_000, { [user]: calls });
+        const { created, running, rec, serving, state } = started;
         const after = await edit(created, kind, { a: "d", b: "e d" }, wires("b"), { b: ENDS });
         if (updated.includes("x")) {
           await created.write("devices/x.ts", consumer("x", { ...USERS.x, again: "E" }));
@@ -1747,13 +1748,17 @@ export default device({
         expect(summary(await running.reload(rack("test", after)))).toEqual(
           updated.map((name) => [name, "hot", null]),
         );
-        expect(await serving()).toEqual(["b", "b", "a"]);
+        expect(await serving()).toEqual(user === "x" ? ["b", "b", "a"] : ["a", "b", "b"]);
         await created.write("armed", "");
-        await running.injectFault("x", "crash");
+        await running.injectFault(user, "crash");
         await waitFor(() => running.history("b")[0]?.cause === "fallback");
+        await waitFor(() => state(user) === (updated.includes(user) ? "degraded" : "online"));
         await ended(running);
-        expect([state("b"), state("x")]).toEqual(["degraded", updated[1] ? "degraded" : "online"]);
+        expect(state("b")).toBe("degraded");
         expect(await serving()).toEqual(["a", "b", "a"]);
+        // `x` uses `b` for another need, so its next start waits for that one.
+        const waits = rec.logs.flatMap(({ message: m }) => (m.includes(" waits for ") ? [m] : []));
+        expect(waits).toEqual(user === "x" ? ["x waits for b before it starts again"] : []);
       },
     );
 
@@ -2942,6 +2947,41 @@ while (existsSync(import.meta.dir + "/../loading")) await Bun.sleep(5);
         expect(state("x")).toBe("faulted");
         await canStart();
         expect(summary(await running.restart("x"))).toEqual([["x", "restart", null]]);
+        expect(await serving()).toEqual(expected);
+        expect(await running.reload(manifest)).toEqual([]);
+      },
+    );
+  }
+
+  // `x` waits for `b`, which nothing of the edits touches.
+  for (const kind of KINDS) {
+    test.each([
+      ["moves to a new device", { a: "d", b: "e" }, { a: "", b: "e", c: "d" }, ["c", "b", "c"]],
+      ["gets another port", { a: "d", b: "e" }, { a: "store:d", b: "e" }, ["a", "b", "a"]],
+    ] satisfies Edit[])(
+      `a contract that %s doesn't wait for a user whose reset waits for another device, and which then starts with its new provider, in a rack ${kind}`,
+      async (_, before, after, expected) => {
+        const first = { b: STALLS, x: "await ctx.ports.e.inc(undefined);" };
+        const started = await startWith(kind, before, undefined, 0, first);
+        const { created, running, rec, serving, state } = started;
+        await created.write("stall", "");
+        for (const name of ["b", "x"]) await running.injectFault(name, "crash");
+        const waits = "x waits for b before it starts again";
+        await waitFor(() => rec.logs.some(({ message }) => message === waits));
+        // With an `a` that doesn't start, the reload fails, and `x` waits on.
+        const failing = { ...after, a: `${after.a}!` };
+        const spec = await edit(created, kind, failing, undefined, first);
+        const failed = await running.reload(rack("test", spec));
+        expect(failed.find(({ device }) => device === "a")?.error?.code).toBe("RACK_HOOK_FAILED");
+        expect(state("x")).toBe("resetting");
+        await edit(created, kind, after, undefined, first);
+        const manifest = rack("test", spec);
+        const results = await running.reload(manifest);
+        expect(results.filter((result) => result.error !== undefined)).toEqual([]);
+        expect(results.filter(({ device }) => device === "x")).toEqual([]);
+        expect([state("b"), state("x")]).toEqual(["resetting", "resetting"]);
+        await rm(join(created.dir, "stall"));
+        await waitFor(() => state("x") === "online");
         expect(await serving()).toEqual(expected);
         expect(await running.reload(manifest)).toEqual([]);
       },
@@ -4317,6 +4357,39 @@ export default device({
       await waitFor(() => running.history("b")[0]?.cause === "fallback");
       expect(await seen(running, "a")).toEqual(["degraded", "a1 one"]);
       expect(await seen(running, "b")).toEqual(["online", "b1 one over a1 one"]);
+    });
+
+    // `b` keeps its firmware, as above, so its own crash resets it. As it starts again, it has `a`
+    // crash, which it calls then, and waits for it.
+    // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#as-several-devices-go-back
+    test("a device whose configuration alone changed goes back with the others also while its reset waits for one of them", async () => {
+      const calls = `if (existsSync(import.meta.dir + "/../armed")) {
+      writeFileSync(import.meta.dir + "/../crash", "");
+      await Bun.sleep(50);
+    }
+    await ctx.ports.under.label(undefined);`;
+      const created = await app({
+        "devices/a.ts": labelled("a"),
+        "devices/b.ts": labelled("b", { under: true, first: calls }),
+      });
+      const { running, rec } = await startRack(spec("one", { a: "", b: "a.label" }), {
+        baseDir: created.dir,
+        ...options,
+        probation: 60_000,
+      });
+      await created.write("devices/a.ts", labelled("a", { v: 2, port: "web", first: ENDS }));
+      await running.reload(rack("test", spec("two", { a: "", b: "a.web" })));
+      expect(await seen(running, "b")).toEqual(["online", "b1 two over a2 two"]);
+      await created.write("armed", "");
+      await running.injectFault("b", "crash");
+      await waitFor(() => running.history("b")[0]?.cause === "fallback");
+      expect(running.history().slice(0, 2)).toEqual([
+        expect.objectContaining({ device: "b", cause: "fallback", ok: true }),
+        expect.objectContaining({ device: "a", cause: "fallback", ok: true }),
+      ]);
+      expect(await seen(running, "b")).toEqual(["online", "b1 one over a1 one"]);
+      const waits = "b waits for a before it starts again";
+      expect(rec.logs.filter(({ message }) => message === waits)).toHaveLength(1);
     });
 
     // `b` keeps its firmware, as above, and `c` starts last.

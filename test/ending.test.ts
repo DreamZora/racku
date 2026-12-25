@@ -319,13 +319,13 @@ else while (existsSync(holds)) await Bun.sleep(5);`;
     const status = jamStatus(running);
     expect(status).toMatchObject({
       state: "faulted",
+      crashes: 0,
       firmware: null,
       stuck: [{ firmware, since: expect.any(Number) }],
       error: { code: "RACK_DEVICE_FAULT" },
     });
-    expect(rec.events).toContainEqual(
+    expect(rec.events.filter(({ type }) => type === "fault")).toEqual([
       expect.objectContaining({
-        type: "fault",
         device: "jam",
         firmware,
         reset: false,
@@ -333,7 +333,7 @@ else while (existsSync(holds)) await Bun.sleep(5);`;
           message: expect.stringContaining("stuck in native code"),
         }),
       }),
-    );
+    ]);
     const started = performance.now();
     const again = await errorOf(running.restart("jam"));
     expect(again.code).toBe("RACK_SWAP_REJECTED");
