@@ -943,12 +943,13 @@ describe("resets while a provider is down", () => {
         ...more,
         p: { gives: "P" } as PartOptions,
         q: { ...q, needs: ["P", ...(q.needs ?? [])], gives: "B" } as PartOptions,
-        x: { ...x, needs: ["B"], gives: "E" } as PartOptions,
+        x: { ...x, needs: ["B", ...(x.needs ?? [])], gives: "E" } as PartOptions,
       };
       const created = await partsApp(
         apps,
         Object.fromEntries(Object.entries(files).map(([n, o]) => [`devices/${n}.ts`, part(n, o)])),
       );
+      await created.write("go", "");
       const { running, rec } = await startRack(
         { devices: ["./devices"], roots: Object.keys(files) },
         { baseDir: created.dir, plan: false, probation: 1_000 },
@@ -1005,6 +1006,54 @@ describe("resets while a provider is down", () => {
       await waitFor(() => names.every((name) => state(name) === "online"));
       expect(starts(rec).slice(count)).toEqual(["q", "x", "p"]);
       expect(names.map(crashes)).toEqual(before);
+    });
+
+    test("none starts while another one of the circle does, also one that uses that one only through a third", async () => {
+      const { created, rec, state, crash, waits } = await circle(
+        { calls: true },
+        { waits: true },
+        { needs: ["P"], calls: ["B"], stalls: true },
+      );
+      await rm(join(created.dir, "go"));
+      await created.write("stall", "");
+      const count = starts(rec).length;
+      await crash("q");
+      await crash("x");
+      await crash("p");
+      await waitFor(() => waits().includes("p waits for x before it starts again"));
+      await rm(join(created.dir, "stall"));
+      await waitFor(() => waits().includes("x waits for q, p before it starts again"));
+      await Bun.sleep(300);
+      expect(starts(rec).slice(count)).toEqual(["q", "x", "p"]);
+      await created.write("go", "");
+      await waitFor(() => names.every((name) => state(name) === "online"));
+      expect(starts(rec).slice(count + 3)).toEqual(["p", "x", "p"]);
+    });
+
+    test("the one whose turn it is starts once the others wait for none outside the circle, though its own wait has begun anew", async () => {
+      const { created, running, rec, state, crash, waits } = await circle(
+        { calls: true },
+        { needs: ["D"], calls: ["D"], waits: true },
+        { passes: true },
+        { d: { gives: "D", stalls: true } },
+      );
+      await created.write("stall", "");
+      await crash("d");
+      await rm(join(created.dir, "go"));
+      await crash("q");
+      await crash("p");
+      await waitFor(() => waits().includes("p waits for q before it starts again"));
+      await created.write("go", "");
+      await waitFor(() => waits().some((message) => message.startsWith("q waits for ")));
+      await created.write(
+        "devices/p.ts",
+        part("p", { v: 3, needs: ["E"], gives: "P", fails: true }),
+      );
+      await expect(running.swap("p")).rejects.toThrow("p3 fails");
+      const count = starts(rec).length;
+      await rm(join(created.dir, "stall"));
+      await waitFor(() => state("p") === "online" && state("q") === "online");
+      expect(starts(rec).slice(count)).toEqual(["p", "q", "p"]);
     });
 
     test("those that fail with each other's calls end faulted, and don't start for ever", async () => {

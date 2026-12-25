@@ -6192,6 +6192,7 @@ class Rack implements InstanceHost {
         // A reload that is still to replace it refuses to while it starts.
         const held = slot.waits.length > 0 && this.#coming?.has(name) === true;
         if (held && down.length === 0) down = slot.waits;
+        const { length } = slot.waits;
         const grew = down.some((other) => !slot.waits.includes(other));
         slot.waits = down;
         if (limit.late || (!held && this.#hasTurn(slot))) {
@@ -6200,9 +6201,9 @@ class Rack implements InstanceHost {
         }
         if (grew) {
           this.#log("warn", `${name} waits for ${down.join(", ")} before it starts again`);
-          // Now that this one waits for it, it can be the turn of another one of their circle.
-          this.#changed();
         }
+        // Now that it waits for others, it can be the turn of another one of its circle.
+        if ((grew || down.length < length) && this.#awaits(name).has(name)) this.#changed();
         await this.#change.promise;
         if (over() || slot.waits !== down) return false;
       }
@@ -6284,16 +6285,18 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Whether a device that waits is to start: it waits for none any more, or only for devices that
-   * wait for it in turn, and of that circle it is the one that failed first. So one of a circle
+   * Whether a device that waits is to start: it waits for none any more, or each one that it waits
+   * for, directly or through others, failed after it, and waits for it in turn. So one of a circle
    * starts at a time, and when it fails, it goes behind the others.
    *
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
    */
-  #hasTurn({ name, waits, failed }: Slot): boolean {
-    const circles = (other: string) => this.#awaits(other).has(name);
-    const later = (other: string) => (this.#slots.get(other)?.failed ?? 0) >= failed;
-    return waits.every(circles) && [...this.#awaits(name)].every((x) => later(x) || !circles(x));
+  #hasTurn({ name, failed }: Slot): boolean {
+    const awaited = [...this.#awaits(name)];
+    return (
+      awaited.every((other) => (this.#slots.get(other)?.failed ?? 0) >= failed) &&
+      awaited.every((other) => this.#awaits(other).has(name))
+    );
   }
 
   /**
