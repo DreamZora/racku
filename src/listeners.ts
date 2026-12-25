@@ -193,8 +193,8 @@ export interface Listener<T = unknown> {
 
 /**
  * The smallest body that {@link wholeResponse} hands to Bun as a direct stream. For a smaller
- * one answered after an `await`, Bun 1.4.4 corks the socket and writes the response in one
- * piece; from this size on it writes the head uncorked, each piece a write of its own.
+ * one answered after an `await`, Bun corks the socket and writes the response in one piece; from
+ * this size on, up to 1.5.0, it writes the head uncorked, each piece a write of its own.
  *
  * @decision .agents/decisions/261118_215039-content-length-for-known-sizes.md#bodies-in-memory
  */

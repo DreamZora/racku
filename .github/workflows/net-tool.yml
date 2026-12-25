@@ -17,7 +17,7 @@ permissions:
 # The minimum Bun version, as check.yml names it. test/bun-version.test.ts checks that every place
 # that names it names the same version.
 env:
-  BUN_MINIMUM: "1.4.4"
+  BUN_MINIMUM: "1.5.0"
   RUST: "1.99.0"
 
 # A new run builds everything an unfinished run of the same branch would.

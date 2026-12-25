@@ -2,7 +2,7 @@
 
 This guide builds a small app of your own, outside the racku repository: a notes service that keeps its notes in SQLite, behind the HTTP panel. It takes the steps every app takes: add racku, define a connector, write devices, mount them in a rack, run it, test a device on the bench, and change a device while the rack runs.
 
-You need [Bun](https://bun.sh) 1.4.4 or later, and git.
+You need [Bun](https://bun.sh) 1.5.0 or later, and git.
 
 ## Create the app
 

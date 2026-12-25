@@ -104,7 +104,7 @@ See [Changed plans and edited manifests](../guides/updates.md#changed-plans-and-
 | Builds of firmware whose relative imports Bun reports missing while their files are on disk | 4 attempts, 10 ms apart | The error of the last one. |
 | Symbolic links that the imports of a device file go through, such as one to a directory of shared code | A build can follow one as the first build that went through it did, since Bun keeps where such a link led for the life of its process | After such a link changes, start the rack again. The links on the way to the device file itself are followed anew at each build. |
 | Macros in a device file's imports | none | The build fails, with Bun's "Macros are disabled". |
-| Memory of a device | none of its own: a `sled` device's Worker shares the rack's process, and Bun 1.4.4 doesn't apply a Worker's `resourceLimits`; a `chassis` device's process gets no limit of racku's | A device that exhausts the machine's memory can end the rack's process, which its service manager then starts again. |
+| Memory of a device | none of its own: a `sled` device's Worker shares the rack's process, and Bun, up to 1.5.0, doesn't apply a Worker's `resourceLimits`; a `chassis` device's process gets no limit of racku's | A device that exhausts the machine's memory can end the rack's process, which its service manager then starts again. |
 
 See [Faults and overload](../guides/faults.md), [Updates](../guides/updates.md#history), and [events()](reports.md#events).
 

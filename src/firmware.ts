@@ -336,8 +336,8 @@ export async function buildFirmware(
 }
 
 /**
- * The real path of a device file, from which its build starts. Bun's bundler, in 1.4.4 as in
- * 1.5.0, keeps for the life of the process where a symbolic link to a directory led when a build
+ * The real path of a device file, from which its build starts. Bun's bundler, up to 1.5.0,
+ * keeps for the life of the process where a symbolic link to a directory led when a build
  * first went through it. By a path through such a link, a reload would so build the file where the
  * link led first, after the link came to lead elsewhere or a directory took its place.
  *
@@ -353,7 +353,7 @@ function whereItLeads(source: string): string {
 }
 
 /**
- * Turns macros off in a build: `macros: false`, which Bun 1.4.4 takes, while its types leave the
+ * Turns macros off in a build: `macros: false`, which Bun takes, while its types leave the
  * option out. A device file whose imports include a macro then fails to build, with Bun's
  * "Macros are disabled", instead of running code in the process that builds it.
  *
@@ -529,7 +529,7 @@ const IMPORT_PAUSE = 10;
 /**
  * Imports a firmware bundle in the Worker that runs or describes its device.
  *
- * Bun 1.4.4 can report a bundle missing while it is on disk. Its module resolver keeps the
+ * Bun, up to 1.5.0, can report a bundle missing while it is on disk. Its module resolver keeps the
  * entries of each directory in one cache for the whole process. When a lookup of a file written
  * after its directory was cached misses, Bun clears the directory from the cache and looks once
  * more, but only if its own clear removed something. So when two Workers miss in one directory
@@ -582,7 +582,7 @@ const IMPORT_EXTENSIONS = [
  * Runs a build, and runs it again when it failed only because Bun reported relative imports
  * missing whose files are on disk, up to {@link BUILD_ATTEMPTS} times in all.
  *
- * Bun 1.4.4's bundler resolves imports through the same process-wide cache of directory entries
+ * Bun's bundler resolves imports through the same process-wide cache of directory entries
  * as `import()`, which {@link importFirmware} describes, with the same flaw: of two threads that
  * miss in one directory at once, one misses for good. A file written after its directory was
  * cached can so fail a build: in an executable on two CPUs, a `connectors.ts` written to the base

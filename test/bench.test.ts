@@ -13,15 +13,7 @@ import { type LogEntry, RackError, type RackHandle, type SlotStatus } from "rack
 import { bench, stub } from "racku/bench";
 import { Kv } from "racku/std";
 import { resetSeams, setSeams } from "../src/chassis/entries.ts";
-import {
-  codeOf,
-  errorOf,
-  FIXTURES,
-  LATE_ERROR_CODE,
-  useTimerWarnings,
-  WINDOWS,
-  waitFor,
-} from "./fixtures/app.ts";
+import { codeOf, errorOf, FIXTURES, useTimerWarnings, WINDOWS, waitFor } from "./fixtures/app.ts";
 import { Blobs } from "./fixtures/connectors.ts";
 import { processState } from "./fixtures/processes.ts";
 
@@ -272,9 +264,8 @@ describe("the bench", () => {
     expect(await timerWarnings()).toEqual([]);
   });
 
-  // Bun 1.4.4 and 1.4.5 hold back a channel's messages while expect().rejects or .resolves waits
-  // in code that resumed from one of them, which the main thread's relay in src/instance.ts
-  // avoids; these waits otherwise lasted until the calls timed out.
+  // Bun before 1.5.0 held back a channel's messages while expect().rejects or .resolves waited in
+  // code that resumed from one of them, so that these waits lasted until the calls timed out.
   // @doc docs/guides/testing.md#members-of-a-bench
   test("expect().rejects and .resolves get the outcome of a call that follows an awaited one", async () => {
     const kv = stub(Kv, {
@@ -562,9 +553,9 @@ describe("a device's own process listeners", () => {
       // Bun's report of an error quotes the lines around it, which can hold the other error's
       // text, so its own line names it.
       const [thrown, rejected] = own.faults.map(({ error }) => error.message);
-      expect(thrown).toStartWith(`own-listeners: instance exited with code ${LATE_ERROR_CODE}: `);
+      expect(thrown).toStartWith("own-listeners: instance exited with code 1: ");
       expect(thrown).toContain("error: thrown on purpose");
-      expect(rejected).toStartWith(`own-listeners: instance exited with code ${LATE_ERROR_CODE}: `);
+      expect(rejected).toStartWith("own-listeners: instance exited with code 1: ");
       expect(rejected).toContain("error: rejected on purpose");
       // Neither listener ran: the device logs each error that one takes.
       expect(own.logs.filter((entry) => entry.message.startsWith("took "))).toEqual([]);
@@ -575,15 +566,10 @@ describe("a device's own process listeners", () => {
     }
   }, 20_000);
 
-  // A sled device's Worker ends under bun test with the code that the release of Bun gives there,
-  // where a chassis device's Worker runs under bun in its child and ends with code 1.
   // @decision .agents/decisions/261216_221231-injected-crashes-and-own-listeners.md#what-an-injected-crash-does
-  test.each([
-    ["chassis", 1],
-    ["sled", LATE_ERROR_CODE],
-  ] as const)(
-    "an injected crash of a %s device under test whose own code takes uncaught exceptions is a fault with exit code %d, of which the device's listener takes nothing",
-    async (form, code) => {
+  test.each(["chassis", "sled"] as const)(
+    "an injected crash of a %s device under test whose own code takes uncaught exceptions is a fault with exit code 1, of which the device's listener takes nothing",
+    async (form) => {
       const dir = await mkdtemp(join(tmpdir(), "racku-own-"));
       try {
         const exitFile = join(dir, "exit");
@@ -596,12 +582,12 @@ describe("a device's own process listeners", () => {
         const slot = () => own.rack.status().find((each) => each.name === "own-listeners");
         await waitFor(() => own.faults.length === 1 && slot()?.state === "online", 10_000);
         const message = own.faults[0]?.error.message;
-        expect(message).toStartWith(`own-listeners: instance exited with code ${code}: `);
+        expect(message).toStartWith("own-listeners: instance exited with code 1: ");
         expect(message).toContain("error: injected crash");
         // Neither the device's listener nor racku's follow-up took it, which log that they did.
         const took = own.logs.filter((entry) => /\btook\b/.test(entry.message));
         expect(took.filter((entry) => !entry.message.includes(" crashed: "))).toEqual([]);
-        expect(await readFile(exitFile, "utf8")).toBe(String(code));
+        expect(await readFile(exitFile, "utf8")).toBe("1");
         expect(await own.call("echo", "echo", "again")).toBe("again");
       } finally {
         await rm(dir, { recursive: true, force: true });
@@ -770,8 +756,8 @@ describe("a chassis device on the bench", () => {
 
   // The test runner of Bun, up to 1.5.0, calls no process.on("uncaughtException") of a Worker of
   // its process, the fifth Bun bug under watch: so a frame that the bridge can't take ends the
-  // bridge's Worker in a rack that a test starts, with the code that the release of Bun gives
-  // there, where under rack start the bridge catches it, as test/chassis.test.ts holds.
+  // bridge's Worker in a rack that a test starts, where under rack start the bridge catches it, as
+  // test/chassis.test.ts holds.
   // Device code can write to its child's channel on Linux and macOS; on Windows, such a write
   // blocks, as the probes of the processes decision found.
   // @doc docs/reference/reports.md#the-log
@@ -798,7 +784,7 @@ describe("a chassis device on the bench", () => {
       expect(native.faults[0]).toMatchObject({ reset: true, error: { code: "RACK_DEVICE_FAULT" } });
       // Bun ends the error's text with a line break.
       expect(native.faults[0]?.error.message.trimEnd()).toBe(
-        `nat: instance bridge exited with code ${LATE_ERROR_CODE}: TypeError: Unable to deserialize data.`,
+        "nat: instance bridge exited with code 1: TypeError: Unable to deserialize data.",
       );
       expect(native.logs.filter((entry) => / bridge /.test(entry.message))).toEqual([
         {
@@ -810,9 +796,7 @@ describe("a chassis device on the bench", () => {
         },
         expect.objectContaining({
           level: "error",
-          message: expect.stringMatching(
-            new RegExp(`^nat crashed: bridge exited with code ${LATE_ERROR_CODE}: TypeError: `),
-          ),
+          message: expect.stringMatching(/^nat crashed: bridge exited with code 1: TypeError: /),
         }),
       ]);
       // No thread of the rack reaps a process whose bridge's Worker has ended.

@@ -85,60 +85,6 @@ const WINDOWS = process.platform === "win32";
  */
 export type Form = "sled" | "chassis";
 
-/** A BroadcastChannel that can stop keeping the process alive, as Bun's can. */
-type Unrefable = BroadcastChannel & { unref(): void };
-
-/**
- * Runs the main thread's handling of what device Workers post, in the order it came, in the
- * dispatch of a BroadcastChannel's message instead of the dispatch of the message itself.
- *
- * Bun 1.4.4 and 1.4.5 dispatch no further message of a `MessagePort`, or of a Worker's channel,
- * while code that resumed in the dispatch of one of its messages waits in `expect(...).resolves`
- * or `.rejects`, which run the event loop inside that dispatch. A test that awaited one call of
- * a device, then expected the next call to reject, waited until that call timed out. Bun still
- * dispatches a BroadcastChannel's messages then, so the promises that the handling settles
- * resume their code where the bug doesn't reach.
- *
- * Bun has the bug as its issue #37189, which its `main` fixes; the relay goes once racku's
- * minimum Bun release has the fix.
- * @decision .agents/decisions/261122_215551-watching-a-third-bun-bug.md#the-workaround-stays
- */
-class Relay {
-  readonly #tasks: (() => void)[] = [];
-  #send: BroadcastChannel | undefined;
-
-  /** Runs `task` after the tasks before it, once the current dispatch has ended. */
-  run(task: () => void): void {
-    this.#tasks.push(task);
-    if (this.#tasks.length > 1) return;
-    this.#send ??= this.#open();
-    this.#send.postMessage(null);
-  }
-
-  #open(): BroadcastChannel {
-    // Nothing else knows the name; a message on it would only run the tasks that are due.
-    const name = `racku-relay-${crypto.randomUUID()}`;
-    const send = new BroadcastChannel(name) as Unrefable;
-    const receive = new BroadcastChannel(name) as Unrefable;
-    // The Workers keep the process alive while they run; the channels don't need to.
-    send.unref();
-    receive.unref();
-    receive.addEventListener("message", () => {
-      for (const task of this.#tasks.splice(0)) {
-        try {
-          task();
-        } catch (error) {
-          // As uncaught as it was in the listener of the message, and the next tasks still run.
-          reportError(error);
-        }
-      }
-    });
-    return send;
-  }
-}
-
-const relay = new Relay();
-
 /** Where an instance reports what it receives. */
 export interface InstanceHost {
   onData(instance: Instance, message: DataFromWorker): void;
@@ -344,29 +290,24 @@ export class Instance {
     const channel = new MessageChannel();
     this.#data = channel.port1;
     this.#bootPort = channel.port2;
-    // Everything the Worker posts, and its error and exit, goes through the relay, in order.
     // Only device code and its libraries post on the Worker's own channel, so each message there
-    // is dropped unread, and once the warning is out, without a task of the relay's.
+    // is dropped unread.
     // @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
-    this.#worker.addEventListener("message", () => {
-      if (!this.#foreign) relay.run(() => this.#dropForeign());
-    });
+    this.#worker.addEventListener("message", () => this.#dropForeign());
     this.#control.addEventListener("message", (event) => {
       const data = (event as MessageEvent<unknown>).data;
-      relay.run(() => {
-        // Only a chassis bridge posts its notices, which report the child after the end too; the
-        // relays drop one that the child posts, and a sled instance's port takes none.
-        // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
-        if (this.form === "chassis" && isBridgeNotice(data)) {
-          this.#onBridge(data);
-          return;
-        }
-        // What arrives after the end answers nothing that still waits.
-        if (this.dead) return;
-        // Code that took the port can post on it too; only the Worker host's messages count.
-        if (isControlNotice(data)) this.#onControl(data);
-        else this.#dropForged();
-      });
+      // Only a chassis bridge posts its notices, which report the child after the end too; the
+      // relays drop one that the child posts, and a sled instance's port takes none.
+      // @decision .agents/decisions/261211_025602-chassis-details.md#what-the-relays-check
+      if (this.form === "chassis" && isBridgeNotice(data)) {
+        this.#onBridge(data);
+        return;
+      }
+      // What arrives after the end answers nothing that still waits.
+      if (this.dead) return;
+      // Code that took the port can post on it too; only the Worker host's messages count.
+      if (isControlNotice(data)) this.#onControl(data);
+      else this.#dropForged();
     });
     this.#control.start();
     this.#worker.addEventListener("error", (event: Event) => {
@@ -378,25 +319,19 @@ export class Instance {
       // Cut where it arrives: the crash's line, its error, and the errors of the requests and calls
       // that it fails each join it, and the crash's reported form reads it.
       // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
-      const message = cutMessage(text);
-      relay.run(() => {
-        this.#lastError = message;
-      });
+      this.#lastError = cutMessage(text);
     });
     this.#worker.addEventListener("close", (event: Event) => {
       const code = (event as CloseEvent).code;
-      relay.run(() => {
-        if (this.form === "chassis") {
-          this.#bridgeClosed(code);
-          return;
-        }
-        this.#closed.resolve();
-        this.#exit(`exited with code ${code}${this.#lastError ? `: ${this.#lastError}` : ""}`);
-      });
+      if (this.form === "chassis") {
+        this.#bridgeClosed(code);
+        return;
+      }
+      this.#closed.resolve();
+      this.#exit(`exited with code ${code}${this.#lastError ? `: ${this.#lastError}` : ""}`);
     });
     this.#data.addEventListener("message", (event) => {
-      const data = (event as MessageEvent<unknown>).data;
-      relay.run(() => this.#takeData(data));
+      this.#takeData((event as MessageEvent<unknown>).data);
     });
     this.#data.start();
   }
@@ -651,11 +586,11 @@ export class Instance {
       await this.#externalDrained();
       try {
         await this.request({ op: "drain", markers, streams }, timeout);
-        await this.#dataTaken();
       } catch {
         // The instance died, which ends its calls too, or it did not answer in time.
         if (!this.dead) return false;
       }
+      this.#takeWaitingData();
       return true;
     })();
     try {
@@ -736,12 +671,11 @@ export class Instance {
   }
 
   /**
-   * Resolves once the results and the pieces of streams that wait on the data channel are taken,
-   * behind those that the relay still holds: what the Worker sent before it answered a drain.
+   * Takes the results and the pieces of streams that wait on the data channel: what the Worker
+   * sent before it answered a drain.
    */
-  #dataTaken(): Promise<void> {
-    for (const message of takeWaiting(this.#data)) relay.run(() => this.#takeData(message));
-    return new Promise((resolve) => relay.run(resolve));
+  #takeWaitingData(): void {
+    for (const message of takeWaiting(this.#data)) this.#takeData(message);
   }
 
   #externalDrained(): Promise<void> {

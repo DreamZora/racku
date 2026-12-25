@@ -41,7 +41,6 @@ import {
   codeOf,
   errorOf,
   FIXTURES,
-  LATE_ERROR_CODE,
   Recorder,
   ROOT,
   type TempApp,
@@ -730,12 +729,9 @@ describe("standard devices", () => {
 });
 
 describe("crashes", () => {
-  // The device's Worker runs under bun in its own process, not under bun test, even in a test's
-  // own process: it exits with code 1 after an uncaught exception, where a sled device's Worker
-  // there exits with code 0 with Bun 1.4.4 and 1.4.5, the fifth Bun bug under watch. In Bun's
-  // default mode, a late rejection that nothing handles ends a Worker with code 0 with those two,
-  // and with code 1 with 1.5.0, and process.exit(3) with code 3, in a bun test process and outside
-  // it.
+  // A Worker exits with code 1 after an uncaught exception, and in Bun's default mode after a late
+  // rejection that nothing handles, and with code 3 after process.exit(3), in a bun test process
+  // and outside it, as the device's does, which runs under bun in a process of its own.
   // @doc docs/reference/reports.md#the-log
   // @doc docs/guides/faults.md#crashes
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
@@ -755,9 +751,7 @@ describe("crashes", () => {
         expect(crashed[0]?.message).toMatch(/^probe crashed: exited with code 1: /);
         expect(crashed[0]?.message).toContain("thrown on purpose");
       } else if (kind === "reject") {
-        expect(crashed[0]?.message).toStartWith(
-          `probe crashed: exited with code ${LATE_ERROR_CODE}: `,
-        );
+        expect(crashed[0]?.message).toStartWith("probe crashed: exited with code 1: ");
         // Bun's report of the error quotes the lines around it, so its own line names it.
         expect(crashed[0]?.message).toContain("error: rejected on purpose");
       } else {
@@ -1004,7 +998,7 @@ describe("crashes", () => {
 
   // Windows ends a process with a 32-bit exit code, such as an access violation's, 0xC0000005,
   // which the detail writes in hexadecimal; the child ends so through TerminateProcess, which no
-  // handler of Bun's sees. Bun 1.4.4 and 1.4.5 give its low byte only, 5, so the bridge reads the
+  // handler of Bun's sees. Bun, up to 1.5.0, gives its low byte only, 5, so the bridge reads the
   // whole code from Windows, which agrees with Bun's low byte, without a warning. The read closes
   // its handle to the child, so once the device has powered on again, nothing in the rack's
   // process holds the exited child.

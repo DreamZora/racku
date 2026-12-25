@@ -169,6 +169,15 @@ The user allowed both steps in advance, as [Confirmation](#confirmation) records
 - `AGENTS.md`: the line on Bun's bugs under "Current state" names this record.
 - Follow-up: when a Bun release has #44833, the change that [Once a Bun release has the fix](#once-a-bun-release-has-the-fix) describes, in the places that name the minimum and in `src/instance.ts`.
 
+## Implementation
+
+- **Until 2026-12-24**, the `Relay` in `src/instance.ts` ran what the main thread does with a device's messages in the dispatch of a `BroadcastChannel`'s message.
+- **On 2026-12-24**, the minimum moved to Bun 1.5.0, released on 2026-12-18, with #44833, on which [the reproduction](#the-bug-as-racku-reproduces-it) passes, and the `Relay` went, by [Once a Bun release has the fix](#once-a-bun-release-has-the-fix): `src/instance.ts` handles each message in its own dispatch, and `drain()` takes what still waits on the data channel once the device's thread has answered it.
+- "expect().rejects and .resolves get the outcome of a call that follows an awaited one" of `test/bench.test.ts` stays, and passes without the `Relay`. `check.yml` ran by hand on the change's branch on 2026-12-24, in run 51718207722: its seven jobs passed, on Linux, macOS, and Windows, with the chassis passes, on Bun 1.5.0, which was also the latest release. So did the three installers of `net-tool.yml`, in run 51718207382.
+- **Who started that run.** `AGENTS.md` has the Agent ask the user to start a run of `check.yml` on a branch. The Agent asked on 2026-12-23 at 21:59 whether it might start this one, and no answer had come on 2026-12-24 at 19:36, when the work needed it. It could wait, land the change without the run, or start the run. It chose to start it, by [When the user doesn't answer a question in time, the Agent chooses what it holds most suitable](261216_235108-the-agent-chooses-when-the-user-doesnt-answer.md):
+  - The user allowed the move in advance, on 2026-11-23, and [Once a Bun release has the fix](#once-a-bun-release-has-the-fix) makes this run its condition, so landing without it was no option.
+  - The run changes nothing that the project keeps, and runs on a public repository cost nothing.
+
 ## Confirmation
 
 - On 2026-11-23 the Agent asked the user whether they accept this decision as written. The user's answer: "Allow raising racku's minimum Bun version and removing the workaround once Bun includes the fix." The record had left both steps to a new decision; [Once a Bun release has the fix](#once-a-bun-release-has-the-fix) allows them, as the user did, and the decision is accepted with that change.

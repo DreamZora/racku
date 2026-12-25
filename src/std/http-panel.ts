@@ -60,7 +60,7 @@ const SLOW_BODY = "the client sent its body too slowly";
 const MIN_RATE = 1024;
 /**
  * The smallest response body in memory that goes to the client in watched pieces, without
- * `Content-Length`: 1 MiB. Bun 1.4.4 shows how far a client got only by pulling a stream.
+ * `Content-Length`: 1 MiB. Bun shows how far a client got only by pulling a stream.
  *
  * @decision .agents/decisions/261122_061938-panel-bodies-in-watched-pieces.md
  */
@@ -254,10 +254,9 @@ function attachSignals(): void {
 }
 
 /**
- * Cancels the call of a client that went away. Bun 1.5.0 aborts a request's signal also when its
- * body crosses `maxRequestBodySize`, just before it fails the read of the body, where 1.4.4 and
- * 1.4.5 only fail the read. That read's error reaches the device, as {@link bodyError} has it, so
- * the call goes on, as it does on those releases.
+ * Cancels the call of a client that went away. Bun aborts a request's signal also when its body
+ * crosses `maxRequestBodySize`, just before it fails the read of the body. That read's error
+ * reaches the device, as {@link bodyError} has it, so the call goes on.
  *
  * @decision .agents/decisions/261118_071513-http-panel-device.md#requests
  */

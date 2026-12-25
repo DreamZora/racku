@@ -673,8 +673,8 @@ function childExited(reported: number | null, signal: NodeJS.Signals | number | 
 
 /**
  * The whole exit code of the Windows child `pid`, whose exit Bun reported with `code`: read in the
- * same task as Bun's report, while Bun still holds its handle to the child, since Bun 1.4.4 and
- * 1.4.5 give an exit code's low byte only, the sixth Bun bug under watch, so that `0xC0000005`
+ * same task as Bun's report, while Bun still holds its handle to the child, since Bun, up to
+ * 1.5.0, gives an exit code's low byte only, the sixth Bun bug under watch, so that `0xC0000005`
  * would read as 5. When the read doesn't give it, the code stays Bun's, and the bridge warns
  * first, before the entry of the child's exit, which follows its report.
  *

@@ -53,16 +53,6 @@ removeFixtureRackDir();
 /** Whether the tests run on Windows, which lacks POSIX signals, FIFOs, and Unix sockets. */
 export const WINDOWS = process.platform === "win32";
 
-/**
- * The exit code of a Worker in the two cases that Bun 1.5.0 changed, from the 0 of 1.4.4 and 1.4.5
- * to 1: one that an uncaught exception ends in a `bun test` process, the fifth Bun bug under watch,
- * and one that a late rejection that nothing handles ends, in any process. An uncaught exception
- * that ends a Worker elsewhere, such as in a `chassis` device's process, gives 1 with each.
- *
- * @decision .agents/decisions/261216_032223-watching-a-fifth-bun-bug.md#what-racku-does
- */
-export const LATE_ERROR_CODE = Bun.semver.order(Bun.version, "1.5.0") < 0 ? 0 : 1;
-
 // The fixtures of the chassis tests that abort their process refuse to in the process of this id,
 // the test runner's, as when a test mounted one as sled; the environment of every Worker and
 // chassis child of a rack that a test starts carries it.

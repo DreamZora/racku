@@ -18,7 +18,7 @@ permissions:
 # The minimum Bun version, which engines.bun in package.json names. test/bun-version.test.ts
 # checks that every place that names it names the same version.
 env:
-  BUN_MINIMUM: "1.4.4"
+  BUN_MINIMUM: "1.5.0"
 
 # A new run checks everything an unfinished run of the same branch would.
 concurrency:

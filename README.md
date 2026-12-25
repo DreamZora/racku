@@ -140,7 +140,7 @@ racku follows semantic versioning from 1.0.0: only a major version breaks the pu
 
 ## Requirements
 
-- [Bun](https://bun.sh) 1.4.4 or later. CI tests 1.4.4 on every system, and the latest Bun release on Linux. racku runs only on Bun, and ships as TypeScript source.
+- [Bun](https://bun.sh) 1.5.0 or later. CI tests 1.5.0 on every system, and the latest Bun release on Linux. racku runs only on Bun, and ships as TypeScript source.
 - Linux or Windows on x64, or macOS on Apple silicon. [Windows](docs/guides/running.md#windows) lists what differs there.
 
 ## Development

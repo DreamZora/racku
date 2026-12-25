@@ -1062,9 +1062,8 @@ describe("the command", () => {
     expect(cli.stdout).toBe("");
   });
 
-  // Holders that set SO_REUSEPORT, as Bun 1.4.4 also does for a server with
-  // `development: false` unless told not to: a dashboard that shared a port with one would take
-  // part of its connections.
+  // Holders that set SO_REUSEPORT: a dashboard that shared a port with one would take part of its
+  // connections.
   // @doc docs/reference/cli.md#flags-of-rack-dashboard
   // @doc docs/reference/cli.md#exit-codes
   test("exits with code 1, naming the port, when a device's listener or another rack dashboard holds --port", async () => {

@@ -2,7 +2,7 @@
  * What a `chassis` instance does on Windows through `bun:ffi`, with `kernel32.dll`: the job object
  * that the chassis host makes for its own process, which holds every process that its device
  * starts, whatever program starts it, and ends them as the child's process ends; and the bridge's
- * read of its child's whole exit code, which Bun 1.4.4 and 1.4.5 give as its low byte only.
+ * read of its child's whole exit code, of which Bun, up to 1.5.0, gives the low byte only.
  *
  * Each loads the library where it acts, takes no value that a device gives, and closes the library
  * once it is done. A call that fails comes back to the caller, with its error, for the caller's
@@ -137,7 +137,7 @@ const WAIT_TIMEOUT = 0x102;
  *
  * Bun's code agrees with the code that Windows gives when the two are the same unsigned 32-bit
  * value, such as from a release of Bun that gives the whole code, or when Bun's code is its low
- * byte, as Bun 1.4.4 and 1.4.5 give it, the sixth Bun bug under watch.
+ * byte, as Bun, up to 1.5.0, gives it, the sixth Bun bug under watch.
  *
  * @param pid The child's process id.
  * @param code The code with which Bun reported the child's exit.
