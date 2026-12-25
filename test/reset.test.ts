@@ -749,29 +749,45 @@ describe("resets while a provider is down", () => {
     expect(steps(await reloading)).toEqual(["y hot"]);
   });
 
-  // `n` is to give what `p` gives so far, and starts for as long as the app has no file `go`.
-  test("a device waits on while a reload is still to turn a need of its", async () => {
-    const roots = ["d", "p", "x"];
-    const { created, running, rec, state, reaches, waits, served, goOn } = await crashed(
-      { p: { gives: "E" }, x: { needs: ["D", "E"], calls: true } },
-      { plan: false },
-      { slots: undefined, devices: ["./devices"], roots },
-    );
-    await waitFor(() => waits().length === 1 && state("p") === "online");
-    await created.write("devices/p.ts", part("p", { v: 2, gives: "B" }));
-    await created.write("devices/n.ts", part("n", { gives: "E", waits: true }));
-    const reloading = running.reload();
-    await waitFor(() => rec.logs.some((e) => e.device === "n" && e.message === "held"));
-    await goOn();
-    await waitFor(() => state("d") === "online");
-    // For longer than a start takes.
-    await Bun.sleep(300);
-    expect([served("p"), served("x")]).toEqual([2, 1]);
-    await created.write("go", "");
-    expect(steps(await reloading)).toEqual(["n plug", "p hot"]);
-    await waitFor(() => state("x") === "online");
-    expect(await reaches("x")).toEqual({ d: "d1", e: "n1" });
-  });
+  // `n` is to give what `p` gives so far, and the first step of the reload lasts until the app has a
+  // file `go`.
+  test.each<[string, PartOptions | undefined, string[]]>([
+    ["a device that it is to plug", undefined, ["n plug", "p hot"]],
+    ["one that it is to replace", { v: 2, gives: "E" }, ["c hot", "n hot", "p hot"]],
+  ])(
+    "a device waits on while a reload is still to turn a need of its to %s",
+    async (_, n, results) => {
+      const { created, running, rec, state, reaches, waits, served, goOn } = await crashed(
+        {
+          ...(n && { c: {}, n: {} }),
+          p: { gives: "E" },
+          x: { needs: ["D", "E"], calls: true },
+        },
+        { plan: false },
+        {
+          slots: undefined,
+          devices: ["./devices"],
+          roots: ["d", ...(n ? ["c", "n"] : []), "p", "x"],
+        },
+      );
+      await waitFor(() => waits().length === 1 && state("p") === "online");
+      const first = n === undefined ? "n" : "c";
+      await created.write("devices/p.ts", part("p", { v: 2, gives: "B" }));
+      await created.write("devices/n.ts", part("n", n ?? { gives: "E", waits: true }));
+      if (n) await created.write("devices/c.ts", part("c", { v: 2, waits: true }));
+      const reloading = running.reload();
+      await waitFor(() => rec.logs.some((e) => e.device === first && e.message === "held"));
+      await goOn();
+      await waitFor(() => state("d") === "online");
+      // For longer than a start takes.
+      await Bun.sleep(300);
+      expect([state("p"), state("x"), served("x")]).toEqual(["online", "resetting", 1]);
+      await created.write("go", "");
+      expect(steps(await reloading)).toEqual(results);
+      await waitFor(() => state("x") === "online");
+      expect(await reaches("x")).toEqual({ d: "d1", e: n ? "n2" : "n1" });
+    },
+  );
 
   // `p` and `q` exchange what they give. `w` needs what `q` gives so far, so `p` goes first, and the
   // need of `x` turns to `q` before that one gives the port.

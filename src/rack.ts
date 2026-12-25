@@ -6176,7 +6176,7 @@ class Rack implements InstanceHost {
           // A probation takes the device back, as after a crash, but not for want of a provider.
           // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#when-the-old-firmware-doesnt-start-either
           if (lacked) slot.crash = crash;
-          defective = !lacked && this.#probationOf(slot) !== undefined && !slot.fellBack;
+          defective = !lacked && this.#probationOf(slot) !== undefined;
           if (defective) return false;
         }
       }

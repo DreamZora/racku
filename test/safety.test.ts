@@ -1821,6 +1821,47 @@ export default device({
     expect(await reaches("x")).toEqual({ d: "b2", e: "a2", b: "z1" });
   });
 
+  // Only the earlier `x` gives what the earlier `w` needs, and the fallback of the other three fails
+  // since `a` crashes as it starts.
+  // @doc docs/reference/reports.md#status
+  // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#as-several-devices-go-back
+  test("a device that crashed after a fallback that failed, and then couldn't start for want of its provider, comes back degraded with that crash as another one takes it along", async () => {
+    const { created, running, rec, results, state, crash, reaches, waits } = await updated(
+      {
+        z: part("z", { gives: "B", stalls: true }),
+        a: part("a", { gives: "D", stalls: true }),
+        b: part("b", { gives: "E" }),
+        x: part("x", { needs: ["D", "E"], gives: "P" }),
+        w: part("w", { needs: ["P"] }),
+      },
+      byHand(["z", "a", "b", "x", "w"]),
+      part("x", { v: 2, needs: ["D", "E", "B"], calls: true }),
+      [],
+      {
+        a: part("a", { v: 2, gives: "E" }),
+        b: part("b", { v: 2, gives: "D" }),
+        w: part("w", { v: 2 }),
+      },
+    );
+    expect(results.sort()).toEqual(["a cold", "b cold", "w hot", "x cold"]);
+    await created.write("stall", "");
+    await crash("b");
+    await waitFor(() => rec.logs.some((e) => e.device === "a" && e.message === "held"));
+    await crash("a");
+    await waitFor(() => state("b") === "online" && state("x") === "online");
+    expect(wentBack(running).sort()).toEqual(["a failed", "b failed", "x failed"]);
+    await crash("z");
+    await crash("x");
+    await waitFor(() => waits().includes("x waits for z before it starts again"));
+    await crash("w");
+    await waitFor(() => state("w") === "degraded");
+    expect(wentBack(running).slice(0, 2).sort()).toEqual(["w", "x"]);
+    const x = running.status().find(({ name }) => name === "x");
+    expect(x).toMatchObject({ state: "degraded", error: { code: "RACK_DEVICE_FAULT" } });
+    expect(await reaches("x")).toEqual({ d: "b2", e: "a2" });
+    await rm(join(created.dir, "stall"));
+  });
+
   // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#as-several-devices-go-back
   test.each(["is down as that one fails to start", "was down as that one began to start"])(
     "several devices go back also where a device outside them, which only the earlier version of one uses, %s",
