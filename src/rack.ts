@@ -507,6 +507,11 @@ interface Slot extends BaseSlot {
   /** When it last went down, or came back from that, by `performance.now()`; see {@link fill}. */
   turned: number;
   /**
+   * When a hot swap last replaced a provider of its that a reload had still to give a port, and that
+   * counted as down for it until then, by `performance.now()`; see {@link Rack.#portless}.
+   */
+  ported: number;
+  /**
    * Its next start waits for the devices that it uses and that are down, since its last instance
    * failed to start, or crashed after a start without one; see {@link Rack.#untilServed}.
    */
@@ -4798,6 +4803,10 @@ class Rack implements InstanceHost {
     // Requests are make-before-break: the routes switch to the new instance in one step.
     // @decision .agents/decisions/261112_035943-hot-swap.md#the-swap-sequence
     this.#keepGoodRun(slot);
+    // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
+    for (const user of this.#slots.values()) {
+      if (this.#portless(user).includes(slot)) user.ported = performance.now();
+    }
     fill(slot, neo);
     slot.form = neo.form;
     slot.config = neo.config;
@@ -6162,6 +6171,10 @@ class Rack implements InstanceHost {
             // reset to this loop, which was still running; at the crash limit it set the slot
             // faulted during the await, which narrowing on the assignment above cannot see.
             if ((slot.state as SlotState) === "faulted") return false;
+            // On probation, such a crash takes the device back, as any other does.
+            // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
+            recovers = this.#probationOf(slot) !== undefined;
+            if (recovers) return false;
             slot.state = "resetting";
             continue;
           }
@@ -6234,6 +6247,13 @@ class Rack implements InstanceHost {
   #reloadHolds(slot: Slot): boolean {
     if (this.#coming === undefined) return false;
     if (this.#coming.has(slot.name)) return true;
+    if (slot.next === undefined) {
+      // Without a layout to reach, a reload turns only the needs whose port a replacement takes away.
+      return this.#used(slot).some(({ info, provider, port }) => {
+        const coming = this.#comingFru(provider);
+        return coming !== undefined && !fits(coming.provides[port], info);
+      });
+    }
     try {
       return this.#checkTurn(slot, this.#wire(slot)).length > 0;
     } catch {
@@ -6299,7 +6319,8 @@ class Rack implements InstanceHost {
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
    */
   #lacked(device: Wired, since: number): boolean {
-    if (this.#portless(device).length > 0) return true;
+    const { ported } = this.#slots.get(device.name) ?? { ported: 0 };
+    if (ported > since || this.#portless(device).length > 0) return true;
     const used = this.#uses(device, true);
     // The device, and those that use it, directly or through others.
     const users = new Set([device.name]);
@@ -6348,7 +6369,7 @@ class Rack implements InstanceHost {
     const lacks = (one: Slot) => {
       const providers = [...this.#providers(one)].flatMap((name) => this.#slots.get(name) ?? []);
       const up = providers.filter(({ installed }) => installed !== null);
-      const back = up.some(({ turned }) => turned > one.tried);
+      const back = one.ported > one.tried || up.some(({ turned }) => turned > one.tried);
       return back ? providers.length - up.length : Number.POSITIVE_INFINITY;
     };
     const mine = lacks(slot);
@@ -7573,6 +7594,7 @@ function newSlot({ u, config, firmware, instance, hotplug, owner, declared }: Bo
     reset: undefined,
     fellBack: false,
     turned: 0,
+    ported: 0,
     startsServed: false,
     waits: [],
     failed: Math.min(instance.began, performance.now()),

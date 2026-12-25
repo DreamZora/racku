@@ -382,6 +382,32 @@ describe("a replacement that fails while the old firmware can't start either", (
     expect(rec.events.filter((e) => e.type === "fault" && e.device === "x")).toHaveLength(2);
   });
 
+  test("so does one that crashes right after a later start, while the rack still installs it", async () => {
+    const { created, running, goOn, state, crashes, crash, reaches, waits } = await start(X, {
+      stalls: true,
+    });
+    const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
+    const first = firmware();
+    // It serves only once.
+    const served = 'import.meta.dir + "/../served"';
+    const boom = 'setImmediate(() => {\n      throw new Error("serves once");\n    })';
+    const once = `if (existsSync(${served})) ${boom};\n    writeFileSync(${served}, "");`;
+    const source = part("x", { v: 2, ...X });
+    const active = 'ctx.log.info("active");';
+    expect(source).toContain(active);
+    await created.write("devices/x.ts", source.replace(active, `${active}\n    ${once}`));
+    await running.swap("x");
+    await crash("d");
+    await created.write("devices/x.ts", part("x", { v: 3, ...X }));
+    expect(await codeOf(running.swap("x"))).toBe("RACK_HOOK_FAILED");
+    await waitFor(() => waits().length === 1);
+    await goOn();
+    await waitFor(() => ["degraded", "faulted"].includes(state("x") as string));
+    expect([state("x"), crashes("x"), firmware()]).toEqual(["degraded", 0, first as string]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
+    expect(running.history("x")[0]).toMatchObject({ ok: true, cause: "fallback" });
+  });
+
   test("a version on probation that fails only for want of its provider, also after hookTimeout, doesn't fall back after another swap that fails", async () => {
     const { created, running, goOn, state, crash, waits } = await start(
       X,
