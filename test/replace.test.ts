@@ -11,7 +11,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { rack, slot } from "racku";
+import { type RackManifest, rack, slot } from "racku";
 import { codeOf, errorOf, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
 import { type PartOptions, part, parts, partsApp, steps } from "./fixtures/parts.ts";
 
@@ -428,10 +428,19 @@ export default device({
   }),
 });
 `;
-  const placedRack = (names: string[]) => ({
-    slots: Object.fromEntries(names.map((name, i) => [i + 1, slot(`./devices/${name}.ts`)])),
+  /** @param moved The devices whose files are in `moved/`. */
+  const placedRack = (names: string[], moved: string[] = []) => ({
+    slots: Object.fromEntries(
+      names.map((name, i) => [
+        i + 1,
+        slot(`./${moved.includes(name) ? "moved" : "devices"}/${name}.ts`),
+      ]),
+    ),
   });
-  const scannedRack = (names: string[]) => ({ devices: ["./devices"], roots: names });
+  const scannedRack = (names: string[], moved: string[] = []) => ({
+    devices: ["./devices", ...(moved.length > 0 ? ["./moved"] : [])],
+    roots: names,
+  });
 
   // One edit of a shared connector file can change both. Each provider's group waited for the
   // other's then, and the rack ran the old firmware until a restart.
@@ -456,8 +465,8 @@ export default device({
         ["right", "cold", undefined],
         ["user", "cold", undefined],
       ];
-      const reload = async () =>
-        (await running.reload()).map((result) => [result.device, result.mode, result.error]);
+      const reload = async (manifest?: RackManifest) =>
+        (await running.reload(manifest)).map(({ device, mode, error }) => [device, mode, error]);
       const ask = () => running.call("user.main", "ask", undefined);
       await created.write("contracts.ts", contracts("v2", "v2"));
       expect(await reload()).toEqual(all);
@@ -480,6 +489,19 @@ export default device({
       await created.write("devices/right.ts", answering("right", "Right", ["Left"], "right2"));
       expect(await reload()).toEqual(all);
       expect(await ask()).toBe("user left right2 left");
+
+      // And when the manifest gives both of them other files.
+      await created.write("contracts.ts", contracts("v5", "v5"));
+      for (const [name, port] of [
+        ["left", "Left"],
+        ["right", "Right"],
+      ] as const) {
+        await rm(join(created.dir, `devices/${name}.ts`));
+        await created.write(`moved/${name}.ts`, answering(name, port, [], `${name}3`));
+      }
+      const moved = rack("test", layout(["left", "right", "user"], ["left", "right"]));
+      expect(await reload(moved)).toEqual(all);
+      expect(await ask()).toBe("user left3 right3");
     },
   );
 
@@ -539,9 +561,9 @@ ${answering("right", "Right", ["Left"])
     await created.write("devices/user.ts", answering("user", "Answer", ["Left", "New"]));
     const failed = await running.reload();
     expect(failed.map((result) => [result.device, result.mode, result.error?.code])).toEqual([
-      ["added", "plug", "RACK_MANIFEST"],
       ["left", "cold", "RACK_MANIFEST"],
       ["user", "cold", "RACK_MANIFEST"],
+      ["added", "plug", "RACK_MANIFEST"],
     ]);
     expect(await ask()).toBe("user left");
     // The contract first, then the new device.

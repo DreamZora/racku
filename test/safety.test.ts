@@ -33,7 +33,14 @@ import {
   useTimerWarnings,
   waitFor,
 } from "./fixtures/app.ts";
-import { part, parts, partsApp, placeWarnings, steps } from "./fixtures/parts.ts";
+import {
+  CONNECTORS as LETTERS,
+  part,
+  parts,
+  partsApp,
+  placeWarnings,
+  steps,
+} from "./fixtures/parts.ts";
 import { blockingPipe } from "./fixtures/pipe.ts";
 
 const startRack = useRacks();
@@ -708,6 +715,21 @@ describe("devices on probation together", () => {
     });
   });
 
+  // The failed swap leaves the store faulted until its fallback has its turn.
+  test("a swap that comes before their fallback, and fails, holds neither back", async () => {
+    const { created, running, good } = await changedContract();
+    await replaceBoth(running);
+    const goOn = await keepBusy(created, running);
+    const fails = 'selfTest: () => {\n    throw new Error("on purpose");\n  },\n  provides:';
+    await created.write("devices/store.ts", STORE.replace("provides:", fails));
+    const swapping = running.swap("store").catch((error) => error.code);
+    await running.call("store.count", "crash", undefined);
+    await waitFor(() => statusOf(running, "store")?.state === "resetting");
+    await goOn();
+    expect(await swapping).toBe("RACK_HOOK_FAILED");
+    await fellBack(running, good);
+  });
+
   // The update put only its own device on a new probation, so its crash took it back alone, to
   // firmware of the contract before.
   test.each(["store", "client"])(
@@ -827,7 +849,9 @@ let asked = 0;
     }
   }, 15_000);
 
-  // The store runs its known-good firmware again, so its own crash resets it.
+  // The store runs its known-good firmware again, so its own crash resets it, and the client goes
+  // back alone.
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
   describe("a crash of one while another resets from its known-good firmware", () => {
     async function crashBoth(options: StartOptions = {}) {
       const { created, running, good } = await changedContract(options, {
@@ -845,26 +869,44 @@ let asked = 0;
       await waitFor(() => existsSync(join(created.dir, "devices/holds")));
       await running.call("client.count", "crash", undefined);
       await waitFor(() => statusOf(running, "client")?.crashes === 1);
-      return { created, running, good, updated };
+      return { created, running, good };
     }
 
-    test("takes both back once the reset has ended", async () => {
+    const fallbacks = (running: RackHandle) =>
+      running.history().filter(({ cause }) => cause === "fallback");
+
+    test("takes it back alone once the reset has ended", async () => {
       const { created, running, good } = await crashBoth();
       await rm(join(created.dir, "devices/hold"));
-      await fellBack(running, good);
+      await waitFor(() => fallbacks(running).length > 0, 10_000);
+      expect(fallbacks(running)).toEqual([
+        expect.objectContaining({ device: "client", to: good.client, mode: "restart", ok: true }),
+      ]);
+      expect(firmwareOf(running)).toEqual(good);
+      expect(statusOf(running, "client")?.state).toBe("degraded");
+      expect(await running.call("client.client", "seen", undefined)).toBe(
+        await running.call("store.store", "id", undefined),
+      );
     });
 
-    test("resets it alone when the reset lasts longer than hookTimeout", async () => {
-      const { created, running, updated } = await crashBoth({ hookTimeout: 1_000 });
-      const [newest] = await waitFor(() => {
-        const found = running.history("client").filter(({ cause }) => cause === "fallback");
-        return found.length > 0 && found;
+    // Its known-good firmware calls the store as it powers on, and each try counts as a crash.
+    test("starts it without the other when the reset lasts longer than hookTimeout, up to the crash limit", async () => {
+      const { created, running, good } = await crashBoth({ hookTimeout: 1_000 });
+      const [newest] = await waitFor(() => fallbacks(running).length > 0 && fallbacks(running));
+      expect(newest).toMatchObject({
+        device: "client",
+        to: good.client,
+        ok: false,
+        error: { code: "RACK_HOOK_FAILED" },
       });
-      expect(newest).toMatchObject({ ok: false, error: { code: "RACK_SWAP_REJECTED" } });
-      expect(newest?.error?.message).toContain("store is resetting");
+      expect(newest?.error?.message).toContain("store.id: the provider is not online");
+      expect(statusOf(running, "client")?.state).toBe("faulted");
       await rm(join(created.dir, "devices/hold"));
-      await waitFor(() => running.status().every(({ state }) => state === "online"));
-      expect(firmwareOf(running)).toEqual(updated);
+      await waitFor(() => statusOf(running, "store")?.state === "online");
+      await running.restart("client");
+      expect(await running.call("client.client", "seen", undefined)).toBe(
+        await running.call("store.store", "id", undefined),
+      );
     });
   });
 });
@@ -898,6 +940,32 @@ describe("what a device needs after a fallback", () => {
   };
   const D = part("d", { gives: "D" });
   const X = part("x", { needs: ["D"] });
+  /** The devices of a rack placed by hand, from the bottom up. */
+  const byHand = (names: string[], patch: [string, string][] = []): RackSpec => ({
+    slots: Object.fromEntries(names.map((name, i) => [i + 1, slot(`./devices/${name}.ts`)])),
+    patch,
+  });
+  type Parts = Pick<Awaited<ReturnType<typeof updated>>, "state" | "crash">;
+  /** Crashes a device as often as it takes for the rack to leave it down. */
+  const bringDown = async (name: string, { state, crash }: Parts) => {
+    for (let crashes = 0; crashes < 4; crashes++) {
+      await waitFor(() => state(name) === "online" || state(name) === "degraded");
+      await crash(name);
+    }
+    await waitFor(() => state(name) === "faulted");
+  };
+  /** The devices that went back, the last one first. */
+  const wentBack = (running: RackHandle) =>
+    running
+      .history()
+      .filter(({ cause }) => cause === "fallback")
+      .map(({ device, ok }) => (ok ? device : `${device} failed`));
+  /** Waits until as many devices went back, and until the needs of those that run on have turned. */
+  const settled = async (running: RackHandle, count = 1) => {
+    await waitFor(() => wentBack(running).length === count);
+    // The operations of a rack run one after another, and this one changes nothing.
+    await running.unplug("none").catch(() => undefined);
+  };
 
   test("a device that falls back moves above the device that its earlier firmware needs, and reaches it", async () => {
     const { rec, results, sit, state, crash, reaches } = await updated(
@@ -924,6 +992,550 @@ describe("what a device needs after a fallback", () => {
     await waitFor(() => state("x") === "degraded");
     expect(await reaches("x")).toEqual({ d: "RACK_LINK_DOWN" });
     expect(placeWarnings(rec)).toEqual(["x fell back without a provider for x.d (demo.d/v1)"]);
+  });
+
+  // @doc docs/guides/updates.md#fallback
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  describe("a need that a fallback left without a provider gets one that runs again", () => {
+    const LATER = part("x", { v: 2 });
+
+    test("at the end of a reload, also of one that can't replace its device", async () => {
+      const files = { d: D, x: X };
+      const scan: RackSpec = { devices: ["./devices"], roots: ["x"] };
+      const { created, running, state, crash, reaches } = await updated(files, scan, LATER);
+      await crash("x");
+      await waitFor(() => state("x") === "degraded");
+      expect(await reaches("x")).toEqual({ d: "RACK_LINK_DOWN" });
+      await created.write("devices/x.ts", part("x", { v: 3, needs: ["D"], fails: true }));
+      expect(steps(await running.reload())).toEqual(["d plug", "x hot RACK_HOOK_FAILED"]);
+      expect(await reaches("x")).toEqual({ d: "d1" });
+      expect(steps(await running.reload())).toEqual(["x hot RACK_HOOK_FAILED"]);
+      expect(await reaches("x")).toEqual({ d: "d1" });
+    });
+
+    test("at the end of a plug", async () => {
+      const files = { d: D, x: X };
+      const { running, state, crash, reaches } = await updated(files, byHand(["d", "x"]), LATER);
+      await running.unplug("d");
+      await crash("x");
+      await waitFor(() => state("x") === "degraded");
+      expect(await reaches("x")).toEqual({ d: "RACK_LINK_DOWN" });
+      await running.plug(1, slot("./devices/d.ts"));
+      expect(await reaches("x")).toEqual({ d: "d1" });
+    });
+
+    test("at the end of a swap of its provider", async () => {
+      const { rec, results, running, crash, reaches } = await updated(
+        { d: D, e: part("e"), x: X },
+        byHand(["d", "e", "x"]),
+        X,
+        [byHand(["e", "x"])],
+        { e: part("e", { v: 2, gives: "D" }) },
+      );
+      expect(results).toEqual(["e hot", "d unplug"]);
+      expect(await reaches("x")).toEqual({ d: "e2" });
+      await crash("e");
+      await settled(running);
+      expect(placeWarnings(rec)).toEqual(["x runs without a provider for x.d (demo.d/v1)"]);
+      expect(await reaches("x")).toEqual({ d: "RACK_NO_ROUTE" });
+      await running.swap("e");
+      expect(await reaches("x")).toEqual({ d: "e2" });
+    });
+
+    test("at the end of a restart of its provider, which was down as another one left the rack, while another need got one before", async () => {
+      const { running, state, crash, reaches } = await updated(
+        {
+          b: part("b", { gives: "E" }),
+          d: D,
+          e: part("e", { gives: "D" }),
+          f: part("f", { gives: "D" }),
+          x: part("x", { needs: ["D", "E"] }),
+        },
+        byHand(["b", "d", "e", "f", "x"], [["x.d", "d.main"]]),
+        LATER,
+        [
+          {
+            slots: {
+              3: slot("./devices/e.ts"),
+              4: slot("./devices/f.ts"),
+              5: slot("./devices/x.ts"),
+            },
+          },
+        ],
+      );
+      await crash("x");
+      await waitFor(() => state("x") === "degraded");
+      await bringDown("f", { state, crash });
+      expect(await reaches("x")).toEqual({ d: "RACK_LINK_DOWN", e: "RACK_LINK_DOWN" });
+      await running.unplug("e");
+      await running.plug(1, slot("./devices/b.ts"));
+      expect(await reaches("x")).toEqual({ d: "RACK_LINK_DOWN", e: "b1" });
+      await running.restart("f");
+      expect(await reaches("x")).toEqual({ d: "f1", e: "b1" });
+    });
+
+    test("and not another one that is served, though its patch names a device that was down, until a reload", async () => {
+      const files = {
+        a: part("a", { gives: "D" }),
+        b: part("b"),
+        c: part("c", { gives: "D" }),
+        f: part("f"),
+        x: part("x", { needs: ["D", "E"] }),
+      };
+      const names = ["a", "b", "c", "f", "x"];
+      const e: [string, string] = ["x.e", "b.main"];
+      const { created, running, results, state, crash, reaches } = await updated(
+        files,
+        byHand(["a", "b", "c", "f"]),
+        files.x,
+        [byHand(names, [["x.d", "a.main"], e])],
+        { b: part("b", { v: 2, gives: "E" }) },
+      );
+      expect(results).toEqual(["b hot", "x plug"]);
+      await bringDown("c", { state, crash });
+      const turned = await running.reload(rack("test", byHand(names, [["x.d", "c.main"], e])));
+      expect(steps(turned)).toEqual(["x hot RACK_SWAP_REJECTED"]);
+      await crash("b");
+      await waitFor(() => state("b") === "degraded");
+      await running.restart("c");
+      expect(await reaches("x")).toEqual({ d: "a1", e: "RACK_NO_ROUTE" });
+      await bringDown("c", { state, crash });
+      await created.write("devices/f.ts", part("f", { v: 2, gives: "E" }));
+      await running.swap("f");
+      expect(await reaches("x")).toEqual({ d: "a1", e: "f2" });
+      await running.restart("c");
+      await created.write("devices/b.ts", files.b);
+      const last = rack("test", byHand(names, [["x.d", "c.main"]]));
+      expect(await running.reload(last)).toEqual([]);
+      expect(await reaches("x")).toEqual({ d: "c1", e: "f2" });
+    });
+
+    test("at the end of the fallback, where the update plugged its device", async () => {
+      const { running, results, crash, reaches } = await updated(
+        { d: D, e: part("e"), x: X, y: part("y", { needs: ["D"] }) },
+        byHand(["d", "e", "x"]),
+        X,
+        [byHand(["d", "e", "x", "y"])],
+        { d: part("d", { v: 2 }), e: part("e", { v: 2, gives: "D" }) },
+      );
+      expect(results).toEqual(["e hot", "y plug", "d hot"]);
+      expect([await reaches("x"), await reaches("y")]).toEqual([{ d: "e2" }, { d: "e2" }]);
+      await crash("e");
+      await settled(running, 2);
+      expect([await reaches("x"), await reaches("y")]).toEqual([{ d: "d1" }, { d: "d1" }]);
+    });
+  });
+
+  // The update leaves the file of `x` as it is, and gives its contract `D` to `e`.
+  // @doc docs/guides/updates.md#fallback
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  describe("a device that keeps its file runs on as the device that took its contract over falls back", () => {
+    const GIVES = part("e", { v: 2, gives: "D" });
+    const TURNED: [string, string][] = [["x.d", "e.main"]];
+    /** When the instance of a device started. */
+    const since = async (running: RackHandle, name: string) =>
+      (await running.metrics()).devices.find(({ device }) => device === name)?.since;
+
+    // @doc docs/reference/reports.md#the-log
+    test("where nothing gives the contract any more, also a device that calls its provider as it starts, and the log names the need once each time", async () => {
+      const x = part("x", { needs: ["D"], gives: "E", calls: true });
+      const { running, rec, results, state, crash, reaches } = await updated(
+        { d: D, e: part("e"), x, z: part("z", { needs: ["E"] }) },
+        byHand(["d", "e", "x", "z"]),
+        x,
+        [byHand(["e", "x", "z"])],
+        { e: GIVES },
+      );
+      expect(results).toEqual(["e hot", "d unplug"]);
+      const started = await since(running, "x");
+      await crash("e");
+      await waitFor(() => wentBack(running).length === 1);
+      expect(wentBack(running)).toEqual(["e"]);
+      expect([state("e"), state("x"), state("z")]).toEqual(["degraded", "online", "online"]);
+      expect(await since(running, "x")).toBe(started as number);
+      expect([await reaches("x"), await reaches("z")]).toEqual([
+        { d: "RACK_NO_ROUTE" },
+        { e: "x1" },
+      ]);
+      expect(steps(await running.restart("z"))).toEqual(["z restart"]);
+      const warning = "x runs without a provider for x.d (demo.d/v1)";
+      expect(placeWarnings(rec)).toEqual([warning]);
+      expect(steps(await running.reload())).toEqual(["e hot"]);
+      expect(await reaches("x")).toEqual({ d: "e2" });
+      await crash("e");
+      await settled(running, 2);
+      expect(placeWarnings(rec)).toEqual([warning, warning]);
+    });
+
+    // @doc docs/guides/updates.md#fallback
+    test("with its state and its open WebSocket, whose messages reach its earlier provider again, and so holds back a rollback of that", async () => {
+      const gateway = `import { device } from "racku";
+import * as C from "../connectors.ts";
+
+let messages = 0;
+export default device({
+  model: "x",
+  needs: { d: C.D },
+  powerOn(ctx) {
+    ctx.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request, server) => (server.upgrade(request) ? undefined : new Response("no")),
+      websocket: {
+        async message(ws) {
+          const served = await ctx.ports.d.name(undefined).catch((error) => error.code);
+          ws.send(++messages + " " + served);
+        },
+      },
+    });
+  },
+});
+`;
+      const { running, results, crash } = await updated(
+        { d: D, e: part("e"), x: gateway },
+        byHand(["d", "e", "x"]),
+        gateway,
+        [],
+        { d: part("d", { v: 2 }), e: GIVES },
+      );
+      expect(results).toEqual(["e hot", "d hot"]);
+      const url = running.status()[2]?.listeners?.[0]?.url as string;
+      const socket = new WebSocket(url.replace("http", "ws"));
+      const answers: string[] = [];
+      socket.onmessage = ({ data }) => answers.push(String(data));
+      await waitFor(() => socket.readyState === WebSocket.OPEN);
+      const asked = async () => {
+        const before = answers.length;
+        socket.send("");
+        await waitFor(() => answers.length > before);
+        return answers.at(-1);
+      };
+      expect(await asked()).toBe("1 e2");
+      await crash("e");
+      await waitFor(async () => (await asked()) === `${answers.length} d1`);
+      expect(wentBack(running).sort()).toEqual(["d", "e"]);
+      expect(await codeOf(running.rollback("e"))).toBe("RACK_SWAP_REJECTED");
+      expect(await asked()).toBe(`${answers.length} d1`);
+      socket.close();
+    });
+
+    // @decision .agents/decisions/261223_010700-where-devices-sit.md#when-the-devices-move
+    test("where the only other provider resets meanwhile, which serves it once it runs again, and above which it then moves", async () => {
+      const { created, running, rec, state, crash, reaches } = await updated(
+        { d: part("d", { gives: "D", stalls: true }), e: part("e"), x: X },
+        byHand(["d", "e", "x"]),
+        X,
+        [byHand(["e", "x", "d"], TURNED)],
+        { e: GIVES },
+      );
+      expect(await reaches("x")).toEqual({ d: "e2" });
+      await created.write("stall", "");
+      await crash("d");
+      await waitFor(() => state("d") === "resetting");
+      await crash("e");
+      await waitFor(() => wentBack(running).length === 1);
+      expect(await reaches("x")).toEqual({ d: "RACK_NO_ROUTE" });
+      await rm(join(created.dir, "stall"));
+      await waitFor(async () => Bun.deepEquals(await reaches("x"), { d: "d1" }));
+      expect(wentBack(running)).toEqual(["e"]);
+      expect(placeWarnings(rec)).toEqual([
+        "x runs without a provider for x.d (demo.d/v1)",
+        "x: U2 -> U4",
+      ]);
+    });
+
+    test("where it resets for longer than hookTimeout itself: the fallback doesn't wait, and a later attempt starts it with the provider that it had", async () => {
+      const x = part("x", { needs: ["D"], calls: true, stalls: true });
+      const names = ["d", "e", "x"];
+      const created = await partsApp(apps, {
+        "devices/d.ts": D,
+        "devices/e.ts": part("e"),
+        "devices/x.ts": x,
+      });
+      const { running } = await startRack(byHand(names), {
+        baseDir: created.dir,
+        hookTimeout: 1_000,
+      });
+      const { state, crashes, crash, reaches } = parts(created, running);
+      await created.write("devices/e.ts", GIVES);
+      await running.reload(rack("test", byHand(names, TURNED)));
+      expect(await reaches("x")).toEqual({ d: "e2" });
+      await created.write("stall", "");
+      await crash("x");
+      await waitFor(() => state("x") === "resetting");
+      await crash("e");
+      await waitFor(() => wentBack(running).length === 1);
+      expect([wentBack(running), state("x")]).toEqual([["e"], "resetting"]);
+      await rm(join(created.dir, "stall"));
+      await waitFor(() => state("x") === "online");
+      expect(crashes("x")).toBeLessThan(4);
+      expect(await reaches("x")).toEqual({ d: "d1" });
+    });
+
+    // The patch names `c`, which was down as the last reload was to turn the need to it.
+    test.each([
+      ["is faulted", false],
+      ["resets, and ends up faulted", true],
+    ])(
+      "where the device that its patch names %s: another one that it had serves it",
+      async (_, resets) => {
+        const names = ["d", "c", "e", "x"];
+        const created = await partsApp(apps, {
+          "devices/d.ts": D,
+          "devices/c.ts": part("c", { gives: "D", stalls: resets }),
+          "devices/e.ts": part("e"),
+          "devices/x.ts": X,
+        });
+        const { running } = await startRack(byHand(names, [["x.d", "d.main"]]), {
+          baseDir: created.dir,
+          hookTimeout: 500,
+        });
+        const { state, crash, reaches } = parts(created, running);
+        await created.write("devices/e.ts", GIVES);
+        await running.reload(rack("test", byHand(names, TURNED)));
+        expect(await reaches("x")).toEqual({ d: "e2" });
+        if (resets) {
+          await created.write("stall", "");
+          await crash("c");
+          await waitFor(() => state("c") === "resetting");
+        } else {
+          await bringDown("c", { state, crash });
+        }
+        const turned = await running.reload(rack("test", byHand(names, [["x.d", "c.main"]])));
+        expect(steps(turned)).toEqual(["x hot RACK_SWAP_REJECTED"]);
+        await crash("e");
+        await waitFor(() => wentBack(running).length === 1);
+        await waitFor(async () => Bun.deepEquals(await reaches("x"), { d: "d1" }));
+        expect(state("c")).toBe("faulted");
+      },
+    );
+  });
+
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  test("a device that goes back takes the provider that it had back too while the new one is faulted", async () => {
+    const { running, results, state, crash, reaches } = await updated(
+      { d: D, x: X },
+      byHand(["d", "x"]),
+      part("x", { v: 2, needs: ["D"] }),
+      [byHand(["d", "c", "x"])],
+      { c: part("c", { gives: "D" }), d: part("d", { v: 2 }) },
+    );
+    expect(results).toEqual(["c plug", "x hot", "d hot"]);
+    await bringDown("c", { state, crash });
+    await crash("x");
+    await waitFor(() => wentBack(running).length === 2);
+    expect(wentBack(running).sort()).toEqual(["d", "x"]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  test("a device that goes back keeps its provider while that is faulted, and nothing else gives the contract", async () => {
+    const { running, rec, state, crash, reaches } = await updated(
+      { d: D, x: X },
+      byHand(["d", "x"]),
+      part("x", { v: 2 }),
+    );
+    await bringDown("d", { state, crash });
+    await crash("x");
+    await settled(running);
+    expect(await reaches("x")).toEqual({ d: "RACK_LINK_DOWN" });
+    expect(placeWarnings(rec)).toEqual([]);
+    expect(await codeOf(running.unplug("d"))).toBe("RACK_SWAP_REJECTED");
+    await running.restart("d");
+    expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#not-covered
+  test("an every need takes no device along: a host whose contract changed with the devices that it reaches goes back alone, and reaches none until the next reload", async () => {
+    const created = await partsApp(apps, {
+      "devices/t.ts": part("t", { gives: "Tool" }),
+      "devices/h.ts": part("h", { host: true }),
+    });
+    const { running } = await startRack(byHand(["t", "h"]), { baseDir: created.dir });
+    const { state, crash, reaches } = parts(created, running);
+    await created.write("connectors.ts", LETTERS.replace("demo.tool/v1", "demo.tool/v2"));
+    expect(steps(await running.reload())).toEqual(["t hot", "h hot"]);
+    expect(await reaches("h")).toEqual({ tools: ["t"] });
+    await crash("h");
+    await waitFor(() => state("h") === "degraded");
+    expect(await reaches("h")).toEqual({ tools: [] });
+    expect([wentBack(running), state("t")]).toEqual([["h"], "online"]);
+    expect(steps(await running.reload())).toEqual(["h hot"]);
+    expect(await reaches("h")).toEqual({ tools: ["t"] });
+  });
+
+  // `x` runs on while `w`, which owned `e` before, takes it back.
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  test("a port that goes with a fallback holds back no own need of a device that goes back with it", async () => {
+    const { running, rec, results, crash, reaches } = await updated(
+      {
+        d: D,
+        e: part("e", { gives: "E" }),
+        w: part("w", { owns: ["E"], calls: true }),
+        x: X,
+      },
+      byHand(["d", "e", "w", "x"]),
+      X,
+      [],
+      { d: part("d", { v: 2 }), e: part("e", { v: 2, gives: "D" }), w: part("w", { v: 2 }) },
+    );
+    expect(results).toEqual(["w hot", "e hot", "d hot"]);
+    expect(await reaches("x")).toEqual({ d: "e2" });
+    await crash("w");
+    await waitFor(() => wentBack(running).length === 3);
+    expect(wentBack(running).sort()).toEqual(["d", "e", "w"]);
+    expect(await reaches("w")).toEqual({ e: "e1" });
+    await waitFor(async () => Bun.deepEquals(await reaches("x"), { d: "d1" }));
+    expect(placeWarnings(rec)).toEqual([]);
+  });
+
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  test("a device that crashes while its provider goes back alone waits for that one, also when that takes several tries", async () => {
+    const stalled = part("d", { gives: "D", stalls: true });
+    const calls = part("x", { needs: ["D"], calls: true });
+    const { created, running, results, state, crash, reaches } = await updated(
+      { d: stalled, x: calls },
+      byHand(["d", "x"]),
+      part("x", { v: 2 }),
+      [],
+      { d: part("d", { v: 2 }) },
+    );
+    expect(results).toEqual(["x hot", "d hot"]);
+    await created.write("stall", "");
+    await crash("d");
+    await waitFor(() => state("d") === "resetting");
+    await crash("x");
+    await waitFor(() => state("x") !== "online");
+    await Bun.sleep(200);
+    await rm(join(created.dir, "stall"));
+    await waitFor(() => wentBack(running).length === 2);
+    expect([state("d"), state("x")]).toEqual(["degraded", "degraded"]);
+    expect(running.status().map(({ crashes }) => crashes)).toEqual([1, 1]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  test("a need whose provider fell back to firmware without its port uses nothing of that device: it holds back no later version, move, or unplug of it", async () => {
+    const { created, running, rec, results, state, crash, reaches } = await updated(
+      { e: part("e"), x: part("x"), y: part("y", { needs: ["D"], gives: "B" }) },
+      byHand(["e", "x"]),
+      part("x"),
+      [byHand(["e", "x", "y"])],
+      { e: part("e", { v: 2, gives: "D" }) },
+    );
+    expect(results).toEqual(["e hot", "y plug"]);
+    const fallBack = async () => {
+      await crash("e");
+      await waitFor(() => running.history("e")[0]?.cause === "fallback");
+      expect(state("e")).toBe("degraded");
+    };
+    await fallBack();
+    expect(await reaches("y")).toEqual({ d: "RACK_NO_ROUTE" });
+    await created.write("devices/e.ts", part("e"));
+    expect(steps(await running.restart("e"))).toEqual(["e restart"]);
+    // Its next version needs the device that used its port, and lies above it.
+    await created.write("devices/e.ts", part("e", { v: 3, needs: ["B"] }));
+    expect(steps(await running.reload(rack("test", byHand(["x", "y", "e"]))))).toEqual([
+      "e hot",
+      "y hot RACK_MANIFEST",
+    ]);
+    expect(await reaches("e")).toEqual({ b: "y1" });
+    expect(placeWarnings(rec)).toEqual(["y runs without a provider for y.d (demo.d/v1)"]);
+    await created.write("devices/e.ts", part("e", { v: 4, gives: "D" }));
+    await running.swap("e");
+    expect(await reaches("y")).toEqual({ d: "e4" });
+    await fallBack();
+    await running.unplug("e");
+    expect(await reaches("y")).toEqual({ d: "RACK_LINK_DOWN" });
+  });
+
+  // `d` is down all the time. `y` gets the need that uses it, and then a version that keeps it.
+  // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#the-rest
+  test("new firmware that is to use a device that is down starts all the same, unless its own device runs and has another provider", async () => {
+    const names = ["d", "e", "x", "y"];
+    const { created, running, state, crash, reaches } = await updated(
+      { d: D, e: part("e", { gives: "D" }), x: X, y: part("y") },
+      byHand(names, [["x.d", "e.main"]]),
+      X,
+    );
+    await bringDown("d", { state, crash });
+    const update = async (name: string, v: number, provider: string) => {
+      await created.write(`devices/${name}.ts`, part(name, { v, needs: ["D"] }));
+      const patch: [string, string][] = [
+        ["x.d", `${provider}.main`],
+        ["y.d", "d.main"],
+      ];
+      const results = steps(await running.reload(rack("test", byHand(names, patch))));
+      return [results, await reaches(name)];
+    };
+    expect(await update("y", 2, "e")).toEqual([["y hot"], { d: "RACK_LINK_DOWN" }]);
+    expect(await update("y", 3, "e")).toEqual([["y hot"], { d: "RACK_LINK_DOWN" }]);
+    expect(await update("x", 2, "d")).toEqual([["x hot RACK_SWAP_REJECTED"], { d: "e1" }]);
+    await bringDown("x", { state, crash });
+    expect(await update("x", 2, "d")).toEqual([["x hot"], { d: "RACK_LINK_DOWN" }]);
+  });
+
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#the-rest
+  test("new firmware that is to use a device that is down starts also where the port that its device used has gone", async () => {
+    const names = ["d", "e", "x", "y"];
+    const { created, running, results, state, crash, reaches } = await updated(
+      { d: D, e: part("e"), x: part("x"), y: part("y", { needs: ["D"] }) },
+      byHand(["d", "e", "x"]),
+      part("x"),
+      [byHand(names, [["y.d", "e.main"]])],
+      { e: part("e", { v: 2, gives: "D" }) },
+    );
+    expect(results).toEqual(["e hot", "y plug"]);
+    await bringDown("d", { state, crash });
+    await crash("e");
+    await settled(running);
+    expect(await reaches("y")).toEqual({ d: "RACK_NO_ROUTE" });
+    await created.write("devices/y.ts", part("y", { v: 2, needs: ["D"] }));
+    await created.write("devices/e.ts", part("e"));
+    const edited = rack("test", byHand(names, [["y.d", "d.main"]]));
+    expect(steps(await running.reload(edited))).toEqual(["y hot"]);
+    expect(await reaches("y")).toEqual({ d: "RACK_LINK_DOWN" });
+  });
+
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#the-rest
+  test("a device that is down turns to one that is down too, and uses that once both run", async () => {
+    const names = ["d", "e", "x"];
+    const { running, state, crash, reaches } = await updated(
+      { d: D, e: part("e", { gives: "D" }), x: X },
+      byHand(names, [["x.d", "e.main"]]),
+      X,
+    );
+    for (const name of ["d", "x"]) await bringDown(name, { state, crash });
+    const edited = rack("test", byHand(names, [["x.d", "d.main"]]));
+    expect(steps(await running.reload(edited))).toEqual([]);
+    await running.restart("d", { cascade: false });
+    await running.restart("x");
+    expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+
+  // `x` uses `d`, then `e`, whose first version doesn't give the contract, and then `n`.
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  test("a device that goes back takes no provider along that it had meanwhile, and whose known-good firmware doesn't give the contract", async () => {
+    const { created, running, results, state, crash, reaches } = await updated(
+      { d: D, e: part("e"), x: X },
+      byHand(["d", "e", "x"]),
+      X,
+      [],
+      { d: part("d", { v: 2 }), e: part("e", { v: 2, gives: "D" }) },
+    );
+    expect(results).toEqual(["e hot", "d hot"]);
+    expect(await reaches("x")).toEqual({ d: "e2" });
+    await created.write("devices/e.ts", part("e", { v: 3 }));
+    await created.write("devices/n.ts", part("n", { gives: "D" }));
+    await created.write("devices/x.ts", part("x", { v: 2, needs: ["D"] }));
+    const moved = rack("test", byHand(["d", "e", "n", "x"]));
+    expect(steps(await running.reload(moved))).toEqual(["n plug", "x hot", "e hot"]);
+    await bringDown("n", { state, crash });
+    await crash("x");
+    await settled(running, 2);
+    expect(wentBack(running).sort()).toEqual(["d", "x"]);
+    expect(await reaches("x")).toEqual({ d: "d1" });
   });
 
   // @doc docs/concepts.md#the-gravity-rule
@@ -1147,7 +1759,8 @@ describe("what a device needs after a fallback", () => {
     expect(await turned.reaches("x")).toEqual({ d: "b1", p: "p1" });
   });
 
-  test("a device that the manifest leaves out, and that stays, still falls back with those that its contract change replaced with it", async () => {
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  test("a device that the manifest leaves out, and that stays, still falls back with one that its contract change replaced with it, and that needs its earlier port", async () => {
     const placed: RackSpec["slots"] = {
       2: slot("./devices/x.ts"),
       3: slot("./devices/y.ts"),
@@ -1168,7 +1781,8 @@ describe("what a device needs after a fallback", () => {
     ]);
     await crash("y");
     await waitFor(() => state("y") === "degraded");
-    expect([await reaches("x"), await reaches("y")]).toEqual([{ d: "d1" }, { d: "d1" }]);
+    // The present version of `x` needs nothing of `d`, and stays.
+    expect([await reaches("x"), await reaches("y")]).toEqual([{}, { d: "d1" }]);
   });
 
   // @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change

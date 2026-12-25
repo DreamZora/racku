@@ -63,6 +63,8 @@ export default rack("hello", {
     4: httpPanel({ port: 0, routes }),
     // Mounted only when EXTRA is set, which it isn't when the rack is compiled.
     ...(process.env.EXTRA === undefined ? {} : { 5: slot("./devices/extra.ts") }),
+    // Mounted only in the slot that SPARE names, as it does when the rack is compiled.
+    ...(process.env.SPARE === undefined ? {} : { [process.env.SPARE]: slot("./devices/spare.ts") }),
   },
 });
 `;
@@ -94,6 +96,106 @@ export default device({
 `;
 }
 
+/** A device that gives nothing, until its outside file does, and that can load late, or not at all. */
+const SPARE = `import { appendFileSync } from "node:fs";
+import { device } from "racku";
+
+if (process.env.SPARE_LATE !== undefined) await Bun.sleep(Number(process.env.SPARE_LATE));
+if (process.env.SPARE_BROKEN !== undefined) appendFileSync("spare-loads", "x");
+if (process.env.SPARE_BROKEN !== undefined) throw new Error("spare is broken");
+
+export default device({ model: "spare", powerOn: () => ({}) });
+`;
+
+/**
+ * The contracts that a device of {@link partSource} gives, or needs, by port: `one`, `own one`, or
+ * `one at a.k`, which names the port that is to serve the need.
+ */
+type Contracts = Record<string, string>;
+
+/**
+ * A device that gives and needs contracts by their names. Over HTTP it tells which device file
+ * serves each of its needs, and whether that is the packaged one. The rest of the path crashes the
+ * device, for `crash`, or the provider of the need that it names.
+ */
+function partSource(
+  model: string,
+  gives: Contracts,
+  needs: Contracts = {},
+  from = "packaged",
+): string {
+  const list = (ports: Contracts, value: (contract: string) => string) =>
+    Object.entries(ports)
+      .map(([port, contract]) => `${port}: ${value(contract)}`)
+      .join(", ");
+  const contract = (text: string) => {
+    const [, of = "", name = "", at] = /^(own )?(\w+)(?: at (.+))?$/.exec(text) ?? [];
+    const one = `contract("${name}")`;
+    if (at !== undefined) return `patched(${one}, "${at}")`;
+    return of === "" ? one : `own(${one})`;
+  };
+  return `import { connector, device, own, patched, rpc } from "racku";
+import { Http, httpHandler } from "racku/std";
+import * as v from "valibot";
+
+const contract = (name: string) => connector(\`\${name}/v1\`, { who: rpc(v.string(), v.string()) });
+
+interface Part {
+  who(ask: string): Promise<string>;
+}
+
+const crashes = (ask: string) => {
+  if (ask === "crash") setTimeout(() => { throw new Error("asked to crash"); }, 0);
+};
+const portOf = (name: string) => ({
+  who: (ask: string) => {
+    crashes(ask);
+    return (name.includes("-") ? "a copy of " : "") + "${model}, ${from}";
+  },
+});
+
+export default device({
+  model: "${model}",
+  needs: { ${list(needs, contract)} },
+  provides: { http: Http, ${list(gives, contract)} },
+  powerOn: (ctx) => ({
+    http: httpHandler(async (request) => {
+      const ask = new URL(request.url).pathname.split("/")[2];
+      crashes(ask ?? "");
+      const answers = Object.entries(ctx.ports as Record<string, Part>).map(
+        async ([need, part]) => [need, await part.who(ask === need ? "crash" : "").catch((error) => error.code)],
+      );
+      return Response.json(Object.fromEntries(await Promise.all(answers)));
+    }),
+    ${list(gives, () => "portOf(ctx.slot.name)")}
+  }),
+});
+`;
+}
+
+/**
+ * A device whose configuration names the port that serves its need. Without one, the packaged
+ * source gives no needs, and fails, and the outside one needs nothing.
+ */
+function twinSource(from: "packaged" | "outside"): string {
+  const need = '{ k: patched(contract("one"), config.at ?? "") }';
+  const needs = from === "packaged" ? need : `config.at === undefined ? {} : ${need}`;
+  return partSource("twin", {}, { k: "one" }, from).replace(
+    'needs: { k: contract("one") },',
+    `config: v.object({ at: v.optional(v.string()) }),\n  needs: (config) => (${needs}),`,
+  );
+}
+
+/** What the packaged `hello` does as it becomes active: it crashes 50 ms after, when asked to. */
+const CRASHES = `if (process.env.HELLO_CRASHES === "active") {
+      setTimeout(() => { throw new Error("packaged crash"); }, 50);
+    }`;
+
+/** What the packaged `hello` does as it loads: it crashes 1 s after, when asked to. */
+const LOADED_CRASHES = `if (process.env.HELLO_CRASHES === "loaded") {
+  setTimeout(() => { throw new Error("packaged crash"); }, 1000);
+}`;
+
 /** What a copy of `hello` changes; tests put such copies in a base directory. */
 interface HelloChanges {
   imports?: string;
@@ -104,11 +206,13 @@ interface HelloChanges {
   suffix?: string;
   config?: string;
   needs?: string;
+  /** Whether a function computes its needs, as the instance has its configuration. */
+  computesNeeds?: boolean;
 }
 
 /**
  * The device `hello`: it greets with a file next to its source, stores the greeting below, says
- * which copy answered, and fails with a code of its own on `/fail`.
+ * which copy answered, fails with a code of its own on `/fail`, and crashes on `/crash`.
  */
 function helloSource(from: string, more: HelloChanges = {}): string {
   return `import { device, RackError } from "racku";
@@ -117,14 +221,18 @@ import * as v from "valibot";
 ${more.imports ?? ""}
 export default device({
   model: "hello",
-  needs: { cache: Kv${more.needs ?? ""} },
+  needs: ${more.computesNeeds ? "() => " : ""}({ cache: Kv${more.needs ?? ""} }),
   provides: { http: Http },
   config: ${more.config ?? "v.object({ name: v.string() })"},
   powerOn(ctx) {
     return {
       http: httpHandler(async (request) => {
-        if (new URL(request.url).pathname === "/fail") {
-          throw new RackError("HELLO_FAILED", "asked to fail");
+        const { pathname } = new URL(request.url);
+        if (pathname === "/fail") throw new RackError("HELLO_FAILED", "asked to fail");
+        if (pathname === "/crash") {
+          setTimeout(() => {
+            throw new Error("asked to crash");
+          }, 0);
         }
         const greeting = await Bun.file(new URL("./greeting.txt", import.meta.url))
           .text()
@@ -143,6 +251,11 @@ export default device({
 `;
 }
 
+/** A copy of `hello` that needs no store. */
+function withoutCache(hello: string): string {
+  return hello.replace("cache: Kv", "").replace(/await ctx\.ports\.cache\.set.*\n/, "");
+}
+
 let app: TempApp;
 let exe: string;
 /** The firmware hash that `rack compile` printed for each device file it packaged. */
@@ -155,8 +268,17 @@ beforeAll(async () => {
   await app.write("rack.ts", RACK);
   await app.write("routes.json", JSON.stringify({ "/*": "hello.http" }));
   await app.write("devices/store.ts", storeSource());
-  await app.write("devices/hello.ts", helloSource("packaged"));
-  const compile = new Cli(["compile", "rack.ts", "--outfile", join("dist", "hello")], app.dir);
+  await app.write(
+    "devices/hello.ts",
+    helloSource("packaged", {
+      imports: LOADED_CRASHES,
+      activate: CRASHES,
+      computesNeeds: true,
+    }),
+  );
+  await app.write("devices/spare.ts", SPARE);
+  const args = ["compile", "rack.ts", "--outfile", join("dist", "hello")];
+  const compile = new Cli(args, app.dir, { SPARE: "5" });
   if ((await compile.exited()) !== 0) throw new Error(compile.output);
   exe = join(app.dir, "dist", WINDOWS ? "hello.exe" : "hello");
   for (const [, file = "", hash = ""] of compile.output.matchAll(/^packaged (\S+) (\S+)$/gm)) {
@@ -474,29 +596,708 @@ describe("an executable from rack compile", () => {
     expect(record.from).not.toBe(hello.firmware);
   }, 30_000);
 
-  test("falls back with the outside files wired to the one that crashes", async () => {
-    const dir = await baseDir({
-      "devices/store.ts": storeSource(),
-      "devices/hello.ts": helloSource("outside", {
-        activate: 'setTimeout(() => { throw new Error("outside crash"); }, 300);',
-      }),
+  // The packaged one computes its needs, so the rack has to read them with its configuration.
+  test("falls back to a packaged device with a need that the outside file lacks", async () => {
+    const hello = helloSource("outside", {
+      activate: 'setTimeout(() => { throw new Error("outside crash"); }, 300);',
     });
-    const { url } = await run(dir);
+    const dir = await baseDir({ "devices/hello.ts": withoutCache(hello) });
+    const { cli, url } = await run(dir);
     await waitFor(async () => {
-      const devices = await ctl<SlotStatus[]>(dir, "status");
-      const both = devices.filter((slot) => slot.name === "store" || slot.name === "hello");
-      return both.every((slot) => slot.packaged === true && slot.state !== "resetting");
+      const slot = await statusOf(dir, "hello");
+      return slot.packaged === true && slot.state === "degraded";
     }, 15_000);
     expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
-    // The slots report the fallback as the rack installs the packaged instances, and the history
-    // records it once the fallback has finished, so the instances can answer before that.
-    const fallbacks = await waitFor(async () => {
-      const records = await ctl<UpdateRecord[]>(dir, "history");
-      const found = records.filter((record) => record.cause === "fallback");
-      return found.length >= 2 && found;
-    }, 15_000);
-    expect(fallbacks.map((record) => record.device).sort()).toEqual(["hello", "store"]);
+    // The need had its wire as the device started, and doesn't get it only after the fallback, whose
+    // end this operation, which changes nothing, waits for.
+    await ctl(dir, "unplug", "none").catch(() => undefined);
+    expect(cli.output).not.toContain("hello rewired");
   }, 30_000);
+
+  test.each([
+    ["the packaged one's own firmware", ""],
+    ["other firmware, which gives the same", "console.assert(true);"],
+  ])(
+    "falls back alone when the outside file to which it is wired has %s",
+    async (_, activate) => {
+      const dir = await baseDir({
+        "devices/store.ts": storeSource({ activate }),
+        "devices/hello.ts": helloSource("outside", {
+          activate: 'setTimeout(() => { throw new Error("outside crash"); }, 300);',
+        }),
+      });
+      const { url } = await run(dir);
+      const { probationUntil } = await statusOf(dir, "store");
+      // The slots report the fallback as the rack installs the packaged instance, and the history
+      // records it once the fallback has finished, so the instance can answer before that.
+      const fallbacks = await waitFor(async () => {
+        const records = await ctl<UpdateRecord[]>(dir, "history");
+        const found = records.filter((record) => record.cause === "fallback");
+        return found.length > 0 && found;
+      }, 15_000);
+      expect(fallbacks.map((record) => record.device)).toEqual(["hello"]);
+      const store = await statusOf(dir, "store");
+      expect([store.state, store.packaged]).toEqual(["online", undefined]);
+      // Each has a probation of its own.
+      expect(store.probationUntil).toBe(probationUntil);
+      expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
+    },
+    30_000,
+  );
+
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  describe("an outside file on probation whose packaged device never ran", () => {
+    const EXTRA = [
+      'import { connector, rpc } from "racku";',
+      'import * as valibot from "valibot";',
+      'const Extra = connector("extra/v1", { get: rpc(valibot.string(), valibot.string()) });',
+    ].join("\n");
+
+    /** An `activate` that crashes its device once the base directory has a file. */
+    const crashesAt = (file: string) =>
+      `setInterval(async () => {
+      if (await Bun.file("${file}").exists()) throw new Error("outside crash");
+    }, 50);`;
+
+    /** An outside `store` that gives a port `extra` too, and one that gives this alone. */
+    const STORE = `${EXTRA}\n${storeSource({ activate: crashesAt("crash-store") })
+      .replace("provides: { kv: Kv }", "provides: { kv: Kv, extra: Extra }")
+      .replace("kv: {", "extra: { get: (key: string) => key },\n    kv: {")}`;
+    const withoutKv = STORE.replace("provides: { kv: Kv, ", "provides: { ").replace(
+      /kv: \{.*?\n {4}\},\n/s,
+      "",
+    );
+    /** An outside `spare` that gives what `store` gives in the executable. */
+    const spare = storeSource({ activate: crashesAt("crash-spare") }).replace("store", "spare");
+
+    /** Runs the rack with outside files of some devices. */
+    async function runWith(outside: Record<string, string>, env: Record<string, string> = {}) {
+      const dir = await baseDir(
+        Object.fromEntries(Object.entries(outside).map(([n, text]) => [`devices/${n}.ts`, text])),
+      );
+      const { cli, url } = await run(dir, { env });
+      const crash = async (name: string) => {
+        if (name === "hello") await fetch(new URL("/crash", url)).catch(() => undefined);
+        else await Bun.write(join(dir, `crash-${name}`), "");
+      };
+      /** The devices that go back after a crash of one, which leaves `count` records of fallbacks. */
+      const fallbacks = async (name: string, count: number) => {
+        await crash(name);
+        const records = await waitFor(async () => {
+          const all = await ctl<UpdateRecord[]>(dir, "history");
+          const found = all.filter((record) => record.cause === "fallback");
+          return found.length >= count && found;
+        }, 15_000);
+        expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
+        return records.map((record) => record.device).sort();
+      };
+      /** Has the rack take edited files of some devices. */
+      const edit = async (files: Record<string, string>) => {
+        for (const [name, source] of Object.entries(files)) {
+          await Bun.write(join(dir, "devices", `${name}.ts`), source);
+        }
+        const results = await ctl<{ device: string; error?: unknown }[]>(dir, "reload");
+        expect(results.map(({ device }) => device).sort()).toEqual(Object.keys(files).sort());
+        expect(results.filter(({ error }) => error !== undefined)).toEqual([]);
+      };
+      return { cli, dir, url, fallbacks, edit };
+    }
+
+    test("takes back with it a device whose own outside file uses a port that only it gives, while a crash of that device takes back no other", async () => {
+      const { dir, url, fallbacks, edit } = await runWith({ store: STORE });
+      await edit({ hello: helloSource("outside", { imports: EXTRA, needs: ", extra: Extra" }) });
+      expect((await greet(url)).from).toBe("outside");
+      expect(await fallbacks("hello", 1)).toEqual(["hello"]);
+      expect((await statusOf(dir, "store")).packaged).toBeUndefined();
+      await ctl(dir, "swap", "hello");
+      expect((await greet(url)).from).toBe("outside");
+      expect(await fallbacks("store", 3)).toEqual(["hello", "hello", "store"]);
+      expect((await statusOf(dir, "store")).packaged).toBe(true);
+    }, 30_000);
+
+    test("goes back with a device whose own outside file needs its contract no more", async () => {
+      const { url, fallbacks, edit } = await runWith({ store: STORE });
+      await edit({ hello: withoutCache(helloSource("outside")), store: withoutKv });
+      expect((await greet(url)).from).toBe("outside");
+      expect(await fallbacks("hello", 2)).toEqual(["hello", "store"]);
+    }, 30_000);
+
+    test("goes back too once the device crashes to which its contract moved, also after the device that uses it went back alone", async () => {
+      const { url, fallbacks, edit } = await runWith({ store: STORE }, { SPARE: "1" });
+      await edit({ spare, store: withoutKv, hello: helloSource("outside") });
+      expect((await greet(url)).from).toBe("outside");
+      expect(await fallbacks("hello", 1)).toEqual(["hello"]);
+      // The packaged `hello` runs on, and turns to the `store` that comes back.
+      expect(await fallbacks("spare", 3)).toEqual(["hello", "spare", "store"]);
+    }, 30_000);
+
+    // The rack starts with the contract at `spare`, which takes the packaged `store` back with it.
+    test.each([
+      ["has none, and runs on", "packaged", ["spare", "store"]],
+      ["has one too, and goes back alone as it crashes", "outside", ["hello", "spare", "store"]],
+    ])(
+      "goes back with the one to which the rack's start moved its contract, whose user %s",
+      async (_, from, expected) => {
+        const files = { spare, store: withoutKv };
+        const own = { hello: helloSource("outside") };
+        const { dir, url, fallbacks } = await runWith(
+          from === "outside" ? { ...files, ...own } : files,
+          { SPARE: "1" },
+        );
+        expect((await greet(url)).from).toBe(from);
+        if (from === "outside") {
+          expect(await fallbacks("hello", 1)).toEqual(["hello"]);
+          for (const name of ["spare", "store"]) {
+            expect((await statusOf(dir, name)).packaged).toBeUndefined();
+          }
+        }
+        expect(await fallbacks("spare", expected.length)).toEqual(expected);
+      },
+      30_000,
+    );
+
+    // Once the last device has started, the rack has nothing left to wait for, however long the
+    // packaged firmware of an outside file takes to load: such a crash ends no start.
+    test.each([
+      ["from its outside file, and goes back alone", { HELLO_OUTSIDE: "1" }],
+      ["from the executable, and resets up to its crash limit", { HELLO_CRASHES: "active" }],
+    ])(
+      "a device that crashes 50 ms after it started %s, while the packaged firmware of another one's outside file loads slowly",
+      async (_, env) => {
+        const activate = 'setTimeout(() => { throw new Error("outside crash"); }, 50);';
+        const { cli, dir } = await runWith(
+          {
+            spare: SPARE.replaceAll(/^if .*\n/gm, ""),
+            ...("HELLO_OUTSIDE" in env ? { hello: helloSource("outside", { activate }) } : {}),
+          },
+          { SPARE: "1", SPARE_LATE: "500", ...env },
+        );
+        const expected = "HELLO_OUTSIDE" in env ? "degraded" : "faulted";
+        const hello = await waitFor(async () => {
+          const slot = await statusOf(dir, "hello");
+          return slot.state === expected && slot;
+        }, 15_000);
+        expect(hello.packaged).toBe(true);
+        expect((await statusOf(dir, "spare")).packaged).toBeUndefined();
+        // The rack started once.
+        expect(cli.output.match(/ store powered on/g)?.length).toBe(1);
+        const records = await ctl<UpdateRecord[]>(dir, "history");
+        expect(records.map(({ device, cause }) => [device, cause])).toEqual(
+          expected === "degraded" ? [["hello", "fallback"]] : [],
+        );
+      },
+      30_000,
+    );
+
+    // From the boot of the first device on, a crash of any ends the start, so nothing that can take
+    // long comes between that and the last power-on.
+    test("a device whose module makes it crash 1 s after it loaded resets, while the packaged firmware of another one's outside file takes 1.5 s to load", async () => {
+      const { cli, dir } = await runWith(
+        { spare: SPARE.replaceAll(/^if .*\n/gm, "") },
+        { SPARE: "1", SPARE_LATE: "1500", HELLO_CRASHES: "loaded" },
+      );
+      await waitFor(async () => (await statusOf(dir, "hello")).crashes > 0, 15_000);
+      expect((await statusOf(dir, "spare")).packaged).toBeUndefined();
+      // The rack started once.
+      expect(cli.output.match(/ store powered on/g)?.length).toBe(1);
+    }, 30_000);
+
+    test("resets, as the log warns, when its packaged firmware can't be read", async () => {
+      const files = { spare, store: withoutKv };
+      const env = { SPARE: "1", SPARE_BROKEN: "1" };
+      const { cli, dir, url } = await runWith(files, env);
+      expect(cli.output).toMatch(
+        /\[rack\] warn spare can't fall back to its packaged firmware: .*spare is broken/,
+      );
+      expect(cli.output).not.toContain("packaged firmware that no device uses");
+      await Bun.write(join(dir, "crash-spare"), "");
+      await waitFor(async () => (await statusOf(dir, "spare")).crashes === 1, 15_000);
+      await rm(join(dir, "crash-spare"));
+      await waitFor(async () => (await statusOf(dir, "spare")).state === "online", 15_000);
+      expect((await statusOf(dir, "spare")).packaged).toBeUndefined();
+      expect(await greet(url)).toEqual({ text: "Hello, world", from: "packaged" });
+      expect(await ctl<UpdateRecord[]>(dir, "history")).toEqual([]);
+    }, 30_000);
+
+    // One that hangs holds up the start for as long as each reading of it waits.
+    test("is read once for each start of the rack when it can't be read, also when the outside files don't fit", async () => {
+      const [, misfit] = failures.find(
+        ([how]) => how === "fails to be wired",
+      ) as (typeof failures)[0];
+      const { dir } = await runWith(
+        { spare: SPARE.replaceAll(/^if .*\n/gm, ""), hello: helloSource("outside", misfit) },
+        { SPARE: "1", SPARE_BROKEN: "1" },
+      );
+      expect((await statusOf(dir, "hello")).state).toBe("degraded");
+      expect((await statusOf(dir, "spare")).packaged).toBeUndefined();
+      // Once with both outside files, and once without the one of `hello`.
+      expect(await Bun.file(join(dir, "spare-loads")).text()).toBe("xx");
+    }, 30_000);
+  });
+
+  // Another device gives the contract too, so that the need finds its provider by no other rule. In
+  // the second, the rack can't tell how it would run without the outside files either: the packaged
+  // `spare` gives nothing that `extra` needs with its outside file, and the packaged one of `extra`
+  // can't be read.
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  test.each([
+    ["", {}],
+    [", also beside packaged firmware that can't be read", { EXTRA_BROKEN: "1" }],
+  ])(
+    "an outside file that gives its port another name serves its users again once it has gone back, where a use entry names it, and for an own need%s",
+    async (_, env: Record<string, string>) => {
+      const renamed = await tempApp();
+      try {
+        await renamed.write(
+          "rack.ts",
+          `import { rack } from "racku";
+import { httpPanel } from "racku/std";
+
+export default rack("renamed", {
+  devices: ["./devices", httpPanel({ port: 0, routes: { "/*": "user.http" } })],
+  roots: ["http-panel", "spare", "extra"],
+  use: { "user.shared": "store", "user.mine": "store" },
+});
+`,
+        );
+        // It answers once the need that the path names has taken the value of the search.
+        await renamed.write(
+          "devices/user.ts",
+          `import { device, own } from "racku";
+import { Http, httpHandler, Kv } from "racku/std";
+
+export default device({
+  model: "user",
+  needs: { shared: Kv, mine: own(Kv) },
+  provides: { http: Http },
+  powerOn: (ctx) => ({
+    http: httpHandler(async (request) => {
+      const { pathname, search } = new URL(request.url);
+      const port = pathname === "/mine" ? ctx.ports.mine : ctx.ports.shared;
+      await port.set({ key: "last", value: search });
+      return new Response("set");
+    }),
+  }),
+});
+`,
+        );
+        const store = storeSource();
+        const spare = store.replace('model: "store"', 'model: "spare"');
+        const extra = `import { device } from "racku";
+import { Commands } from "racku/std";
+
+export default device({ model: "extra", needs: {}, powerOn: () => ({}) });
+`;
+        await renamed.write("devices/store.ts", store);
+        await renamed.write("devices/spare.ts", spare);
+        await renamed.write(
+          "devices/extra.ts",
+          `import { appendFileSync } from "node:fs";
+if (process.env.EXTRA_BROKEN !== undefined) {
+  appendFileSync("extra-loads", "x");
+  throw new Error("extra is broken");
+}
+${extra}`,
+        );
+        const compile = new Cli(["compile", "rack.ts", "--outfile", "renamed"], renamed.dir);
+        if ((await compile.exited()) !== 0) throw new Error(compile.output);
+        const dir = await baseDir({
+          "devices/store.ts": store
+            .replace("provides: { kv: Kv }", "provides: { cache: Kv }")
+            .replace("kv: {", "cache: {")
+            .replace(
+              "values.set(key, value);",
+              'if (value === "?crash") setTimeout(() => { throw new Error("outside crash"); }, 0);',
+            ),
+          ...("EXTRA_BROKEN" in env
+            ? {
+                "devices/spare.ts": spare
+                  .replace("{ Kv }", "{ Commands, commands, Kv }")
+                  .replace("provides: { kv: Kv }", "provides: { kv: Kv, commands: Commands }")
+                  .replace("kv: {", "commands: commands({}),\n    kv: {"),
+                "devices/extra.ts": extra.replace("needs: {}", "needs: { commands: Commands }"),
+              }
+            : {}),
+        });
+        const executable = join(renamed.dir, WINDOWS ? "renamed.exe" : "renamed");
+        const { cli, url } = await run(dir, { env }, executable);
+        expect(cli.output.includes("extra can't fall back")).toBe("EXTRA_BROKEN" in env);
+        const loads = Bun.file(join(dir, "extra-loads"));
+        expect(await loads.text().catch(() => "")).toBe("EXTRA_BROKEN" in env ? "x" : "");
+        const set = (path: string) => fetch(new URL(path, url)).then((response) => response.text());
+        expect([await set("/shared"), await set("/mine")]).toEqual(["set", "set"]);
+        for (const [need, back] of [
+          ["shared", ["store"]],
+          ["mine", ["store", "user-mine"]],
+        ] as const) {
+          await set(`/${need}?crash`);
+          await waitFor(async () => {
+            const records = await ctl<UpdateRecord[]>(dir, "history");
+            return Bun.deepEquals(records.map(({ device }) => device).sort(), [...back]);
+          }, 15_000);
+          // The need turns at the end of the fallback, which this operation waits for.
+          await ctl(dir, "unplug", "none").catch(() => undefined);
+          expect([await set("/shared"), await set("/mine")]).toEqual(["set", "set"]);
+        }
+      } finally {
+        // It runs from the app's directory, which goes with it.
+        await stopRunning();
+        await renamed.remove();
+      }
+    },
+    120_000,
+  );
+
+  // More than one device gives a contract, or a copy is another file's, so that the rack finds how
+  // it would run without the outside files only as a start does. A running rack that takes the same
+  // files in one reload does the same after the crash.
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  describe("a crash on probation takes the devices back to where a start without the outside files has them", () => {
+    let parts: TempApp;
+
+    beforeAll(async () => {
+      parts = await tempApp();
+      await parts.write(
+        "rack.ts",
+        `import { rack, slot } from "racku";
+import { httpPanel } from "racku/std";
+
+const panel = (...names: string[]) => {
+  const routes = names.map((name) => [\`/\${name}/*\`, \`\${name}.http\`]);
+  return httpPanel({ port: 0, routes: Object.fromEntries(routes) });
+};
+const more = process.env.MORE?.split(" ") ?? [];
+const twin = (name: string, config: object) =>
+  more.includes(name) ? [slot("./twin.ts", { name, config })] : [];
+
+export default process.env.PLACED === undefined
+  ? rack("parts", {
+      devices: [
+        "./devices",
+        ...twin("t1", {}),
+        ...twin("t2", { at: "a.k" }),
+        panel("a", "e", "x", ...more),
+      ],
+      roots: ["http-panel", "c"],
+      use: { "one/v1": "a" },
+      chassis: ["./devices/f.ts"],
+    })
+  : rack("parts", {
+      slots: {
+        1: slot("./devices/a.ts"),
+        2: slot("./devices/b.ts"),
+        3: slot("./devices/x.ts"),
+        4: slot("./devices/c.ts"),
+        5: panel("a", "b", "x"),
+      },
+    });
+`,
+      );
+      const packaged: Record<string, [gives: Contracts, needs?: Contracts]> = {
+        a: [{ k: "one" }],
+        b: [{}],
+        c: [{ m: "one" }],
+        x: [{}, { k: "one" }],
+        e: [{}, { own: "own three", other: "five" }],
+        f: [{ k: "three" }],
+        g: [{ k: "four" }],
+        h: [{ k: "five" }],
+        y: [{}, { k: "one at a.k" }],
+        z: [{}, { k: "none" }],
+        p: [{ k: "seven" }],
+        q: [{ k: "seven" }],
+        v: [{}, { k: "one at c.n" }],
+        w: [{}, { k: "seven at p.k" }],
+      };
+      for (const [model, [gives, needs]] of Object.entries(packaged)) {
+        const fails = `if (process.env.BROKEN === "${model}") throw new Error("${model} is broken");`;
+        await parts.write(`devices/${model}.ts`, `${fails}\n${partSource(model, gives, needs)}`);
+      }
+      await parts.write("twin.ts", twinSource("packaged"));
+      const args = ["compile", "rack.ts", "--outfile", "parts"];
+      const compile = new Cli(args, parts.dir, { MORE: "t1 t2" });
+      if ((await compile.exited()) !== 0) throw new Error(compile.output);
+    }, 120_000);
+
+    afterAll(async () => {
+      await stopRunning();
+      await parts?.remove();
+    });
+
+    interface Case {
+      placed?: boolean;
+      /** Devices that the panel serves too, by which they come into a scanned rack. */
+      more?: string;
+      /** The outside files: what each device gives and needs then, and another name for it. */
+      files: Record<string, [gives: Contracts, needs?: Contracts, model?: string]>;
+      /** The device whose needs show the wires: what serves them before the crash, and after. */
+      user: "x" | "e" | "y" | "v" | "w" | "t2";
+      before: Record<string, string>;
+      after: Record<string, string>;
+      /** The path that crashes a device, and the devices that go back. */
+      crash: string;
+      back: string[];
+    }
+
+    /**
+     * Runs the rack with outside files, and tells what serves the needs of a device.
+     *
+     * @param how.sources More outside files, by their paths, with their text.
+     * @param how.broken The device whose packaged firmware doesn't load.
+     */
+    async function runParts({
+      files,
+      user,
+      placed,
+      more,
+      sources,
+      broken,
+    }: Pick<Case, "files" | "user" | "placed" | "more"> & {
+      sources?: Record<string, string>;
+      broken?: string;
+    }) {
+      const outside = Object.entries(files).map(([file, [gives, needs, model = file]]) => [
+        `devices/${file}.ts`,
+        partSource(model, gives, needs, "outside"),
+      ]);
+      const dir = await baseDir({ ...Object.fromEntries(outside), ...sources });
+      const executable = join(parts.dir, WINDOWS ? "parts.exe" : "parts");
+      const env = {
+        ...(placed ? { PLACED: "1" } : {}),
+        ...(more === undefined ? {} : { MORE: more }),
+        ...(broken === undefined ? {} : { BROKEN: broken }),
+      };
+      const { cli, url } = await run(dir, { env }, executable);
+      const wires = () => fetch(new URL(`/${user}/`, url)).then((response) => response.json());
+      /** Crashes a device; the devices that go back, of which there are so many. */
+      const crash = async (path: string, count: number) => {
+        await fetch(new URL(path, url)).catch(() => undefined);
+        const records = await waitFor(async () => {
+          const all = await ctl<UpdateRecord[]>(dir, "history");
+          return all.length >= count && all;
+        }, 15_000);
+        expect(records.map(({ cause }) => cause)).toEqual(records.map(() => "fallback"));
+        // Needs turn at the end of the fallback, which this operation, which changes nothing, waits
+        // for.
+        await ctl(dir, "unplug", "none").catch(() => undefined);
+        return records.map(({ device }) => device).sort();
+      };
+      return { dir, cli, wires, crash };
+    }
+
+    test.each<[string, Case]>([
+      [
+        "a contract that moved from one device to another, in a rack placed by hand",
+        {
+          placed: true,
+          files: { a: [{}], b: [{ k: "one" }] },
+          user: "x",
+          before: { k: "b, outside" },
+          after: { k: "a, packaged" },
+          crash: "/b/crash",
+          back: ["a", "b"],
+        },
+      ],
+      [
+        "a contract that a device and its user changed, in a rack placed by hand",
+        {
+          placed: true,
+          files: { a: [{ l: "two" }], x: [{}, { l: "two" }] },
+          user: "x",
+          before: { l: "a, outside" },
+          after: { k: "a, packaged" },
+          crash: "/a/crash",
+          back: ["a", "x"],
+        },
+      ],
+      [
+        "a contract that a device and its user changed, in a scanned rack",
+        {
+          files: { a: [{ l: "two" }], x: [{}, { l: "two" }] },
+          user: "x",
+          before: { l: "a, outside" },
+          after: { k: "a, packaged" },
+          crash: "/a/crash",
+          back: ["a", "x"],
+        },
+      ],
+      [
+        "a need that a device dropped",
+        {
+          files: { x: [{}] },
+          user: "x",
+          before: {},
+          after: { k: "a, packaged" },
+          crash: "/x/crash",
+          back: ["x"],
+        },
+      ],
+      [
+        "a need that a device made its own",
+        {
+          files: { x: [{}, { k: "own one" }] },
+          user: "x",
+          before: { k: "a copy of a, packaged" },
+          after: { k: "a, packaged" },
+          crash: "/x/crash",
+          back: ["x"],
+        },
+      ],
+      [
+        "the contract of an own need that moved to another file, from which the copy was made then",
+        {
+          files: { f: [{}], g: [{ k: "three" }] },
+          user: "e",
+          before: { own: "a copy of g, outside", other: "h, packaged" },
+          after: { own: "a copy of f, packaged", other: "h, packaged" },
+          crash: "/e/own",
+          back: ["e-own"],
+        },
+      ],
+      [
+        "the contract of an own need, for which the copy was made from another packaged file",
+        {
+          files: { e: [{}, { own: "own four", other: "five" }] },
+          user: "e",
+          before: { own: "a copy of g, packaged", other: "h, packaged" },
+          after: { own: "a copy of f, packaged", other: "h, packaged" },
+          crash: "/e/crash",
+          back: ["e", "e-own"],
+        },
+      ],
+      [
+        "the contract of an own need, for which the copy, which crashes, was made from another packaged file",
+        {
+          files: { e: [{}, { own: "own four", other: "five" }] },
+          user: "e",
+          before: { own: "a copy of g, packaged", other: "h, packaged" },
+          after: { own: "a copy of f, packaged", other: "h, packaged" },
+          crash: "/e/own",
+          back: ["e", "e-own"],
+        },
+      ],
+      [
+        "a contract that moved, where the outside file of the device that gave it names that one anew",
+        {
+          files: {
+            e: [{}, { own: "own three", other: "five", more: "six" }],
+            g: [{ k: "four", l: "five" }],
+            h: [{ k: "six" }, {}, "h2"],
+          },
+          user: "e",
+          before: { own: "a copy of f, packaged", other: "g, outside", more: "h2, outside" },
+          after: { own: "a copy of f, packaged", other: "h, packaged" },
+          crash: "/e/other",
+          back: ["e", "g", "h2"],
+        },
+      ],
+      [
+        "a need that names its port, to none, where the device that this names has left the rack",
+        {
+          more: "w",
+          files: { w: [{}, { k: "seven at q.k" }] },
+          user: "w",
+          before: { k: "q, packaged" },
+          after: { k: "RACK_LINK_DOWN" },
+          crash: "/w/crash",
+          back: ["w"],
+        },
+      ],
+      // The packaged `c` gives no port of the name that `v` names.
+      [
+        "a need that names a port of a device which only the outside file calls so, to its packaged one",
+        {
+          more: "v",
+          files: { c: [{ n: "one" }] },
+          user: "v",
+          before: { k: "c, outside" },
+          after: { k: "c, packaged" },
+          crash: "/v/k",
+          back: ["c"],
+        },
+      ],
+      // Nothing gives what the packaged `z` needs.
+      [
+        "a need that names its port, and another one then, in a rack that can't start without the outside files",
+        {
+          more: "y z",
+          files: { y: [{}, { k: "one at c.m" }], z: [{}] },
+          user: "y",
+          before: { k: "c, packaged" },
+          after: { k: "a, packaged" },
+          crash: "/y/crash",
+          back: ["y"],
+        },
+      ],
+    ])(
+      "%s",
+      async (_, { crash, back, before, after, ...how }) => {
+        const { files, user } = how;
+        const { dir, cli, wires, crash: crashAt } = await runParts(how);
+        // Everything that loads the code of a device file loads it in the form that the manifest
+        // gives the file: here a child of its own each time, which the log names at debug.
+        if ("f" in files) {
+          const file = RegExp.escape(join(dir, "devices", "f.ts"));
+          const readings = cli.output.match(
+            new RegExp(`\\[${file}\\] debug process \\d+ started`, "g"),
+          );
+          // The outside file, and its packaged firmware.
+          expect(readings?.length).toBe(2);
+        }
+        expect(await wires()).toEqual(before);
+        expect(await crashAt(crash, back.length)).toEqual(back);
+        expect(await wires()).toEqual(after);
+        for (const device of back) expect((await statusOf(dir, device)).packaged).toBe(true);
+        if (user !== "e") return;
+        // The copy runs in the form that the manifest gives its file, also once it starts again.
+        const copy = () => statusOf(dir, "e-own").then(({ form, state }) => [form, state]);
+        expect((await copy())[0]).toBe("chassis");
+        if ("f" in files) return;
+        await ctl(dir, "restart", "e-own");
+        expect(await copy()).toEqual(["chassis", "online"]);
+        expect(await wires()).toEqual(after);
+      },
+      60_000,
+    );
+
+    test("but for one that they alone bring into a scanned rack, which goes back to its packaged firmware, until ctl reload brings its contract back", async () => {
+      const files: Case["files"] = { g: [{ k: "four", l: "five" }], h: [{}] };
+      const { dir, wires, crash } = await runParts({ files, user: "e" });
+      expect(await wires()).toEqual({ own: "a copy of f, packaged", other: "g, outside" });
+      expect(await crash("/e/other", 1)).toEqual(["g"]);
+      expect((await statusOf(dir, "g")).packaged).toBe(true);
+      expect(await wires()).toEqual({ own: "a copy of f, packaged", other: "RACK_NO_ROUTE" });
+      await ctl(dir, "reload");
+      expect(await wires()).toEqual({ own: "a copy of f, packaged", other: "g, outside" });
+    }, 60_000);
+
+    // The packaged file gives no needs for the configuration of `t1`, and those of `t2` for its own.
+    test("also beside another device from the same file, whose packaged firmware can't give its needs", async () => {
+      const sources = { "twin.ts": twinSource("outside") };
+      const { dir, cli, wires, crash } = await runParts({
+        files: {},
+        sources,
+        user: "t2",
+        more: "t1 t2",
+      });
+      expect(cli.output.match(/warn \S+ can't fall back to its packaged firmware/g)).toEqual([
+        "warn t1 can't fall back to its packaged firmware",
+      ]);
+      expect(await wires()).toEqual({ k: "a, packaged" });
+      expect(await crash("/t2/crash", 1)).toEqual(["t2"]);
+      expect((await statusOf(dir, "t2")).packaged).toBe(true);
+      expect(await wires()).toEqual({ k: "a, packaged" });
+    }, 60_000);
+
+    // A device of the rack without the outside files can come from any file that the scan finds.
+    test("and the log warns of packaged firmware that can't be read, also where no device runs its outside file", async () => {
+      const { cli } = await runParts({ files: { z: [{}] }, user: "x", broken: "z" });
+      expect(cli.output).toMatch(
+        /warn packaged firmware that no device uses can't be read: \S*z\.ts: z is broken/,
+      );
+      expect(cli.output).not.toContain("can't fall back");
+    }, 60_000);
+  });
 
   test("takes up a file at swap(name), keeps what runs when one fails at reload, and goes back without it", async () => {
     const dir = await baseDir();
@@ -942,7 +1743,9 @@ describe("a chassis device in an executable", () => {
     chassisApp = await tempApp();
     await chassisApp.write("rack.ts", CHASSIS_RACK);
     await chassisApp.write("devices/store.ts", storeSource());
-    await chassisApp.write("devices/hello.ts", helloSource("packaged"));
+    // When asked to, it ends its process as it loads, as a crash in native code does.
+    const ends = 'if (process.env.HELLO_ENDS !== undefined) process.kill(process.pid, "SIGKILL");';
+    await chassisApp.write("devices/hello.ts", helloSource("packaged", { imports: ends }));
     await chassisApp.write("devices/probe.ts", probeSource());
     const compile = new Cli(["compile", "rack.ts", "--outfile", "chassis"], chassisApp.dir);
     if ((await compile.exited()) !== 0) throw new Error(compile.output);
@@ -1072,14 +1875,15 @@ describe("a chassis device in an executable", () => {
     await stopInOrder(dir, cli);
   }, 60_000);
 
-  // Everything that loads a device's code loads it in the device's form: a start whose wiring
-  // doesn't fit reads the packaged firmware of each outside file in that file's form, which for a
-  // chassis device is a child of its own, logged at debug with the file's path, before the
-  // packaged firmware takes the outside file's place. The other failures need no such reading.
+  // Everything that loads a device's code loads it in the device's form: once the files are built, a
+  // start reads the packaged firmware of each outside file in that file's form, before any device
+  // boots. For a chassis device, that is a child of its own, logged at debug with the file's path.
+  // The start that then runs the packaged firmware reads it no other time.
   // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
   // @decision .agents/decisions/261120_011627-single-executables.md#falling-back
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
   test.each(failures.filter(([, , code]) => code !== "RACK_SWAP_REJECTED"))(
-    "runs the packaged firmware of a chassis device in a child when its outside file %s, and reads it in a child where the wiring doesn't fit",
+    "runs the packaged firmware of a chassis device in a child when its outside file %s, which a start read in a child once, before any device booted",
     async (what, changes, code) => {
       const dir = await baseDir({ "devices/hello.ts": helloSource("outside", changes) });
       const { cli, url } = await run(dir, { env: chassisEnv }, chassisExe);
@@ -1102,11 +1906,30 @@ describe("a chassis device in an executable", () => {
       const readings = cli.output.match(
         new RegExp(`\\[${file}\\] debug process \\d+ started`, "g"),
       );
-      expect([what, readings?.length ?? 0]).toEqual([what, what === "fails to be wired" ? 1 : 0]);
+      expect([what, readings?.length ?? 0]).toEqual([what, 1]);
       await stopInOrder(dir, cli);
     },
     60_000,
   );
+
+  // The rack reads it in a child of its own before any device boots.
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+  test("starts from the outside file of a chassis device whose packaged firmware ends its process as it loads, and warns that it can't go back to it", async () => {
+    const dir = await baseDir({ "devices/hello.ts": helloSource("outside") });
+    const env = { ...chassisEnv, HELLO_ENDS: "1" };
+    const { cli, url } = await run(dir, { env }, chassisExe);
+    expect(await greet(url)).toEqual({ text: "Hello, world", from: "outside" });
+    expect(cli.output).toMatch(
+      /warn hello can't fall back to its packaged firmware: .*process \d+/,
+    );
+    const hello = await statusOf(dir, "hello");
+    expect([hello.state, hello.packaged, hello.probationUntil]).toEqual([
+      "online",
+      undefined,
+      undefined,
+    ]);
+    await stopInOrder(dir, cli);
+  }, 60_000);
 
   // @doc docs/reference/cli.md#environment-variables
   test("a process that a chassis device starts from the executable's file without env, which the channel's token reaches, runs as the executable", async () => {

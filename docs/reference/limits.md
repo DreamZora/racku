@@ -191,6 +191,7 @@ An executable's `ctl` waits as long. See [rack ctl](../guides/managing.md#rack-c
 |---|---|---|
 | Starts of a rack in an executable | One, and one more for each outside file that fails while the rack starts, which then starts from its packaged firmware | The rack fails to start, as under `rack start`, when a packaged firmware fails. |
 | Builds of outside files | One per device at start, and at each `reload()` or `swap(name)`, with no timeout of its own, as under `rack start` | |
+| The wait of each of these starts for what the packaged firmware of the outside files declares, before it starts any device | 30 000 ms, the default `hookTimeout`, and as long again for a thread that doesn't end | The rack starts, the log warns, and a crash on probation resets the device from its outside file. |
 | The executable's size | About 100 MiB on Linux x64, most of it Bun's runtime | |
 | Packages that an outside file imports and the executable doesn't carry | Only from inside the base directory | The file fails to build, and its device starts from its packaged firmware. |
 | The child process of each instance of a `chassis` device | The file at the executable's path, which the executable starts with `--racku-chassis-host`, and which runs the chassis host packaged inside it, within the bounds of [Chassis devices](#chassis-devices) | A file that replaced the executable while its rack runs is of another build: every new `chassis` instance fails its start until the rack restarts. |

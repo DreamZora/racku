@@ -716,6 +716,29 @@ function refuse() {
     expect(summary(running.history().toReversed())).toEqual(failed);
   });
 
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#failures
+  test("a hot-plug device that fails to plug takes the copy of a fixed model that it owns with it", async () => {
+    const app = await auxApp();
+    const { running } = await startRack(AUX_SPEC, { baseDir: app.dir });
+    const names = () => running.status().map(({ name }) => name);
+    const before = names();
+    const powerOn = "powerOn: (ctx) => (";
+    expect(KEEPER).toContain(powerOn);
+    await app.write(
+      "plugins/keeper.ts",
+      `${KEEPER.replace(powerOn, `${powerOn}refuse(), `)}
+function refuse() {
+  throw new Error("keeper is broken");
+}
+`,
+    );
+    expect(summary(await reloadHotplug(running))).toEqual([
+      ["keeper-aux", "plug", null],
+      ["keeper", "plug", "RACK_HOOK_FAILED"],
+    ]);
+    expect(names()).toEqual(before);
+  });
+
   // A full reload that adopted its plan in part, here since the new aux failed to start, recorded
   // as the fixed plan every instance that ran, hot-plug devices too, at the slots that hot-plug
   // devices move them to. So the reload of hot-plug devices alone left out those that ran, as

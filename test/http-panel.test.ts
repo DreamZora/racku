@@ -1059,6 +1059,128 @@ describe("http-panel swaps", () => {
     await waitFor(async () => (await chatState(url)).closes.some((c) => c.code === 1012));
   });
 
+  // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
+  // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md
+  describe("a route that an edited manifest changes", () => {
+    /** A panel over two devices, whose `Http` ports are those that `first` and `second` name. */
+    async function routed(first: string[], second: string[]) {
+      const created = await tempApp();
+      apps.push(created);
+      const write = (name: string, ports: string[]) => {
+        const answers = ports.map(
+          (port) => `${port}: httpHandler(async () => new Response("${name}.${port}"))`,
+        );
+        return created.write(
+          `devices/${name}.ts`,
+          `import { device } from "racku";
+import { Http, httpHandler } from "racku/std";
+
+export default device({
+  model: "${name}",
+  provides: { ${ports.map((port) => `${port}: Http`).join(", ")} },
+  powerOn: () => ({ ${answers.join(", ")} }),
+});
+`,
+        );
+      };
+      const manifest = (route: string) => ({
+        slots: {
+          1: slot("./devices/first.ts"),
+          2: slot("./devices/second.ts"),
+          3: httpPanel({ port: 0, routes: { "/": route } }),
+        },
+      });
+      await write("first", first);
+      await write("second", second);
+      const { running, rec } = await startRack(manifest("first.http"), {
+        baseDir: created.dir,
+        faultInjection: true,
+      });
+      const reload = async (route: string) =>
+        (await running.reload(rack("test", manifest(route)))).map(({ device, mode, error }) => [
+          device,
+          mode,
+          error,
+        ]);
+      const page = async () => {
+        const response = await fetch(rec.panelUrl());
+        return response.ok ? response.text() : String(response.status);
+      };
+      return { running, write, reload, page };
+    }
+
+    test("moves to another device in one reload, in which the first one drops the port and no request fails", async () => {
+      const { write, reload, page } = await routed(["http"], []);
+      const answers = new Set<string>();
+      let asking = true;
+      const asked = (async () => {
+        while (asking) answers.add(await page());
+      })();
+      await waitFor(() => answers.size > 0);
+      await write("first", []);
+      await write("second", ["http"]);
+      expect(await reload("second.http")).toEqual([
+        ["second", "hot", undefined],
+        ["http-panel", "hot", undefined],
+        ["first", "hot", undefined],
+      ]);
+      expect(await page()).toBe("second.http");
+      asking = false;
+      await asked;
+      expect([...answers]).toEqual(["first.http", "second.http"]);
+    });
+
+    test("follows a port that its device renames in one reload, which replaces the panel with the device", async () => {
+      const { write, reload, page } = await routed(["http"], []);
+      await write("first", ["web"]);
+      expect(await reload("first.web")).toEqual([
+        ["first", "cold", undefined],
+        ["http-panel", "cold", undefined],
+      ]);
+      expect(await page()).toBe("first.web");
+    });
+
+    test("moves to another device also while that one is down, and answers with 503 until it runs", async () => {
+      const { running, reload, page } = await routed(["http"], ["http"]);
+      const second = () => running.status().find(({ name }) => name === "second");
+      for (let crashes = 1; second()?.state !== "faulted"; crashes++) {
+        await running.injectFault("second", "crash");
+        await waitFor(() => second()?.crashes === crashes && second()?.state !== "resetting");
+      }
+      expect(await reload("second.http")).toEqual([["http-panel", "hot", undefined]]);
+      expect(await page()).toBe("503");
+      await running.restart("second", { cascade: false });
+      expect(await page()).toBe("second.http");
+    });
+
+    // @doc docs/guides/updates.md#fallback
+    // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
+    test("goes back to its first device with the panel when the one that took it over crashes on probation, and never to another port of that one", async () => {
+      const { running, write, reload, page } = await routed(["http"], ["http"]);
+      await write("first", []);
+      await write("second", ["http", "taken"]);
+      expect(await reload("second.taken")).toEqual([
+        ["second", "hot", undefined],
+        ["http-panel", "hot", undefined],
+        ["first", "hot", undefined],
+      ]);
+      expect(await page()).toBe("second.taken");
+      await running.injectFault("second", "crash");
+      const fallbacks = () => running.history().filter(({ cause }) => cause === "fallback");
+      await waitFor(() => fallbacks().length > 0);
+      expect(
+        fallbacks()
+          .map(({ device, ok }) => [device, ok])
+          .sort(),
+      ).toEqual([
+        ["first", true],
+        ["http-panel", true],
+        ["second", true],
+      ]);
+      expect(await page()).toBe("first.http");
+    });
+  });
+
   for (const how of ["reset", "restart"] as const) {
     test(`after a ${how} of the device behind a route, its sockets close with 1011, also ones that never send`, async () => {
       process.env.RACKU_TEST_PANEL_SYNC_MS = "200";

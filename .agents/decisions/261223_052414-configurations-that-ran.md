@@ -183,3 +183,5 @@ Why:
 - `src/instance.ts`: `Instance.config` is the configuration with which an instance boots.
 - Tests: "changes of configuration" in `test/changes.test.ts`, and the tests of the two other files that [Tests](#tests) names.
 - The documentation that [Impact](#impact) lists.
+- **A device without new firmware that a contract change takes along**, since 2026-12-24, by [the decision on contracts that move between devices](261223_033214-contracts-that-move-between-devices.md): it starts with the configuration, the firmware, and the form that it runs, as a consumer that a restart reloads does.
+- **A need without a provider**, since 2026-12-24, by [What falls back together](261223_033214-contracts-that-move-between-devices.md#what-falls-back-together) there: it gets one at the end of the first operation, fallback, or reset after which one runs, not only by a reload, or a swap of the device.

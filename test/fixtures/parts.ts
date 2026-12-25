@@ -173,6 +173,7 @@ export function placeWarnings(rec: Recorder): string[] {
     if (message === "the devices moved to where what runs fits") {
       return (data as { moved: string[] }).moved;
     }
-    return /^no order of slots|past the rack's|fell back without/.test(message) ? [message] : [];
+    const names = /^no order of slots|past the rack's|(fell back|runs) without/;
+    return names.test(message) ? [message] : [];
   });
 }

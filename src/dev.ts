@@ -2,8 +2,8 @@
  * Watching a base directory, and reloading the rack after changes: `rack dev`'s, and an
  * executable's with `--watch`.
  *
- * Reloading goes through the swap process, so only devices whose firmware hash changed are
- * replaced; `bun --hot` is not involved. Under `rack dev`, an edited manifest is imported again
+ * Reloading goes through the swap process, which replaces the devices whose firmware hash changed,
+ * and others only in a group with them; `bun --hot` is not involved. Under `rack dev`, an edited manifest is imported again
  * and handed to the running rack, which moves to its new layout.
  *
  * @decision .agents/decisions/261112_035943-hot-swap.md#firmware

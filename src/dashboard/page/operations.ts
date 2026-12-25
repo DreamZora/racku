@@ -46,7 +46,7 @@ export function reloadOperation(target: string): Operation {
     title: "Reload the rack",
     description: [
       `Rebuild the firmware of every device of the rack of ${target}.`,
-      "Replace the devices whose firmware hash changed, and leave the others running as they are.",
+      "Replace the devices whose firmware hash changed. Devices that use what those provide can go along, and the others run on as they are.",
     ],
     confirm: "Reload",
     progress: "Reloading the rack…",
