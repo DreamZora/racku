@@ -331,11 +331,13 @@ describe("a replacement that fails while the old firmware can't start either", (
     ]);
   });
 
-  test("a device whose version on probation can't start again for another reason falls back", async () => {
-    const { created, running, rec, goOn, state, crash, reaches } = await start(X);
+  test("a device whose version on probation can't start again for another reason falls back, also when its provider was down before", async () => {
+    const { created, running, rec, goOn, state, crash, served, reaches } = await start(X);
     const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
     const first = firmware();
     await goOn();
+    await crash("d");
+    await waitFor(() => served("d") === 2);
     await created.write("devices/x.ts", part("x", { v: 2, ...X, stalls: true }));
     await running.swap("x");
     await created.write("stall", "");

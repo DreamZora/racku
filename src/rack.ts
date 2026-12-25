@@ -4520,7 +4520,8 @@ class Rack implements InstanceHost {
           error: reportedError(error),
         });
         // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#when-the-old-firmware-doesnt-start-either
-        const lacked = this.#lacked(m.slot, m.slot.failed);
+        const lacked = this.#lacked(m.slot, instance?.began ?? Number.POSITIVE_INFINITY);
+        const counts = !this.#lacked(m.slot, m.slot.failed);
         // Its thread would go on beside the instance that the reset starts.
         // @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
         if (instance !== undefined) await this.#end(instance, m.slot.name);
@@ -4530,8 +4531,8 @@ class Rack implements InstanceHost {
           m.slot.state = "faulted";
         } else {
           m.slot.state = "resetting";
-          this.#countCrash(m.slot, was.fields.firmware.hash, reportedOf(error), !lacked);
-          // It came for want of a provider, so a probation doesn't take the device back for it.
+          this.#countCrash(m.slot, was.fields.firmware.hash, reportedOf(error), counts);
+          // It can have come for want of a provider, so a probation doesn't take the device back.
           if (lacked) m.slot.crash = undefined;
           m.slot.startsServed = true;
         }
