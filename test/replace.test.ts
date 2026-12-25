@@ -353,7 +353,7 @@ describe("a replacement that fails while the old firmware can't start either", (
   });
 
   test("a version on probation that couldn't start for want of its provider falls back once it fails for another reason", async () => {
-    const { created, running, goOn, state, crash, reaches, waits } = await start(X, {
+    const { created, running, rec, goOn, state, crash, reaches, waits } = await start(X, {
       stalls: true,
     });
     const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
@@ -378,6 +378,8 @@ describe("a replacement that fails while the old firmware can't start either", (
       [false, "swap"],
       [true, "swap"],
     ]);
+    // At once, though its provider was down since its failure before.
+    expect(rec.events.filter((e) => e.type === "fault" && e.device === "x")).toHaveLength(2);
   });
 
   test("a version on probation that fails only for want of its provider, also after hookTimeout, doesn't fall back after another swap that fails", async () => {
@@ -439,29 +441,40 @@ describe("a replacement that fails while the old firmware can't start either", (
     expect(state("x")).toBe("faulted");
   });
 
-  test("a start of the old firmware that fails is no crash of its own when the provider was down as it began, and no reason to fall back", async () => {
-    const waiting: PartOptions = { needs: ["D"], cold: true, waits: true };
-    const x = await start(waiting, { stalls: true });
-    const { created, running, rec, goOn, state, crashes, crash, served, reaches } = x;
-    const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
-    await created.write("go", "");
-    await created.write("devices/x.ts", part("x", { v: 2, ...waiting }));
-    await running.swap("x");
-    const second = firmware();
-    await rm(join(created.dir, "go"));
-    await crash("d");
-    await created.write("devices/x.ts", part("x", { v: 3, cold: true, fails: true }));
-    const swapping = codeOf(running.swap("x"));
-    await waitFor(() => rec.logs.some((e) => e.device === "x" && e.message === "held"));
-    await goOn();
-    await waitFor(() => served("d") === 2);
-    await crash("x");
-    expect(await swapping).toBe("RACK_HOOK_FAILED");
-    expect(crashes("x")).toBe(0);
-    await created.write("go", "");
-    await waitFor(() => state("x") === "online");
-    expect([firmware(), await reaches("x")]).toEqual([second, { d: "d1" }]);
-  });
+  test.each([
+    ["the first one", 1],
+    ["one after hookTimeout", 2],
+  ])(
+    "a start of the old firmware that fails, %s, is no crash of its own when the provider was down as it began, and no reason to fall back",
+    async (_, last) => {
+      const waiting: PartOptions = { needs: ["D"], cold: true, waits: true };
+      const x = await start(waiting, { stalls: true }, { hookTimeout: 1_500 });
+      const { created, running, rec, goOn, state, crashes, crash, served, reaches } = x;
+      const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
+      await created.write("go", "");
+      await created.write("devices/x.ts", part("x", { v: 2, ...waiting }));
+      await running.swap("x");
+      const second = firmware();
+      await rm(join(created.dir, "go"));
+      await crash("d");
+      await created.write("devices/x.ts", part("x", { v: 3, cold: true, fails: true }));
+      const swapping = codeOf(running.swap("x"));
+      const held = () => rec.logs.filter((e) => e.device === "x" && e.message === "held").length;
+      for (let count = 1; count <= last; count++) {
+        await waitFor(() => held() === count);
+        if (count === last) {
+          await goOn();
+          await waitFor(() => served("d") === 2);
+        }
+        await crash("x");
+        if (count === 1) expect(await swapping).toBe("RACK_HOOK_FAILED");
+      }
+      expect(crashes("x")).toBe(0);
+      await created.write("go", "");
+      await waitFor(() => state("x") === "online");
+      expect([firmware(), await reaches("x")]).toEqual([second, { d: "d1" }]);
+    },
+  );
 
   test.each([
     ["each of its failures counts", 1],

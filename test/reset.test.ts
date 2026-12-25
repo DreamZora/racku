@@ -797,7 +797,8 @@ describe("resets while a provider is down", () => {
   ])(
     "a device whose need a reload turned to a port still to come, in a rack that is %s",
     (_, more) => {
-      const turned = async (options: StartOptions, before = 0) => {
+      /** @param slow Whether the new `p` or the new `q` starts for as long as there is no file `go`. */
+      const turned = async (slow: "p" | "q", options: StartOptions = {}, before = 0) => {
         const started = await crashed(
           {
             p: { gives: "E" },
@@ -808,14 +809,14 @@ describe("resets while a provider is down", () => {
           { plan: false, ...options },
           more,
         );
-        const { created, running, state, waits, goOn } = started;
+        const { created, running, rec, state, waits, goOn } = started;
         await waitFor(() => waits().length > 0);
         await waitFor(() => ["p", "q", "w"].every((name) => state(name) === "online"));
         await Bun.sleep(before);
-        await created.write("devices/p.ts", part("p", { v: 2, gives: "B" }));
-        await created.write("devices/q.ts", part("q", { v: 2, gives: "E", waits: true }));
+        await created.write("devices/p.ts", part("p", { v: 2, gives: "B", waits: slow === "p" }));
+        await created.write("devices/q.ts", part("q", { v: 2, gives: "E", waits: slow === "q" }));
         const reloading = running.reload();
-        await waitFor(() => waits().at(-1) === "x waits for d, q before it starts again");
+        await waitFor(() => rec.logs.some(({ message }) => message === "x rewired"));
         await goOn();
         await waitFor(() => state("d") === "online");
         return { ...started, reloading };
@@ -832,19 +833,29 @@ describe("resets while a provider is down", () => {
         expect(await reaches("x")).toEqual({ d: "d1", e: "q2" });
       };
 
-      test("waits on until the reload has brought it", async () => {
-        const x = await turned({});
-        // For longer than the starts up to the crash limit take.
-        await Bun.sleep(300);
-        expect([x.state("q"), x.state("x"), x.served("x")]).toEqual(["swapping", "resetting", 1]);
-        await ended(x);
-      });
+      // While the new `p` starts, its old instance still gives the port.
+      test.each(["q", "p"] as const)(
+        "waits on until the reload has brought it, while the new %s starts",
+        async (slow) => {
+          const x = await turned(slow);
+          // For longer than the starts up to the crash limit take.
+          await Bun.sleep(300);
+          expect([x.state(slow), x.state("x"), x.served("x")]).toEqual([
+            "swapping",
+            "resetting",
+            1,
+          ]);
+          await ended(x);
+        },
+      );
 
       // Its wait began before the start of the new `q`, for which the reload waits as long.
       test("waits anew after a start that fails for want of it, once hookTimeout has passed, and that start counts as no crash", async () => {
-        const x = await turned({ hookTimeout: 1_500 }, 500);
-        await waitFor(() => x.waits().at(-1) === "x waits for q before it starts again");
+        const x = await turned("q", { hookTimeout: 1_500 }, 500);
+        const faults = () => x.rec.events.filter((e) => e.type === "fault" && e.device === "x");
+        await waitFor(() => faults().length === 3);
         expect([x.state("q"), x.state("x"), x.crashes("x")]).toEqual(["swapping", "resetting", 0]);
+        expect(x.waits().at(-1)).toBe("x waits for q before it starts again");
         await ended(x);
       });
     },
