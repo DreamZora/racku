@@ -817,6 +817,43 @@ describe("devices on probation together", () => {
     ]);
   });
 
+  // The slot of the one whose crash came second was online, without a word on its crash, and its
+  // record had no from, so a rollback of it was refused.
+  // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
+  // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#update-history
+  test("two that crash while the rack is busy both come back degraded, each with its own crash, and a rollback of either takes the update again", async () => {
+    const { created, running, good } = await changedContract();
+    const updated = await replaceBoth(running);
+    const goOn = await keepBusy(created, running);
+    await running.call("store.count", "crash", undefined);
+    await running.call("client.count", "crash", undefined);
+    const names = ["store", "client"];
+    await waitFor(() => names.every((name) => statusOf(running, name)?.state === "resetting"));
+    await goOn();
+    await fellBack(running, good);
+    expect(names.map((name) => statusOf(running, name))).toEqual(
+      names.map((name) =>
+        expect.objectContaining({
+          state: "degraded",
+          error: expect.objectContaining({
+            code: "RACK_DEVICE_FAULT",
+            message: expect.stringMatching(new RegExp(`^${name}: `)),
+          }),
+        }),
+      ),
+    );
+    const fallbacks = running.history().filter(({ cause }) => cause === "fallback");
+    expect(fallbacks.map(({ device, from }) => [device, from])).toEqual([
+      ["client", updated.client ?? null],
+      ["store", updated.store ?? null],
+    ]);
+    const again = await running.rollback("client");
+    expect(again.map(({ device, to, error }) => [device, to, error])).toEqual([
+      ["store", updated.store ?? null, undefined],
+      ["client", updated.client ?? null, undefined],
+    ]);
+  });
+
   // The store's thread still blocks as its client crashes on the call that the watchdog's bite
   // failed, and the fallback failed as the store was resetting.
   test("a hang of one that takes the other down takes both back once its thread has ended", async () => {

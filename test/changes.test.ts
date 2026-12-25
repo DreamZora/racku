@@ -4290,6 +4290,34 @@ export default device({
       expect(await seen(running, "b")).toEqual(["degraded", "b1 two over a2 two"]);
     });
 
+    // `b` keeps its firmware, as above, so its own crash would only have reset it.
+    // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
+    test("a device whose configuration alone changed comes back online with the others, also when it crashes as they fall back", async () => {
+      const holds = 'while (existsSync(import.meta.dir + "/../hold")) await Bun.sleep(5);';
+      const created = await app({
+        "devices/a.ts": labelled("a").replace("export default", `${holds}\n\nexport default`),
+        "devices/b.ts": labelled("b", { under: true, first: ENDS }),
+      });
+      const { running } = await startRack(spec("one", { a: "", b: "a.label" }), {
+        baseDir: created.dir,
+        ...options,
+        probation: 60_000,
+      });
+      await created.write("devices/a.ts", labelled("a", { v: 2, port: "web" }));
+      await running.reload(rack("test", spec("two", { a: "", b: "a.web" })));
+      expect(await seen(running, "b")).toEqual(["online", "b1 two over a2 two"]);
+      await created.write("hold", "");
+      await running.injectFault("a", "crash");
+      await waitFor(() => statusOf(running, "b").state === "swapping");
+      await created.write("crash", "");
+      await waitFor(() => statusOf(running, "b").firmware === null);
+      await rm(join(created.dir, "crash"));
+      await rm(join(created.dir, "hold"));
+      await waitFor(() => running.history("b")[0]?.cause === "fallback");
+      expect(await seen(running, "a")).toEqual(["degraded", "a1 one"]);
+      expect(await seen(running, "b")).toEqual(["online", "b1 one over a1 one"]);
+    });
+
     // `b` keeps its firmware, as above, and `c` starts last.
     // @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
     test("a device replaced with others that crashes while the rest of them still starts falls back with them to its configuration from before that update", async () => {
