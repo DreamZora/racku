@@ -225,6 +225,27 @@ describe("a hung instance", () => {
     expect(jamStatus(running).state).toBe("online");
     expect(await running.call("jam.jam", "inc", undefined)).toBe(1);
   }, 15_000);
+
+  test("a cold swap whose old firmware doesn't start again either ends the instance that failed", async () => {
+    // Each thread of the device ticks from the moment that its module loads until it ends.
+    const top = `setInterval(() => appendFileSync(import.meta.dir + "/../ticks", "."), 5);`;
+    const once = `const { existsSync, writeFileSync } = await import("node:fs");
+    if (existsSync(import.meta.dir + "/../ran")) throw new Error("starts only once");
+    writeFileSync(import.meta.dir + "/../ran", "");`;
+    const created = await app({ swap: "cold", top, powerOn: once });
+    const { running, rec } = await startRack(RACK, options(created));
+    const fails = `throw new Error("never starts");`;
+    await created.write("devices/jam.ts", jam(created, { version: "v2", powerOn: fails }));
+    expect((await errorOf(running.swap("jam"))).message).toContain("never starts");
+    await waitFor(() => jamStatus(running).state === "faulted");
+    expect(rec.logs.map(({ message }) => message)).toContain(
+      "jam: the old firmware did not start again",
+    );
+    const ticks = async () => (await created.read("ticks")).length;
+    const ended = await ticks();
+    await Bun.sleep(200);
+    expect(await ticks()).toBe(ended);
+  });
 });
 
 describe("a thread stuck in native code", () => {

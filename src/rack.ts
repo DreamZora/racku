@@ -4443,12 +4443,13 @@ class Rack implements InstanceHost {
         await this.#backplane.release(m.slot);
         continue;
       }
+      let instance: Instance | undefined;
       try {
         // The slot's form and configuration, put back with the rest, are the ones that served, not
         // those that a change failed to start.
         // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
         // @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
-        const instance = await this.#boot(
+        instance = await this.#boot(
           was.fields.firmware,
           m.slot.name,
           m.slot.u,
@@ -4465,6 +4466,9 @@ class Rack implements InstanceHost {
         this.#log("error", `${m.slot.name}: the old firmware did not start again`, {
           error: reportedError(error),
         });
+        // Its thread would go on beside the instance that the next operation starts.
+        // @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
+        if (instance !== undefined) await this.#end(instance, m.slot.name);
         m.slot.installed = null;
         m.slot.state = "faulted";
         await this.#backplane.release(m.slot);
