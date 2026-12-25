@@ -328,6 +328,7 @@ describe("a pass", () => {
 
 // @doc README.md#development
 // @decision .agents/decisions/261222_235446-chassis-passes-in-jobs-of-their-own.md#jobs
+// @decision .agents/decisions/261223_200830-ci-jobs-end-after-30-minutes.md
 describe("CI", () => {
   interface Step {
     if?: string;
@@ -339,7 +340,7 @@ describe("CI", () => {
     steps: Step[];
   }
 
-  test("each job installs what the lockfile names, then runs its steps, the second also when the first failed, and ends after 20 minutes", async () => {
+  test("each job installs what the lockfile names, then runs its steps, the second also when the first failed, and ends after 30 minutes", async () => {
     const workflow = Bun.YAML.parse(
       await readFile(join(ROOT, ".github", "workflows", "check.yml"), "utf8"),
     ) as { jobs: Record<string, Job> };
@@ -371,7 +372,7 @@ describe("CI", () => {
           ["Linux, latest Bun", [{ run: "bun test" }]],
           ["Linux, latest Bun, chassis", [{ run: "bun run test:chassis" }]],
         ] as Array<[string, Step[]]>
-      ).map(([name, steps]) => [name, 20, ["always", "always"], [install, ...steps]]),
+      ).map(([name, steps]) => [name, 30, ["always", "always"], [install, ...steps]]),
     );
   });
 });

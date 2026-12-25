@@ -62,3 +62,7 @@ A job that hangs now ends 10 minutes later. A runner that never comes leaves its
 - **Open questions:** none.
 - **Not checked:** the times of the jobs with the next change, which are a projection from the workstation's to GitHub's runners. Two gates of nearly the same build differed there by 8%, and the macOS job of the last two runs by 13%.
 - **Accepted by the Agent, 2026-12-24**, by [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md#who-accepts), after round 2, whose reviewer accepted it, with two findings on the wording. The grounds: the next change takes macOS's job past 20 minutes, and a second macOS job would fail more runs than it saves, since GitHub gave the one of today no runner at first in four of the seven runs of 2026-12-23.
+
+## Implementation
+
+- Built on 2026-12-24: `timeout-minutes: 30` in each of the seven jobs of `.github/workflows/check.yml`, and `test/test-chassis.test.ts`, whose `describe` "CI" holds each job to it.
