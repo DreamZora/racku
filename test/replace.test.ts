@@ -11,7 +11,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { rm } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { type RackManifest, rack, slot } from "racku";
+import { type RackManifest, rack, type StartOptions, slot } from "racku";
 import { codeOf, errorOf, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
 import { type PartOptions, part, parts, partsApp, steps } from "./fixtures/parts.ts";
 
@@ -277,7 +277,7 @@ describe("a crash during a replacement that fails", () => {
 // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#when-the-old-firmware-doesnt-start-either
 describe("a replacement that fails while the old firmware can't start either", () => {
   const X: PartOptions = { needs: ["D"], calls: true, cold: true };
-  const start = async (x: PartOptions, d: PartOptions = {}) => {
+  const start = async (x: PartOptions, d: PartOptions = {}, options: StartOptions = {}) => {
     const created = await partsApp(apps, {
       "devices/d.ts": part("d", { gives: "D", ...d }),
       "devices/x.ts": part("x", x),
@@ -285,7 +285,7 @@ describe("a replacement that fails while the old firmware can't start either", (
     await created.write("go", "");
     const { running, rec } = await startRack(
       { slots: { 1: slot("./devices/d.ts"), 2: slot("./devices/x.ts") } },
-      { baseDir: created.dir },
+      { baseDir: created.dir, ...options },
     );
     await rm(join(created.dir, "go"));
     await created.write("stall", "");
@@ -350,6 +350,62 @@ describe("a replacement that fails while the old firmware can't start either", (
     await waitFor(() => state("x") === "degraded");
     expect([firmware(), await reaches("x")]).toEqual([first, { d: "d1" }]);
     expect(running.history("x")[0]?.cause).toBe("fallback");
+  });
+
+  test("a version on probation that couldn't start for want of its provider falls back once it fails for another reason", async () => {
+    const { created, running, goOn, state, crash, reaches, waits } = await start(X, {
+      stalls: true,
+    });
+    const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
+    const first = firmware();
+    // It starts only once.
+    const loaded = 'import.meta.dir + "/../started"';
+    const once = `if (existsSync(${loaded})) throw new Error("starts once");\n    writeFileSync(${loaded}, "");\n`;
+    const source = part("x", { v: 2, ...X });
+    const called = "    return {\n      part: {";
+    expect(source).toContain(called);
+    await created.write("devices/x.ts", source.replace(called, `    ${once}${called}`));
+    await running.swap("x");
+    await crash("d");
+    await created.write("devices/x.ts", part("x", { v: 3, ...X }));
+    expect(await codeOf(running.swap("x"))).toBe("RACK_HOOK_FAILED");
+    await waitFor(() => waits().length === 1);
+    await goOn();
+    await waitFor(() => state("x") === "degraded");
+    expect([firmware(), await reaches("x")]).toEqual([first, { d: "d1" }]);
+    expect(running.history("x").map(({ ok, cause }) => [ok, cause])).toEqual([
+      [true, "fallback"],
+      [false, "swap"],
+      [true, "swap"],
+    ]);
+  });
+
+  test("a version on probation that fails only for want of its provider, also after hookTimeout, doesn't fall back after another swap that fails", async () => {
+    const { created, running, goOn, state, crash, waits } = await start(
+      X,
+      { stalls: true },
+      { hookTimeout: 800 },
+    );
+    await goOn();
+    await created.write("devices/x.ts", part("x", { v: 2, ...X }));
+    await running.swap("x");
+    const firmware = () => running.status().find(({ name }) => name === "x")?.firmware;
+    const second = firmware();
+    await created.write("stall", "");
+    await crash("d");
+    await created.write("devices/x.ts", part("x", { v: 3, ...X }));
+    for (const count of [1, 3]) {
+      expect(await codeOf(running.swap("x"))).toBe("RACK_HOOK_FAILED");
+      await waitFor(() => waits().length === count + 1);
+    }
+    await goOn();
+    await waitFor(() => state("x") === "online");
+    expect(firmware()).toBe(second as string);
+    expect(running.history("x").map(({ ok, cause }) => [ok, cause])).toEqual([
+      [false, "swap"],
+      [false, "swap"],
+      [true, "swap"],
+    ]);
   });
 
   test("a device that waits for its provider waits on after a cold swap whose new firmware doesn't even load again", async () => {

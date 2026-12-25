@@ -6100,6 +6100,7 @@ class Rack implements InstanceHost {
 
   async #runReset(slot: Slot, fallback: string | undefined): Promise<boolean> {
     const over = () => this.#phase !== "running" || gone(slot);
+    let defective = false;
     slot.busy = true;
     slot.state = "resetting";
     try {
@@ -6165,16 +6166,24 @@ class Rack implements InstanceHost {
           this.#powered(instance);
           return true;
         } catch (error) {
-          const lacked = this.#lacked(slot, slot.failed);
+          const counts = !this.#lacked(slot, slot.failed);
+          const lacked = this.#lacked(slot, instance?.began ?? Number.POSITIVE_INFINITY);
+          const { crash } = slot;
           if (instance !== undefined) await this.#end(instance, slot.name);
           if (over()) return false;
-          if (!this.#countCrash(slot, instance, reportedOf(error), !lacked)) return false;
+          if (!this.#countCrash(slot, instance, reportedOf(error), counts)) return false;
           slot.startsServed = true;
+          // A probation takes the device back, as after a crash, but not for want of a provider.
+          // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#when-the-old-firmware-doesnt-start-either
+          if (lacked) slot.crash = crash;
+          defective = !lacked && this.#probationOf(slot) !== undefined && !slot.fellBack;
+          if (defective) return false;
         }
       }
       return false;
     } finally {
       slot.busy = false;
+      if (defective) this.#recover(slot);
       this.#changed();
     }
   }
@@ -6191,11 +6200,10 @@ class Rack implements InstanceHost {
     const limit = this.#limit();
     try {
       for (;;) {
-        const { name, fru } = slot;
-        const next = { name, fru, wiring: this.#nextWires(slot) };
-        let down: readonly string[] = this.#comingBack(next).map((other) => other.name);
-        // A reload that is still to replace it refuses to while it starts.
-        const held = slot.waits.length > 0 && this.#coming?.has(name) === true;
+        const { name } = slot;
+        const awaited = this.#comingBack(slot, this.#nextWires(slot));
+        let down: readonly string[] = awaited.map((other) => other.name);
+        const held = slot.waits.length > 0 && this.#reloadHolds(slot);
         if (held && down.length === 0) down = slot.waits;
         const { length } = slot.waits;
         const grew = down.some((other) => !slot.waits.includes(other));
@@ -6214,6 +6222,21 @@ class Rack implements InstanceHost {
       }
     } finally {
       limit.clear();
+    }
+  }
+
+  /**
+   * Whether the reload that runs is still to replace a device that waits, or to turn a need of its,
+   * either of which it refuses to while that one starts.
+   */
+  #reloadHolds(slot: Slot): boolean {
+    if (this.#coming === undefined) return false;
+    if (this.#coming.has(slot.name)) return true;
+    try {
+      return this.#checkTurn(slot, this.#wire(slot)).length > 0;
+    } catch {
+      // A port that one of them is to get isn't there yet.
+      return true;
     }
   }
 
@@ -6266,14 +6289,15 @@ class Rack implements InstanceHost {
 
   /**
    * Whether a crash or a failed start of a device can have come for want of one that it uses: that
-   * one is down, or was since a moment, such as the last failure of the device. One that uses the
-   * device in turn is no reason, since it can be down for want of this one, and the two would excuse
-   * each other for ever.
+   * one is down, or was since a moment, such as the last failure of the device, or a reload can be
+   * still to bring its port. One that is down and uses the device in turn is no reason, since it can
+   * be down for want of this one, and the two would excuse each other for ever.
    *
    * @param since That moment, by `performance.now()`.
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
    */
   #lacked(device: Wired, since: number): boolean {
+    if (this.#portless(device).length > 0) return true;
     const used = this.#uses(device, true);
     // The device, and those that use it, directly or through others.
     const users = new Set([device.name]);
@@ -6287,10 +6311,26 @@ class Rack implements InstanceHost {
 
   /**
    * The devices that one uses and that are down until a reset, a fallback, or an operation brings
-   * them back.
+   * them back, or a reload their ports.
+   *
+   * @param wiring The wires with which it is to start.
    */
-  #comingBack(device: Wired): Slot[] {
-    return [...this.#uses(device).keys()].filter(({ installed }) => installed === null);
+  #comingBack(slot: Slot, wiring: ReadonlyMap<string, Wire> = slot.wiring): Slot[] {
+    const used = [...this.#uses({ ...slot, wiring }).keys()];
+    const down = used.filter(({ installed }) => installed === null);
+    return [...new Set([...down, ...this.#portless(slot)])];
+  }
+
+  /**
+   * While a reload runs, which can be still to bring them, the providers of a device that lack the
+   * ports to which its needs are wired.
+   */
+  #portless(device: Wired): Slot[] {
+    if (this.#coming === undefined) return [];
+    return usesOf(device).flatMap(({ info, provider, port }) => {
+      const slot = this.#slots.get(provider);
+      return slot === undefined || fits(slot.fru.provides[port], info) ? [] : [slot];
+    });
   }
 
   /**
