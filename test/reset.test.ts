@@ -1074,11 +1074,26 @@ describe("resets while a provider is down", () => {
       expect(starts(rec).slice(count)).toEqual(["p", "q"]);
     });
 
+    test("of two of which a provider has come back, the one that lacks no other one starts first", async () => {
+      const { created, rec, state, crash, waits } = await circle(
+        { stalls: true },
+        { calls: true },
+        { needs: ["P"], calls: true },
+      );
+      await created.write("stall", "");
+      for (const name of ["p", "x", "q"]) await crash(name);
+      await waitFor(() => waits().length === 2);
+      const count = starts(rec).length;
+      await rm(join(created.dir, "stall"));
+      await waitFor(() => names.every((name) => state(name) === "online"));
+      expect(starts(rec).slice(count)).toEqual(["q", "x"]);
+    });
+
     test("none of them starts while the one whose turn it is waits for a device outside the circle, and all serve again once that one runs", async () => {
       const { created, rec, state, crashes, crash, waits } = await circle(
         { calls: true },
         { needs: ["D"], calls: ["D"] },
-        { needs: ["D"], calls: true },
+        { calls: true },
         { d: { gives: "D", stalls: true } },
       );
       const before = names.map(crashes);

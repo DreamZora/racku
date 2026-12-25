@@ -6278,7 +6278,7 @@ class Rack implements InstanceHost {
     // The device, and those that use it, directly or through others.
     const users = new Set([device.name]);
     for (const user of users) {
-      for (const [{ name }, providers] of used) if (providers.includes(user)) users.add(name);
+      for (const [{ name }, providers] of used) if (providers.has(user)) users.add(name);
     }
     return [...used.keys()].some(
       ({ name, installed, turned }) => (installed === null || turned > since) && !users.has(name),
@@ -6295,25 +6295,26 @@ class Rack implements InstanceHost {
 
   /**
    * Whether a device that waits is to start: it waits for none any more, or each one that it waits
-   * for, directly or through others, waits for it in turn, and comes after it. First comes a device
-   * of which a provider has come back since its last start began, as the next one can fare better,
-   * and then the one that failed first. So one of a circle starts at a time, and when it fails, it
-   * goes behind the others.
+   * for, directly or through others, waits for it in turn, and comes after it. First come those of
+   * which a provider has come back since their last start began, as they can fare better now, the one
+   * that lacks the fewest others before the rest, and then the one that failed first. So one of a
+   * circle starts at a time, and when it fails, it goes behind the others.
    *
    * @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
    */
   #hasTurn(slot: Slot): boolean {
-    const renewed = (one: Slot) =>
-      this.#providers(one).some((name) => {
-        const { installed = null, turned = 0 } = this.#slots.get(name) ?? {};
-        return installed !== null && turned > one.tried;
-      });
-    const mine = renewed(slot);
+    const lacks = (one: Slot) => {
+      const providers = [...this.#providers(one)].flatMap((name) => this.#slots.get(name) ?? []);
+      const up = providers.filter(({ installed }) => installed !== null);
+      const back = up.some(({ turned }) => turned > one.tried);
+      return back ? providers.length - up.length : Number.POSITIVE_INFINITY;
+    };
+    const mine = lacks(slot);
     return [...this.#awaits(slot.name)].every((name) => {
       const other = this.#slots.get(name);
-      if (other === undefined) return false;
-      const first = renewed(other) === mine ? slot.failed <= other.failed : mine;
-      return first && this.#awaits(name).has(slot.name);
+      if (other === undefined || !this.#awaits(name).has(slot.name)) return false;
+      const theirs = lacks(other);
+      return mine === theirs ? slot.failed <= other.failed : mine < theirs;
     });
   }
 
@@ -6325,13 +6326,14 @@ class Rack implements InstanceHost {
    * @returns Each of them with the names of what it uses itself, or with none where that wasn't
    *   followed.
    */
-  #uses(device: Wired, pastDown = false): ReadonlyMap<Slot, readonly string[]> {
-    const used = new Map<Slot, readonly string[]>();
+  #uses(device: Wired, pastDown = false): ReadonlyMap<Slot, ReadonlySet<string>> {
+    const used = new Map<Slot, ReadonlySet<string>>();
     const names = new Set(this.#providers(device));
     for (const name of names) {
       const slot = this.#slots.get(name);
       if (slot === undefined || slot.state === "faulted" || name === device.name) continue;
-      const providers = pastDown || slot.installed !== null ? this.#providers(slot) : [];
+      const providers =
+        pastDown || slot.installed !== null ? this.#providers(slot) : new Set<string>();
       used.set(slot, providers);
       for (const next of providers) names.add(next);
     }
@@ -6339,9 +6341,9 @@ class Rack implements InstanceHost {
   }
 
   /** The providers of a device's needs, and the devices that its every needs reach. */
-  #providers(device: Wired): string[] {
+  #providers(device: Wired): ReadonlySet<string> {
     const { wires } = this.#everyOf({ slot: device.name, fru: device.fru });
-    return [...this.#used(device), ...wires.values()].map(({ provider }) => provider);
+    return new Set([...this.#used(device), ...wires.values()].map(({ provider }) => provider));
   }
 
   /** The devices for which the reset of one waits, directly or through others. */
