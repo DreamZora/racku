@@ -11,6 +11,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { type RackHandle, rack, type SlotStatus, type StartOptions, slot, start } from "racku";
 import {
@@ -241,6 +242,37 @@ describe("a thread stuck in native code", () => {
       () => rec.events.some((event) => event.type === "power" && event.state === "off"),
       5_000,
     );
+    await Bun.sleep(300);
+    const released = Date.now();
+    expect(await release(pipe)).toBe(true);
+    const [result] = await restart;
+    expect(result?.error).toBeUndefined();
+    const runs = await powerOns(created);
+    expect(runs).toHaveLength(2);
+    expect(runs[1]?.time).toBeGreaterThanOrEqual(released);
+    expect(jamStatus(running)).toMatchObject({ state: "online", stuck: [] });
+  }, 15_000);
+
+  // @doc docs/guides/updates.md#hot-swaps-cold-swaps-and-restarts
+  test("a cold restart whose old instance a watchdog bites while the new one boots starts that one only once the old thread has stopped", async () => {
+    // The rack loads the firmware once to read what it declares, and boots the instance after.
+    const top = `const { existsSync, rmSync } = await import("node:fs");
+const [reads, holds] = ["reads", "holds"].map((file) => import.meta.dir + "/../" + file);
+if (existsSync(reads)) rmSync(reads);
+else while (existsSync(holds)) await Bun.sleep(5);`;
+    const created = await app({ swap: "cold", top });
+    const pipe = await pipeIn(created);
+    const { running, rec } = await startRack(
+      RACK,
+      options(created, { watchdog: 1_000, hookTimeout: 5_000 }),
+    );
+    await created.write("reads", "");
+    await created.write("holds", "");
+    const restart = running.restart("jam");
+    await waitFor(() => jamStatus(running).state === "swapping");
+    void codeOf(running.call("jam.jam", "read", pipe));
+    await waitFor(() => rec.events.some((event) => event.type === "fault"), 4_000);
+    await rm(join(created.dir, "holds"));
     await Bun.sleep(300);
     const released = Date.now();
     expect(await release(pipe)).toBe(true);

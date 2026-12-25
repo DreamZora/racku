@@ -4339,7 +4339,12 @@ class Rack implements InstanceHost {
   ): Promise<{ state: unknown; from: string } | undefined> {
     const old = slot.installed;
     const markers = await this.#backplane.hold(slot);
-    if (old === null) return undefined;
+    if (old === null) {
+      // A watchdog can have bitten it while the new one booted, and its thread still be ending.
+      // @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
+      await this.#stopping(slot.name);
+      return undefined;
+    }
     // Its listeners leave service with its calls held; nothing listens until the next instance.
     // @decision .agents/decisions/261118_070617-panels-as-devices.md#cold-swaps-restarts-and-resets
     await this.#unlisten(old, 1012, true);
