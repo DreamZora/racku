@@ -712,7 +712,7 @@ describe("resets while a provider is down", () => {
       { y: {}, z: {}, x: { needs: ["D"], calls: true } },
       { hookTimeout },
     );
-    await waitFor(() => waits().length === 1);
+    await waitFor(() => waits().length === 1 && served("y") === 2 && served("z") === 2);
     // Each of the first two fails after hookTimeout, and only then does the turn of `x` come.
     for (const name of ["y", "z"]) {
       await created.write(`devices/${name}.ts`, part(name, { v: 2, waits: true }));
@@ -734,11 +734,11 @@ describe("resets while a provider is down", () => {
   });
 
   test("a device doesn't wait on for a reload that leaves it alone", async () => {
-    const { created, running, state, waits, goOn } = await crashed({
+    const { created, running, state, waits, served, goOn } = await crashed({
       y: {},
       x: { needs: ["D"], calls: true },
     });
-    await waitFor(() => waits().length === 1);
+    await waitFor(() => waits().length === 1 && served("y") === 2);
     await created.write("devices/y.ts", part("y", { v: 2, waits: true }));
     const reloading = running.reload();
     await waitFor(() => state("y") === "swapping");
@@ -778,7 +778,8 @@ describe("resets while a provider is down", () => {
             }
           : {},
       );
-      await waitFor(() => waits().length === 1 && state("p") === "online");
+      const others = n === undefined ? ["p"] : ["c", "n", "p"];
+      await waitFor(() => waits().length === 1 && others.every((name) => served(name) === 2));
       const first = n === undefined ? "n" : "c";
       await created.write("devices/p.ts", part("p", { v: 2, gives: "B", stalls: true }));
       await created.write("devices/n.ts", part("n", n ?? { gives: "E", waits: true }));
@@ -863,9 +864,9 @@ describe("resets while a provider is down", () => {
           { plan: false, ...options },
           more,
         );
-        const { created, running, rec, state, waits, goOn } = started;
+        const { created, running, rec, state, waits, served, goOn } = started;
         await waitFor(() => waits().length > 0);
-        await waitFor(() => ["p", "q", "w"].every((name) => state(name) === "online"));
+        await waitFor(() => ["p", "q", "w"].every((name) => served(name) === 2));
         await Bun.sleep(before);
         await created.write("devices/p.ts", part("p", { v: 2, gives: "B", waits: slow === "p" }));
         const q: PartOptions = { v: 2, gives: "E", waits: slow === "q", fails };
@@ -984,18 +985,22 @@ describe("resets while a provider is down", () => {
       await waitFor(() => state("x") === "online");
       expect([firmware(), await reaches("x")]).toEqual([second, { d: "d1", e: "q2" }]);
       expect([faults().length, crashes("x")]).toEqual([2, 0]);
-      const port = rec.events.findLastIndex((e) => e.type === "power" && e.device === "q");
-      expect(rec.events.indexOf(faults()[1] as RackEvent) > port).toBe(late.blocks !== undefined);
+      const events = running.events();
+      const port = events.findLastIndex(
+        (e) => e.type === "log" && e.device === "q" && e.message === "active",
+      );
+      const failed = events.findLastIndex((e) => e.type === "fault" && e.device === "x");
+      expect(failed > port).toBe(late.blocks !== undefined);
     },
   );
 
   test("a device whose start fails while all that it uses runs starts again at once, also while a reload is still to replace it", async () => {
-    const { created, running, rec, state, crash, waits, goOn } = await crashed({
+    const { created, running, rec, state, crash, waits, served, goOn } = await crashed({
       w: {},
       x: { needs: ["D"], stalls: true },
     });
     await goOn();
-    await waitFor(() => state("x") === "online");
+    await waitFor(() => served("w") === 2 && served("x") === 2);
     await created.write("devices/w.ts", part("w", { v: 2, waits: true }));
     await created.write("devices/x.ts", part("x", { v: 2, needs: ["D"] }));
     const reloading = running.reload();
@@ -1020,7 +1025,7 @@ describe("resets while a provider is down", () => {
       x: { needs: ["D"], calls: true },
       y: {},
     });
-    await waitFor(() => waits().length === 1);
+    await waitFor(() => waits().length === 1 && served("w") === 2 && served("y") === 2);
     await created.write("devices/w.ts", part("w", { v: 2, waits: true }));
     await created.write("devices/x.ts", `throw new Error("doesn't load");`);
     await created.write("devices/y.ts", part("y", { v: 2, stalls: true }));
@@ -1172,12 +1177,14 @@ describe("resets while a provider is down", () => {
     const { running } = await startRack(patched(["c", "p", "x"], "c.main"), {
       baseDir: created.dir,
     });
-    const { state, crash, waits } = parts(created, running);
+    const { state, crash, waits, served } = parts(created, running);
     await created.write("devices/p.ts", part("p", { v: 2, gives: "D" }));
     const edited = await running.reload(rack("test", patched(["p", "x"], "p.main")));
     expect(steps(edited)).toEqual(["p hot", "c unplug"]);
+    const count = served("p");
     await crash("p");
-    await waitFor(() => state("p") === "degraded");
+    await waitFor(() => served("p") === count + 1);
+    expect(state("p")).toBe("degraded");
     await created.write("stall", "");
     for (const name of ["p", "x"]) await crash(name);
     await waitFor(() => state("x") === "faulted");
@@ -1682,12 +1689,12 @@ await running.stop();
     });
 
     test("that is refused, since a device that it replaces too starts just then, lets it wait on", async () => {
-      const { created, running, state, reaches, waits, goOn } = await crashed({
+      const { created, running, state, reaches, waits, served, goOn } = await crashed({
         p: { gives: "E" },
         x: { needs: ["D", "E"], calls: true },
         y: { needs: ["E"], waits: true },
       });
-      await waitFor(() => waits().length === 1 && state("p") === "online");
+      await waitFor(() => waits().length === 1 && served("p") === 2);
       await created.write("devices/p.ts", part("p", { v: 2, gives: "B" }));
       await created.write("devices/x.ts", part("x", { v: 2, needs: ["D", "B"] }));
       await created.write("devices/y.ts", part("y", { v: 2, needs: ["B"] }));
