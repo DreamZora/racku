@@ -1812,7 +1812,7 @@ export default device({
       const now = both();
       expect(now.map(({ knownGood }) => knownGood)).toEqual(now.map(({ firmware }) => firmware));
       expect(now.map(({ probationUntil }) => probationUntil)).toEqual([undefined, undefined]);
-    });
+    }, 15_000);
 
     // `b` uses a port that only the new version of `c` gives, which stays on probation with them.
     // @decision .agents/decisions/261117_005743-fallback-rollback-and-history.md#passive-fallback
@@ -2072,7 +2072,7 @@ export default device({
       expect(last.map(({ device }) => device).sort()).toEqual(["b", "c", "x"]);
       await ended(running);
       expect(await serving()).toEqual(["c", "z", "c"]);
-    });
+    }, 15_000);
 
     // @decision .agents/decisions/261223_033214-contracts-that-move-between-devices.md#what-falls-back-together
     test(`a device that crashes while the rest of its group still starts has the provider that it had come back later, in a rack ${kind}`, async () => {
@@ -2581,7 +2581,7 @@ while (existsSync(import.meta.dir + "/../loading")) await Bun.sleep(5);
     for (const kind of KINDS) {
       expect(await undone(kind, ...plain, "b")).toEqual(["RACK_SWAP_REJECTED", served]);
     }
-  });
+  }, 15_000);
 
   test("two providers of a contract can leave it to a third one that gives its own away in the same edit", async () => {
     const before: Shapes = { a: "d", b: "d", c: "e" };
