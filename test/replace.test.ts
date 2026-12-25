@@ -349,7 +349,8 @@ describe("a replacement that fails while the old firmware can't start either", (
     expect(await swapping).toBe("RACK_HOOK_FAILED");
     await waitFor(() => state("x") === "degraded");
     expect([firmware(), await reaches("x")]).toEqual([first, { d: "d1" }]);
-    expect(running.history("x")[0]?.cause).toBe("fallback");
+    // The history has a fallback once that has ended, which can be after the device serves again.
+    await waitFor(() => running.history("x")[0]?.cause === "fallback");
   });
 
   test("a version on probation that couldn't start for want of its provider falls back once it fails for another reason", async () => {
@@ -373,6 +374,7 @@ describe("a replacement that fails while the old firmware can't start either", (
     await goOn();
     await waitFor(() => state("x") === "degraded");
     expect([firmware(), await reaches("x")]).toEqual([first, { d: "d1" }]);
+    await waitFor(() => running.history("x").length === 3);
     expect(running.history("x").map(({ ok, cause }) => [ok, cause])).toEqual([
       [true, "fallback"],
       [false, "swap"],
@@ -409,6 +411,7 @@ describe("a replacement that fails while the old firmware can't start either", (
     await waitFor(() => ["degraded", "faulted"].includes(state("x") as string));
     expect([state("x"), crashes("x"), firmware()]).toEqual(["degraded", 0, first as string]);
     expect(await reaches("x")).toEqual({ d: "d1" });
+    await waitFor(() => running.history("x").length === 3);
     expect(running.history("x")[0]).toMatchObject({ ok: true, cause: "fallback" });
   });
 

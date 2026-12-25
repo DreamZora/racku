@@ -1890,7 +1890,7 @@ export default device({
     await crash("x");
     await waitFor(() => waits().includes("x waits for z before it starts again"));
     await crash("w");
-    await waitFor(() => state("w") === "degraded");
+    await waitFor(() => wentBack(running).length === 5);
     expect(wentBack(running).slice(0, 2).sort()).toEqual(["w", "x"]);
     const x = running.status().find(({ name }) => name === "x");
     expect(x).toMatchObject({ state: "degraded", error: { code: "RACK_DEVICE_FAULT" } });
