@@ -17,7 +17,7 @@ A device can also be down because another one is, such as when `powerOn` calls a
 
 A device can hang without crashing: its event loop stays blocked, or one of its work loops stops making progress. Watchdogs catch both.
 
-- **The event-loop watchdog.** Every device has one, which its Worker host feeds from a timer. If the device's event loop stays blocked for `watchdog` milliseconds, 10 000 by default, the watchdog bites.
+- **The event-loop watchdog.** Every device has one, which its Worker host feeds from a timer. If the device's event loop stays blocked for `watchdog` milliseconds, 10 000 by default, the watchdog bites. A device that only has much to do isn't taken for one that hangs: after 10 ms of calls in a row, or a single call that takes longer, its event loop turns before the next one, however many wait.
 - **Device watchdogs.** In `activate`, a device arms a watchdog for each work loop it wants watched, and feeds it from that loop:
 
   ```ts

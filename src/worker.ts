@@ -121,7 +121,6 @@ import {
   SHARED_WATCHDOGS,
   type ToConsumer,
   type ToProvider,
-  takeWaiting,
   WATCHDOG_LIMIT,
   WATCHDOG_MIN,
   WATCHDOG_RATE,
@@ -139,6 +138,7 @@ import {
 } from "./streams.ts";
 import { armTimer, CallTimeouts, type LongTimer, type TimedCall } from "./timers.ts";
 import { detach, moveInto, transferList, untransferable } from "./transfer.ts";
+import { forget, listen, takeAll } from "./turns.ts";
 
 // Untyped on purpose: implementations come from device code and are checked at powerOn.
 type Impl = (input: unknown, call: CallContext) => unknown;
@@ -681,10 +681,7 @@ async function boot(request: BootRequest): Promise<Fru> {
   const data = request.port;
   const streams = channelOn(data);
   dataStreams = streams;
-  data.addEventListener("message", (event) =>
-    onData(data, streams, (event as MessageEvent<unknown>).data),
-  );
-  data.start();
+  listen(data, (message) => onData(data, streams, message));
   return {
     model: def.model,
     name,
@@ -1321,10 +1318,7 @@ function linkNeed({ need: name, link: id, end, provider, hold }: NeedLinkRequest
   };
   state.links.set(id, link);
   state.current = link;
-  end.addEventListener("message", (event) =>
-    onNeedLink(state, link, (event as MessageEvent<unknown>).data),
-  );
-  end.start();
+  listen(end, (message) => onNeedLink(state, link, message));
   // The provider instance learns the subscriptions before any queued call reaches it.
   for (const event of state.subscribed) {
     end.postMessage({ t: "sub", event } satisfies ToProvider);
@@ -1349,7 +1343,7 @@ function downNeed({ need: name, link: id, error }: NeedDownRequest): void {
   const link = state.links.get(id);
   if (link === undefined) return;
   // The calls that the provider answered before its end have their results.
-  for (const message of takeWaiting(link.port)) onNeedLink(state, link, message);
+  for (const message of takeAll(link.port)) onNeedLink(state, link, message);
   state.links.delete(id);
   if (state.current === link) state.current = undefined;
   // The link's streams fail with the code its pending calls get.
@@ -1570,10 +1564,7 @@ function attach({ link: id, end, port, consumer, live, held }: AttachRequest): v
   };
   consumers.set(id, link);
   if (held && !heldEvents.has(consumer)) heldEvents.set(consumer, []);
-  end.addEventListener("message", (event) =>
-    onConsumerLink(link, (event as MessageEvent<unknown>).data),
-  );
-  end.start();
+  listen(end, (message) => onConsumerLink(link, message));
 }
 
 function onConsumerLink(link: ConsumerLink, message: unknown): void {
@@ -1659,6 +1650,7 @@ function drop(id: number, error: WireError | undefined): void {
   for (const controller of link.serving.values()) {
     controller.abort(new RackError("RACK_CANCELLED", "call cancelled"));
   }
+  forget(link.port);
   link.port.close();
   markers.delete(id);
   checkDrains();

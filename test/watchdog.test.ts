@@ -177,6 +177,115 @@ describe("the event-loop watchdog", () => {
     await online(running);
     expect(await running.call("probe.probe", "inc", undefined)).toBe(1);
   });
+
+  /** Work of 20 ms per call, by eight callers, for longer than the watchdog's timeout. */
+  const BUSY = { ms: 20, callers: 8, lasts: 2_500 };
+
+  /** An `activate` whose timer counts its ticks, and keeps the longest gap between two of them. */
+  const TICKER = `    let last = performance.now();
+    const ticks = { count: 0, gap: 0 };
+    scope.every(50, () => {
+      const now = performance.now();
+      ticks.count++;
+      ticks.gap = Math.max(ticks.gap, now - last);
+      last = now;
+      notes[0] = JSON.stringify(ticks);
+    });`;
+
+  /** Checks that a device wasn't reset, and that its timer ran all the while. */
+  async function ran(running: RackHandle, name: string): Promise<void> {
+    const status = running.status().find((entry) => entry.name === name);
+    expect(status).toMatchObject({ state: "online", crashes: 0 });
+    const [noted = "{}"] = (await running.call(`${name}.probe`, "notes", undefined)) as string[];
+    const { count, gap } = JSON.parse(noted);
+    // A tick is late by the calls of one turn of the event loop, not by all of them.
+    expect(gap).toBeLessThan(1_000);
+    expect(count).toBeGreaterThan(20);
+  }
+
+  // @doc docs/reference/limits.md#queues-and-backlogs
+  test("a device that works on calls without a pause isn't taken for one that hangs, and its timers run", async () => {
+    const created = await app(probe({ activate: TICKER }));
+    const { running } = await startRack(RACK, { baseDir: created.dir, watchdog: 1_000 });
+    const until = performance.now() + BUSY.lasts;
+    const caller = async () => {
+      while (performance.now() < until) await running.call("probe.probe", "block", BUSY.ms);
+    };
+    const calls = Promise.all(Array.from({ length: BUSY.callers }, caller));
+    // The rack's requests reach the device too, between two calls.
+    await Bun.sleep(500);
+    const asked = performance.now();
+    expect((await running.metrics()).devices.map((entry) => entry.device)).toEqual(["probe"]);
+    expect(performance.now() - asked).toBeLessThan(1_000);
+    await calls;
+    await ran(running, "probe");
+  });
+
+  // One of the two always has a message that waits: the provider a call, or the consumer a result.
+  test.each([
+    ["the calls of another one", { provider: BUSY.ms, consumer: 0 }],
+    ["the results of another one", { provider: 0, consumer: BUSY.ms }],
+  ])(
+    "a device that works on %s without a pause isn't taken for one that hangs either, and its timers run",
+    async (_, ms) => {
+      const created = await app(probe({ activate: TICKER }));
+      await created.write(
+        "devices/caller.ts",
+        `import { device } from "racku";
+import * as v from "valibot";
+import { Probe } from "../connectors.ts";
+
+const block = (ms: number) => {
+  const until = performance.now() + ms;
+  while (performance.now() < until) {}
+  return ms;
+};
+const notes: string[] = [];
+
+export default device({
+  model: "caller",
+  config: v.object({ provider: v.number(), consumer: v.number() }),
+  needs: { probe: Probe },
+  provides: { probe: Probe },
+  powerOn: ({ ports, config }) => ({
+    probe: {
+      async inc() {
+        const until = performance.now() + ${BUSY.lasts};
+        let calls = 0;
+        const caller = async () => {
+          while (performance.now() < until) {
+            await ports.probe.block(config.provider);
+            block(config.consumer);
+            calls++;
+          }
+        };
+        await Promise.all(Array.from({ length: ${BUSY.callers} }, caller));
+        return calls;
+      },
+      hang: () => 0,
+      block,
+      read: () => "",
+      starve: () => null,
+      notes: () => notes,
+    },
+  }),
+  activate(ctx, scope) {
+${TICKER}
+  },
+});
+`,
+      );
+      const { running } = await startRack(
+        {
+          slots: { 1: slot("./devices/probe.ts"), 2: slot("./devices/caller.ts", { config: ms }) },
+        },
+        { baseDir: created.dir, watchdog: 1_000 },
+      );
+      expect(await running.call("caller.probe", "inc", undefined)).toBeGreaterThan(50);
+      await ran(running, "probe");
+      await ran(running, "caller");
+    },
+  );
 });
 
 // @doc docs/guides/faults.md#hangs-and-watchdogs

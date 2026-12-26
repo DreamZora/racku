@@ -553,6 +553,59 @@ describe("the end of a link", () => {
       }
     },
   );
+
+  // @decision .agents/decisions/261117_062959-watchdog.md#implementation
+  test.each(["sled", "chassis"] as const)(
+    "a %s provider starts none of the calls that still wait once its consumer's link is dropped",
+    async (form) => {
+      const { instance } = await powerOn("caller", undefined, form);
+      const { port1: end, port2 } = new MessageChannel();
+      const started = async () => {
+        const block = (await instance.metrics(5_000)).provides.caller?.block;
+        return block !== undefined && "calls" in block ? block.calls : undefined;
+      };
+      try {
+        let answers = 0;
+        end.addEventListener("message", () => answers++);
+        end.start();
+        await instance.request(
+          {
+            op: "attach",
+            link: 1,
+            end: port2,
+            port: "caller",
+            consumer: "gone",
+            live: true,
+            held: false,
+          },
+          5_000,
+          undefined,
+          [port2],
+        );
+        for (let id = 1; id <= 8; id++) {
+          const deadline = Date.now() + 5_000;
+          end.postMessage({
+            t: "call",
+            id,
+            member: "block",
+            input: { ms: 100 },
+            deadline,
+            idle: 5_000,
+          } satisfies LinkCall);
+        }
+        await waitFor(() => answers > 0);
+        // The drop comes on the control port, and gets its turn between two of the calls.
+        await instance.request({ op: "drop", link: 1, error: undefined }, 5_000);
+        const calls = await started();
+        expect(calls).toBeLessThan(8);
+        await Bun.sleep(300);
+        expect(await started()).toBe(calls);
+      } finally {
+        end.close();
+        await instance.end(5_000);
+      }
+    },
+  );
 });
 
 describe("malformed messages on data channels", () => {

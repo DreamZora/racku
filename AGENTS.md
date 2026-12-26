@@ -326,6 +326,8 @@ src/                 framework source
   logbudget.ts       how much an instance logs in a window, which its Worker host counts
   timers.ts          armTimer(), which every timer of the rack whose delay a caller sets waits
                      through, at any length, and the queue of the timeouts of a device's calls
+  turns.ts           how the Worker host takes the messages of its ports, so that the device's event
+                     loop turns between them, however many wait
   listeners.ts       the listeners that devices open with ctx.serve, in the Worker host
   firmware.ts        per-device Bun.build with content hashes
   forms.ts           the forms that the manifest and the plugs gave the devices' code, by which a new
