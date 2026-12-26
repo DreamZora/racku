@@ -1,6 +1,6 @@
 # AI formats
 
-`racku/ai` holds intermediate forms of AI APIs, readers and writers between them and the formats of vendors, a MessagePack container for the forms, and connectors through which devices pass them. It calls no vendor and keeps no keys: a device that calls a vendor uses `fetch`, and `racku/ai` translates between that vendor's format and the others. [The reference of AI formats](../reference/ai.md) lists what maps to what, API by API.
+`racku/ai` holds intermediate forms of AI APIs, readers and writers between them and the formats of vendors, functions and a device that send requests to a [vendor](#vendors), a MessagePack container for the forms, connectors through which devices pass them, and [an agent](#an-agent) that calls tools. It keeps no keys: a caller holds the setting of its vendor, key included, and passes it with each request. [The reference of AI formats](../reference/ai.md) lists what maps to what, API by API.
 
 ## The forms
 

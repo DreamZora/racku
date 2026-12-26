@@ -1,6 +1,6 @@
 # API
 
-racku has three entry points: `racku`, `racku/std`, and `racku/bench`. This page lists every export of each, in a table per topic, with links to the guides that show how to use them. Every export also has a JSDoc comment in the source, with its parameters, its return value, its errors, and when it may be called, which editors show.
+racku has four entry points: `racku`, `racku/std`, `racku/bench`, and `racku/ai`. This page lists every export of each, in a table per topic, with links to the guides that show how to use them. Every export also has a JSDoc comment in the source, with its parameters, its return value, its errors, and when it may be called, which editors show.
 
 ## racku
 
