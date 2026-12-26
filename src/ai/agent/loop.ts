@@ -1271,7 +1271,8 @@ export function agent(definition: AgentDefinition): Agent {
       delete checked.pause;
       delete checked.held;
       delete checked.error;
-      delete checked.stopReason;
+      // A model that stopped so asked for its turn to go on, which a resume does.
+      if (checked.stopReason !== "pause") delete checked.stopReason;
       const { answers: _, input: __, ...runOptions } = options as AgentResumeOptions;
       return new Run(
         definition,

@@ -413,6 +413,26 @@ describe("approvals, pauses, cancels, and resuming", () => {
     expect(order).toEqual(["1", "2"]);
   });
 
+  test("a run paused after an answer that asks for its turn to go on calls the model again on resume, with or without new input", async () => {
+    for (const input of [undefined, "and this"]) {
+      const model = scripted(say("part one", "pause"), say("part two"));
+      const a = agent({ model });
+      const run = a.run("go", {
+        onEvent: (event) => {
+          if (event.type === "message") run.pause("enough");
+        },
+      });
+      const paused = await run.done;
+      expect(paused).toMatchObject({ status: "paused", stopReason: "pause" });
+      const done = await a.resume(paused.state, input === undefined ? {} : { input }).done;
+      expect(done).toMatchObject({ status: "done", text: "part two", stopReason: "end" });
+      const asked = [{ role: "user" }, { role: "assistant" }];
+      expect(model.requests[1]?.messages).toMatchObject(
+        input === undefined ? asked : [...asked, { role: "user" }],
+      );
+    }
+  });
+
   test("cancel() aborts a model call at once", async () => {
     const model: ChatModel = {
       complete: (_, { signal }) =>
