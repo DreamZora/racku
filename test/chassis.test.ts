@@ -207,6 +207,15 @@ async function released(pid: number, after: number): Promise<string> {
 const childCommand = () => chassisStart().argv;
 
 /**
+ * Has the native device `nat` end its process: with `abort`, or on Windows with `terminate` and an
+ * exit code. The process ends 1 ms after the call's answer, which on a busy machine may not have
+ * crossed by then, so that the call fails with the process.
+ */
+async function endProcess(running: RackHandle, member: "abort" | "terminate", code?: number) {
+  await running.call("nat.native", member, code).catch(() => undefined);
+}
+
+/**
  * Calls `member` of the port at `address` without waiting for the calls before, as many as 2 000 at
  * once, until `stop()`, which waits for every call to settle. A call that fails, as every call
  * does while its device resets, fails nothing else.
@@ -871,7 +880,7 @@ describe("crashes", () => {
       { watchdog: 1_000 },
     );
     const pid = running.status()[1]?.pid as number;
-    await running.call("nat.native", "abort", undefined);
+    await endProcess(running, "abort");
     expect(await running.call("probe.probe", "echo", "on")).toBe("on");
     await waitFor(() => rec.events.filter(poweredOn).length === 1, 55_000);
     const error = running.status()[1]?.error?.message ?? "";
@@ -1017,7 +1026,7 @@ describe("crashes", () => {
       );
       const pid = running.status()[0]?.pid as number;
       const ending = Date.now();
-      await running.call("nat.native", "terminate", 0xc0000005);
+      await endProcess(running, "terminate", 0xc0000005);
       await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
       expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
         `nat crashed: process ${pid} exited with code 0xC0000005`,
@@ -1059,7 +1068,7 @@ describe("crashes", () => {
           { watchdog: 0 },
         );
         const pid = running.status()[0]?.pid as number;
-        await running.call("nat.native", "terminate", 0xc0000005);
+        await endProcess(running, "terminate", 0xc0000005);
         await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
         expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
           `nat crashed: process ${pid} exited with code 5`,
@@ -1110,7 +1119,7 @@ describe("crashes", () => {
         );
         const pid = running.status()[0]?.pid as number;
         const ending = Date.now();
-        await running.call("nat.native", "terminate", 0xc0000005);
+        await endProcess(running, "terminate", 0xc0000005);
         await waitFor(() => rec.events.filter(poweredOn).length === 1, 10_000);
         expect(entries(rec, /^nat crashed: /).map((entry) => entry.message)).toEqual([
           `nat crashed: process ${pid} exited with code 6`,
