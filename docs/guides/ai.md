@@ -358,6 +358,7 @@ const answer = writeDecisionResponse("openai.decisions", form, {
 `agent(definition)` runs a chat model that calls tools in turns, until it ends its turn, a limit stops it, or the caller pauses or cancels it:
 
 ```ts
+import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import { agent, chatClient } from "racku/ai";
 import * as v from "valibot";
 
@@ -370,7 +371,8 @@ const assistant = agent({
     {
       name: "book",
       description: "Books a meeting",
-      input: v.object({ title: v.string(), at: v.string() }),
+      // The model reads what the tool takes from the schema's JSON Schema.
+      input: toStandardJsonSchema(v.object({ title: v.string(), at: v.string() })),
       approval: true, // a person approves each booking
       run: (input) => calendar.book(input),
     },
@@ -390,11 +392,12 @@ if (result.status === "paused") {
 ```
 
 - The model is a `ChatModel`, an object with `complete` and, optionally, `stream`. A chat client is one, with the setting of its vendor, and `model.use(setting)` switches the vendor of the agent's next turn; an app may also write its own, with `sendChat` and `streamChat`.
+- The model learns what a tool takes from the JSON Schema that the tool's `input` gives, through [Standard JSON Schema](https://standardschema.dev/json-schema). Zod's schemas give one from version 4.2, and Valibot's through `toStandardJsonSchema()` of `@valibot/to-json-schema`, a package of its own, which an app adds with `bun add @valibot/to-json-schema`. Where `input` gives none, a JSON Schema in `parameters` takes its place. Without either, the model is told only that the tool takes an object, and has to guess the rest.
 - A tool's errors, an unknown tool, and input that doesn't fit its schema answer the model with error results, and the run goes on. Only a model that keeps failing, a hook that fails, or a limit fails the run, with `failed` and a code.
 - `beforeModel`, `afterModel`, `beforeTool`, `afterTool`, `beforeStop`, `onEvent`, and `onCheckpoint` are the hooks; `beforeStop` can make the model go on with `{ continue }`, as a check of its work.
 - The state is plain data, which the container holds as `agent.state`: `onCheckpoint` keeps it at each safe point, and `resume(state)` goes on from it in another process. A call that the state finds interrupted runs again only if its tool's `rerun` says it may.
 - `toolChoice` `required` in `request` makes the model call a tool every turn, so the run ends only at `maxSteps`.
-- `commandTools(port)` makes tools of another device's commands, from `commands/v1`, and a `tools` function asked before each model call follows the devices that come and go.
+- `commandTools(port)` makes tools of another device's commands, from `commands/v1`, and a `tools` function asked before each model call follows the devices that come and go. What such a tool takes, the model learns from the JSON Schema of the command's input, which the command's schema gives in the same way.
 
 `agentHost(agent, options?)` serves the runs of an agent from a device, as `AiAgent`, `ai-agent/v1`: `start`, `resume`, `pause`, `cancel`, `get`, `wait`, and `list`, and an `event` for each event. It starts stopped: the device calls `host.start()` in `activate` and `host.stop()` in `deactivate`, and passes `snapshot` and `restore` on, so that a run goes on in the next instance when the device is replaced, and never runs in two instances at once. A host that stops refuses calls, so the device declares `swap: "cold"`, with which the rack holds the calls that come meanwhile for the next instance.
 

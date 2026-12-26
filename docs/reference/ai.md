@@ -728,8 +728,8 @@ Otherwise, as for OpenAI and Clef, a missing confidence is a `required` item, wh
 |---|---|
 | `name` | 1 to 64 letters, digits, `_`, and `-`, unique among the tools |
 | `description` | what the model reads about the tool |
-| `input` | a Standard Schema, which validates the input and gives the model its JSON Schema |
-| `parameters` | a JSON Schema for the model, where `input` gives none |
+| `input` | a Standard Schema, which validates the input; the model sees its JSON Schema where it gives one through [Standard JSON Schema](https://standardschema.dev/json-schema), as Zod's do from version 4.2, and Valibot's through `toStandardJsonSchema()` of `@valibot/to-json-schema` |
+| `parameters` | the JSON Schema that the model sees where `input` gives none; without either, it sees `{ "type": "object" }` |
 | `run(input, context)` | runs the call, with `context.signal`, `context.call`, and `context.run` |
 | `timeout` | milliseconds from 1 to 2 147 483 647, the limit `toolTimeout` by default |
 | `approval` | `true`, or a function of the input, for a call that waits for an approval |

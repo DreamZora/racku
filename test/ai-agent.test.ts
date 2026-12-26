@@ -7,16 +7,20 @@
  * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#the-loop
  */
 import { describe, expect, test } from "bun:test";
+import { toStandardJsonSchema } from "@valibot/to-json-schema";
 import {
   type AgentEvent,
   type AgentState,
   type AgentTool,
+  type AgentToolContext,
   agent,
   aiError,
   type ChatModel,
   type ChatRequest,
   type ChatResponse,
   type ChatStreamEvent,
+  type CommandsPort,
+  commandTools,
   pack,
   unpack,
 } from "racku/ai";
@@ -85,6 +89,7 @@ function resultsOf(state: AgentState): unknown[] {
 // @doc docs/reference/ai.md#agents
 // @doc docs/reference/ai.md#the-agent-loop
 // @doc docs/reference/ai.md#tools-of-an-agent
+// @doc docs/guides/ai.md#an-agent
 describe("the loop", () => {
   test("a run sends the system prompt and the tools, runs a call, and ends with the text", async () => {
     const model = scripted(calls({ id: "c1", name: "add", input: { a: 2, b: 3 } }), say("It's 5."));
@@ -119,6 +124,82 @@ describe("the loop", () => {
       "user",
       "assistant",
     ]);
+  });
+
+  test("the model learns what a tool takes from its input's JSON Schema, else from its parameters, else not", async () => {
+    const input = v.object({ title: v.string() });
+    const parameters = { type: "object", properties: { at: { type: "string" } } };
+    const run = () => "booked";
+    const model = scripted(say("Done."));
+    await agent({
+      model,
+      tools: [
+        { name: "converted", input: toStandardJsonSchema(input), run },
+        { name: "both", input: toStandardJsonSchema(input), parameters, run },
+        { name: "given", input, parameters, run },
+        { name: "neither", input, run },
+      ],
+    }).run("Book it.").done;
+    const seen = new Map(
+      model.requests[0]?.tools?.map((tool) =>
+        tool.type === "function" ? [tool.name, tool.parameters] : ["", undefined],
+      ),
+    );
+    expect(seen.get("converted")).toMatchObject({
+      type: "object",
+      properties: { title: { type: "string" } },
+      required: ["title"],
+    });
+    expect(seen.get("both")).toEqual(seen.get("converted"));
+    expect(seen.get("given")).toEqual(parameters);
+    expect(seen.get("neither")).toEqual({ type: "object" });
+  });
+
+  test("commandTools() makes a tool of each command that it may, and tells of those whose name doesn't fit", async () => {
+    const parameters = { type: "object", properties: { order: { type: "number" } } };
+    const ran: unknown[] = [];
+    const port: CommandsPort = {
+      list: () =>
+        Promise.resolve([
+          { name: "orders.refund", description: "Refunds an order", input: parameters },
+          { name: "orders.list", title: "The orders" },
+          { name: "orders_list" },
+          { name: "x".repeat(60) },
+          { name: "hidden" },
+        ]),
+      run: (input) => {
+        ran.push(input);
+        return Promise.resolve("done");
+      },
+    };
+    const skipped: string[] = [];
+    const tools = await commandTools(port, {
+      prefix: "shop",
+      filter: (info) => info.name !== "hidden",
+      approval: true,
+      rerun: true,
+      skipped: (info) => skipped.push(info.name),
+    });
+    expect(tools.map(({ run: _, timeout: __, ...tool }) => tool)).toEqual([
+      {
+        name: "shop_orders_refund",
+        description: "Refunds an order",
+        parameters,
+        approval: true,
+        rerun: true,
+      },
+      {
+        name: "shop_orders_list",
+        description: "The orders",
+        parameters: { type: "object" },
+        approval: true,
+        rerun: true,
+      },
+    ]);
+    expect(skipped).toEqual(["orders_list", "x".repeat(60)]);
+    const context = { signal: new AbortController().signal } as AgentToolContext;
+    expect(await tools[0]?.run({ order: 3 }, context)).toBe("done");
+    expect(ran).toEqual([{ name: "orders.refund", input: { order: 3 } }]);
   });
 
   test("calls run at most maxParallelTools at a time, and their results keep the order of the calls", async () => {
