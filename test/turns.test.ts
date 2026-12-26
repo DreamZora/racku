@@ -44,11 +44,28 @@ describe("messages that come without a pause", () => {
     });
     let ticks = 0;
     const timer = setInterval(() => ticks++, 1);
-    for (let i = 0; i < 8; i++) port2.postMessage(undefined);
+    for (let i = 0; i < 40; i++) port2.postMessage(undefined);
     await until(() => handled >= 200);
     clearInterval(timer);
-    // They take 500 ms. In a row, as Bun hands them out, no timer would run before the end.
+    // They take 500 ms. In a row, as Bun hands them out, no timer would run before the end; and if
+    // all those that wait were handled in one turn, only each 100 ms.
     expect(ticks).toBeGreaterThan(20);
+  });
+
+  test("share the turns of the event loop when they are short", async () => {
+    const { port1, port2 } = channel();
+    let handled = 0;
+    listen(port1, () => {
+      if (++handled === 1) work(2 * ROW);
+    });
+    for (let i = 0; i < 1_000; i++) port2.postMessage(undefined);
+    let turns = 0;
+    await until(() => {
+      if (handled > 0) turns++;
+      return handled === 1_000;
+    });
+    // One for each would take 999 turns; 64 at a time take 16.
+    expect(turns).toBeLessThan(200);
   });
 
   test("come in the order in which they were sent, each after the microtasks of the one before", async () => {

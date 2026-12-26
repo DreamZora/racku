@@ -9,8 +9,9 @@
  * watchdog, which a timer feeds, would bite a device that only works.
  *
  * So a row lasts {@link ROW} ms here, or as long as the message that outlasts it. The messages
- * behind it wait, and are handled in the order in which they came, one each time the event loop
- * turns, until none waits. A turn without anything else to do costs less than 1 µs.
+ * behind it wait, and are handled in the order in which they came, in rows between which the event
+ * loop turns, until none waits. A turn costs about as much as an event, so up to {@link TURN}
+ * messages share one.
  *
  * @decision .agents/decisions/261117_062959-watchdog.md#two-kinds-of-watchdog
  */
@@ -18,6 +19,9 @@ import { takeWaiting } from "./protocol.ts";
 
 /** How long messages are handled in a row before the event loop turns, in ms. */
 export const ROW = 10;
+
+/** How many of the messages that wait are handled at most before the event loop turns again. */
+const TURN = 64;
 
 /** A message that waits for the event loop to turn. */
 interface Waiting {
@@ -28,8 +32,8 @@ interface Waiting {
 
 /** The messages that wait, of every port, in the order in which they came. */
 let waiting: Waiting[] = [];
-/** Whether {@link next} runs once the event loop has turned. */
-let turning = false;
+/** How often {@link next} still runs in the turn of the event loop that runs, or else comes. */
+let due = 0;
 /** When the row that runs has lasted {@link ROW}, as `performance.now()` gives it. */
 let ends: number | undefined;
 
@@ -48,9 +52,7 @@ export function listen(port: MessagePort, handle: (message: unknown) => void): v
       return;
     }
     waiting.push({ port, handle, message });
-    if (turning) return;
-    turning = true;
-    setImmediate(next);
+    if (due === 0) turn();
   });
   port.start();
 }
@@ -84,10 +86,17 @@ function rowOver(): boolean {
   return false;
 }
 
-/** Handles the first message that waits, and has the next one wait for another turn. */
+/** Has the first messages that wait handled once the event loop has turned. */
+function turn(): void {
+  due = Math.min(waiting.length, TURN);
+  // An immediate for each, since what one queued as microtasks runs before the next immediate.
+  for (let i = 0; i < due; i++) setImmediate(next);
+}
+
+/** Handles the first message that waits, unless the row is over. */
 function next(): void {
-  const first = waiting.shift();
-  turning = waiting.length > 0;
-  if (turning) setImmediate(next);
+  const first = rowOver() ? undefined : waiting.shift();
+  due--;
+  if (due === 0 && waiting.length > 0) turn();
   first?.handle(first.message);
 }
