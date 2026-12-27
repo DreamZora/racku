@@ -16,6 +16,10 @@
  * @decision .agents/decisions/261116_024226-backplane-links.md#rpc
  * @decision .agents/decisions/261116_024226-backplane-links.md#events
  * @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
+ * @decision .agents/decisions/261226_001038-events-across-swaps.md#which-events-go-out
+ * @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
+ * @decision .agents/decisions/261226_001038-events-across-swaps.md#bounds
+ * @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
  * @decision .agents/decisions/261116_024226-backplane-links.md#where-validation-happens
  * @decision .agents/decisions/261116_035534-call-metrics.md#counters
  * @decision .agents/decisions/261116_213839-transfer-and-shared-buffers.md#transfer
@@ -109,6 +113,7 @@ import {
   type LogNotice,
   type Marker,
   type NeedDownRequest,
+  type NeedFailRequest,
   type NeedHoldRequest,
   type NeedInfo,
   type NeedLinkRequest,
@@ -138,7 +143,7 @@ import {
 } from "./streams.ts";
 import { armTimer, CallTimeouts, type LongTimer, type TimedCall } from "./timers.ts";
 import { detach, moveInto, transferList, untransferable } from "./transfer.ts";
-import { forget, listen, takeAll } from "./turns.ts";
+import { after, afterAll, forget, gather, listen, waitingOf } from "./turns.ts";
 
 // Untyped on purpose: implementations come from device code and are checked at powerOn.
 type Impl = (input: unknown, call: CallContext) => unknown;
@@ -212,6 +217,8 @@ interface NeedLink {
   nextId: number;
   /** Events taken off the link; the provider learns the count in batches. */
   taken: number;
+  /** The provider knows that it has the need's subscriptions. */
+  ready: boolean;
   /** The streams of the calls on the link, in both directions. */
   readonly streams: StreamChannel;
 }
@@ -271,9 +278,15 @@ interface ConsumerLink {
   readonly portName: string;
   /** Name of the consumer device. */
   readonly consumer: string;
+  /** The consumer's need that the link is of. */
+  readonly need: string;
+  /** The need's outbox starts with the {@link early} events, when it is made for this link. */
+  readonly early: boolean;
   readonly subscriptions: Set<string>;
-  /** Events go out on the link: the consumer instance is installed. */
-  live: boolean;
+  /** The consumer has sent its subscriptions. */
+  ready: boolean;
+  /** The need has turned to another port, and takes no more events of this one. */
+  left: boolean;
   /** Calls from the link being served, by their id on the link. */
   readonly serving: Map<number, AbortController>;
   /** Events sent on the link, and how many of them the consumer reported taken. */
@@ -285,10 +298,38 @@ interface ConsumerLink {
   warned: boolean;
 }
 
+/** An event that waits for its subscribers, with a copy of its payload. */
 interface QueuedEvent {
-  port: string;
-  event: string;
-  payload: unknown;
+  readonly port: string;
+  readonly event: string;
+  readonly payload: unknown;
+  readonly stats: EmittedEventMetrics;
+}
+
+/**
+ * The events of a provided port for one need of a device above. It outlives the instances of that
+ * device, and their links: what waits here while the device is replaced goes to its next instance.
+ */
+interface Outbox {
+  /** What it is of: see {@link outboxKey}. */
+  readonly key: string;
+  readonly consumer: string;
+  readonly port: string;
+  /** The link on which they go out, of the instance that the rack has installed. */
+  link: ConsumerLink | undefined;
+  /** The device is being replaced: they wait for the instance that the rack installs. */
+  held: boolean;
+  /** The events that wait, in order, or `undefined` while they go out at once. */
+  queue: QueuedEvent[] | undefined;
+}
+
+/** What an instance emits from its `activate` on, for the needs that get their links later. */
+interface EarlyEvents {
+  readonly queue: QueuedEvent[];
+  /** How many more there were of each event, once `queueLimit` waited. */
+  readonly lost: Map<EmittedEventMetrics, { readonly port: string; count: number }>;
+  /** The keys of the outboxes that sent them: a need gets them once, whatever becomes of it. */
+  readonly given: Set<string>;
 }
 
 let booted: Booted | undefined;
@@ -322,8 +363,20 @@ const second = { ends: 0, told: 0 };
 let secondTimer: Timer | undefined;
 /** The device watchdogs that wait for that second to end, by their counter. */
 const untold = new Map<number, WatchdogNotice>();
-/** Whether this instance is the one installed in its slot; only then do its events go out. */
+/** Whether this instance is the one installed in its slot. */
 let installed = false;
+/**
+ * Whether the instance's events go out: from its `activate` on, until it ends, or until the
+ * `powerOff` of one that {@link handedOver} and that another one has replaced.
+ */
+let emitting = false;
+/** Whether the device's state has gone to the next instance, by a snapshot since the `activate`. */
+let handedOver = false;
+/**
+ * The events of the instance until the rack has installed it, and, when a device that was there
+ * before it is still to get a link to it, until the rack has settled.
+ */
+let early: EarlyEvents | undefined;
 let since = Date.now();
 /** Calls being served, from links and from outside the rack. */
 let serving = 0;
@@ -333,11 +386,13 @@ const needs = new Map<string, NeedState>();
 /** The every needs, by need name. */
 const everyNeeds = new Map<string, EveryState>();
 const consumers = new Map<number, ConsumerLink>();
-/** Events waiting for held consumer devices, by device name. */
-const heldEvents = new Map<string, QueuedEvent[]>();
+/** The outboxes of the needs that lead to the device's ports, by {@link outboxKey}. */
+const outboxes = new Map<string, Outbox>();
 /** The token of the last hold marker each link brought. */
 const markers = new Map<number, number>();
 const drains = new Set<{ markers: Marker[]; streams: boolean; resolve: () => void }>();
+/** How many drains wait for what had come to the device as they began. */
+let behind = 0;
 /** The streams of calls from outside the rack, on the data channel; set at boot. */
 let dataStreams: StreamChannel | undefined;
 /** A message on the data channel failed its check, and the log said so. */
@@ -568,6 +623,8 @@ function handle(request: ControlRequest): unknown {
       return setHeld(need(request.need), false);
     case "down":
       return downNeed(request);
+    case "fail":
+      return failNeed(request);
     case "members":
       return setMembers(request);
     case "attach":
@@ -580,7 +637,15 @@ function handle(request: ControlRequest): unknown {
       return drop(request.link, request.error);
     case "installed":
       installed = request.installed;
+      if (installed) {
+        emitting = true;
+        if (!request.keep) early = undefined;
+        for (const state of needStates()) tellReady(state);
+      }
       listeners.setInstalled(installed);
+      return undefined;
+    case "settled":
+      early = undefined;
       return undefined;
     case "listen":
       return listeners.listen();
@@ -950,15 +1015,30 @@ function reaches(set: EveryState, device: string): boolean {
   return set.list.some((entry) => entry.name === device);
 }
 
+/** Whether the list of an every need has the device that a state of it leads to. */
+function isListed({ every, from }: NeedState): boolean {
+  const set = every === undefined ? undefined : everyNeeds.get(every);
+  return set === undefined || reaches(set, from as string);
+}
+
 /** Takes the devices that an every need reaches now, and tells the `changed()` handlers. */
-function setMembers({ need: name, members }: NeedMembersRequest): void {
+function setMembers({ need: name, members, leaves }: NeedMembersRequest): void {
   const set = everyNeeds.get(name);
   if (set === undefined) return;
-  set.list = Object.freeze(members.map((member) => Object.freeze({ ...member })));
+  if (members !== undefined) {
+    set.list = Object.freeze(members.map((member) => Object.freeze({ ...member })));
+  }
+  for (const device of leaves) {
+    for (const { port } of set.members.get(device)?.links.values() ?? []) {
+      port.postMessage({ t: "left" } satisfies ToProvider);
+    }
+  }
+  if (members === undefined) return;
   forgetMembers(set);
   for (const { handler } of [...set.changed]) {
     void guarded(`changed handler for ${name}`, () => handler(set.list));
   }
+  for (const state of set.members.values()) tellReady(state);
 }
 
 /** Drops the need states of devices that the need no longer reaches, once their links are down. */
@@ -1303,8 +1383,14 @@ function setHeld(state: NeedState, held: boolean): void {
   }
 }
 
-function linkNeed({ need: name, link: id, end, provider, hold }: NeedLinkRequest): void {
+function linkNeed({ need: name, link: id, end, provider, hold, leaves }: NeedLinkRequest): void {
   const state = need(name);
+  // What waits of the need's other links comes ahead of what this one brings. More can come on them
+  // later: what a replaced instance emits until it ends, unless the need leaves its link.
+  for (const { port } of state.links.values()) gather(port);
+  for (const left of leaves) {
+    state.links.get(left)?.port.postMessage({ t: "left" } satisfies ToProvider);
+  }
   const link: NeedLink = {
     id,
     port: end,
@@ -1314,6 +1400,7 @@ function linkNeed({ need: name, link: id, end, provider, hold }: NeedLinkRequest
     pending: new Map(),
     nextId: 1,
     taken: 0,
+    ready: false,
     streams: channelOn(end),
   };
   state.links.set(id, link);
@@ -1323,6 +1410,7 @@ function linkNeed({ need: name, link: id, end, provider, hold }: NeedLinkRequest
   for (const event of state.subscribed) {
     end.postMessage({ t: "sub", event } satisfies ToProvider);
   }
+  tellReady(state);
   if (hold === undefined) {
     setHeld(state, false);
     return;
@@ -1330,6 +1418,20 @@ function linkNeed({ need: name, link: id, end, provider, hold }: NeedLinkRequest
   // The link leads to a held instance: calls wait, and its drain finds this marker at once.
   state.held = true;
   end.postMessage({ t: "hold", token: hold } satisfies ToProvider);
+}
+
+/**
+ * Tells the provider at each link of a need, once, that it has the need's subscriptions. An instance
+ * in standby makes them in its hooks, so it tells that once the rack has installed it. An every need
+ * tells it once its list has the device, so that the instance knows a device that it hears.
+ */
+function tellReady(state: NeedState): void {
+  if (!installed || !isListed(state)) return;
+  for (const link of state.links.values()) {
+    if (link.ready) continue;
+    link.ready = true;
+    link.port.postMessage({ t: "ready" } satisfies ToProvider);
+  }
 }
 
 function holdNeed({ need: name, token }: NeedHoldRequest): void {
@@ -1342,23 +1444,48 @@ function downNeed({ need: name, link: id, error }: NeedDownRequest): void {
   const state = need(name);
   const link = state.links.get(id);
   if (link === undefined) return;
-  // The calls that the provider answered before its end have their results.
-  for (const message of takeAll(link.port)) onNeedLink(state, link, message);
-  state.links.delete(id);
+  failLink(state, link, error);
+  after(link.port, () => {
+    state.links.delete(id);
+    forget(link.port);
+    link.port.close();
+    markers.delete(id);
+    if (state.every !== undefined) {
+      const set = everyNeeds.get(state.every);
+      if (set !== undefined) forgetMembers(set);
+    }
+    checkDrains();
+  });
+}
+
+/** A provider that had no time to finish still emits until it ends, so its link stays. */
+function failNeed({ need: name, link: id, error }: NeedFailRequest): void {
+  const state = need(name);
+  const link = state.links.get(id);
+  if (link !== undefined) failLink(state, link, error);
+}
+
+/**
+ * Fails what a provider that ends hasn't finished on a link. What it sent before that keeps its
+ * place. The calls that it hasn't answered fail now, however much waits, and what they still send it
+ * with them. The link's other streams fail with the same code, behind what waits of them.
+ *
+ * @decision .agents/decisions/261118_071155-backplane-streams.md#cancellation-and-errors
+ */
+function failLink(state: NeedState, link: NeedLink, error: WireError): void {
   if (state.current === link) state.current = undefined;
-  // The link's streams fail with the code its pending calls get.
-  // @decision .agents/decisions/261118_071155-backplane-streams.md#cancellation-and-errors
-  link.streams.close(fromWireError(error));
-  for (const call of [...link.pending.values()]) {
-    settle(call, { ok: false, error: fromWireError(error) });
+  const answered = new Set(waitingOf(link.port).map(resultId));
+  for (const [call, outgoing] of [...link.pending]) {
+    if (answered.has(call)) continue;
+    outgoing.sender?.lost(fromWireError(error));
+    settle(outgoing, { ok: false, error: fromWireError(error) });
   }
-  link.port.close();
-  markers.delete(id);
-  if (state.every !== undefined) {
-    const set = everyNeeds.get(state.every);
-    if (set !== undefined) forgetMembers(set);
-  }
-  checkDrains();
+  after(link.port, () => link.streams.close(fromWireError(error)));
+}
+
+/** The id of the call that a message on a need's link answers, if it does. */
+function resultId(message: unknown): number | undefined {
+  return isToConsumer(message) && message.t === "result" ? message.id : undefined;
 }
 
 function onNeedLink(state: NeedState, link: NeedLink, message: unknown): void {
@@ -1407,8 +1534,7 @@ function onNeedLink(state: NeedState, link: NeedLink, message: unknown): void {
       if (link.taken % takenBatch === 0) {
         link.port.postMessage({ t: "taken", count: link.taken } satisfies ToProvider);
       }
-      // A replaced link carries the events of an instance that is no longer installed.
-      if (state.current === link) deliver(state, message.event, message.payload);
+      deliver(state, message.event, message.payload);
       return;
     case "hold":
       markers.set(link.id, message.token);
@@ -1438,8 +1564,12 @@ function subscribe(
       `${state.name}.${event}: the handler must be a function`,
     );
   }
+  // An instance that another one has replaced still emits, so it's told, too.
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
   const tell = (message: ToProvider) => {
-    for (const { current } of members?.values() ?? [state]) current?.port.postMessage(message);
+    for (const { links } of members?.values() ?? [state]) {
+      for (const { port } of links.values()) port.postMessage(message);
+    }
   };
   const { handlers, subscribed } = state;
   let set = handlers.get(event);
@@ -1467,6 +1597,8 @@ function subscribe(
 }
 
 function deliver(state: NeedState, event: string, payload: unknown): void {
+  // The log has counted what still waited.
+  if (powered.signal.aborted) return;
   const stats = state.events.get(event);
   if (stats !== undefined) stats.received++;
   const set = state.handlers.get(event);
@@ -1496,66 +1628,85 @@ async function emitOut(
   const value = result.value;
   const uncloneable = () =>
     new RackError("RACK_INVALID_OUTPUT", `${where}: payload cannot be cloned`);
-  if (!installed) {
+  if (!emitting) {
     if (!isCloneable(value)) throw uncloneable();
     stats.emitted++;
     stats.dropped++;
     log("warn", `dropped event ${port}.${event} from an instance that is not installed`);
     return;
   }
-  let cloned = false;
-  const queuedFor = new Set<string>();
-  for (const link of consumers.values()) {
-    if (link.portName !== port) continue;
-    const queue = heldEvents.get(link.consumer);
-    if (queue !== undefined) {
-      // A held consumer gets each event once, whichever of its instances ends up installed.
-      if (queuedFor.has(link.consumer)) continue;
-      queuedFor.add(link.consumer);
-      if (queue.length >= queueLimit) {
-        stats.dropped++;
-        continue;
-      }
-      let copy: unknown;
-      try {
-        copy = structuredClone(value);
-      } catch {
-        throw uncloneable();
-      }
-      queue.push({ port, event, payload: copy });
-      cloned = true;
-      continue;
+  let sent = false;
+  let copy: QueuedEvent | undefined;
+  // One copy serves every queue.
+  const copied = () => {
+    copy ??= { port, event, payload: structuredClone(value), stats };
+    return copy;
+  };
+  try {
+    if (early !== undefined) {
+      if (early.queue.length < queueLimit) early.queue.push(copied());
+      else early.lost.set(stats, { port, count: (early.lost.get(stats)?.count ?? 0) + 1 });
     }
-    if (!link.live || !link.subscriptions.has(event)) continue;
-    // A subscriber that falls `queueLimit` events behind misses the next ones.
-    if (link.sent - link.taken >= queueLimit) {
-      stats.dropped++;
-      continue;
+    for (const box of outboxes.values()) {
+      if (box.port !== port) continue;
+      if (box.queue === undefined) {
+        if (box.link !== undefined && sendEvent(box.link, event, value, stats)) sent = true;
+      } else if (box.queue.length < queueLimit) box.queue.push(copied());
+      else stats.dropped++;
     }
-    try {
-      link.port.postMessage({ t: "event", event, payload: value } satisfies ToConsumer);
-    } catch {
-      // DataCloneError: the payload passed validation but cannot cross threads.
-      throw uncloneable();
-    }
-    link.sent++;
-    cloned = true;
+  } catch {
+    // DataCloneError: the payload passed validation but cannot cross threads.
+    throw uncloneable();
   }
   // Nothing cloned the payload yet; an uncloneable one still fails the emit.
-  if (!cloned && !isCloneable(value)) throw uncloneable();
+  if (!sent && copy === undefined && !isCloneable(value)) throw uncloneable();
   stats.emitted++;
+}
+
+/**
+ * Sends an event on a link whose consumer subscribed to it.
+ *
+ * @returns Whether it went out, and so whether its payload was cloned.
+ */
+function sendEvent(
+  link: ConsumerLink,
+  event: string,
+  payload: unknown,
+  stats: EmittedEventMetrics,
+): boolean {
+  if (!link.subscriptions.has(event)) return false;
+  // A subscriber that falls `queueLimit` events behind misses the next ones.
+  if (link.sent - link.taken >= queueLimit) {
+    stats.dropped++;
+    return false;
+  }
+  link.port.postMessage({ t: "event", event, payload } satisfies ToConsumer);
+  link.sent++;
+  return true;
 }
 
 // ---- Links to consumers ----
 
-function attach({ link: id, end, port, consumer, live, held }: AttachRequest): void {
+function attach({
+  link: id,
+  end,
+  port,
+  consumer,
+  need: name,
+  live,
+  held,
+  early: whole,
+}: AttachRequest): void {
   const link: ConsumerLink = {
     id,
     port: end,
     portName: port,
     consumer,
+    need: name,
+    early: whole,
     subscriptions: new Set(),
-    live,
+    ready: false,
+    left: false,
     serving: new Map(),
     sent: 0,
     taken: 0,
@@ -1563,8 +1714,82 @@ function attach({ link: id, end, port, consumer, live, held }: AttachRequest): v
     warned: false,
   };
   consumers.set(id, link);
-  if (held && !heldEvents.has(consumer)) heldEvents.set(consumer, []);
-  listen(end, (message) => onConsumerLink(link, message));
+  if (live || held) {
+    const box = outboxOf(link);
+    if (live) switchTo(box, link);
+    if (held) holdBox(box);
+  }
+  listen(end, (message) => onConsumerLink(link, message), isAboutEvents);
+}
+
+const ABOUT_EVENTS: ReadonlySet<unknown> = new Set<ToProvider["t"]>([
+  "sub",
+  "unsub",
+  "ready",
+  "left",
+  "taken",
+]);
+
+/**
+ * Whether a message only says what a consumer takes of the events on its link. It passes the calls
+ * that wait, so that what a busy device emits isn't held up, or dropped, for want of it.
+ */
+function isAboutEvents(message: unknown): boolean {
+  return ABOUT_EVENTS.has((message as Partial<ToProvider> | null | undefined)?.t);
+}
+
+/** The device, the need, and the port that a link is of, by which an outbox outlives the link. */
+function outboxKey({ consumer, need: name, portName }: ConsumerLink): string {
+  return `${consumer}\n${name}\n${portName}`;
+}
+
+/** The outbox of the need that a link is of, made when there is none. */
+function outboxOf(link: ConsumerLink): Outbox {
+  const key = outboxKey(link);
+  const known = outboxes.get(key);
+  if (known !== undefined) return known;
+  const { consumer, portName: port } = link;
+  const queue = startOf(link, key);
+  const box: Outbox = { key, consumer, port, link: undefined, held: false, queue };
+  outboxes.set(key, box);
+  return box;
+}
+
+/** What waits already for a need whose outbox is made. */
+function startOf(link: ConsumerLink, key: string): QueuedEvent[] {
+  // A new version of the device can have another need for the port. It gets what waits there, too.
+  for (const { consumer, port, held, queue } of outboxes.values()) {
+    if (held && queue !== undefined && consumer === link.consumer && port === link.portName) {
+      return [...queue];
+    }
+  }
+  if (early === undefined || !link.early || early.given.has(key)) return [];
+  for (const [stats, { port, count }] of early.lost) {
+    if (port === link.portName) stats.dropped += count;
+  }
+  return early.queue.filter(({ port }) => port === link.portName);
+}
+
+/** Has the events of an outbox go out on a link, once its consumer has sent its subscriptions. */
+function switchTo(box: Outbox, link: ConsumerLink): void {
+  if (box.link === link) return;
+  box.link = link;
+  box.queue ??= [];
+}
+
+function holdBox(box: Outbox): void {
+  box.held = true;
+  box.queue ??= [];
+}
+
+/** Sends what waits in an outbox, unless it has to wait on. */
+function sendWaiting(box: Outbox | undefined): void {
+  if (box === undefined) return;
+  const { link, held, queue } = box;
+  if (held || queue === undefined || link === undefined || !link.ready) return;
+  box.queue = undefined;
+  early?.given.add(box.key);
+  for (const { event, payload, stats } of queue) sendEvent(link, event, payload, stats);
 }
 
 function onConsumerLink(link: ConsumerLink, message: unknown): void {
@@ -1600,6 +1825,14 @@ function onConsumerLink(link: ConsumerLink, message: unknown): void {
     case "unsub":
       link.subscriptions.delete(message.event);
       return;
+    case "ready":
+      link.ready = true;
+      sendWaiting(outboxes.get(outboxKey(link)));
+      return;
+    case "left":
+      link.left = true;
+      closeBox(link);
+      return;
     case "hold":
       markers.set(link.id, message.token);
       checkDrains();
@@ -1611,35 +1844,45 @@ function onConsumerLink(link: ConsumerLink, message: unknown): void {
 }
 
 function holdEvents({ consumer, token }: HoldEventsRequest): void {
-  if (!heldEvents.has(consumer)) heldEvents.set(consumer, []);
   for (const link of consumers.values()) {
-    if (link.consumer === consumer)
-      link.port.postMessage({ t: "hold", token } satisfies ToConsumer);
+    if (link.consumer !== consumer) continue;
+    if (!link.left) holdBox(outboxOf(link));
+    link.port.postMessage({ t: "hold", token } satisfies ToConsumer);
   }
 }
 
 function live({ consumer, links }: LiveRequest): void {
-  const chosen = new Set(links);
+  const chosen = new Map<Outbox, ConsumerLink>();
+  // A need that turned away and back can have two of them for a port, of which the last one counts.
   for (const link of consumers.values()) {
-    if (link.consumer === consumer) link.live = chosen.has(link.id);
+    if (links.includes(link.id) && !link.left) chosen.set(outboxOf(link), link);
   }
-  const queue = heldEvents.get(consumer);
-  heldEvents.delete(consumer);
-  for (const { port, event, payload } of queue ?? []) {
-    for (const link of consumers.values()) {
-      if (!link.live || link.consumer !== consumer || link.portName !== port) continue;
-      if (link.subscriptions.has(event)) {
-        link.port.postMessage({ t: "event", event, payload } satisfies ToConsumer);
-        link.sent++;
-      }
+  for (const box of outboxes.values()) {
+    if (box.consumer !== consumer) continue;
+    const link = chosen.get(box);
+    if (link === undefined) {
+      outboxes.delete(box.key);
+      continue;
     }
+    box.held = false;
+    switchTo(box, link);
+    sendWaiting(box);
   }
+}
+
+/** Ends the outbox whose events go out on a link that is gone, unless a next one is to come. */
+function closeBox(link: ConsumerLink): void {
+  const box = outboxes.get(outboxKey(link));
+  if (box?.link !== link) return;
+  box.link = undefined;
+  if (!box.held) outboxes.delete(box.key);
 }
 
 function drop(id: number, error: WireError | undefined): void {
   const link = consumers.get(id);
   if (link === undefined) return;
   consumers.delete(id);
+  closeBox(link);
   // The link's streams fail with the code the consumer's end got.
   // @decision .agents/decisions/261118_071155-backplane-streams.md#cancellation-and-errors
   link.streams.close(
@@ -1912,10 +2155,39 @@ function abortReason(signal: AbortSignal, address: string): RackError {
 // ---- Draining and metrics ----
 
 function drain({ markers: expected, streams }: DrainRequest): Promise<void> {
+  const needed = [...needStates()].flatMap((state) => [...state.links.values()]);
+  const ports = [...consumers.values(), ...needed].map((link) => link.port);
   return new Promise((resolve) => {
-    drains.add({ markers: expected, streams, resolve });
-    checkDrains();
+    // What has come by now is handled first. No marker follows it on a link whose other end has
+    // gone, nor on any link as the device is unplugged, or the rack stops.
+    // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
+    behind++;
+    afterAll(ports, () => {
+      behind--;
+      drains.add({ markers: expected, streams, resolve });
+      checkDrains();
+    });
   });
+}
+
+/**
+ * Says how many events the device leaves as it has powered off, when the rack didn't wait until it
+ * had taken all that had come to it. One that it no longer wants doesn't count.
+ *
+ * @decision .agents/decisions/261226_001038-events-across-swaps.md#what-operators-see
+ */
+function noteUntaken(): void {
+  if (behind === 0) return;
+  let count = 0;
+  for (const { links, handlers } of needStates()) {
+    for (const { port } of links.values()) {
+      for (const message of waitingOf(port)) {
+        if (isToConsumer(message) && message.t === "event" && handlers.has(message.event)) count++;
+      }
+    }
+  }
+  if (count === 0) return;
+  note("warn", `dropped ${count} events not taken within drainTimeout`, { events: count });
 }
 
 /**
@@ -2100,6 +2372,11 @@ async function runHook(request: HookRequest): Promise<unknown> {
       return undefined;
     case "activate":
       stopScope();
+      handedOver = false;
+      if (!installed) {
+        emitting = true;
+        early ??= { queue: [], lost: new Map(), given: new Set() };
+      }
       await def.activate?.(ctx, startScope());
       return undefined;
     case "deactivate":
@@ -2107,15 +2384,22 @@ async function runHook(request: HookRequest): Promise<unknown> {
       await def.deactivate?.(ctx);
       return undefined;
     case "snapshot":
-      return def.snapshot === undefined ? undefined : await def.snapshot(ctx);
+      // One that fails, or that ends too late, has the rack activate the device again.
+      handedOver = true;
+      return await def.snapshot?.(ctx);
     case "restore":
       await def.restore?.(ctx, request.state, request.from ?? "");
       return undefined;
     case "powerOff":
       stopScope();
+      // The next instance has the state, such as the sockets, and speaks for the device by now.
+      // @decision .agents/decisions/261226_001038-events-across-swaps.md#which-events-go-out
+      if (handedOver && !installed) emitting = false;
       try {
         await def.powerOff?.(ctx);
       } finally {
+        // It takes events until here, such as while its powerOff waits for something.
+        noteUntaken();
         powered.abort(new RackError("RACK_LINK_DOWN", `${state.name} powered off`));
         logBudget.finish();
       }

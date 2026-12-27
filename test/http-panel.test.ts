@@ -1049,6 +1049,47 @@ describe("http-panel swaps", () => {
     expect((await chatState(url)).sockets).toEqual([idOf(socket.messages[0])]);
   });
 
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#which-events-go-out
+  test.each([
+    ["keeps them in a hot swap that hands its state over, and closes them as it restarts", true],
+    ["closes them in a hot swap when it hands no state over", false],
+  ])("a device that closes its WebSockets in powerOff %s", async (_, hands) => {
+    const app = await tempApp(["connectors.ts", "devices"], FIXTURES);
+    apps.push(app);
+    await app.write(
+      "devices/closing.ts",
+      `import { device } from "racku";
+import chat from "./chat.ts";
+
+export default device({
+  ...chat,
+  ${hands ? "" : "snapshot: undefined,"}
+  async powerOff(ctx) {
+    const socket = chat.snapshot(ctx).sockets.map((each) => each.socket);
+    if (socket.length > 0) await ctx.emit.http.close({ socket, code: 4001, reason: "closing" });
+  },
+});
+`,
+    );
+    const { running, rec } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/closing.ts", { name: "chat" }),
+          3: httpPanel({ port: 0, routes: { "/chat": "chat.http" } }),
+        },
+      },
+      { baseDir: app.dir },
+    );
+    const socket = await socketTo(new URL(rec.panelUrl()), "/chat?name=ann");
+    await running.swap("chat");
+    if (hands) {
+      socket.ws.send("hi");
+      await waitFor(() => socket.messages.some((m) => m.endsWith(" ann: hi")));
+      await running.restart("chat");
+    }
+    expect(await socket.closed).toBe(4001);
+  });
+
   // @doc docs/guides/http.md#routes
   test("swapping the panel keeps HTTP serving and closes WebSockets with 1012", async () => {
     const { running, get, url } = await panelRack();

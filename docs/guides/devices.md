@@ -59,6 +59,8 @@ The build reads the `tsconfig.json` and the `package.json` closest to the device
 
 Hooks run in this order: `powerOn` → `selfTest` → `activate` ⇄ `deactivate` → `powerOff`. All but `powerOn` are optional, and `powerOn` is optional too when a device provides nothing. Start timers and other background work in `activate`, not in `powerOn`: during a swap the old and the new instance briefly run side by side.
 
+`deactivate` stops the work that the device starts itself. After it, the instance still finishes its calls and takes the events that have come to it, for up to `drainTimeout`, and `powerOff` runs then. So what an event handler or a call leaves for later, such as the rest of a batch that a timer writes, belongs in `powerOff`, as its last step: in `deactivate`, it would come too soon, and events can still come to their handlers while `powerOff` runs, such as when the device is unplugged. [What a hot swap hands over](updates.md#what-a-hot-swap-hands-over) has the rest.
+
 ## The context
 
 The first argument of every hook, `ctx`, provides:
@@ -67,7 +69,7 @@ The first argument of every hook, `ctx`, provides:
 |---|---|
 | `ctx.ports.<need>.<method>(input, { timeout?, signal?, transfer?, streamTimeout? })` | Call a needed connector. For an [every need](hotplug.md#every-needs), `ctx.ports.<need>` lists the devices it reaches, and `get(name)` gives each one's port. |
 | `ctx.on.<need>.<event>(handler)` | Subscribe to an event; returns an unsubscribe function. |
-| `ctx.emit.<port>.<event>(payload)` | Publish an event on a provided port. |
+| `ctx.emit.<port>.<event>(payload)` | Publish an event on a provided port, from `activate` on. |
 | `ctx.serve(options)` | Open a listener, in `powerOn` only; see [Listeners](listeners.md). |
 | `ctx.config` | The configuration, validated by the `config` schema. |
 | `ctx.log.debug/info/warn/error(message, data?)` | Log through the rack. The device's thread cuts the message to 16 384 characters, its first 16 383 and `…`, and writes `data` as JSON, within 4 096 characters, and cuts longer data, as [The log](../reference/reports.md#the-log) describes. JSON writes an `Error` by its own fields, without its message, so log an error's text, such as `{ error: String(error) }`. An instance logs at most `logLimit` entries of each level in each window of 10 seconds, 1 000 by default, and the log says what it lacks. |

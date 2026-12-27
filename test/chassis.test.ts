@@ -27,6 +27,7 @@ import {
   type RackHandle,
   rack,
   type ServedRpcMetrics,
+  type StartOptions,
   slot,
 } from "racku";
 import { httpPanel, memkv, sqlite } from "racku/std";
@@ -543,6 +544,11 @@ describe("the log", () => {
 });
 
 describe("calls, events, and streams", () => {
+  const apps: TempApp[] = [];
+  afterEach(async () => {
+    await Promise.all(apps.splice(0).map((app) => app.remove()));
+  });
+
   // With chassis devices at both ends, each message of the link crosses four relays: one
   // device's host and bridge, and the other's bridge and host.
   // @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
@@ -658,6 +664,144 @@ describe("calls, events, and streams", () => {
     }
     expect(await running.call("counter.counter", "get", undefined)).toMatchObject({ n: 101 });
     expect(running.status()[1]?.pid).not.toBe(before);
+  });
+
+  /**
+   * Starts an emitter, in the rack's process, below a chassis listener, which counts its events by
+   * instance and logs the counts as it powers off. Its events of many small objects are slow to
+   * cross, so that thousands of them still wait at the listener's bridge as a request of the rack
+   * comes, on the control port. They cross before it does.
+   */
+  async function startCrowd(options: StartOptions = {}) {
+    const app = await tempApp();
+    apps.push(app);
+    await app.write(
+      "crowd.ts",
+      `import { connector, event, rpc } from "racku";
+import * as v from "valibot";
+
+export const Crowd = connector("test.crowd/v1", {
+  burst: rpc(v.number(), v.undefined()),
+  // Ends as the emitter deactivates, behind that many events.
+  parting: rpc(v.number(), v.undefined()),
+  never: rpc(v.undefined(), v.undefined()),
+  came: event(v.object({ by: v.string(), parts: v.array(v.unknown()) })),
+});
+export const Runs = connector("test.runs/v1", {
+  runs: rpc(v.undefined(), v.array(v.object({ by: v.string(), count: v.number() }))),
+  // How a call that ends in a parting, and one that never does, have ended.
+  ask: rpc(v.number(), v.array(v.string())),
+});
+`,
+    );
+    await app.write(
+      "devices/emitter.ts",
+      `import { device } from "racku";
+import { Crowd } from "../crowd.ts";
+
+const by = crypto.randomUUID();
+const parts = Array.from({ length: 30 }, (_, i) => ({ a: i, b: "b", c: [i] }));
+let part = () => {};
+
+export default device({
+  model: "emitter",
+  provides: { crowd: Crowd },
+  powerOn(ctx) {
+    const burst = (count: number) => {
+      for (let i = 0; i < count; i++) void ctx.emit.crowd.came({ by, parts });
+    };
+    return {
+      crowd: {
+        burst,
+        parting: (count) =>
+          new Promise<undefined>((resolve) => {
+            part = () => resolve(void burst(count));
+          }),
+        never: () => new Promise<undefined>(() => {}),
+      },
+    };
+  },
+  activate: (ctx) => ctx.emit.crowd.came({ by, parts: [] }),
+  deactivate: () => part(),
+});
+`,
+    );
+    await app.write(
+      "devices/listener.ts",
+      `import { device } from "racku";
+import { Crowd, Runs } from "../crowd.ts";
+
+const runs: { by: string; count: number }[] = [];
+
+export default device({
+  model: "listener",
+  needs: { crowd: Crowd },
+  provides: { runs: Runs },
+  powerOn(ctx) {
+    ctx.on.crowd.came(({ by }) => {
+      const last = runs.at(-1);
+      if (last?.by === by) last.count++;
+      else runs.push({ by, count: 1 });
+    });
+    const ended = (call: Promise<unknown>) =>
+      call.then(
+        () => "ok",
+        (error) => error.code as string,
+      );
+    const { crowd } = ctx.ports;
+    const ask = (count: number) =>
+      Promise.all([ended(crowd.parting(count)), ended(crowd.never(undefined))]);
+    return { runs: { runs: () => runs, ask } };
+  },
+  powerOff: (ctx) => ctx.log.info("listener powered off", { counts: runs.map((run) => run.count) }),
+});
+`,
+    );
+    return startRack(
+      {
+        slots: {
+          1: slot("./devices/emitter.ts"),
+          3: slot("./devices/listener.ts", { form: "chassis" }),
+        },
+      },
+      { ...options, baseDir: app.dir },
+    );
+  }
+
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
+  test("a chassis subscriber gets all that its provider emitted before a hot swap ahead of what the next instance emits", async () => {
+    const { running } = await startCrowd();
+    const burst = running.call("emitter.crowd", "burst", 9_000);
+    await running.swap("emitter");
+    await burst;
+    const runs = await waitFor(async () => {
+      const runs = (await running.call("listener.runs", "runs", undefined)) as {
+        count: number;
+      }[];
+      return runs.reduce((sum, { count }) => sum + count, 0) === 9_001 && runs;
+    });
+    expect(runs.map(({ count }) => count)).toEqual([9_000, 1]);
+  });
+
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
+  test("a chassis subscriber that is unplugged takes first what its provider had sent by then", async () => {
+    const { running, rec } = await startCrowd();
+    await running.call("emitter.crowd", "burst", 9_000);
+    await running.unplug("listener");
+    const ended = rec.logs.find(({ message }) => message === "listener powered off");
+    expect(ended?.data).toEqual({ counts: [9_000] });
+  });
+
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
+  test("a chassis consumer gets an answer that its provider gave behind thousands of events before drainTimeout ran out, and only the call that is still open fails", async () => {
+    const { running } = await startCrowd({ drainTimeout: 50 });
+    const asked = running.call("listener.runs", "ask", 9_000);
+    await waitFor(async () => {
+      const { parting, never } = (await running.metrics()).devices[0]?.provides.crowd ?? {};
+      return [parting, never].every((member) => (member as ServedRpcMetrics)?.active === 1);
+    });
+    await running.restart("emitter");
+    expect(await asked).toEqual(["ok", "RACK_LINK_DOWN"]);
   });
 
   // Bun takes at most 1,024 messages of a port in a row, so the child's host comes to the answer of

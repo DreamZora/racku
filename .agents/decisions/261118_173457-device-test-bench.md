@@ -167,6 +167,7 @@ Measured on 2026-11-18 on the local machine, Ubuntu 26.04.1 LTS, Linux 7.0.0-43-
   - `stub.emit` waits for the stub device to emit, up to the bench's `callTimeout`. Its timer is armed with `armTimer()` of `src/timers.ts`, as [The rack waits timeouts and delays longer than a timer can wait](261210_222347-long-timeouts.md#where-the-rack-uses-it) has it, so a `callTimeout` longer than 2^31 − 1 ms waits in full, where Bun's timer failed every emit that the stub device didn't answer within 1 ms. `test/bench.test.ts` tests an emit of a key of 4 000 000 characters with a `callTimeout` of 2^31 ms.
   - At a cold start, the device is installed when its `powerOn` runs, and an event it emits there reaches no subscriber, since the probe powers on later. The rack drops one emitted from `powerOn` during a swap, which is the case the tests show.
 - Tests: `test/bench.test.ts`, with the fixture device `test/fixtures/devices/orders.ts` and the connectors `Orders` and `Blobs` in `test/fixtures/connectors.ts`. `test/readme.test.ts` runs the README's example with `bun test` in an app of its own.
+- **What `bench.events` has after a swap**, since 2026-12-26, by [the events decision](261226_001038-events-across-swaps.md), which comes first over [What a test sees and does](#what-a-test-sees-and-does) there: also what the device emits in its `activate`, and what its old instance emits as it finishes. The rack still drops an event from before `activate`, which the bench's test shows with `powerOn`.
 
 ## Confirmation
 

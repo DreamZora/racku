@@ -46,7 +46,12 @@ export interface EmittedEventMetrics {
   kind: "event";
   /** Events whose payload passed validation. */
   emitted: number;
-  /** Deliveries that did not happen: the instance was not installed, or a held consumer's queue was full. */
+  /**
+   * Deliveries that did not happen. An event counts once for each need of a device above for which
+   * `queueLimit` events wait already; while that device is replaced, or hasn't told yet what it
+   * subscribes to, each event of the port does. It counts once when a new instance emits it before
+   * its `activate`.
+   */
   dropped: number;
 }
 

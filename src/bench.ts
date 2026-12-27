@@ -589,7 +589,7 @@ export interface Bench<N extends BenchNeeds = BenchNeeds> extends AsyncDisposabl
   readonly rack: RackHandle;
   /** The stubs of the device's needs, as `options.needs` gave them. */
   readonly needs: N;
-  /** The events the device emitted to installed subscribers, oldest first: the last 10 000. */
+  /** The events that the device's subscribers got of its instances, oldest first: the last 10 000. */
   readonly events: readonly BenchEvent[];
   /**
    * The rack's log entries, the device's included, oldest first: the last 10 000. A device's

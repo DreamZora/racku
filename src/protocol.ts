@@ -21,6 +21,7 @@
  * @decision .agents/decisions/261210_082430-chassis-form.md#how-an-instance-runs
  * @decision .agents/decisions/261116_024226-backplane-links.md#channels
  * @decision .agents/decisions/261116_024226-backplane-links.md#links
+ * @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
  * @decision .agents/decisions/261116_024226-backplane-links.md#rpc
  * @decision .agents/decisions/261118_071155-backplane-streams.md#transport
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#listeners
@@ -265,7 +266,10 @@ export interface NeedMembersRequest {
   id: number;
   op: "members";
   need: string;
-  members: MemberInfo[];
+  /** Absent when the list stays as it is, and only `leaves` has something new. */
+  members?: MemberInfo[];
+  /** The devices that it no longer reaches, though they stay, by name: it hears them no more. */
+  leaves: string[];
 }
 
 /** One device that an every need reaches. */
@@ -293,6 +297,12 @@ export interface NeedLinkRequest {
    * hold marker with this token goes out on the link first.
    */
   hold: number | undefined;
+  /**
+   * The need's links that it leaves for this one, as it turns to another port: it takes no more
+   * events on them. It stays on those to an earlier instance of the same device, whose port can
+   * have had another name.
+   */
+  leaves: number[];
 }
 
 /** Main thread to consumer: queue new calls of a need, and send a hold marker on its link. */
@@ -319,6 +329,18 @@ export interface NeedDownRequest {
   error: WireError;
 }
 
+/**
+ * Main thread to consumer: the provider at a link had no time to finish. The link's pending calls
+ * and its streams fail with `error`, and it stays for what the provider emits until it ends.
+ */
+export interface NeedFailRequest {
+  id: number;
+  op: "fail";
+  need: string;
+  link: number;
+  error: WireError;
+}
+
 /** Main thread to provider: the provider end of a link from a consumer. */
 export interface AttachRequest {
   id: number;
@@ -329,13 +351,20 @@ export interface AttachRequest {
   port: string;
   /** Name of the consumer device. */
   consumer: string;
-  /** Whether events go out on the link: the consumer instance is installed. */
+  /** The consumer's need that the link is of, `<need>:<device>` for one of an every need. */
+  need: string;
+  /** Whether the need's events go out on the link: the consumer instance is installed. */
   live: boolean;
-  /** Whether events for the consumer device are queued: its slot is held. */
+  /** Whether the need's events wait: the consumer's slot is held. */
   held: boolean;
+  /**
+   * Whether the need gets what the instance has emitted since its `activate`: the consumer was
+   * there as the rack installed it. Otherwise, its events start with the link.
+   */
+  early: boolean;
 }
 
-/** Main thread to provider: queue the events for a consumer device and send hold markers. */
+/** Main thread to provider: have the events for a consumer device wait, and send hold markers. */
 export interface HoldEventsRequest {
   id: number;
   op: "holdEvents";
@@ -344,8 +373,8 @@ export interface HoldEventsRequest {
 }
 
 /**
- * Main thread to provider: events for a consumer device go out on these links only, starting
- * with the events queued while the device was held.
+ * Main thread to provider: the events for a consumer device go out on these links only, starting
+ * with those that waited while the device was held.
  */
 export interface LiveRequest {
   id: number;
@@ -368,6 +397,17 @@ export interface InstalledRequest {
   id: number;
   op: "installed";
   installed: boolean;
+  /**
+   * Whether a device that was there before the instance is still to get a link to it, for which it
+   * keeps what it has emitted since its `activate`, until a {@link SettledRequest}.
+   */
+  keep: boolean;
+}
+
+/** Main thread to Worker: every device that was there before the instance has its links to it. */
+export interface SettledRequest {
+  id: number;
+  op: "settled";
 }
 
 /**
@@ -516,12 +556,14 @@ export type ControlRequest =
   | NeedHoldRequest
   | NeedReleaseRequest
   | NeedDownRequest
+  | NeedFailRequest
   | NeedMembersRequest
   | AttachRequest
   | HoldEventsRequest
   | LiveRequest
   | DropRequest
   | InstalledRequest
+  | SettledRequest
   | DrainRequest
   | MetricsRequest
   | FaultRequest
@@ -962,6 +1004,19 @@ export interface Subscription {
   event: string;
 }
 
+/**
+ * Consumer to provider on a link, once: the consumer has sent its subscriptions, and takes the
+ * events that wait for its need at the provider.
+ */
+export interface Ready {
+  t: "ready";
+}
+
+/** Consumer to provider on a link: the need has turned to another port, and takes no more events. */
+export interface Left {
+  t: "left";
+}
+
 /** Either direction on a link: nothing of the held kind follows until the hold ends. */
 export interface HoldMarker {
   t: "hold";
@@ -987,7 +1042,15 @@ export interface Taken {
   count: number;
 }
 
-export type ToProvider = LinkCall | Cancel | Subscription | HoldMarker | Taken | StreamMessage;
+export type ToProvider =
+  | LinkCall
+  | Cancel
+  | Subscription
+  | Ready
+  | Left
+  | HoldMarker
+  | Taken
+  | StreamMessage;
 
 /** What a provider sends on a link. */
 export type ToConsumer = CallResult | LinkEvent | HoldMarker | StreamMessage;
@@ -1069,9 +1132,9 @@ export function isDataToWorker(value: unknown): value is DataToWorker {
 
 /**
  * Whether a message on a link, as the provider's Worker host receives it from the consumer, is
- * one that a consumer's host sends: a `call`, a `cancel`, a `sub` or an `unsub`, a `hold`
- * marker, a count of `taken` events, or a `stream` message. The link names the port of a call,
- * so a `port` that the call carries isn't read.
+ * one that a consumer's host sends: a `call`, a `cancel`, a `sub` or an `unsub`, a `ready` or a
+ * `left`, a `hold` marker, a count of `taken` events, or a `stream` message. The link names the
+ * port of a call, so a `port` that the call carries isn't read.
  *
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-is-checked-and-where
  */
@@ -1085,6 +1148,9 @@ export function isToProvider(value: unknown): value is ToProvider {
     case "sub":
     case "unsub":
       return typeof value.event === "string";
+    case "ready":
+    case "left":
+      return true;
     case "hold":
       return isWhole(value.token);
     case "taken":

@@ -831,6 +831,7 @@ describe("the ports and counters of a control request", () => {
     end: port(),
     provider: "memkv.kv",
     hold: undefined,
+    leaves: [],
   });
   const attach = (): AttachRequest => ({
     id: 3,
@@ -839,8 +840,10 @@ describe("the ports and counters of a control request", () => {
     end: port(),
     port: "kv",
     consumer: "orders",
+    need: "kv",
     live: true,
     held: false,
+    early: true,
   });
 
   test("a boot leaves its data channel and its counters with the bridge, and crosses without them", () => {
@@ -869,7 +872,8 @@ describe("the ports and counters of a control request", () => {
       { id: 4, op: "hook", hook: "restore", state: { n: 1 }, from: "abc" },
       { id: 5, op: "drain", markers: [[9, 1]], streams: true },
       { id: 6, op: "down", need: "kv", link: 9, error: { code: "RACK_LINK_DOWN", message: "m" } },
-      { id: 7, op: "metrics" },
+      { id: 7, op: "fail", need: "kv", link: 9, error: { code: "RACK_LINK_DOWN", message: "m" } },
+      { id: 8, op: "metrics" },
     ];
     for (const request of others) {
       const { message, held } = stripPorts(request);
@@ -921,7 +925,7 @@ describe("the ports and counters of a control request", () => {
   });
 
   test("the host passes any other request as it is", () => {
-    const request: CrossingRequest = { id: 8, op: "installed", installed: true };
+    const request: CrossingRequest = { id: 8, op: "installed", installed: true, keep: false };
     expect(restorePorts(request)).toEqual({ request, transfer: [], kept: undefined });
   });
 });

@@ -177,7 +177,10 @@ export interface StartOptions {
   callTimeout?: number;
   /** Timeout of boot, of each lifecycle hook, and of each metrics request, in ms; default 30 000. */
   hookTimeout?: number;
-  /** How long retiring instances may finish their calls, in ms; default 10 000. */
+  /**
+   * How long retiring instances may finish their calls, and take the events that have come to them,
+   * in ms; default 10 000.
+   */
   drainTimeout?: number;
   /**
    * How a scanned rack uses its plan file, `<rack name>.plan` in the base directory:
@@ -524,7 +527,10 @@ interface Slot extends BaseSlot {
   tried: number;
   /** The needs without a provider that the log has named, until they get one. */
   readonly lacks: Set<string>;
-  /** Where the device sat before the change of the layout that runs now moved it. */
+  /**
+   * Where the device sat before the change of the layout that runs now. One that the change leaves
+   * out has it until the change unplugs the first, and every needs reach the device for as long.
+   */
   was: number | undefined;
   /** The height that the change of the layout that runs now gives the device. */
   next: number | undefined;
@@ -2669,9 +2675,12 @@ class Rack implements InstanceHost {
   /**
    * What the every needs of an instance reach: the devices below its slot that provide the
    * connector on one port, which covers the need, apart from copies that serve an `own` need
-   * and devices that are being unplugged.
+   * and devices that are being unplugged. While the steps of a change run, that is also the devices
+   * that were below it before: those that leave serve until the unplugs begin, and the others can
+   * end there again, as when a replacement fails.
    *
    * @decision .agents/decisions/261121_065823-hot-plug-directories.md#every-needs
+   * @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
    */
   #everyOf(instance: Pick<Instance, "fru" | "slot">): EveryWiring {
     const wires = new Map<string, Wire>();
@@ -2685,8 +2694,8 @@ class Rack implements InstanceHost {
       copies ??= this.#owners();
       const reached: Slot[] = [];
       for (const other of this.#slots.values()) {
-        if (other.removed || other === slot || other.u >= slot.u || copies.has(other.name))
-          continue;
+        if (other === slot || copies.has(other.name)) continue;
+        if ((other.removed || other.u >= slot.u) && !wasBelow(other, slot)) continue;
         const [only, ...more] = portsFor(other.fru, info);
         if (only === undefined) continue;
         if (more.length > 0) {
@@ -2699,7 +2708,8 @@ class Rack implements InstanceHost {
         reached.push(other);
         wires.set(`${need}:${other.name}`, { provider: other.name, port: only });
       }
-      reached.sort((a, b) => a.u - b.u);
+      // While the steps of a change run, they keep the order that they had, too.
+      reached.sort((a, b) => (a.was ?? a.u) - (b.was ?? b.u));
       members.set(
         need,
         reached.map((other) => ({
@@ -2873,7 +2883,8 @@ class Rack implements InstanceHost {
   #owners(): Map<string, string> {
     const owners = new Map<string, string>();
     for (const slot of this.#slots.values()) {
-      if (slot.removed) continue;
+      // One that a change leaves out keeps its own for as long as every needs reach it.
+      if (slot.removed && slot.was === undefined) continue;
       if (slot.owner !== undefined) owners.set(slot.name, slot.owner);
       for (const { info, provider } of this.#used(slot)) {
         if (info.own) owners.set(provider, slot.name);
@@ -3240,8 +3251,9 @@ class Rack implements InstanceHost {
    *   manifest gives each device, which its replacement, and not this step, starts it with.
    *
    * Plugs and replacements follow in the caller, and rewiring and unplugging in
-   * {@link #finishChange}. Until the change ends, two devices can share a slot, or one lie below
-   * what it needs, and {@link #settle} then moves the devices to where what runs fits.
+   * {@link #finishChange}. Until the change ends, or unplugs its first device, two devices can
+   * share a slot, or one lie below what it needs, and {@link #moveToFit} then moves the devices to
+   * where what runs fits.
    *
    * @throws RackError `RACK_SWAP_REJECTED` when the devices that stay do not fit their new slots;
    *   nothing changes then.
@@ -3283,6 +3295,7 @@ class Rack implements InstanceHost {
     for (const slot of leaving) {
       slot.removed = true;
       slot.leaving = true;
+      slot.was = slot.u;
       // One that another device still uses stays, and its file has the form that the scan gives it.
       // A reload of the hot-plug devices alone gives it nothing.
       if (target.running !== undefined) continue;
@@ -3419,8 +3432,9 @@ class Rack implements InstanceHost {
 
   /**
    * Finishes moving the running rack to a target layout, after the replacements: rewires the
-   * devices that stayed and were not replaced, unplugs the devices that left once nothing uses
-   * them, from the top down, and records the plan of a scanned rack.
+   * devices that stayed and were not replaced, moves those that stay to where what runs fits when
+   * others leave, unplugs the devices that left once nothing uses them, from the top down, and
+   * records the plan of a scanned rack.
    *
    * @param replaced Devices the replacements already rewired.
    * @param earlier Results so far, to tell whether every step succeeded.
@@ -3431,11 +3445,14 @@ class Rack implements InstanceHost {
     earlier: readonly ReloadResult[],
   ): Promise<ReloadResult[]> {
     const results: ReloadResult[] = [];
+    // The copies of a hot-plug device that didn't start go again, with what the change leaves out.
+    const failed: Slot[] = [];
     for (const [name, { hotplugSource }] of change.arriving) {
       if (hotplugSource === undefined || !change.failedGroups.has(hotplugSource)) continue;
       const slot = this.#slots.get(name);
       if (slot === undefined || slot.removed) continue;
-      await this.#unplugSlot(slot, slot.firmware.hash).catch(() => undefined);
+      slot.removed = true;
+      failed.push(slot);
     }
     for (const slot of this.#ordered()) {
       if (slot.removed || replaced.has(slot.name)) continue;
@@ -3469,6 +3486,14 @@ class Rack implements InstanceHost {
       kept = change.leaving.find(used)
     ) {
       kept.removed = false;
+    }
+    // From here on, the every needs reach none of these, and the rest sits where it ends, so that
+    // what they reach as the first of these leaves is what they reach at the end of the change.
+    // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
+    for (const slot of change.leaving) slot.was = undefined;
+    if (failed.length + change.leaving.length > 0) this.#moveToFit();
+    for (const slot of failed.sort((a, b) => b.u - a.u)) {
+      await this.#unplugSlot(slot, slot.firmware.hash).catch(() => undefined);
     }
     for (const slot of [...change.leaving].sort((a, b) => b.u - a.u)) {
       const from = slot.installed?.firmware.hash ?? null;
@@ -3610,13 +3635,16 @@ class Rack implements InstanceHost {
    *
    * @decision .agents/decisions/261223_010700-where-devices-sit.md#when-the-devices-move
    * @decision .agents/decisions/261121_065823-hot-plug-directories.md#every-needs
+   * @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
    */
   async #settle(): Promise<void> {
     if (this.#phase === "running") {
       await this.#wireUnserved();
       this.#moveToFit();
     }
-    await this.#syncEvery();
+    const synced = this.#syncEvery();
+    this.#backplane.settled();
+    await synced;
   }
 
   /**
@@ -4705,7 +4733,7 @@ class Rack implements InstanceHost {
         if (!(await this.#backplane.drain(old, markers, this.#drainTimeout))) {
           throw new RackError(
             "RACK_SWAP_REJECTED",
-            `${slot.name}: in-flight calls did not finish within ${this.#drainTimeout} ms of the state handover`,
+            `${slot.name}: in-flight calls and waiting events did not finish within ${this.#drainTimeout} ms of the state handover`,
           );
         }
         const state = await old.hook("snapshot", this.#hookTimeout);
@@ -7606,6 +7634,17 @@ function newSlot({ u, config, firmware, instance, hotplug, owner, declared }: Bo
     next: undefined,
     hotplug: hotplug === true,
   };
+}
+
+/**
+ * Whether a device was below another one before the change that runs now: neither while no change
+ * runs, nor when the change brought one of them.
+ */
+function wasBelow(
+  { was: lower = Number.POSITIVE_INFINITY }: Slot,
+  { was: upper = 0 }: Slot,
+): boolean {
+  return lower < upper;
 }
 
 /** Whether a device is being unplugged, or was: a device that is to leave serves until then. */

@@ -72,7 +72,7 @@ When it stops, the bench deletes its own files, under `.rack/bench/`, and leaves
 | `rack` | The rack handle, for `status()`, `metrics()`, `history()`, and the rest. |
 | `stop()` | Stop the rack and delete the bench's files; `await using` calls it at the end of the scope. |
 
-- The device emits as in any rack: an event emitted before the device is installed is dropped, such as one from `powerOn` during a swap, and so is one beyond `queueLimit`, which is counted.
+- The device emits as in any rack: an event that a new instance emits before its `activate` is dropped, such as one from `powerOn` during a swap, and so is one beyond `queueLimit`. `metrics()` counts both as `dropped`. What an instance emits in `powerOff` once it has handed its state over in a hot swap is dropped, too.
 - `calls`, `events`, `logs`, and `faults` keep the last 10 000 records each; `stub.dropped` and `bench.dropped.events`, `.logs`, and `.faults` count the older ones.
 - The bench writes its stub and probe device files into a directory under `.rack/bench/` in the base directory, and deletes it when it stops. `status()` lists them as `stub-<need>` and `probe`.
 - A device's [listeners](listeners.md) work as in any rack, and `status()` shows their URLs.

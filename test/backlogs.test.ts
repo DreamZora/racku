@@ -132,6 +132,9 @@ export default device({
 });
 `;
 
+/** The same without the subscription. */
+const DEAF = FAN.replace(/ctx\.on\.slow\.tick\(.*?\}\);/s, "");
+
 /**
  * A consumer that subscribes to the provider's event and leaves at once, n times without a pause,
  * and then subscribes and stays. It answers with what its Worker host sent of that: during the
@@ -444,6 +447,21 @@ describe("stale calls", () => {
   });
 });
 
+/** How the provider counts its events, and how many of them reached the named devices in all. */
+async function counted(running: RackHandle, fans: string[]) {
+  // The answer to a call comes behind the events that the provider sent before it.
+  for (const name of fans) await running.call(`${name}.fan`, "fanout", { n: 1, ms: 0 });
+  let received = 0;
+  const [provider, ...above] = (await running.metrics()).devices;
+  for (const { needs } of above) {
+    const tick = needs.slow?.tick;
+    if (tick?.kind === "event" && "received" in tick) received += tick.received;
+  }
+  const tick = provider?.provides.slow?.tick;
+  if (tick?.kind !== "event" || !("emitted" in tick)) throw new Error("no counters of tick");
+  return { emitted: tick.emitted, dropped: tick.dropped, received };
+}
+
 describe("bounded events", () => {
   test("a device that subscribes and leaves over and over without a pause asks its provider once, and one that stays gets the events", async () => {
     const created = await app();
@@ -486,4 +504,79 @@ describe("bounded events", () => {
     const [provider] = (await running.metrics()).devices;
     expect(provider?.provides.slow?.tick).toEqual({ kind: "event", emitted: 200, dropped: 180 });
   });
+
+  // @doc docs/guides/faults.md#overload
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
+  test("a provider hears what a subscriber has taken ahead of the calls that wait there, and drops nothing for one that keeps up", async () => {
+    const created = await app();
+    // This one emits, and then lets the device's thread go on only once there is a file named free.
+    const blocks = `async block(n) {
+        for (let i = 0; i < n; i++) await ctx.emit.slow.tick(i);
+        while (!require("node:fs").existsSync(ctx.baseDir + "/free")) Bun.sleepSync(5);
+        return n;
+      },
+      async burst(n) {`;
+    await created.write("devices/slow.ts", slow().replace("async burst(n) {", blocks));
+    const { running } = await startRack(FANNED, { baseDir: created.dir, queueLimit: 100 });
+    const calls = [running.call("slow.slow", "block", 90)];
+    for (let i = 0; i < 40; i++) calls.push(running.call("slow.slow", "burst", 1));
+    await waitFor(async () => (await running.call("fan.fan", "received", undefined)) === 90);
+    // By then, the word of it waits at a provider in a child process, too.
+    await Bun.sleep(50);
+    await created.write("free", "");
+    await Promise.all(calls);
+    expect(await counted(running, ["fan"])).toEqual({ emitted: 130, dropped: 0, received: 130 });
+  });
+
+  // @doc docs/guides/faults.md#overload
+  // @doc docs/reference/reports.md#metrics
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#bounds
+  test.each([
+    ["a subscriber", FAN, 20],
+    ["a device that doesn't subscribe", DEAF, 0],
+  ])(
+    "a provider keeps queueLimit events for %s while that is replaced, and counts the next ones as dropped",
+    async (_, fan, received) => {
+      const created = await app();
+      const { running } = await startRack(FANNED, { baseDir: created.dir, queueLimit: 20 });
+      // The new version has the provider emit after the old one has stopped, and before the rack has
+      // installed it.
+      const activate =
+        '  swap: "cold",\n  async activate(ctx) {\n    await ctx.ports.slow.burst(50);';
+      await created.write("devices/fan.ts", fan.replace("  activate(ctx) {", activate));
+      await running.swap("fan");
+      expect(await counted(running, ["fan"])).toEqual({ emitted: 50, dropped: 30, received });
+    },
+  );
+
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#bounds
+  test.each([
+    ["without a device above", FAN, [], { dropped: 0, received: 0 }],
+    ["with three subscribers", FAN, ["fan-1", "fan-2", "fan-3"], { dropped: 30, received: 60 }],
+    ["with one that doesn't subscribe", DEAF, ["fan"], { dropped: 10, received: 0 }],
+  ])(
+    "a new instance keeps queueLimit events until the rack has installed it, and counts each of the next ones as dropped for each device above, %s",
+    async (_, fan, fans, counts) => {
+      const created = await app();
+      await created.write("devices/fan.ts", fan);
+      const { running } = await startRack(
+        {
+          slots: {
+            1: slot("./devices/slow.ts"),
+            ...Object.fromEntries(
+              fans.map((name, i) => [2 + i, slot("./devices/fan.ts", { name })] as const),
+            ),
+          },
+        },
+        { baseDir: created.dir, queueLimit: 20 },
+      );
+      const activate = `
+  async activate(ctx) {
+    for (let i = 0; i < 30; i++) await ctx.emit.slow.tick(i);
+  },`;
+      await created.write("devices/slow.ts", slow(activate));
+      await running.swap("slow");
+      expect(await counted(running, fans)).toEqual({ emitted: 30, ...counts });
+    },
+  );
 });

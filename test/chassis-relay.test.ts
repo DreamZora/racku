@@ -399,8 +399,8 @@ describe("strings too long to cross a process", () => {
 
   /**
    * The messages whose error a refusal keeps, each with a lane that it travels: a failed result,
-   * a stream's error and cancel, a failed reply and a failed answer, and a `down` and a `drop`
-   * request.
+   * a stream's error and cancel, a failed reply and a failed answer, and a `down`, a `drop`, and a
+   * `fail` request.
    */
   const withError = (error: unknown): [Record<string, unknown>, Lane][] => [
     [{ t: "result", id: 4, ok: false, error }, toConsumerOnLink],
@@ -413,6 +413,7 @@ describe("strings too long to cross a process", () => {
     [{ op: "answer", id: 1, ok: false, error }, toDevice],
     [{ id: 2, op: "down", need: "kv", link: 9, error }, toDevice],
     [{ id: 3, op: "drop", link: 9, error }, toDevice],
+    [{ id: 4, op: "fail", need: "kv", link: 9, error }, toDevice],
   ];
 
   // @decision .agents/decisions/261212_081412-strings-across-a-process.md#outcomes-by-kind
@@ -514,6 +515,7 @@ describe("strings too long to cross a process", () => {
       [{ id: 3, op: "hook", hook: "restore", state: value, from: "abc" }, "restore"],
       [{ id: 4, op: "link", need: "kv", link: 9, provider: value }, "link"],
       [{ id: 5, op: "down", need: value, link: 9, error: { code: "E", message: "m" } }, "down"],
+      [{ id: 6, op: "fail", need: value, link: 9, error: { code: "E", message: "m" } }, "fail"],
     ];
     for (const value of tooLong()) {
       for (const [request, what] of requests(value)) {
@@ -583,7 +585,7 @@ describe("strings too long to cross a process", () => {
     }
     // A message a character shorter, of one-byte or two-byte characters, isn't cut: the bound
     // counts characters as `length` counts them. It crosses whole with the error's data, and
-    // without data that can't cross, which a refusal drops. A down or a drop request whose
+    // without data that can't cross, which a refusal drops. A down, a drop, or a fail request whose
     // error's message fits is a request of the rack, as any.
     for (const fill of ["x", "Ā"]) {
       const message = fill.repeat(bounds.string - 1);
@@ -591,7 +593,7 @@ describe("strings too long to cross a process", () => {
         expect(out(sent, lane)).toEqual(send(sent));
       }
       for (const [sent, lane] of withError({ code: "E", message, data: sab() })) {
-        const refused = sent.op === "down" || sent.op === "drop";
+        const refused = ["down", "drop", "fail"].includes(String(sent.op));
         expect(out(sent, lane)).toEqual(
           refused
             ? {

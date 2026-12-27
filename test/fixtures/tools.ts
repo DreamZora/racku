@@ -23,9 +23,15 @@ export const Host = connector("test.host/v1", {
   run: rpc(v.object({ tool: v.string(), text: v.string() }), v.string()),
   heard: rpc(v.undefined(), v.array(v.string())),
   changes: rpc(v.undefined(), v.number()),
+  busy: rpc(v.undefined(), v.undefined()),
   flood: rpc(
-    v.object({ tool: v.string(), count: v.number(), other: v.string() }),
-    v.object({ codes: v.array(v.string()), answer: v.string() }),
+    v.object({
+      tool: v.string(),
+      count: v.number(),
+      other: v.optional(v.string()),
+      timeout: v.optional(v.number(), 1_000),
+    }),
+    v.object({ codes: v.array(v.string()), answer: v.optional(v.string()) }),
   ),
 });
 `;
@@ -51,7 +57,14 @@ export default device({
 `;
 }
 
-export const HOST = `import { device, every, RackError } from "racku";
+/** An expression for {@link tool}: the text, once the app holds a file named `free`. */
+export const ONCE_FREE = `await (async () => {
+          while (!require("node:fs").existsSync(ctx.baseDir + "/free")) await Bun.sleep(5);
+          return text;
+        })()`;
+
+export const HOST = `import { existsSync } from "node:fs";
+import { device, every, RackError } from "racku";
 import { Host, Tool } from "../connectors.ts";
 
 const heard: string[] = [];
@@ -63,7 +76,8 @@ export default device({
   provides: { host: Host },
   powerOn(ctx) {
     ctx.on.tools.ran(({ text }, from) => {
-      heard.push(from + ":" + text);
+      const known = ctx.ports.tools.get(from) !== undefined;
+      heard.push((known ? "" : "unknown ") + from + ":" + text);
     });
     ctx.ports.tools.changed(() => {
       changes++;
@@ -80,17 +94,21 @@ export default device({
         },
         heard: () => heard,
         changes: () => changes,
-        // Calls one tool count times at once, and another while those wait.
-        flood: async ({ tool, count, other }) => {
+        // Its Worker handles nothing else, not even the rack, until the app holds a file named free.
+        busy() {
+          while (!existsSync(ctx.baseDir + "/free")) Bun.sleepSync(5);
+        },
+        // Calls one tool count times at once, and another one while those wait, if it's told to.
+        flood: async ({ tool, count, other, timeout }) => {
           const port = ctx.ports.tools.get(tool);
           if (port === undefined) throw new RackError("NO_TOOL", "no tool " + tool);
           const codes = Array.from({ length: count }, () =>
-            port.run("x", { timeout: 1_000 }).then(
+            port.run("x", { timeout }).then(
               () => "ok",
               (error) => error.code,
             ),
           );
-          const answer = (await ctx.ports.tools.get(other)?.run("Hi")) ?? "";
+          const answer = other && (await ctx.ports.tools.get(other)?.run("Hi"));
           return { codes: await Promise.all(codes), answer };
         },
       },
@@ -118,4 +136,5 @@ export const host = (running: RackHandle) => ({
   heard: () => running.call("host.host", "heard", undefined),
   changes: () => running.call("host.host", "changes", undefined) as Promise<number>,
   firmware: (name: string) => running.call("host.host", "firmware", name),
+  busy: () => running.call("host.host", "busy", undefined),
 });

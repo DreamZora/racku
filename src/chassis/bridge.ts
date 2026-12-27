@@ -287,12 +287,14 @@ function takeRequest(request: ControlRequest): void {
     bootId = request.id;
   } else if (request.op === "describe") {
     name = request.source;
-  } else if (request.op === "down") {
-    // What the provider sent on the link before its end crosses before the request does.
+  } else if (request.op === "down" || request.op === "fail") {
+    // What the provider sent on the link before crosses before the request does.
     const link = links.get(request.link);
-    if (link !== undefined) {
-      for (const waiting of takeWaiting(link.end)) relay(waiting, { kind: "link", link });
-    }
+    if (link !== undefined) relayWaiting(link);
+  } else if (request.op === "link" || request.op === "drain") {
+    // So does what waits on the links that a new one replaces, and what a drain waits for.
+    // @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
+    for (const link of links.values()) relayWaiting(link);
   }
   const { message, held } = stripPorts(request);
   const outcome = outbound(message, laneOf(CONTROL));
@@ -303,6 +305,11 @@ function takeRequest(request: ControlRequest): void {
   }
   // What comes later on a link that is down or dropped is late, and goes nowhere.
   if (request.op === "down" || request.op === "drop") forget(request.link);
+}
+
+/** Relays what waits on a link, in order. */
+function relayWaiting(link: Link): void {
+  for (const message of takeWaiting(link.end)) relay(message, { kind: "link", link });
 }
 
 /** Keeps what a boot, a link, or an attach request handed over, and listens on it. */

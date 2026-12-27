@@ -9,6 +9,7 @@
  * @decision .agents/decisions/261116_024226-backplane-links.md#wiring-and-routing
  * @decision .agents/decisions/261116_024226-backplane-links.md#rpc
  * @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
+ * @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
  * @decision .agents/decisions/261116_024226-backplane-links.md#faults-and-resets
  * @decision .agents/decisions/261116_213839-transfer-and-shared-buffers.md#transfer
  * @decision .agents/decisions/261117_063228-bounded-backlogs.md#bounded-calls
@@ -151,6 +152,8 @@ interface Link {
   readonly port: string;
   /** The consumer sends new calls of the need on this link. */
   current: boolean;
+  /** Its every need has left it, since it no longer reaches the device, which stays. */
+  left: boolean;
 }
 
 /** Errors of requests to instances that are gone or going are expected; their exit cleans up. */
@@ -193,6 +196,15 @@ function portFor(consumer: Instance, key: string, provider: Instance, port: stri
   return other ? `${port} (${wanted})` : port;
 }
 
+/** Whether an every need of an instance is to reach a port of another one, and has no wire to it. */
+function isToReach(consumer: Instance, provider: Instance): boolean {
+  const ports = Object.entries(provider.fru?.provides ?? {});
+  return Object.entries(consumer.fru?.needs ?? {}).some(([need, { every, id }]) => {
+    const wire = consumer.everyWiring.get(`${need}:${provider.slot}`);
+    return every && ports.some(([port, info]) => info.id === id && port !== wire?.port);
+  });
+}
+
 /** Sets up links between instances and routes calls from outside the rack. */
 export class Backplane {
   readonly #slots: ReadonlyMap<string, Slot>;
@@ -206,6 +218,13 @@ export class Backplane {
   readonly #holds = new Map<string, number>();
   /** The providers queueing events for each held slot, by slot name. */
   readonly #eventHolds = new Map<string, Set<Instance>>();
+  /** The instances that {@link install} took: as the rack starts, the slots have theirs before. */
+  readonly #served = new WeakSet<Instance>();
+  /**
+   * For each instance installed since the last {@link settled}, the devices that were there before
+   * it and get their links to it only later, by name: it keeps what it has emitted for them.
+   */
+  readonly #late = new Map<Instance, ReadonlySet<string>>();
   /** Counters of the calls from outside the rack, by address and then by member. */
   readonly #outside = new Map<string, Map<string, CalledRpcMetrics>>();
   /** Calls from outside the rack to an address or member that didn't exist. */
@@ -249,7 +268,13 @@ export class Backplane {
    */
   async connect(instance: Instance): Promise<void> {
     const work: Promise<unknown>[] = [];
-    for (const [need, wire] of instance.wiring) {
+    // Every needs: a link to each device they reach, then the list of them, which the instance
+    // has before its hooks run, since it handles its requests in order.
+    // @decision .agents/decisions/261121_065823-hot-plug-directories.md#every-needs
+    const every = this.#everyOf(instance);
+    instance.everyWiring = every.wires;
+    instance.everyMembers = every.members;
+    for (const [need, wire] of wiresOf(instance)) {
       if (this.#currentLink(instance, need) !== undefined) continue;
       // A device that is to leave the rack serves the devices wired to it until it is unplugged.
       // @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
@@ -257,21 +282,8 @@ export class Backplane {
       if (provider == null || provider.dead) continue;
       work.push(this.#link(instance, need, provider, wire.port));
     }
-    // Every needs: a link to each device they reach, then the list of them, which the instance
-    // has before its hooks run, since it handles its requests in order.
-    // @decision .agents/decisions/261121_065823-hot-plug-directories.md#every-needs
-    const every = this.#everyOf(instance);
-    instance.everyWiring = every.wires;
-    instance.everyMembers = every.members;
-    for (const [key, wire] of every.wires) {
-      if (this.#currentLink(instance, key) !== undefined) continue;
-      const slot = this.#slots.get(wire.provider);
-      const provider = slot?.installed;
-      if (slot === undefined || slot.removed || provider == null || provider.dead) continue;
-      work.push(this.#link(instance, key, provider, wire.port));
-    }
     for (const [need, members] of every.members) {
-      work.push(this.#ask(instance, { op: "members", need, members }));
+      work.push(this.#ask(instance, { op: "members", need, members, leaves: [] }));
     }
     await Promise.all(work);
   }
@@ -279,9 +291,12 @@ export class Backplane {
   /**
    * Brings the every needs of an instance up to date: links the devices that they reach now,
    * and then tells the instance which devices each reaches. The links of devices that they no
-   * longer reach stay until those devices leave, so that the calls on them finish.
+   * longer reach stay until those devices leave, so that the calls on them finish. What a device
+   * emits that is about to leave still comes, but nothing of one that stays, such as one that has
+   * moved above the instance.
    *
    * @decision .agents/decisions/261121_065823-hot-plug-directories.md#every-needs
+   * @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
    */
   async syncEvery(instance: Instance): Promise<void> {
     if (instance.dead) return;
@@ -291,19 +306,39 @@ export class Backplane {
       const before = instance.everyWiring.get(key);
       const same = before?.provider === wire.provider && before.port === wire.port;
       if (same && this.#currentLink(instance, key) !== undefined) continue;
-      const slot = this.#slots.get(wire.provider);
-      const provider = slot?.installed;
-      if (slot === undefined || slot.removed || provider == null || provider.dead) continue;
+      const provider = this.#slots.get(wire.provider)?.installed;
+      if (provider == null || provider.dead) continue;
       work.push(this.#link(instance, key, provider, wire.port));
     }
     for (const [need, members] of every.members) {
       const before = instance.everyMembers.get(need);
-      if (before !== undefined && sameMembers(before, members)) continue;
-      work.push(this.#ask(instance, { op: "members", need, members }));
+      const changed = before === undefined || !sameMembers(before, members);
+      const leaves = this.#leave(instance, need, every.wires);
+      if (!changed && leaves.length === 0) continue;
+      const list = changed ? members : undefined;
+      work.push(this.#ask(instance, { op: "members", need, members: list, leaves }));
     }
     instance.everyWiring = every.wires;
     instance.everyMembers = every.members;
     await Promise.all(work);
+  }
+
+  /**
+   * Has an every need leave its links to the devices that stay in the rack, but that it no longer
+   * reaches, by its wires. One that was to go when the need lost it can stay after all.
+   *
+   * @returns The names of the devices.
+   */
+  #leave(instance: Instance, need: string, wires: ReadonlyMap<string, Wire>): string[] {
+    const left = new Set<string>();
+    for (const link of this.#links.values()) {
+      if (link.consumer !== instance || link.left || !link.need.startsWith(`${need}:`)) continue;
+      const device = link.need.slice(need.length + 1);
+      if (wires.has(link.need) || this.#slots.get(device)?.removed !== false) continue;
+      link.left = true;
+      left.add(device);
+    }
+    return [...left];
   }
 
   /**
@@ -315,23 +350,45 @@ export class Backplane {
    */
   async install(slot: Slot, instance: Instance, previous: Instance | null): Promise<void> {
     this.#prune(slot);
+    this.#served.add(instance);
     // The hold ends first, so the new links go out released.
     this.#holds.delete(slot.name);
     slot.held = false;
     const work: Promise<unknown>[] = [];
+    // The devices that are being replaced as well get their links once they start, and an every need
+    // that is to reach the instance from now on gets its own as the change ends.
+    const late = new Set(this.#holds.keys());
     for (const consumer of this.#instances) {
       if (consumer.dead || consumer === instance) continue;
       for (const [need, wire] of wiresOf(consumer)) {
-        if (wire.provider === slot.name) work.push(this.#link(consumer, need, instance, wire.port));
+        if (wire.provider !== slot.name) continue;
+        work.push(this.#link(consumer, need, instance, wire.port, true));
       }
+      if (this.#serves(consumer) && isToReach(consumer, instance)) late.add(consumer.slot);
     }
+    if (late.size > 0) this.#late.set(instance, late);
     work.push(this.#liven(slot, instance));
-    work.push(this.#ask(instance, { op: "installed", installed: true }));
+    work.push(this.#ask(instance, { op: "installed", installed: true, keep: late.size > 0 }));
     if (previous !== null && previous !== instance && !previous.dead) {
-      work.push(this.#ask(previous, { op: "installed", installed: false }));
+      work.push(this.#ask(previous, { op: "installed", installed: false, keep: false }));
     }
     this.#resume(slot);
     await Promise.all(work);
+  }
+
+  /** Whether {@link install} took an instance, and its slot still has it. */
+  #serves(instance: Instance): boolean {
+    return this.#slots.get(instance.slot)?.installed === instance && this.#served.has(instance);
+  }
+
+  /**
+   * Ends what the instances installed since the last time keep for devices that get their links to
+   * them later. The rack calls it as a start, a change, or a reset ends, once {@link syncEvery} has
+   * sent the last links.
+   */
+  settled(): void {
+    for (const instance of this.#late.keys()) void this.#ask(instance, { op: "settled" });
+    this.#late.clear();
   }
 
   /**
@@ -399,14 +456,18 @@ export class Backplane {
     return instance.drain(timeout, markers, streams);
   }
 
-  /** Fails every call the instance is serving: at the consumers of its links, and here. */
+  /**
+   * Fails every call that the instance is serving, and every stream that it has open: at the
+   * consumers of its links, and here. The links stay for what it emits until it ends.
+   *
+   * @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
+   */
   fail(instance: Instance, code: string, message: string): void {
     this.failInFlight(instance, code, message);
-    for (const link of [...this.#links.values()]) {
+    for (const link of this.#links.values()) {
       if (link.provider !== instance) continue;
-      this.#links.delete(link.id);
       void this.#ask(link.consumer, {
-        op: "down",
+        op: "fail",
         need: link.need,
         link: link.id,
         error: { code, message },
@@ -447,7 +508,7 @@ export class Backplane {
     const slot = this.#slots.get(wire.provider);
     const provider = slot?.installed;
     if (slot === undefined || slot.removed || provider == null || provider.dead) return;
-    await this.#link(consumer, need, provider, wire.port);
+    await this.#link(consumer, need, provider, wire.port, false);
   }
 
   #currentLink(consumer: Instance, need: string): Link | undefined {
@@ -464,16 +525,30 @@ export class Backplane {
    * the provider attaches wait in the channel, and each instance applies its requests in the
    * order they were sent. A request that times out still arrives later, so a timeout never
    * undoes a link; only the exit of either instance removes it, through {@link disconnect}.
+   *
+   * @param early Whether the need gets what the provider has emitted since its `activate`, as one
+   *   of a device that was there before it does.
    */
-  #link(consumer: Instance, need: string, provider: Instance, port: string): Promise<unknown> {
+  #link(
+    consumer: Instance,
+    need: string,
+    provider: Instance,
+    port: string,
+    early = this.#late.get(provider)?.has(consumer.slot) ?? false,
+  ): Promise<unknown> {
     if (consumer.dead || provider.dead) return Promise.resolve();
     const id = this.#nextLink++;
+    const leaves: number[] = [];
     for (const link of this.#links.values()) {
-      if (link.consumer === consumer && link.need === need) link.current = false;
+      if (link.consumer !== consumer || link.need !== need) continue;
+      link.current = false;
+      if (link.provider === provider || link.provider.slot !== provider.slot) leaves.push(link.id);
     }
-    this.#links.set(id, { id, consumer, need, provider, port, current: true });
-    const consumerSlot = this.#slots.get(consumer.slot);
+    this.#links.set(id, { id, consumer, need, provider, port, current: true, left: false });
     const providerSlot = this.#slots.get(provider.slot);
+    const held = this.#holds.has(consumer.slot);
+    // It queues events from now on, so the end of the hold has to reach it, too.
+    if (held) this.#eventHolds.get(consumer.slot)?.add(provider);
     // A link to an instance that is held starts held, behind a marker of that hold.
     const hold =
       providerSlot?.installed === provider ? this.#holds.get(providerSlot.name) : undefined;
@@ -487,8 +562,10 @@ export class Backplane {
           end: channel.port2,
           port: portFor(consumer, need, provider, port),
           consumer: consumer.slot,
-          live: consumerSlot?.installed === consumer,
-          held: this.#holds.has(consumer.slot),
+          need,
+          live: this.#serves(consumer),
+          held,
+          early,
         },
         [channel.port2],
       ),
@@ -501,6 +578,7 @@ export class Backplane {
           end: channel.port1,
           provider: `${provider.slot}.${port}`,
           hold,
+          leaves,
         },
         [channel.port1],
       ),

@@ -129,7 +129,8 @@ describe("rack.metrics()", () => {
     });
   });
 
-  test("an event emitted before the instance is installed counts as dropped", async () => {
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#which-events-go-out
+  test("an event that a new instance emits before its activate counts as dropped", async () => {
     const app = await tempApp(["connectors.ts", "devices"], FIXTURES);
     apps.push(app);
     const source = await app.read("devices/probe.ts");
@@ -137,7 +138,7 @@ describe("rack.metrics()", () => {
       "devices/probe.ts",
       source.replace(
         "provides: { probe: Probe },",
-        "provides: { probe: Probe },\n  async activate(ctx) {\n    await ctx.emit.probe.pinged({ n: 99 });\n  },",
+        "provides: { probe: Probe },\n  async selfTest(ctx) {\n    await ctx.emit.probe.pinged({ n: 99 });\n  },",
       ),
     );
     const { running } = await startRack(

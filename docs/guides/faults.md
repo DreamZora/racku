@@ -109,7 +109,7 @@ A device that falls behind can't take the rack down with it: every backlog betwe
   - Calls that timed out or were cancelled count too until the provider has taken them, which it can't while its event loop is blocked.
   - Calls from outside the rack, through `call()`, are counted per device the same way. The HTTP panel's calls are calls of its needs, bounded as any.
   - A call beyond the limit fails at once with `RACK_OVERLOADED`, without reaching the provider. The HTTP panel answers it with 503.
-- **Events.** A subscriber that falls `queueLimit` events behind misses the next ones. The provider counts them in `dropped`, and `emit` doesn't fail. Subscribers that keep up get every event.
+- **Events.** A subscriber that falls `queueLimit` events behind misses the next ones. The provider counts them in `dropped`, and `emit` doesn't fail. Subscribers that keep up get every event, also when the provider is replaced, as [What a hot swap hands over](updates.md#what-a-hot-swap-hands-over) describes. As many events wait in a new instance until it's in service, and as many for a subscriber while it's replaced itself.
 - **Expired calls.** A provider doesn't start a call whose deadline passed while the call waited. It answers `RACK_TIMEOUT` at once, so a provider that falls behind spends its time on calls that someone still waits for.
 - **Observing it.**
   - A refused call counts under `RACK_OVERLOADED` among the errors of its need in `metrics()`, and an expired call under `RACK_TIMEOUT` among the errors of the provider's member.

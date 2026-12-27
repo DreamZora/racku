@@ -8,9 +8,9 @@ Every swap follows the same sequence:
 
 1. The new firmware boots in a standby instance, and the rack checks that ports other devices use, a panel's routes included, still exist with the same connector. If not, the swap is rejected with `RACK_SWAP_REJECTED`. The rack checks it again right before the calls switch in step 4: another device can [fall back](#fallback) meanwhile, to firmware that uses such a port, or that lacks a port which the new instance uses.
 2. The new instance runs `powerOn` and `selfTest` while the old one keeps serving.
-3. The old instance runs `deactivate`. If the device has `snapshot`/`restore`, calls to the slot are held while the old instance finishes its calls, and its snapshot is restored into the new instance.
+3. The old instance runs `deactivate`. If the device has `snapshot`/`restore`, calls to the slot are held while the old instance finishes its calls and takes the events that have come to it, and its snapshot is restored into the new instance.
 4. The new instance runs `activate`. Calls to the slot are held for a moment and then switch to it in one step; held calls go to the new instance, and none are lost.
-5. The old instance finishes the calls it still holds, runs `powerOff`, and is terminated. Calls still running after `drainTimeout` fail with `RACK_LINK_DOWN`.
+5. The old instance finishes the calls it still holds, takes the events that have come to it, runs `powerOff`, and is terminated. Calls still running after `drainTimeout` fail with `RACK_LINK_DOWN`.
 
 If anything in steps 1–4 fails, the new instance is discarded, the old one is reactivated and keeps serving, and the slot reports `degraded`. Its watchdogs watch it again from there. An old instance that doesn't answer `deactivate` within `hookTimeout`, or doesn't activate again, can't keep serving: the rack ends it and resets the device from its old firmware, as after a watchdog bite.
 
@@ -38,6 +38,8 @@ The sequence above is a **hot swap**, and `reload()`, `rack dev`, and `swap()` u
   - The results of `reload()` come in the order in which its steps ended.
   - A firmware's hash is its bundle's, which leaves out comments: a change to a comment alone leaves the firmware as it was, and replaces nothing.
 
+## What a hot swap hands over
+
 A hot swap hands over everything the rack holds. In-memory state crosses only through `snapshot`, because a Worker's memory cannot move to another Worker.
 
 | Context | How it reaches the new instance |
@@ -47,10 +49,29 @@ A hot swap hands over everything the rack holds. In-memory state crosses only th
 | Links to and from other devices | Switched to the new instance in one step |
 | Event subscriptions | Made again by the new instance, usually in `powerOn` |
 | Events sent to it during the hold | Queued, then delivered, up to `queueLimit` |
+| Events that it emits | Its subscribers get those of both instances, as below |
 | HTTP connections and WebSockets | Stay with the [HTTP panel](http.md), a device of its own; a device's own [listener](listeners.md) hands its port over |
 | Timers and background tasks | Stopped by `deactivate`, started again by `activate` |
 | In-memory state | `snapshot` on the old instance, `restore` on the new one |
 | Open files and sockets | Not handed over: the old instance closes them and the new one opens its own |
+
+The devices that subscribe to the events of a replaced one get those of its old and its new instance, each of them once. So they do when it's replaced by a cold swap, restarts, or resets after a crash. When a subscriber is replaced itself, each event reaches one of its two instances. And before it's replaced, unplugged, or stopped with the rack, it takes what has come to it.
+
+- **In order:** first what the old instance emitted before the switch, however much of it still waits at the subscriber, and then what the new one emits from its `activate` on. An event that a new instance emits earlier, such as in `powerOn`, is dropped, with a warning in the log.
+- **After the switch,** the old instance still emits while it finishes its calls and its [streams](data.md#streams), and in its `powerOff`. These events come between those of the new one. So a device that tells the others that it goes does so in `deactivate`: what it says in `powerOff` can come after the first words of the new instance.
+- **With `snapshot` and `restore`,** a device finishes its calls before the switch, but not its streams. In a hot swap, the new instance speaks for the device once it has the state, so what the old one emits in its `powerOff` is dropped, with the same warning. What it still has to say, it emits in `snapshot`, or hands over. The device's events keep one order then, as long as its streams emit none, nor does an `async` handler that `snapshot` hasn't waited for.
+- **In a hot swap of the subscriber,** its new instance takes what comes from the switch on, while the old one still takes what had come before. For one order over both, give the device `snapshot` and `restore`, or `swap: "cold"`: the new instance then takes its first event once the old one has taken its last.
+- **What a subscriber misses:**
+  - what another device emitted before it was in service with a need for that one, and had subscribed: as the rack starts, for example, when the devices below it start first, before it's plugged in, or before its need turns to that device;
+  - what waits for it as it crashes, what comes while it's down, and what an instance that was replaced before then still emits;
+  - what a device below it emits once it has stopped, since the upper one stops first: as the rack stops, and when both are replaced as one group. The lower one still finishes its calls then, for up to `drainTimeout`, and what it emits until it has ended reaches nobody;
+  - what a device that crashed hadn't sent yet;
+  - what comes while `queueLimit` events wait for it already, as [Overload](faults.md#overload) describes;
+  - what it hasn't taken within `drainTimeout` as it's replaced itself, unplugged, or stopped with the rack, such as when thousands of events wait for a slow handler. The log says then how many it dropped. A hot swap that hands its state over fails instead, and the device misses nothing;
+  - what an `async` handler of its own does after its first `await`, when the instance ends meanwhile: nothing waits for a handler to finish. `powerOff` runs once the device has taken what had come to it, so a device can wait there for the handlers that still run, whose own events still go out. One that hands its state over waits for them in `snapshot` too, which runs before, so that the state has what they did, and their events go out;
+  - what the other device emits, or still keeps for it, when one of the two blocks its event loop for longer than a swap waits: `hookTimeout`, and then `drainTimeout`. The [watchdog](faults.md#hangs-and-watchdogs) resets it before that by default.
+
+  A device that can't do without one of these numbers its events, or keeps them, and offers a call that gives those after a number.
 
 ## Changed plans and edited manifests
 

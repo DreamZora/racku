@@ -94,6 +94,7 @@ Status: accepted
 - `src/protocol.ts` carries `queueLimit` in the boot request and the `taken` message. `src/errors.ts` adds `RACK_OVERLOADED`, and `src/panel.ts` answers it with 503.
 - A refused call from outside the rack reaches only its caller: no device saw it, so `metrics()` doesn't count it. Counting it on the main thread would need a decision of its own.
 - `test/backlogs.test.ts` tests the decision. Twelve deliberate breaks, such as no limit, counts that never drop, subscribers that never report, or providers that run expired calls, each made one of its tests fail.
+- **Events that wait while a device is replaced**, since 2026-12-26, by [the bounds of the events decision](261226_001038-events-across-swaps.md#bounds): up to `queueLimit` for each need of the device, and as many in a new instance until the rack has installed it. Each event beyond counts as `dropped` for each need that misses it.
 
 ## Confirmation
 

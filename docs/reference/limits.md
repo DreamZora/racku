@@ -9,7 +9,7 @@ Every queue, backlog, retry, record, and wait in racku has a fixed bound, and ev
 | `callTimeout`, a `start()` option | 30 000 ms | A call that sets no `timeout` fails with `RACK_TIMEOUT`, and is cancelled at its provider. A call whose input streams times out from the end of that stream. |
 | `streamTimeout`, a call option | the call's timeout | A stream that moves nothing for so long fails at both ends with `RACK_TIMEOUT`. |
 | `hookTimeout`, a `start()` option | 30 000 ms | Boot, a lifecycle hook, or a `metrics()` request that takes longer fails. A stopping instance gets no further hooks, and a thread that hasn't stopped within it of its termination is stuck. |
-| `drainTimeout`, a `start()` option | 10 000 ms | Calls still running on a retired instance fail with `RACK_LINK_DOWN`. |
+| `drainTimeout`, a `start()` option | 10 000 ms | Calls still running, or waiting, on a retired instance fail with `RACK_LINK_DOWN`, and the events that it hasn't taken are lost, which the log says with their number once it has powered off. |
 | `probation`, a `start()` option | 60 000 ms | A new instance that crashes or hangs within it falls back to known-good firmware; 0 turns fallback off. |
 | `watchdog`, a `start()` option | 10 000 ms, at least 1 000 | A device whose event loop stays blocked for so long is reset; 0 turns off every watchdog. |
 | `scope.watchdog(ms)` | at least 1 000 ms | A work loop that doesn't call `feed()` for so long gets its device reset. A watchdog bites between 1 and 1.25 times its timeout after its last feed. One that the instance arms after 100 others in the same second can bite later, as [Supervision and history](#supervision-and-history) says. |
@@ -23,7 +23,7 @@ Every timeout of the table but `idleTimeout`, which Bun applies in seconds from 
 
 | Bound | Default | Beyond it |
 |---|---|---|
-| `queueLimit`, a `start()` option: calls a need has unfinished, with those it gave up until the provider has taken them; calls from outside the rack per device, counted the same way; and events waiting for one subscriber | 10 000 | A call fails at once with `RACK_OVERLOADED`, which the HTTP panel answers with 503. A subscriber misses the next events, which its provider counts as `dropped`. |
+| `queueLimit`, a `start()` option: calls a need has unfinished, with those it gave up until the provider has taken them; calls from outside the rack per device, counted the same way; events waiting for one subscriber, also while it's replaced; and those waiting in a new instance until it's in service | 10 000 | A call fails at once with `RACK_OVERLOADED`, which the HTTP panel answers with 503. A subscriber misses the next events, which its provider counts as `dropped`. |
 | Calls, results, events, and pieces of streams that a device handles in a row | 10 ms, or one that takes longer; not configurable | The rest waits, in order, until the device's event loop has turned. So its timers, its sockets, and the rack's requests get their turn, however many calls wait. |
 | Requests that wait for a listener's instance | `queueLimit` per listener | They get 503. |
 | Unfinished calls of one WebSocket at the HTTP panel | 16 | The panel stops reading the socket, so the client sees backpressure. |

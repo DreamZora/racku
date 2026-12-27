@@ -35,6 +35,8 @@ import {
   type LogNotice,
   QUEUE_LIMIT,
   SHARED_LENGTH,
+  type ToConsumer,
+  type ToProvider,
 } from "../src/protocol.ts";
 import { STREAM_PIECE, STREAM_WINDOW } from "../src/streams.ts";
 import {
@@ -185,6 +187,8 @@ const BAD_STREAMS = [
 const CANCEL = { t: "cancel", id: 1 };
 const SUB = { t: "sub", event: "placed" };
 const UNSUB = { t: "unsub", event: "placed" };
+const READY = { t: "ready" };
+const LEFT = { t: "left" };
 const EVENT = { t: "event", event: "placed", payload: { id: "order-1" } };
 const HOLD = { t: "hold", token: 3 };
 const TAKEN = { t: "taken", count: 256 };
@@ -210,6 +214,8 @@ const KINDS: Record<string, object> = {
   result: RESULTS[0] as object,
   sub: SUB,
   unsub: UNSUB,
+  ready: READY,
+  left: LEFT,
   event: EVENT,
   hold: HOLD,
   taken: TAKEN,
@@ -259,6 +265,8 @@ describe("the checks of what data channels and links carry", () => {
         SUB,
         UNSUB,
         { ...SUB, event: "" },
+        READY,
+        LEFT,
         HOLD,
         { ...HOLD, token: 0 },
         TAKEN,
@@ -268,7 +276,9 @@ describe("the checks of what data channels and links carry", () => {
       ],
       fails: [
         ...NOT_MESSAGES,
-        ...otherKinds("call", "cancel", "sub", "unsub", "hold", "taken", "stream"),
+        ...otherKinds(
+          ...["call", "cancel", "sub", "unsub", "ready", "left", "hold", "taken", "stream"],
+        ),
         ...BAD_CALLS,
         ...each(CANCEL, "id", BAD.id),
         ...each(SUB, "event", BAD.text),
@@ -513,13 +523,108 @@ describe("malformed messages on links", () => {
   });
 });
 
+describe("what a consumer tells a provider of its events", () => {
+  // So it knows each device that it hears.
+  // @doc docs/guides/hotplug.md#every-needs
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
+  test("an every need takes the events of a device once its list has that one, and tells its provider so once", async () => {
+    const { instance } = await powerOn("spy");
+    const request = (message: ControlPayload, transfer?: Bun.Transferable[]) =>
+      instance.request(message, 5_000, undefined, transfer);
+    const { port1: end, port2 } = new MessageChannel();
+    const told: string[] = [];
+    const settled = async () => {
+      await instance.metrics(5_000);
+      await Bun.sleep(20);
+      return told;
+    };
+    try {
+      end.addEventListener("message", (event) => {
+        told.push((event as MessageEvent<ToProvider>).data.t);
+      });
+      end.start();
+      await request({ op: "installed", installed: true, keep: false });
+      const link = { need: "stores:memkv", link: 1, hold: undefined, leaves: [] };
+      await request({ op: "link", ...link, end: port2, provider: "memkv.kv" }, [port2]);
+      expect(await settled()).toEqual([]);
+      const members = [{ name: "memkv", model: "memkv", firmware: "1", hotplug: false }];
+      await request({ op: "members", need: "stores", members, leaves: [] });
+      await request({ op: "members", need: "stores", members, leaves: [] });
+      expect(await settled()).toEqual(["ready"]);
+    } finally {
+      end.close();
+      await instance.end(5_000);
+    }
+  });
+
+  // A need that turned away and back gets one before the provider has read that it left the first.
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
+  test("a provider keeps its events for a need that gets another link to the same port, until that link is ready", async () => {
+    const { instance, data } = await powerOn("ticker");
+    const request = (message: ControlPayload, transfer?: Bun.Transferable[]) =>
+      instance.request(message, 5_000, undefined, transfer);
+    const links = [1, 2].map((link) => {
+      const { port1: end, port2: other } = new MessageChannel();
+      const got: number[] = [];
+      end.addEventListener("message", (event) => {
+        const message = (event as MessageEvent<ToConsumer>).data;
+        if (message.t === "event") got.push((message.payload as { n: number }).n);
+      });
+      end.start();
+      const need = { port: "ticker", consumer: "follower", need: "ticker" };
+      return {
+        got,
+        end,
+        attach: () =>
+          request(
+            { op: "attach", link, end: other, ...need, live: true, held: false, early: false },
+            [other],
+          ),
+        ready() {
+          end.postMessage({ t: "sub", event: "ticked" } satisfies ToProvider);
+          end.postMessage({ t: "ready" } satisfies ToProvider);
+        },
+      };
+    });
+    const [first, second] = links as [(typeof links)[0], (typeof links)[0]];
+    let calls = 0;
+    /** Has the ticker emit one event, and answers what each link has brought since. */
+    const emitted = async () => {
+      const id = ++calls;
+      instance.post(outsideCall(id, "ticker", "work", { ms: 0 }));
+      await waitFor(() => data.some((message) => message.t === "result" && message.id === id));
+      await Bun.sleep(20);
+      return links.map(({ got }) => [...got]);
+    };
+    try {
+      await request({ op: "installed", installed: true, keep: false });
+      await first.attach();
+      first.ready();
+      expect(await emitted()).toEqual([[1], []]);
+      await second.attach();
+      expect(await emitted()).toEqual([[1], []]);
+      second.ready();
+      expect(await emitted()).toEqual([[1], [2, 3]]);
+    } finally {
+      for (const { end } of links) end.close();
+      await instance.end(5_000);
+    }
+  });
+});
+
 describe("the end of a link", () => {
   // Bun takes at most 1,024 messages of a port in a row, so a busy thread comes to the end of a
   // link, on its control port, before the rest of what the provider sent on the link.
   // @decision .agents/decisions/261116_024226-backplane-links.md#wiring-and-routing
-  test.each(["sled", "chassis"] as const)(
-    "a %s consumer takes every result that its provider sent before the link went down",
-    async (form) => {
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
+  test.each([
+    ["sled", "the link went down", "down"],
+    ["chassis", "the link went down", "down"],
+    ["sled", "drainTimeout ran out", "fail"],
+    ["chassis", "drainTimeout ran out", "fail"],
+  ] as const)(
+    "a %s consumer takes every result that its provider sent before %s",
+    async (form, _, op) => {
       const times = 3_000;
       const { instance, data } = await powerOn("caller", undefined, form);
       const request = (message: ControlPayload, transfer?: Bun.Transferable[]) =>
@@ -533,7 +638,8 @@ describe("the end of a link", () => {
         });
         end.start();
         const link = { need: "burst", link: 1 };
-        request({ op: "link", ...link, end: port2, provider: "burst.burst", hold: undefined }, [
+        const provider = "burst.burst";
+        request({ op: "link", ...link, end: port2, provider, hold: undefined, leaves: [] }, [
           port2,
         ]);
         instance.post(outsideCall(1, "caller", "waitAll", { ms: 0, times }));
@@ -542,7 +648,7 @@ describe("the end of a link", () => {
         instance.post(outsideCall(2, "caller", "block", { ms: 200 }));
         for (const id of calls) end.postMessage({ t: "result", id, ok: true, value: "done" });
         const error = { code: "RACK_LINK_DOWN", message: "the provider has ended" };
-        request({ op: "down", ...link, error });
+        request({ op, ...link, error });
         const answer = await waitFor(() =>
           data.find((message) => message.t === "result" && message.id === 1),
         );
@@ -575,8 +681,10 @@ describe("the end of a link", () => {
             end: port2,
             port: "caller",
             consumer: "gone",
+            need: "caller",
             live: true,
             held: false,
+            early: true,
           },
           5_000,
           undefined,

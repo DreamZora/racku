@@ -310,7 +310,7 @@ function towardDevice(
     return sendOnly({ op: "answer", id: message.id, ok: false, error });
   }
   if (typeof message.op !== "string") return MALFORMED;
-  const cut = cutDownOrDrop(message, bounds);
+  const cut = cutFailure(message, bounds);
   if (cut !== undefined) return cut;
   const what =
     message.op === "hook" && typeof message.hook === "string" ? message.hook : message.op;
@@ -318,24 +318,21 @@ function towardDevice(
 }
 
 /**
- * A `down` or a `drop` request whose error's message is too long to cross a process, as it
- * crosses: with that message cut and without the error's data, when the request so cut can cross,
+ * A `down`, a `fail`, or a `drop` request whose error's message is too long to cross a process, as
+ * it crosses: with that message cut and without the error's data, when the request so cut can cross,
  * walked again. `undefined` for any other request, which gets `RACK_INVALID_CONFIG`, such as one
  * whose error's code is too long, which only a defect of racku's makes so, or whose need still
  * holds a string too long once the message is cut.
  *
- * The rack ignores the outcome of both requests, so with `RACK_INVALID_CONFIG`, the consumer's
+ * The rack ignores the outcome of these requests, so with `RACK_INVALID_CONFIG`, the consumer's
  * calls on the link would wait until their timeouts, where they fail at once with the code of the
  * crash. The message holds a device's text, such as its name, a crash's detail, or a bite's
  * watchdog name.
  *
  * @decision .agents/decisions/261212_081412-strings-across-a-process.md#an-error-whose-message-cant-cross
  */
-function cutDownOrDrop(
-  message: Record<string, unknown>,
-  bounds: CrossingBounds,
-): Outcome | undefined {
-  if (message.op !== "down" && message.op !== "drop") return undefined;
+function cutFailure(message: Record<string, unknown>, bounds: CrossingBounds): Outcome | undefined {
+  if (message.op !== "down" && message.op !== "fail" && message.op !== "drop") return undefined;
   if (!isWireError(message.error) || message.error.message.length < bounds.string) return undefined;
   const error = bare(message.error, bounds);
   if (error === undefined) return undefined;

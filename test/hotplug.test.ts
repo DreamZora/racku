@@ -37,7 +37,7 @@ import {
   waitFor,
 } from "./fixtures/app.ts";
 import { part, parts, partsApp, placeWarnings, steps } from "./fixtures/parts.ts";
-import { CONNECTORS, HOST, host, tool } from "./fixtures/tools.ts";
+import { CONNECTORS, HOST, host, ONCE_FREE, tool } from "./fixtures/tools.ts";
 import { typecheck } from "./fixtures/typecheck.ts";
 
 const startRack = useRacks();
@@ -230,6 +230,127 @@ describe("hot-plug directories", () => {
     expect([await app.read("test.plan"), (await stat(planFile)).mtimeMs]).toEqual(plan);
     expect(running.status().find((s) => s.name === "host")?.state).toBe("online");
   });
+
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#which-events-go-out
+  test("a reload plugs several devices in below a host that is busy, and waits for it only at its end", async () => {
+    const app = await hotplugApp();
+    const { running, rec } = await startRack(SPEC, { baseDir: app.dir, plan: false, watchdog: 0 });
+    const busy = host(running).busy();
+    const models = ["one", "three", "two"];
+    for (const model of models) await app.write(`plugins/${model}.ts`, tool(model, "text"));
+    const reload = running.reload();
+    try {
+      const plugs = () => rec.events.filter((e) => e.type === "swap" && e.action === "plug");
+      await waitFor(() => plugs().length === 3, 20_000);
+      for (const model of models) expect(await running.call(`${model}.tool`, "run", "x")).toBe("x");
+    } finally {
+      await app.write("free", "");
+    }
+    await busy;
+    expect(steps(await reload).sort()).toEqual(["one plug", "three plug", "two plug"]);
+    expect(((await host(running).names()) as string[]).sort()).toEqual([
+      "lower",
+      ...models,
+      "upper",
+    ]);
+  }, 30_000);
+
+  // @doc docs/guides/hotplug.md#when-changes-apply
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#which-events-go-out
+  test.each([
+    ["replaces by a hot swap", ""],
+    ["replaces by a cold swap", '\n  swap: "cold",'],
+    ["fails to replace", '\n  activate() {\n    throw new Error("no");\n  },'],
+  ])(
+    "a host that the same reload %s hears what a new device emits in its activate",
+    async (_, more) => {
+      const app = await hotplugApp();
+      // It hands what it has heard over, so that it doesn't matter which instance heard it.
+      const hands = (extra: string) =>
+        HOST.replace(
+          'model: "host",',
+          `model: "host",
+  snapshot: () => heard,
+  restore: (_ctx, state) => {
+    heard.unshift(...(state as string[]));
+  },${extra}`,
+        );
+      await app.write("devices/host.ts", hands(more.includes("cold") ? more : ""));
+      const { running, rec } = await startRack(SPEC, { baseDir: app.dir, plan: false });
+      const activate = `
+  activate: (ctx) => ctx.emit.tool.ran({ text: "here" }),`;
+      await app.write("plugins/upper2.ts", tool("upper2", "text", activate));
+      await app.write(
+        "devices/host.ts",
+        `${hands(more)}\n// Its next version.\nconsole.debug("");\n`,
+      );
+      expect(steps(await running.reload()).sort()).toEqual([
+        more.includes("throw") ? "host hot RACK_HOOK_FAILED" : `host ${more ? "cold" : "hot"}`,
+        "upper2 plug",
+      ]);
+      await waitFor(async () => ((await host(running).heard()) as string[]).length > 0);
+      expect(await host(running).heard()).toEqual(["upper2:here"]);
+      expect(rec.logs.filter((e) => e.message.startsWith("dropped event"))).toEqual([]);
+    },
+  );
+
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#which-events-go-out
+  test("a host that crashes after it heard what a new device emitted in its activate doesn't hear it again, while the reload goes on", async () => {
+    const app = await hotplugApp();
+    const crashes = `const crash = import.meta.dir + "/../crash";
+setInterval(() => {
+  if (!existsSync(crash)) return;
+  rmSync(crash);
+  process.exit(7);
+}, 5).unref();
+`;
+    const next = HOST.replace("import { existsSync }", "import { existsSync, rmSync }").replace(
+      "const heard:",
+      `${crashes}\nconst heard:`,
+    );
+    const last = (waits: string) => `import { existsSync } from "node:fs";
+import { device } from "racku";
+import { Host } from "../connectors.ts";
+
+export default device({
+  model: "last",
+  needs: { host: Host },
+  async powerOn(ctx) {
+    ${waits}
+  },
+});
+`;
+    await app.write("devices/last.ts", last(""));
+    const { running, rec } = await startRack(
+      { ...SPEC, roots: ["last"] },
+      { baseDir: app.dir, plan: false },
+    );
+    expect(names(running)).toEqual(["lower", "upper", "host", "last"]);
+    const activate = `
+  activate: (ctx) => ctx.emit.tool.ran({ text: "here" }),`;
+    await app.write("plugins/more.ts", tool("more", "text", activate));
+    await app.write("devices/host.ts", next);
+    await app.write(
+      "devices/last.ts",
+      last('while (!existsSync(ctx.baseDir + "/free")) await Bun.sleep(5);'),
+    );
+    const reload = running.reload();
+    try {
+      await waitFor(async () => ((await host(running).heard()) as string[]).length === 1);
+      const started = () =>
+        rec.events.filter((e) => e.type === "power" && e.device === "host" && e.state === "on");
+      const before = started().length;
+      await app.write("crash", "");
+      await waitFor(() => started().length > before);
+      expect(status(running, "last")?.state).toBe("swapping");
+      await host(running).run("more", "again");
+      await waitFor(async () => ((await host(running).heard()) as string[]).length > 0);
+      expect(await host(running).heard()).toEqual(["more:again"]);
+    } finally {
+      await app.write("free", "");
+    }
+    expect(steps(await reload).sort()).toEqual(["host hot", "last hot", "more plug"]);
+  }, 30_000);
 
   test("a file that can't run is left out with a log entry, and the rest of the rack starts", async () => {
     const app = await hotplugApp();
@@ -739,6 +860,40 @@ function refuse() {
     expect(names()).toEqual(before);
   });
 
+  // @decision .agents/decisions/261121_065823-hot-plug-directories.md#failures
+  // @decision .agents/decisions/261112_035942-rack-architecture.md#gravity-rule
+  test("the copies of a hot-plug device that fails to plug leave from the top down, so that each still reaches those below it", async () => {
+    const app = await auxApp();
+    await app.write("devices/store.ts", STORE);
+    const provides = "provides: { aux: Aux },";
+    const owning = aux("v1", true)
+      .replace("{ device }", "{ device, own }")
+      .replace("store: Store }", "store: own(Store) }");
+    expect(owning).toContain(provides);
+    await app.write(
+      "devices/aux.ts",
+      owning.replace(
+        provides,
+        `${provides}
+  powerOff: async (ctx) => ctx.log.info("leaves " + (await ctx.ports.store.id(undefined))),`,
+      ),
+    );
+    const { running, rec } = await startRack(AUX_SPEC, { baseDir: app.dir });
+    await app.write(
+      "plugins/keeper.ts",
+      KEEPER.replace("needs:", "activate: () => {\n    throw 0;\n  },\n  needs:"),
+    );
+    expect(summary(await reloadHotplug(running))).toEqual([
+      ["keeper-aux-store", "plug", null],
+      ["keeper-aux", "plug", null],
+      ["keeper", "plug", "RACK_HOOK_FAILED"],
+    ]);
+    const leaves = rec.logs.filter(({ message }) => message.startsWith("leaves"));
+    expect(leaves.map(({ device, message }) => [device, message])).toEqual([
+      ["keeper-aux", "leaves store"],
+    ]);
+  });
+
   // A full reload that adopted its plan in part, here since the new aux failed to start, recorded
   // as the fixed plan every instance that ran, hot-plug devices too, at the slots that hot-plug
   // devices move them to. So the reload of hot-plug devices alone left out those that ran, as
@@ -956,6 +1111,12 @@ describe("where hot-plug devices sit when other firmware runs than the plan's", 
     return { app, running, rec, alone, ...parts(app, running) };
   };
   const TWICE = part("twice", { gives: "Tool" });
+  /** What has a tool say that it stops, and stop only once the app holds a file named `free`. */
+  const STOPS_ONCE_FREE = `
+  powerOff: async (ctx) => {
+    ctx.log.info("the copy stops");
+    ${ONCE_FREE.replace("return text;", "")};
+  },`;
 
   test("a host whose new version has no every need, and doesn't start, stays above its hot-plug devices, and reaches the ones that come later", async () => {
     const { app, running, alone, sit, reaches } = await startHost();
@@ -1193,6 +1354,305 @@ describe("where hot-plug devices sit when other firmware runs than the plan's", 
     expect(await alone()).toEqual(["upper unplug"]);
     expect(await reaches("host")).toEqual({ tools: ["lower"] });
     expect(await reaches("x")).toEqual({ d: "d1" });
+  });
+
+  // The plan has room for the copy, since x's new version is lower. As that one fails, the old one
+  // fills the rack together with the rest.
+  // @decision .agents/decisions/261223_010700-where-devices-sit.md#what-no-order-holds
+  test("a reload doesn't warn that the devices end past the rack's size for a copy that leaves again, since its owner doesn't start", async () => {
+    const { app, running, rec } = await startHost(
+      { "devices/x.ts": part("x", { height: 3 }), "devices/b.ts": part("b", { gives: "B" }) },
+      { roots: ["host", "x"], size: 6 },
+    );
+    await app.write("devices/x.ts", part("x", { v: 2, fails: true }));
+    await app.write("plugins/owner.ts", part("owner", { owns: ["B"], fails: true }));
+    expect(steps(await running.reload()).sort()).toEqual([
+      "owner plug RACK_HOOK_FAILED",
+      "owner-b plug",
+      "x hot RACK_HOOK_FAILED",
+    ]);
+    expect(placeWarnings(rec)).toEqual([]);
+    expect(running.status().map(({ name, height }) => [name, height])).toContainEqual(["x", 3]);
+  });
+
+  // While that reload runs, its plan has the host below the devices that it runs with.
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
+  test("a host whose new version has no every need, and doesn't start, goes on reaching and hearing its hot-plug devices while the reload unplugs another one that is busy", async () => {
+    const app = await hotplugApp();
+    await app.write("plugins/busy.ts", tool("busy", ONCE_FREE));
+    const { running } = await startRack(SPEC, { baseDir: app.dir, plan: false });
+    const h = host(running);
+    expect(await h.names()).toEqual(["busy", "lower", "upper"]);
+    const changes = await h.changes();
+    const call = running.call("busy.tool", "run", "last", { timeout: 10_000 });
+    await unlink(join(app.dir, "plugins/busy.ts"));
+    await app.write(
+      "devices/host.ts",
+      HOST.replace("needs: { tools: every(Tool) },", "").replace(
+        "powerOn(ctx) {",
+        'powerOn(ctx) {\n    throw new Error("the host fails");',
+      ),
+    );
+    const reload = running.reload();
+    await waitFor(async () => (await h.changes()) > changes);
+    expect(await h.names()).toEqual(["lower", "upper"]);
+    expect(await h.run("lower", "FROM THE HOST")).toBe("from the host");
+    await running.call("upper.tool", "run", "from outside");
+    await waitFor(async () => ((await h.heard()) as string[]).length === 2);
+    await app.write("free", "");
+    expect(steps(await reload).sort()).toEqual(["busy unplug", "host hot RACK_HOOK_FAILED"]);
+    expect(await call).toBe("last");
+    expect(names(running)).toEqual(["lower", "upper", "host"]);
+    expect(await h.names()).toEqual(["lower", "upper"]);
+    expect(await h.changes()).toBe(changes + 1);
+  });
+
+  // The reload unplugs the copy that it had plugged in for bad, which no every need reaches.
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
+  test("a host is told once of a reload that plugs one device in, and unplugs another, while a third, which owns a copy, doesn't start", async () => {
+    const app = await hotplugApp();
+    const { running } = await startRack(SPEC, { baseDir: app.dir, plan: false });
+    const h = host(running);
+    expect(await h.names()).toEqual(["lower", "upper"]);
+    const changes = await h.changes();
+    await app.write("devices/base.ts", tool("base", "text"));
+    const bad = tool(
+      "bad",
+      "text",
+      "\n  needs: { base: own(Tool) },\n  activate: () => { throw 0 },",
+    );
+    await app.write("plugins/bad.ts", bad.replace("{ device }", "{ device, own }"));
+    await app.write("plugins/more.ts", tool("more", "text"));
+    await unlink(join(app.dir, "plugins/upper.ts"));
+    expect(steps(await running.reload()).sort()).toEqual([
+      "bad plug RACK_HOOK_FAILED",
+      "bad-base plug",
+      "more plug",
+      "upper unplug",
+    ]);
+    expect(((await h.names()) as string[]).sort()).toEqual(["lower", "more"]);
+    expect(await h.changes()).toBe(changes + 1);
+  });
+
+  // The copy, which no every need reaches, is all that the reload unplugs.
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
+  test.each([
+    ["its owner no longer needs", "", "owner hot", "owner-base unplug"],
+    [
+      "came with a device that doesn't start",
+      "\n  activate: () => { throw 0 },",
+      "owner plug RACK_HOOK_FAILED",
+      "owner-base plug",
+    ],
+  ])(
+    "a host reaches and hears what a reload plugs in before the reload unplugs a copy that %s",
+    async (_, fails, ofOwner, ofCopy) => {
+      const app = await hotplugApp();
+      const owner = tool("owner", "text", `\n  needs: { base: own(Tool) },${fails}`);
+      const owning = owner.replace("{ device }", "{ device, own }");
+      await app.write("devices/base.ts", tool("base", "text", STOPS_ONCE_FREE));
+      if (fails === "") await app.write("plugins/owner.ts", owning);
+      const { running, rec } = await startRack(SPEC, { baseDir: app.dir, plan: false });
+      const h = host(running);
+      const changes = await h.changes();
+      await app.write("plugins/owner.ts", fails === "" ? tool("owner", "text") : owning);
+      const greets = '\n  activate: (ctx) => ctx.emit.tool.ran({ text: "hello" }),';
+      await app.write("plugins/more.ts", tool("more", "text", greets));
+      const reload = running.reload();
+      await waitFor(() => rec.logs.some(({ message }) => message === "the copy stops"));
+      expect(await h.names()).toContain("more");
+      expect(await h.run("more", "a")).toBe("a");
+      await waitFor(async () => ((await h.heard()) as string[]).length === 2);
+      expect(await h.heard()).toEqual(["more:hello", "more:a"]);
+      await app.write("free", "");
+      expect(steps(await reload).sort()).toEqual(["more plug", ofOwner, ofCopy].sort());
+      expect(await h.changes()).toBe(changes + 1);
+    },
+  );
+
+  // d's old firmware, which stays as the new one fails, needs the host, so upper, which needs d, ends
+  // above the host that it was plugged in below.
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
+  test.each([
+    ["", "nothing"],
+    [", while it unplugs another one that is busy", "busy"],
+    [", while it unplugs the copy of one that doesn't start", "copy"],
+  ])(
+    "a host neither lists nor hears a device that the reload plugs in below it, and then moves above it%s",
+    async (_, goes) => {
+      const unplugs = goes === "busy";
+      const app = await hotplugApp();
+      await unlink(join(app.dir, "plugins/upper.ts"));
+      if (unplugs) await app.write("plugins/busy.ts", tool("busy", ONCE_FREE));
+      const d = (needs: string, fails = "") => `import { device } from "racku";
+import { D, Host } from "../connectors.ts";
+
+export default device({
+  model: "d",
+  needs: { ${needs} },
+  provides: { d: D },
+  powerOn() {
+    ${fails}
+    return { d: { answer: () => "d" } };
+  },
+});
+`;
+      await app.write(
+        "connectors.ts",
+        `${CONNECTORS}\nexport const D = connector("test.d/v1", { answer: rpc(v.undefined(), v.string()) });\n`,
+      );
+      await app.write("devices/d.ts", d("host: Host"));
+      await app.write("devices/base.ts", tool("base", "text", STOPS_ONCE_FREE));
+      const { running, rec } = await startRack(
+        { ...SPEC, roots: ["d", "host"] },
+        { baseDir: app.dir, plan: false },
+      );
+      expect(names(running)).toEqual([...(unplugs ? ["busy"] : []), "lower", "host", "d"]);
+      await app.write("devices/d.ts", d("", 'throw new Error("d fails");'));
+      const upper = tool(
+        "upper",
+        "text.toUpperCase()",
+        `
+  needs: { d: D },
+  activate: (ctx) => ctx.emit.tool.ran({ text: "here" }),`,
+      );
+      await app.write("plugins/upper.ts", upper.replace("{ Tool }", "{ D, Tool }"));
+      const changes = (await host(running).changes()) + (unplugs ? 1 : 0);
+      const call = unplugs && running.call("busy.tool", "run", "last", { timeout: 10_000 });
+      if (unplugs) await unlink(join(app.dir, "plugins/busy.ts"));
+      if (goes === "copy") {
+        const needs = "\n  needs: { base: own(Tool) },\n  activate: () => { throw 0 },";
+        const owner = tool("owner", "text", needs).replace("{ device }", "{ device, own }");
+        await app.write("plugins/owner.ts", owner);
+      }
+      const reload = running.reload();
+      if (goes === "nothing") await reload;
+      if (goes === "copy") {
+        await waitFor(() => rec.logs.some(({ message }) => message === "the copy stops"));
+      }
+      await waitFor(async () => (await host(running).changes()) === changes);
+      expect(await host(running).names()).toEqual(["lower"]);
+      await running.call("upper.tool", "run", "above");
+      // An event of lower's comes after all that the host could have heard of upper.
+      await host(running).run("lower", "BELOW");
+      await waitFor(async () => ((await host(running).heard()) as string[]).length > 0);
+      await app.write("free", "");
+      const ends = ["d hot RACK_HOOK_FAILED", "upper plug"];
+      if (goes === "copy") ends.push("owner plug RACK_HOOK_FAILED", "owner-base plug");
+      expect(steps(await reload).sort()).toEqual(
+        (unplugs ? ["busy unplug", ...ends] : ends).sort(),
+      );
+      await call;
+      expect(names(running)).toEqual(["lower", "host", "d", "upper"]);
+      expect(await host(running).names()).toEqual(["lower"]);
+      expect(await host(running).heard()).toEqual([
+        "lower:below",
+        ...(unplugs ? ["unknown busy:last"] : []),
+      ]);
+      expect(await host(running).changes()).toBe(changes);
+    },
+  );
+
+  // By the slots of the reload, upper lies above the host, which its new version needs. As that one
+  // fails, the devices end in another order than before, of which the host is told once.
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
+  test("a host that a reload replaces goes on reaching and hearing a device whose own new version, which the reload puts above it, fails", async () => {
+    const app = await hotplugApp();
+    await rename(join(app.dir, "plugins/upper.ts"), join(app.dir, "devices/upper.ts"));
+    const spec = { ...SPEC, roots: ["host", "upper"] };
+    const { running } = await startRack(spec, { baseDir: app.dir, plan: false });
+    const h = host(running);
+    expect(await h.names()).toEqual(["upper", "lower"]);
+    const next = `import { existsSync } from "node:fs";
+import { device } from "racku";
+import { Host } from "../connectors.ts";
+
+export default device({
+  model: "upper",
+  needs: { host: Host },
+  async powerOn(ctx) {
+    while (!existsSync(ctx.baseDir + "/free")) await Bun.sleep(5);
+    throw new Error("upper fails");
+  },
+});
+`;
+    await app.write("devices/upper.ts", next);
+    const before = status(running, "host")?.firmware;
+    await app.write("devices/host.ts", HOST.replace("never", "never again"));
+    const reload = running.reload();
+    await waitFor(() => status(running, "host")?.firmware !== before);
+    await waitFor(() => status(running, "upper")?.state === "swapping");
+    expect(await h.names()).toEqual(["upper", "lower"]);
+    expect(await h.run("upper", "from the host")).toBe("FROM THE HOST");
+    expect(await h.changes()).toBe(0);
+    await app.write("free", "");
+    expect(steps(await reload).sort()).toEqual(["host hot", "upper hot RACK_HOOK_FAILED"]);
+    expect(names(running)).toEqual(["lower", "upper", "host"]);
+    expect(await h.names()).toEqual(["lower", "upper"]);
+    expect(await h.heard()).toEqual(["upper:FROM THE HOST"]);
+    expect(await h.changes()).toBe(1);
+  });
+
+  // above, which needs the host, is replaced after it. pair owns a copy of base, pair-base, which no
+  // every need reaches, also while the reload leaves both out.
+  // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-a-subscriber-gets
+  test("a host that a reload replaces goes on reaching and hearing the devices that the reload leaves out, until it unplugs them", async () => {
+    const app = await hotplugApp();
+    const above = (waits = "") => `import { existsSync } from "node:fs";
+import { device } from "racku";
+import { Host } from "../connectors.ts";
+
+export default device({
+  model: "above",
+  needs: { host: Host },
+  async powerOn(ctx) {
+    ${waits}
+  },
+});
+`;
+    const last = (text: string) => `text === "last" ? ${ONCE_FREE} : ${text}`;
+    await app.write("devices/above.ts", above());
+    await app.write("devices/base.ts", tool("base", "text"));
+    await app.write("plugins/lower.ts", tool("lower", last("text.toLowerCase()")));
+    const pair = tool("pair", "text", "\n  needs: { base: own(Tool) },");
+    await app.write("plugins/pair.ts", pair.replace("{ device }", "{ device, own }"));
+    const { running } = await startRack(
+      { ...SPEC, roots: ["above", "host"] },
+      { baseDir: app.dir, plan: false },
+    );
+    const h = host(running);
+    expect(names(running)).toEqual(["lower", "pair-base", "pair", "upper", "host", "above"]);
+    expect(await h.names()).toEqual(["lower", "pair", "upper"]);
+    const call = running.call("lower.tool", "run", "last", { timeout: 10_000 });
+    const before = status(running, "host")?.firmware;
+    await app.write("devices/host.ts", HOST.replace("never", "never again"));
+    await app.write(
+      "devices/above.ts",
+      above('while (!existsSync(ctx.baseDir + "/go")) await Bun.sleep(5);'),
+    );
+    await unlink(join(app.dir, "plugins/lower.ts"));
+    await unlink(join(app.dir, "plugins/pair.ts"));
+    const reload = running.reload();
+    await waitFor(() => status(running, "host")?.firmware !== before);
+    await waitFor(() => status(running, "above")?.state === "swapping");
+    expect(await h.names()).toEqual(["lower", "pair", "upper"]);
+    expect(status(running, "pair-base")?.owner).toBe("pair");
+    expect(await h.run("lower", "FROM THE HOST")).toBe("from the host");
+    expect(await h.changes()).toBe(0);
+    await app.write("go", "");
+    await waitFor(async () => (await h.changes()) === 1);
+    expect(await h.names()).toEqual(["upper"]);
+    await app.write("free", "");
+    expect(steps(await reload).sort()).toEqual([
+      "above hot",
+      "host hot",
+      "lower unplug",
+      "pair unplug",
+      "pair-base unplug",
+    ]);
+    expect(await call).toBe("last");
+    expect(await h.heard()).toEqual(["lower:from the host", "unknown lower:last"]);
+    expect(await h.changes()).toBe(1);
   });
 });
 

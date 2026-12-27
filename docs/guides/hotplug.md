@@ -46,7 +46,7 @@ needs: { commands: every(Commands), transforms: every(Transform) },
 | `ctx.ports.<need>.list()` | The devices that it reaches now, in slot order from the bottom, each as `{ name, model, firmware, hotplug }`. |
 | `ctx.ports.<need>.get(name)` | The port of that device, called as a need's port is, or `undefined` while the need doesn't reach it. |
 | `ctx.ports.<need>.changed(handler)` | Calls `handler(list)` after a device comes, goes, or runs other firmware. Returns a function that stops it; what the handler throws is logged. |
-| `ctx.on.<need>.<event>((payload, from) => ...)` | An event from any device that it reaches, now or later, with the name of the device that emitted it. |
+| `ctx.on.<need>.<event>((payload, from) => ...)` | An event from any device that it reaches, now or later, with the name of the device that emitted it. A device that comes is heard from its `activate` on, once `list()` has it, and one that is unplugged until it has powered off, after `list()` has lost it. |
 
 - **Placed by hand,** it reaches every device in a lower slot that provides the connector, and follows `plug()` and `unplug()` below it.
 - **Scanned,** the plan places the fixed instances that provide the connector below the device, and the hot-plug devices too. It starts nothing: it reaches what runs for other reasons. An instance that provides the connector and needs the device, directly or indirectly, is a cycle.

@@ -585,7 +585,15 @@ export class Instance {
       // The instance tells only of the calls that it has taken, and those from outside the rack come
       // on another port than this request. Once it has answered each, or taken its cancel, it has
       // taken them all, and counts those whose implementations still run.
-      await this.#externalDrained();
+      if (this.inFlight.size > 0) {
+        // Such a call can outlast the drain. So a first request has the instance know what had come
+        // to it by now, since the log counts by that what it hasn't taken once it powers off.
+        // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-operators-see
+        this.request({ op: "drain", markers: [], streams: false }, timeout).catch(() => {
+          // The next request waits for the drain, and fails as this one does.
+        });
+        await this.#externalDrained();
+      }
       try {
         await this.request({ op: "drain", markers, streams }, timeout);
       } catch {

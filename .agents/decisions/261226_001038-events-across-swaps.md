@@ -387,3 +387,25 @@ In `sled` and `chassis` devices, by the parity run:
 - **Open questions:** one, on what a device handles before it stops, which the Agent answered for the user, as its entry after round 3 says. No other is open.
 - **Accepted by the Agent** (Claude Opus 5.6), on 2026-12-26, under [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md). What changed after round 6 is the prototype's code, its tests, wording, and facts in the text. None of it changes what the decision decides, as the reviewer of that round holds. The answer to the question on draining is the Agent's choice, by [When the user doesn't answer a question in time](261216_235108-the-agent-chooses-when-the-user-doesnt-answer.md), and an answer of the user's replaces it.
 - **What wasn't checked:** macOS and Windows, on which CI runs once this is on `main`; how much memory a `chassis` device's bridge and host take while events wait; and, on `936c669`, the probes of rounds 1 and 2 and the longer runs of the random tests, whose numbers in [Evidence](#evidence) come from earlier commits of the third prototype, the newest of them with the code of `b1001cf`.
+
+## Implementation
+
+- Built on 2026-12-26, as the third prototype has it.
+- `src/worker.ts`:
+  - `outboxes` has an `Outbox` for each need of a device above that leads to a port: `switchTo()` names the link on which it goes out, `holdBox()` has it wait, `sendWaiting()` sends what waits, and `closeBox()` ends it.
+  - `early` has what the instance has emitted since its `activate`, which `startOf()` gives an outbox as it starts, until `settled`; and `emitting` is on from `activate` on. It goes off as the `powerOff` of an instance begins whose state the next one has, which `handedOver` says from the start of its `snapshot` until its next `activate`.
+  - `tellReady()` sends `ready`, and `linkNeed()` sends `left`. `subscribe()` tells each link of a need, those of replaced instances included.
+  - `drain()` has what has come to the instance handled first, through `afterAll()`. `behind` counts the drains that still wait for that, and `noteUntaken()` logs what they leave once the device has powered off, from when on `deliver()` begins no handler.
+  - `setMembers()` sends `left` on the links to the devices that `leaves` names, also when the request has no `members`, and the list stays as it is.
+  - `failNeed()` takes `fail`: it fails what a link has open, by `failLink()`, as `downNeed()` does before it ends one, and the link stays.
+- `src/turns.ts`: `listen()` takes which messages pass those that wait, and `gather()`, `waitingOf()`, `after()`, and `forget()` keep the places of what waits as links come and end. `afterAll()` runs a step behind all that has come.
+- `src/backplane.ts`: `install()` tells the instance with `keep` whether a device is still to get its link, and `settled()` ends that. `#settle()` in `src/rack.ts` calls it behind `#syncEvery()`. `syncEvery()` names in `leaves`, a field of `NeedMembersRequest` in `src/protocol.ts`, the devices that a need no longer reaches though they stay in the rack. `#leave()` finds them among the links that the need still has, so also one that was to leave the rack as the list lost it.
+  - `fail()` asks the consumers of an instance with `fail`, a `NeedFailRequest`, and keeps its links, which `disconnect()` ends once the instance has ended.
+  - `connect()` and `syncEvery()` also link an every need to a device that a change leaves out, for as long as the lists have it.
+- `src/rack.ts`:
+  - `#everyOf()` counts a device that was below a host before the change that runs, by `wasBelow()`, among those that the host's every needs reach. `#beginChange()` notes for that, in `Slot.was`, where each device sat, also one that the change leaves out. `#owners()` counts what such a one owns for as long.
+  - `#finishChange()` ends that before it unplugs what the change leaves out, and has `#moveToFit()` move the other devices. The copies of a hot-plug device that didn't start leave first, but not before that.
+- `src/instance.ts`: `drain()` asks the instance for a drain as it begins, also while a call from outside the rack is under way, and again once those have ended.
+- `src/chassis/bridge.ts`: `relayWaiting()`, for each link, before a request for a new one, and before a drain; and for the link that a `fail` names, as for that of a `down`. `cutFailure()` in `src/chassis/relay.ts`, `cutDownOrDrop()` until then, cuts the message of a `fail`, too.
+- Tests: `test/links.test.ts`, `test/hotplug.test.ts`, `test/every.test.ts`, `test/backlogs.test.ts`, `test/channels.test.ts`, `test/turns.test.ts`, `test/chassis.test.ts`, `test/chassis-relay.test.ts`, `test/chassis-wire.test.ts`, `test/http-panel.test.ts`, and `test/metrics.test.ts`.
+- `c96228a`, of which round 2 speaks, is on `main` as a commit of its own.

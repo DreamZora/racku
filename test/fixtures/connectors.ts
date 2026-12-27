@@ -147,6 +147,30 @@ export const Client = connector("test.client/v1", {
   crash: rpc(v.undefined(), v.undefined()),
 });
 
+/** Emits numbered events on its own, and one more as each call to `work` ends. */
+export const Ticker = connector("test.ticker/v1", {
+  /**
+   * Waits `ms`, or blocks the Worker for so long, emits, and answers the number of that event. With
+   * `stopped`, the wait starts only once the instance has been told to deactivate.
+   */
+  work: rpc(
+    v.object({ ms: v.number(), block: v.optional(v.boolean()), stopped: v.optional(v.boolean()) }),
+    v.number(),
+  ),
+  /** Exits the device's Worker right after answering. */
+  crash: rpc(v.undefined(), v.undefined()),
+  /** `by` names the instance, and `n` counts its events from 1. */
+  ticked: event(v.object({ by: v.string(), n: v.number() })),
+});
+
+/** Records the events of a ticker, and can be kept busy. */
+export const Follower = connector("test.follower/v1", {
+  /** The events, in the order in which they came. */
+  heard: rpc(v.undefined(), v.array(v.object({ by: v.string(), n: v.number() }))),
+  /** Blocks the device's Worker for `ms` milliseconds. */
+  spin: rpc(v.object({ ms: v.number() }), v.undefined()),
+});
+
 /** A provider of binary data, to observe what calls and events copy, move, or share. */
 export const Bytes = connector("test.bytes/v1", {
   /** Reports the length and the sum of the bytes that arrived. */

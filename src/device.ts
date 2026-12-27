@@ -446,7 +446,12 @@ export interface DeviceContext<N extends Needs = Needs, P extends Ports = Ports,
       ? EveryEvents<C["members"]>
       : PortEvents<NeedConnector<N[K]>["members"]>;
   };
-  /** Event publishers for every provided port; the payload is validated before it is sent. */
+  /**
+   * Event publishers for every provided port; the payload is validated before it is sent. The
+   * subscribers of a new instance get its events from its `activate` on; an earlier one, such as
+   * from `powerOn` during a swap, is dropped, with a warning in the log. So is one from the
+   * `powerOff` of an instance that has handed its state over in a hot swap.
+   */
   readonly emit: { readonly [K in keyof P]: PortEmitter<P[K]["members"]> };
   /**
    * Opens a listener: an HTTP server, WebSocket included, that the rack hands over across swaps.
@@ -516,9 +521,15 @@ export interface DeviceSpec<
   selfTest?(ctx: DeviceContext<N, P, ConfigOf<S>>): void | Promise<void>;
   /** Starts background tasks, which must stop on `deactivate`. */
   activate?(ctx: DeviceContext<N, P, ConfigOf<S>>, scope: ActivateScope): void | Promise<void>;
-  /** Stops background tasks; `scope` has already been stopped. */
+  /**
+   * Stops background tasks; `scope` has already been stopped. After it, the instance still finishes
+   * its calls and takes the events that have come to it, for up to `drainTimeout`.
+   */
   deactivate?(ctx: DeviceContext<N, P, ConfigOf<S>>): void | Promise<void>;
-  /** Returns structured-cloneable in-memory state for the next instance. */
+  /**
+   * Returns structured-cloneable in-memory state for the next instance, once this one has finished
+   * its calls and taken the events that had come to it.
+   */
   snapshot?(ctx: DeviceContext<N, P, ConfigOf<S>>): unknown;
   /**
    * Receives the state of the previous instance; validate it, since older firmware may have
@@ -529,7 +540,11 @@ export interface DeviceSpec<
     state: unknown,
     fromFirmware: string,
   ): void | Promise<void>;
-  /** Releases resources; `ctx.signal` aborts after it returns. */
+  /**
+   * Finishes what calls and event handlers have left for later, and releases resources; `ctx.signal`
+   * aborts after it returns. Until then, events can still come to their handlers, such as when the
+   * device is unplugged.
+   */
   powerOff?(ctx: DeviceContext<N, P, ConfigOf<S>>): void | Promise<void>;
 }
 
