@@ -335,8 +335,9 @@ class Reader {
     const at = this.position;
     this.need(length);
     this.position += length;
-    // A copy, so that the value doesn't keep the input's buffer alive.
-    return this.bytes.slice(at, at + length);
+    // A copy, so that the value doesn't keep the input's buffer alive. The `slice()` of a `Buffer`
+    // would share its memory.
+    return new Uint8Array(this.bytes.subarray(at, at + length));
   }
 
   private open(count: number, perEntry: number, depth: number): void {

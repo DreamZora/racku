@@ -140,7 +140,8 @@ export class SseReader {
   private take(piece: Uint8Array): void {
     if (piece.length === 0) return;
     this.count(piece.length);
-    this.pieces.push(piece.slice());
+    // A copy, since who gave the chunk may use its memory again. The `slice()` of a `Buffer` isn't one.
+    this.pieces.push(new Uint8Array(piece));
     this.lineBytes += piece.length;
   }
 

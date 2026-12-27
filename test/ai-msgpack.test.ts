@@ -231,6 +231,15 @@ describe("what the container refuses", () => {
     expect(decoded.buffer).not.toBe(input.buffer);
   });
 
+  test("decoded binaries are copies of a Buffer as well, whose own slice() shares its memory", () => {
+    const input = Buffer.from(encode({ data: new Uint8Array([1, 2]) }));
+    const { data } = decode(input) as { data: Uint8Array };
+    input.fill(9);
+    expect([...data]).toEqual([1, 2]);
+    expect(data.constructor).toBe(Uint8Array);
+    expect(data.buffer.byteLength).toBe(2);
+  });
+
   test("a leading byte order mark stays part of a string", () => {
     expect(decode(encode("\ufeffa"))).toBe("\ufeffa");
   });

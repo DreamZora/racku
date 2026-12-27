@@ -53,6 +53,22 @@ describe("reading server-sent events", () => {
     expect(events).toEqual(expected);
   });
 
+  test("a chunk whose memory its owner uses again leaves what it brought, also in a Buffer", () => {
+    for (const make of [
+      (size: number) => new Uint8Array(size),
+      (size: number) => Buffer.alloc(size),
+    ]) {
+      const reader = new SseReader();
+      const chunk = make(6);
+      const events: SseEvent[] = [];
+      for (const text of ["data: ", "first ", "second", "\n\n    "]) {
+        encoder.encodeInto(text, chunk);
+        events.push(...reader.push(chunk));
+      }
+      expect(events).toEqual([{ data: "first second" }]);
+    }
+  });
+
   test("a byte order mark at the start is skipped, and multi-byte characters split across chunks stay whole", () => {
     const text = "﻿data: héllo wörld\n\n";
     const length = encoder.encode(text).length;
