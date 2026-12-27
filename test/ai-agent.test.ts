@@ -4,6 +4,7 @@
  * and from a checkpoint taken during a call, limits, retries, streams, and events.
  *
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#tests
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#the-loop
  */
 import { describe, expect, test } from "bun:test";
 import {
@@ -504,6 +505,99 @@ describe("approvals, pauses, cancels, and resuming", () => {
     const result = resultsOf(resumed.state)[0] as { content: { text: string }[] };
     expect(result.content[0]?.text).toContain("interrupted");
     expect(resumed.text).toBe("after");
+  });
+
+  /** Runs an agent up to its last state, which its hook keeps writing until `write()`. */
+  async function ending(answer: ChatResponse, options: { tools?: AgentTool[]; pause?: true } = {}) {
+    let write = () => {};
+    const written: string[] = [];
+    const heard: string[] = [];
+    const a = agent({
+      model: scripted(answer, say("later")),
+      tools: options.tools ?? [],
+      hooks: {
+        onCheckpoint: (state) => {
+          if (state.status === "running") return;
+          written.push(state.status);
+          if (written.length === 1) return new Promise<void>((resolve) => (write = resolve));
+        },
+      },
+    });
+    const run = a.run("go", {
+      onEvent: (event) => {
+        heard.push(event.type);
+        if (event.type === "message" && options.pause) run.pause("enough");
+      },
+    });
+    while (written.length === 0) await Bun.sleep(1);
+    return { a, run, written, heard, write: () => write() };
+  }
+
+  test("a pause is told once the run's last state is written", async () => {
+    const { run, heard, write } = await ending(
+      calls({ id: "s1", name: "send", input: { to: "x" } }),
+      { tools: [guarded] },
+    );
+    expect(heard).toEqual(["start", "message"]);
+    write();
+    expect((await run.done).status).toBe("paused");
+    expect(heard).toEqual(["start", "message", "pause", "end"]);
+  });
+
+  test("a cancel while a run writes its last state still ends a run that pauses, and changes nothing of one that ends", async () => {
+    const pausing = await ending(say("one", "pause"), { pause: true });
+    pausing.run.cancel();
+    pausing.write();
+    const cancelled = await pausing.run.done;
+    expect([cancelled.status, cancelled.state.status, cancelled.error]).toEqual([
+      "cancelled",
+      "cancelled",
+      undefined,
+    ]);
+    expect(cancelled.state.pause).toBeUndefined();
+    expect(pausing.written).toEqual(["paused", "cancelled"]);
+    expect(pausing.heard).toEqual(["start", "message", "end"]);
+
+    const done = await ending(say("one"));
+    done.run.cancel();
+    done.write();
+    const ended = await done.run.done;
+    expect([ended.status, ended.state.status, ended.error]).toEqual(["done", "done", undefined]);
+    expect(done.written).toEqual(["done"]);
+  });
+
+  test("a run that was cancelled while a call waited for an approval goes on with new input, and the call answers that it didn't run", async () => {
+    const { a, run, write } = await ending(calls({ id: "s1", name: "send", input: {} }), {
+      tools: [guarded],
+    });
+    run.cancel();
+    write();
+    const { state } = await run.done;
+    expect([state.status, state.pending?.[0]?.status]).toEqual(["cancelled", "approval"]);
+    const done = await a.resume(state, { input: "never mind" }).done;
+    expect([done.status, done.text]).toEqual(["done", "later"]);
+    const result = resultsOf(done.state)[0] as { content: { text: string }[]; error?: boolean };
+    expect(result.error).toBe(true);
+    expect(result.content[0]?.text).toContain("didn't run");
+  });
+
+  test("so does a run that failed while a call waited for an approval", async () => {
+    const other: AgentTool = { name: "other", run: () => "ok" };
+    const hooks = {
+      afterTool: () => {
+        throw new Error("no");
+      },
+    };
+    const two = calls(
+      { id: "s1", name: "send", input: {} },
+      { id: "o1", name: "other", input: {} },
+    );
+    const a = agent({ model: scripted(two, say("later")), tools: [guarded, other], hooks });
+    const { state } = await a.run("go").done;
+    const pending = state.pending?.map((call) => call.status);
+    expect([state.status, pending]).toEqual(["failed", ["approval", "running"]]);
+    const done = await a.resume(state, { input: "never mind" }).done;
+    expect([done.status, done.text]).toEqual(["done", "later"]);
   });
 
   test("a done run goes on only with new input, which starts a new turn", async () => {

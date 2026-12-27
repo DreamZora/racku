@@ -5,6 +5,7 @@
  *
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#the-definition
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#the-state
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#what-start-does
  */
 import * as v from "valibot";
 import type { StandardSchemaV1 } from "../../schema.ts";
@@ -214,6 +215,8 @@ export interface AgentError {
 export interface AgentState {
   version: 1;
   id: string;
+  /** Goes up by 1 at each safe point, so that of two states of a run the newer one shows. */
+  revision?: number;
   status: AgentStatus;
   /** The conversation, without the system prompt. */
   messages: ChatMessage[];
@@ -352,6 +355,7 @@ const MessagesSchema = v.array(ChatMessageSchema) as unknown as v.GenericSchema<
 export const AgentStateSchema = v.object({
   version: v.literal(1),
   id: v.string(),
+  revision: v.optional(Count),
   status: v.picklist(["running", "paused", "done", "failed", "cancelled"]),
   messages: MessagesSchema,
   steps: Count,

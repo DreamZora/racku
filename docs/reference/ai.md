@@ -758,13 +758,14 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 
 - A call that `beforeTool` answers with `{ pause }`, or whose `approval` asks, waits with the status `approval`; the other calls run, then the run pauses.
 - `run.pause(reason?)` waits for the model call or the calls under way, then stops at the next safe point; `run.cancel()`, or the run's `signal`, aborts them at once.
-- `agent.resume(state, options?)` goes on from a state of any status but `done`, which takes only new input. `options.answers` settle the calls that wait, by id: `"allow"`, `{ deny }`, `{ input }`, or `{ result }`; an answer for any other id fails with `AI_INVALID`, and so does `options.input` while a call waits.
+- What the caller asks while the run writes its last state still holds: a run that pauses ends as cancelled when it is cancelled meanwhile. One that ends has ended.
+- `agent.resume(state, options?)` goes on from a state of any status but `done`, which takes only new input. `options.answers` settle the calls that wait, by id: `"allow"`, `{ deny }`, `{ input }`, or `{ result }`; an answer for any other id fails with `AI_INVALID`, and so does `options.input` of a paused run while a call waits.
 - A call that a resumed state finds `running` was interrupted: it runs again if its tool's `rerun` is true, and otherwise answers with an error result that says it may or may not have taken effect.
 - New input starts a new turn: the counts of steps, calls, and continues start again from 0, and calls that hadn't run answer with error results.
 
 ### The state of a run
 
-- `AgentState` is plain data: `version`, `id`, `status`, `messages` without the system prompt, the counts `steps`, `toolCalls`, and `continues`, `pending` calls, `pause`, `held`, `stopReason`, `error`, and summed `usage`. The container holds it as `agent.state`.
+- `AgentState` is plain data: `version`, `id`, `revision`, which goes up by 1 at each safe point, so that the newer of two states of a run shows, `status`, `messages` without the system prompt, the counts `steps`, `toolCalls`, and `continues`, `pending` calls, `pause`, `held`, `stopReason`, `error`, and summed `usage`. The container holds it as `agent.state`.
 - A failed run's `error` is `{ code, message, data? }`, its `data` as racku's rule writes it: what JSON writes, a `bigint`, boxed or not, as a string of its digits followed by `n`, and data that JSON can't write, such as cyclic data, as its text. This takes as long as the data needs, in the thread of the loop: no bound of the reports applies to a state.
 - Safe points: after the input is added, after each model answer, after the calls of an answer are gated, before calls start, with their status `running`, after each call ends, and when the run stops.
 - `run.done` resolves, and never rejects, with `{ status, state, response?, text?, stopReason?, error?, pending?, usage }`.
@@ -772,6 +773,10 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 ### Events of a run
 
 `start`, `model` with a chat event, `message`, `tool_start`, `tool_end` with the result and its milliseconds, `retry`, `pause`, `end`, and `dropped`. They go to `onEvent` and the run's options' `onEvent`, and to `run.events()`, an iterator for one reader that holds at most 4,096 events, dropping `model` events beyond and reporting their count with `dropped`.
+
+- `pause` comes once the run's last state is written, right before `end`, so whoever hears it can resume the run.
+- After a `retry`, and after a `start` by which a run goes on, the model is asked again: a reader of `model` events discards those since the last `message`.
+- A call that is interrupted has a `tool_start` and no `tool_end`. Its result comes in the next `message`, or its tool runs again, with another `tool_start`.
 
 ### Limits of a run
 
@@ -802,16 +807,26 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 
 | Option | Default | What it does |
 |---|---|---|
-| `store` | none | `{ get, set, delete, list }` of states by id, which keeps each checkpoint |
-| `maxRuns` | 64 | runs that haven't ended, a whole number of at least 1; beyond, `start` and `resume` fail with `RACK_OVERLOADED` |
+| `store` | none | `{ get, set, delete, list }` of states by id, which keeps the state of each run at its safe points, and which the host reads as it starts; a store belongs to one host |
+| `maxRuns` | 64 | runs that haven't ended, those that wait for an approval included, a whole number of at least 1; beyond, `start` and `resume` fail with `RACK_OVERLOADED` |
 | `maxEnded` | 64 | states of ended runs kept, a whole number of at least 0, the oldest giving way |
 | `events` | `"steps"` | `"all"` emits `model` events too |
 | `emit` | none | sends each event, such as `ctx.emit.agent.event`; never awaited, and its failures counted in `host.dropped` |
-| `stopTimeout` | 10 000 ms | how long `stop()` waits for runs to pause before it interrupts them, from 1 to 2 147 483 647 ms, a fraction of a millisecond rounded up; keep it below the rack's `hookTimeout` |
-| `maxSnapshotBytes` | 256 MiB | the bound of `snapshot()`, a whole number of at least 1, beyond which the largest states of ended runs stay out |
+| `log` | `console.warn` | told, as `log(message, data?)`, what the host leaves out, interrupts, or can't write; `ctx.log.warn` puts it into the rack's log |
+| `stopTimeout` | 10 000 ms | how long `stop()` waits for runs to pause before it interrupts them, from 1 to 2 147 483 647 ms, a fraction of a millisecond rounded up; keep it more than 5 s below the rack's `hookTimeout`, since `stop()` then waits for the store, up to 5 s |
+| `maxSnapshotBytes` | 256 MiB | the bound of `snapshot()`, a whole number of at least 1, beyond which the largest states of ended runs stay out, but for those that the store lacks |
 
 - `agentHost()` checks these numbers when it is called: one left out, or given as `undefined` or `null`, takes its default, and another value, `NaN`, `Infinity`, and a string included, fails with `AI_INVALID`.
-- The host starts stopped: `host.start()` goes in `activate`, `host.stop()` in `deactivate`, and `host.snapshot()` and `host.restore()` in the hooks of their names. `stop()` pauses every run, interrupts those that don't pause within `stopTimeout`, marks both `held`, and fails open `wait`s; `start()` goes on with the runs that carry `held`, and, without a snapshot, with the store's states that carry `held` or are `running`.
+- The host starts stopped: `host.start()` goes in `activate`, after everything else there, `host.stop()` in `deactivate`, and `host.snapshot()` and `host.restore()` in the hooks of their names. The device declares `swap: "cold"`, so that the rack holds its calls from before `stop()` until the next instance runs.
+- `stop()` lets the model call or the tools' calls under way end, for up to `stopTimeout`, and interrupts those that take longer. A run that ends with them has ended, and so has one that is cancelled meanwhile. One that `pause` pauses, or whose calls that are left all wait for an approval, is paused. The host holds the others: their state is `paused`, with the reason `host stopped` and `held: true`.
+- `start()` goes on with the runs that `stop()` held, and with those that a crash ended, whose states are `running`.
+- With a `store`, `start()` first brings the host and its store to the same runs, each in its newest state. So the runs survive a crash, a restart, and an unplug. A store that can't be read fails the `start()` of a host without a snapshot; one with a snapshot goes on with that.
+- A last state that the store hasn't got as `stop()` gives up on it, or that it refused, is in the snapshot, and the next `start()` writes it. Only a run that gave way beyond `maxEnded` before the stop isn't there: when the store refused its removal, too, as in an outage, the next instance goes on with it from the last state that the store took. Where no snapshot follows, as at a restart, an unplug, or the rack's own stop, it is lost: the next instance goes on from the last state that the store took, even with a run that had ended or was cancelled since.
+- A swap can fail once the new instance's host has started, such as when another device of its group doesn't start. With a store, that costs no run that began meanwhile, and repeats no tool's call that had ended, but for a run that ended there and gave way beyond `maxEnded`. Without one, the old firmware goes on from its snapshot: what the runs did in the new instance is done again, what callers asked for there, such as a `cancel`, is undone, and the runs that began in it are gone.
+- `wait` answers when its run ends, or pauses. `cancel` ends a run that is paused too.
+- While the host is stopped, each call that it can't answer fails with the reason `stopped`, after 100 ms, and so does each `wait` as the host holds its run. Such a call has done nothing: its caller makes it again, and the next instance answers it. A caller inside the device can't reach that one, and holds up the swap when it asks again.
+- For the subscribers of `event`, a held run is still under way: they get no `pause` and no `end` for it, and another `start` when it goes on. `seq` numbers a run's events from 1, across swaps too. When the run goes on without a snapshot, as after a crash or a restart, it begins at 1 again. After a swap that failed once the host had started, it goes on from what the old instance had sent, so it can go back, or be the next one although the new instance's events are missing. The `step` of a `start`, which counts the model calls before it, then shows how far the run is.
+- A run that ended, or paused, in an instance that crashed, or that a failed swap took back, may send no `end` or `pause` for it. So ask `get` or `wait` about a run that has gone quiet. For one that no host has any more, such as after a crash without a store, they fail with the reason `unknown_run`.
 - The host's own errors are `AI_AGENT` with `data.reason`: `"stopped"`, `"unknown_run"`, `"exists"`, and `"active"`.
 
 ## The container

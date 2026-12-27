@@ -1,11 +1,13 @@
 /**
  * Runs the app of the AI guide, docs/guides/ai.md, file by file, as the guide shows it: the AI
  * device, which sends requests to a vendor of Anthropic's Messages API, here a fake one; a gateway
- * that answers OpenAI's Chat Completions; and an assistant whose agent uses the clock's commands
- * as tools. The gateway and the assistant hold the vendor's setting, and pass it with each call.
+ * that answers OpenAI's Chat Completions; an assistant whose agent uses the clock's commands as
+ * tools; and a device that asks it for those who come over HTTP. The gateway and the assistant hold
+ * the vendor's setting, and pass it with each call.
  *
  * @decision .agents/decisions/261128_012949-ai-api-formats.md#documentation
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#impact
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#cold-swaps
  * @decision .agents/decisions/261203_231022-ai-vendors.md#tests
  */
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
@@ -66,6 +68,7 @@ beforeAll(() => {
       const result = Array.isArray(last)
         ? last.find((part) => part.type === "tool_result")
         : undefined;
+      if (result === undefined && JSON.stringify(last).includes("Slowly")) await Bun.sleep(500);
       let message: unknown;
       if (result !== undefined) {
         // Anthropic's writer sends a result of one plain text part as a string.
@@ -140,6 +143,7 @@ async function freePort(): Promise<number> {
 test("the gateway and the assistant of the AI guide run as written", async () => {
   const sources = files();
   expect([...sources.keys()].sort()).toEqual([
+    "gateway/devices/ask.ts",
     "gateway/devices/assistant.ts",
     "gateway/devices/clock.ts",
     "gateway/devices/gateway.ts",
@@ -173,6 +177,26 @@ try {
     body: JSON.stringify({ input: "What time is it?" }),
   });
   console.log(JSON.stringify(await agent.json()));
+  // While the assistant is replaced in the middle of an answer, others ask it too.
+  const ask = async (input: string) => {
+    const response = await fetch("http://127.0.0.1:${port}/v1/agent", {
+      method: "POST",
+      body: JSON.stringify({ input }),
+    });
+    const answer = await response.text();
+    return [response.status, /is stopped|"status":"done"/.exec(answer)?.[0]];
+  };
+  const waiting = ask("Slowly, what time is it?");
+  await Bun.sleep(200);
+  const swapped = running.swap("assistant");
+  await Bun.sleep(50);
+  const others = await Promise.all([ask("What time is it?"), ask("What time is it?")]);
+  await swapped;
+  const runs = await running.call("assistant.agent", "list", undefined) as { id: string }[];
+  const ends = runs.map(({ id }) => running.call("assistant.agent", "wait", { id }));
+  const statuses = ((await Promise.all(ends)) as { status: string }[]).map(({ status }) => status);
+  const mode = running.history("assistant").at(-1)?.mode;
+  console.log(JSON.stringify({ mode, waiting: await waiting, others, runs: statuses }));
 } finally {
   await running.stop();
 }
@@ -189,7 +213,7 @@ try {
     new Response(run.stderr).text(),
   ]);
   expect({ code, stderr: code === 0 ? "" : stderr }).toEqual({ code: 0, stderr: "" });
-  const [chat, agent] = stdout
+  const [chat, agent, swap] = stdout
     .split("\n")
     .filter((line) => line.startsWith("{"))
     .map((line) => JSON.parse(line));
@@ -201,4 +225,15 @@ try {
   });
   expect(agent.status).toBe("done");
   expect(agent.text).toMatch(/^It is \d{4}-\d{2}-\d{2}T/);
+  // The calls that came meanwhile waited for the next instance, and so did the request whose run
+  // the old one held.
+  expect(swap).toEqual({
+    mode: "cold",
+    waiting: [200, '"status":"done"'],
+    others: [
+      [200, '"status":"done"'],
+      [200, '"status":"done"'],
+    ],
+    runs: ["done", "done", "done", "done"],
+  });
 }, 60_000);

@@ -4,11 +4,18 @@
  * run goes on in the next instance and never runs in two at once.
  *
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#the-connector
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#a-stopped-host
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#what-stop-does-with-a-run
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#what-start-does
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#wait-pause-and-cancel
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#events
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#what-a-host-holds
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#failure-modes-and-bounds
  * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
  */
 import * as v from "valibot";
 import { RackError } from "../../errors.ts";
-import { check, checkCount, checkTimeout, isRecord } from "../common.ts";
+import { checkCount, checkTimeout, isRecord } from "../common.ts";
 import type { AgentInfo } from "./connector.ts";
 import {
   type Agent,
@@ -17,10 +24,11 @@ import {
   type AgentInput,
   type AgentResult,
   type AgentRun,
+  type AgentRunOptions,
   type AgentState,
   AgentStateSchema,
 } from "./form.ts";
-import type { Run } from "./loop.ts";
+import { fresh, type Run } from "./loop.ts";
 
 /** Where a host keeps the states of its runs, by id: such as a store on `kv/v1`. */
 export interface AgentStore {
@@ -35,9 +43,16 @@ export interface AgentStore {
  * `null` takes its default.
  */
 export interface AgentHostOptions {
-  /** Keeps each checkpoint; two instances that share one need stores of their own. */
+  /**
+   * Keeps the state of each run at its safe points; the host reads it as it starts, and never
+   * asks it afterwards. A store belongs to one host: two instances, such as `own` copies, need
+   * stores of their own.
+   */
   store?: AgentStore;
-  /** Runs that haven't ended: a whole number of at least 1, 64 by default. */
+  /**
+   * Runs that haven't ended, those that wait for an approval included: a whole number of at least
+   * 1, 64 by default.
+   */
   maxRuns?: number;
   /** States of runs that ended: a whole number of at least 0, 64 by default. */
   maxEnded?: number;
@@ -46,13 +61,15 @@ export interface AgentHostOptions {
   /** Sends each event, such as with `ctx.emit.agent.event`; it is never awaited. */
   emit?(payload: { id: string; seq: number; event: AgentEvent }): void | Promise<void>;
   /**
-   * Milliseconds that `stop()` waits for runs to pause: from 1 to 2 147 483 647, 10 000 by
-   * default, below the rack's `hookTimeout`. A fraction of a millisecond waits rounded up.
+   * Milliseconds that `stop()` waits for the model's answers and the tools' calls under way before
+   * it interrupts them: from 1 to 2 147 483 647, 10 000 by default. A fraction of a millisecond
+   * waits rounded up. `stop()` takes up to 5 s more, for the store, so keep it more than that below
+   * the rack's `hookTimeout`.
    */
   stopTimeout?: number;
   /** Bytes of the states that `snapshot()` gives: a whole number of at least 1, 256 MiB by default. */
   maxSnapshotBytes?: number;
-  /** Told what the host leaves out, such as a state that doesn't fit; `console.warn` by default. */
+  /** Told what the host leaves out, interrupts, or can't write; `console.warn` by default. */
   log?(message: string, data?: Record<string, unknown>): void;
 }
 
@@ -71,14 +88,24 @@ export interface AgentPort {
   list(input: undefined): Promise<AgentInfo[]>;
 }
 
-/** The runs of an agent behind a device. */
+/** The runs of an agent behind a device, which declares `swap: "cold"`. */
 export interface AgentHost {
   readonly port: AgentPort;
-  /** For `activate`: takes calls, and goes on with the runs that `stop()` held. */
+  /**
+   * For `activate`, as the last thing that it does: brings the host and its store to the same
+   * runs, each in its newest state, takes calls, and goes on with the runs that `stop()` held, and
+   * with those that a crash ended.
+   *
+   * @throws What the store throws as the host reads it.
+   */
   start(): Promise<void>;
-  /** For `deactivate`: refuses calls, and pauses or interrupts every run. */
+  /**
+   * For `deactivate`: begins no run from here on, and holds every run at its next safe point, or
+   * interrupts it after `stopTimeout`, for the next instance to go on with. Then it waits up to 5 s
+   * for the runs' last states to be written.
+   */
   stop(): Promise<void>;
-  /** For `snapshot`: the states of the runs. */
+  /** For `snapshot`: the states of the runs, and how many events each has sent. */
   snapshot(): unknown;
   /** For `restore`: takes the states that `snapshot()` gave. */
   restore(snapshot: unknown): void;
@@ -87,12 +114,60 @@ export interface AgentHost {
 }
 
 interface Entry {
+  /** Its state, while it isn't under way. */
   state: AgentState;
+  /** The run, while it's under way. */
   run?: Run;
+  /** Has that run wait for its writes no more, as a stop gives up on the store. */
+  leave?: () => void;
+  /** How many events it has sent. */
   seq: number;
+  /** Its writes to the store so far. */
+  writes: Promise<void>;
+  /** Whether the store lacks its state: the last of these writes isn't over, or has failed. */
+  behind?: boolean;
 }
 
 const ENDED = new Set(["done", "failed", "cancelled"]);
+
+/**
+ * Milliseconds after which a stopped host refuses a call, so that a caller which asks again at
+ * once leaves its thread the time to stop.
+ */
+const REFUSAL = 100;
+
+/** Milliseconds that a stop waits for the runs' last states to be written, once none is at work. */
+const LAST_WRITES = 5_000;
+
+/** How many states a host reads from its store, or writes to it, at once as it starts. */
+const PART = 16;
+
+/** Whether a host goes on with the run of a state by itself: one that a host held, or a crash ended. */
+const goesOn = (state: AgentState) => state.held === true || state.status === "running";
+
+const stateOf = (entry: Entry): AgentState => entry.run?.state() ?? entry.state;
+
+/** Whether the first of two states of a run is the newer one. */
+const isNewer = (one: AgentState, other: AgentState) => (one.revision ?? 0) > (other.revision ?? 0);
+
+/** Waits for `work`, but no longer than `ms`. */
+async function atMost(ms: number, work: Promise<unknown>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<void>((resolve) => {
+    // A timer drops a delay's fraction: the wait is its value rounded up, never less.
+    timer = setTimeout(resolve, Math.ceil(ms));
+  });
+  await Promise.race([work, late]);
+  clearTimeout(timer);
+}
+
+const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** Runs as the log names them, once for all that one thing befell: how many, and the first ids. */
+const named = (runs: Iterable<{ readonly id: string }>) => {
+  const ids = [...runs].map(({ id }) => id);
+  return { count: ids.length, runs: ids.slice(0, 10) };
+};
 
 function hostError(reason: string, message: string, data: Record<string, unknown> = {}): RackError {
   return new RackError("AI_AGENT", message, { where: "host", reason, ...data });
@@ -161,11 +236,19 @@ export function agentHost(agent: Agent, options: AgentHostOptions = {}): AgentHo
   const log =
     options.log ??
     ((message: string, data?: Record<string, unknown>) => console.warn(message, data ?? {}));
+  const { store } = options;
   const entries = new Map<string, Entry>();
-  const ended: string[] = [];
-  const waits = new Set<(error: RackError) => void>();
+  /** The ids of the entries that ended, in that order. */
+  const ended = new Set<string>();
+  /** The ids that the store holds in states that don't fit, which no run may take. */
+  const unread = new Set<string>();
+  /** The writes of runs that gave way and are still to leave the store, by their ids. */
+  const leaving = new Map<string, Promise<void>>();
   let stopped = true;
-  let restored = false;
+  /** Whether a snapshot, or the store, has given the host its runs. */
+  let loaded = false;
+  /** Counts the calls of `start()` and `stop()`, of which the last one holds. */
+  let turn = 0;
   let dropped = 0;
 
   const send = (id: string, entry: Entry, event: AgentEvent) => {
@@ -182,143 +265,266 @@ export function agentHost(agent: Agent, options: AgentHostOptions = {}): AgentHo
     }
   };
 
-  const keep = async (id: string, state: AgentState) => {
-    await options.store?.set(id, state);
-  };
-
-  const active = () => [...entries.values()].filter((entry) => entry.run !== undefined).length;
-
-  const watch = (id: string, entry: Entry, run: AgentRun) => {
-    entry.run = run as Run;
-    void run.done.then(async (result) => {
-      entry.state = result.state;
-      if (entry.run === run) delete entry.run;
-      if (!ENDED.has(result.status)) return;
-      ended.push(id);
-      while (ended.length > maxEnded) {
-        const old = ended.shift() as string;
-        if (entries.get(old)?.run !== undefined) continue;
-        entries.delete(old);
-        try {
-          await options.store?.delete(old);
-        } catch (error) {
-          log("the agent host couldn't delete an ended run from its store", {
-            run: old,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-    });
-  };
-
-  const observers = (id: string, entry: Entry) => ({
-    onEvent: (event: AgentEvent) => send(id, entry, event),
-    onCheckpoint: (state: AgentState) => keep(id, state),
+  /** A run's entry, whose writes come after those of a run with its id that gave way. */
+  const entryOf = (id: string, state: AgentState, seq = 0): Entry => ({
+    state,
+    seq,
+    writes: leaving.get(id) ?? Promise.resolve(),
   });
 
-  const find = async (id: string): Promise<Entry> => {
-    const known = entries.get(id);
-    if (known !== undefined) return known;
-    const stored = await options.store?.get(id);
-    if (stored === undefined)
-      throw hostError("unknown_run", `no run has the id ${id}`, { run: id });
-    const entry: Entry = { state: check(AgentStateSchema, stored, "the stored state"), seq: 0 };
+  /** Writes to the store once the run's earlier writes are over, so that none undoes a later one. */
+  const write = (entry: Entry, work: () => void | Promise<void>): Promise<void> => {
+    const done = entry.writes.then(work);
+    const writes = done.then(
+      () => {
+        if (entry.writes === writes) entry.behind = false;
+      },
+      // Whoever asked for a write hears that it failed; the next one comes all the same.
+      () => {},
+    );
+    entry.writes = writes;
+    entry.behind = true;
+    return done;
+  };
+
+  /** Fails when the host can't take another run: those that wait for an approval count too. */
+  const room = () => {
+    const count = entries.size - ended.size;
+    if (count < maxRuns) return;
+    throw new RackError(
+      "RACK_OVERLOADED",
+      `the agent host has ${count} runs that haven't ended, and its maxRuns is ${maxRuns}`,
+      { maxRuns },
+    );
+  };
+
+  /**
+   * Lets the runs that ended first give way beyond `maxEnded`, also in the store. Those of a stopped
+   * host wait for the next start: the snapshot needs them, since the store may lack their ends.
+   */
+  const giveWay = async () => {
+    const failed: AgentState[] = [];
+    let last: unknown;
+    for (const id of ended) {
+      if (stopped || ended.size <= maxEnded) break;
+      const entry = entries.get(id) as Entry;
+      ended.delete(id);
+      entries.delete(id);
+      if (store === undefined) continue;
+      const removed = write(entry, () => store.delete(id));
+      const { writes } = entry;
+      leaving.set(id, writes);
+      try {
+        await removed;
+      } catch (error) {
+        failed.push(entry.state);
+        last = error;
+      }
+      if (leaving.get(id) === writes) leaving.delete(id);
+    }
+    if (failed.length > 0) {
+      log("the agent host couldn't delete ended runs from its store", {
+        ...named(failed),
+        error: messageOf(last),
+      });
+    }
+  };
+
+  /** Takes the state of a run that isn't under way. */
+  const take = (id: string, entry: Entry, state: AgentState) => {
+    entry.state = state;
+    ended.delete(id);
+    if (ENDED.has(state.status)) ended.add(id);
+  };
+
+  /** Takes a run that a snapshot, or the store, holds. */
+  const add = (id: string, state: AgentState, seq = 0) => {
+    const entry = entryOf(id, state, seq);
     entries.set(id, entry);
+    take(id, entry, state);
+  };
+
+  /** Begins a run, or goes on with one, and follows it until it stops. */
+  const follow = (
+    id: string,
+    entry: Entry,
+    begin: (options: Pick<AgentRunOptions, "onEvent" | "onCheckpoint">) => AgentRun,
+  ): Run => {
+    const last: AgentEvent[] = [];
+    const left = Promise.withResolvers<void>();
+    const run = begin({
+      onEvent: (event) => {
+        // These two come once the host has the run's last state, so that whoever hears them can
+        // resume the run, or cancel it, at once.
+        if (event.type === "pause" || event.type === "end") last.push(event);
+        else send(id, entry, event);
+      },
+      onCheckpoint: (state) =>
+        store === undefined
+          ? undefined
+          : Promise.race([write(entry, () => store.set(id, state)), left.promise]),
+    }) as Run;
+    entry.run = run;
+    entry.leave = left.resolve;
+    entries.set(id, entry);
+    ended.delete(id);
+    void run.done.then(({ state, error }) => {
+      delete entry.run;
+      delete entry.leave;
+      take(id, entry, state);
+      if (state.held !== true) {
+        for (const event of last) send(id, entry, event);
+        void giveWay();
+        return;
+      }
+      // For those who read its events, a run that its host holds has neither paused nor ended.
+      if (error !== undefined) {
+        const { code, message } = error;
+        log("the agent host couldn't write a run that it holds to its store", {
+          run: id,
+          error: { code, message },
+        });
+      }
+      // The swap for which the host stopped has failed, and it has started again meanwhile.
+      if (!stopped) goOn(id, entry);
+    });
+    return run;
+  };
+
+  const goOn = (id: string, entry: Entry): Run =>
+    follow(id, entry, (options) => agent.resume(entry.state, options));
+
+  /**
+   * Brings the host and its store to the same runs, each in its newest state: the snapshot may
+   * bring what the store lacks, such as when it's a new one; and the store what the snapshot
+   * lacks, such as when an instance that wrote to it was taken back, or crashed.
+   */
+  const sync = async (store: AgentStore) => {
+    const behind = new Set(
+      [...entries].filter(([, { run }]) => run === undefined).map(([id]) => id),
+    );
+    unread.clear();
+    const unfit: { id: string }[] = [];
+    const ids = await store.list();
+    for (let at = 0; at < ids.length; at += PART) {
+      const part = ids.slice(at, at + PART);
+      const states = await Promise.all(part.map((id) => store.get(id)));
+      for (const [index, id] of part.entries()) {
+        const entry = entries.get(id);
+        // One that a stop is still holding tells its state itself, once it's written.
+        if (states[index] === undefined || entry?.run !== undefined) continue;
+        const parsed = v.safeParse(AgentStateSchema, states[index]);
+        if (!parsed.success) {
+          unfit.push({ id });
+          if (entry === undefined) unread.add(id);
+          continue;
+        }
+        const state = parsed.output as AgentState;
+        if (entry === undefined) add(id, state);
+        else if (isNewer(state, entry.state)) take(id, entry, state);
+        else if (isNewer(entry.state, state)) continue;
+        behind.delete(id);
+      }
+    }
+    if (unfit.length > 0) log("the agent host left out stored states that don't fit", named(unfit));
+    const missing = [...behind];
+    const failed: AgentState[] = [];
+    let last: unknown;
+    for (let at = 0; at < missing.length; at += PART) {
+      const written = missing.slice(at, at + PART).map(async (id) => {
+        const entry = entries.get(id) as Entry;
+        try {
+          await write(entry, () => store.set(id, entry.state));
+        } catch (error) {
+          failed.push(entry.state);
+          last = error;
+        }
+      });
+      await Promise.all(written);
+    }
+    if (failed.length > 0) {
+      log("the agent host couldn't write runs to its store as it started", {
+        ...named(failed),
+        error: messageOf(last),
+      });
+    }
+  };
+
+  const find = (id: string): Entry => {
+    const entry = entries.get(id);
+    if (entry === undefined) throw hostError("unknown_run", `no run has the id ${id}`, { run: id });
     return entry;
   };
 
-  const open = () => {
-    if (stopped)
-      throw hostError("stopped", "the agent host is stopped, as its device is being replaced");
-  };
-
-  const begin = (id: string, entry: Entry, state: AgentState) => {
-    const run = agent.resume(state, observers(id, entry));
-    watch(id, entry, run);
+  const closed = () =>
+    hostError("stopped", "the agent host is stopped, as its device is being replaced");
+  const refuse = async (): Promise<never> => {
+    await new Promise((resolve) => setTimeout(resolve, REFUSAL));
+    throw closed();
   };
 
   const port: AgentPort = {
     async start({ input, id }) {
-      open();
+      if (stopped) return refuse();
       const runId = id ?? crypto.randomUUID();
-      if (entries.has(runId) || (await options.store?.get(runId)) !== undefined) {
+      if (entries.has(runId) || unread.has(runId))
         throw hostError("exists", `a run has the id ${runId}`, { run: runId });
-      }
-      if (active() >= maxRuns) {
-        throw new RackError("RACK_OVERLOADED", `the agent host runs ${maxRuns} runs`, { maxRuns });
-      }
-      const entry: Entry = {
-        state: {
-          version: 1,
-          id: runId,
-          status: "running",
-          messages: [],
-          steps: 0,
-          toolCalls: 0,
-          continues: 0,
-          usage: {},
-        },
-        seq: 0,
-      };
-      entries.set(runId, entry);
-      watch(runId, entry, agent.run(input, { id: runId, ...observers(runId, entry) }));
+      room();
+      const entry = entryOf(runId, fresh(runId));
+      follow(runId, entry, (options) => agent.run(input, { id: runId, ...options }));
       return infoOf(runId, entry.state);
     },
     async resume({ id, answers, input }) {
-      open();
-      const entry = await find(id);
+      if (stopped) return refuse();
+      const entry = find(id);
       if (entry.run !== undefined)
         throw hostError("active", `the run ${id} is under way`, { run: id });
-      if (active() >= maxRuns) {
-        throw new RackError("RACK_OVERLOADED", `the agent host runs ${maxRuns} runs`, { maxRuns });
-      }
-      const resumeOptions: Parameters<Agent["resume"]>[1] = { ...observers(id, entry) };
-      if (answers !== undefined) resumeOptions.answers = answers;
-      if (input !== undefined) resumeOptions.input = input;
-      const run = agent.resume(entry.state, resumeOptions);
-      const index = ended.indexOf(id);
-      if (index !== -1) ended.splice(index, 1);
-      watch(id, entry, run);
-      return { ...infoOf(id, entry.state), status: "running" };
+      if (ended.has(id)) room();
+      const given: Parameters<Agent["resume"]>[1] = {};
+      if (answers !== undefined) given.answers = answers;
+      if (input !== undefined) given.input = input;
+      follow(id, entry, (options) => agent.resume(entry.state, { ...given, ...options }));
+      return { id, status: "running", steps: entry.state.steps };
     },
     async pause({ id, reason }) {
-      const entry = await find(id);
-      entry.run?.pause(reason);
-      return infoOf(id, entry.run?.state() ?? entry.state);
+      const entry = find(id);
+      if (entry.run !== undefined) entry.run.pause(reason);
+      // The next instance goes on with the run, and pauses it when it's asked.
+      else if (goesOn(entry.state)) return refuse();
+      return infoOf(id, stateOf(entry));
     },
     async cancel({ id }) {
-      const entry = await find(id);
-      entry.run?.cancel();
-      return infoOf(id, entry.run?.state() ?? entry.state);
+      const entry = find(id);
+      if (entry.run !== undefined) entry.run.cancel();
+      else if (!ended.has(id)) {
+        if (stopped) return refuse();
+        // A paused run ends as one that goes on, and is cancelled before it does anything.
+        const run = goOn(id, entry);
+        run.cancel();
+        await run.done;
+      }
+      return infoOf(id, stateOf(entry));
     },
     async get({ id }) {
-      const entry = await find(id);
-      return entry.run?.state() ?? entry.state;
+      return stateOf(find(id));
     },
-    async wait({ id }, call) {
-      open();
-      const entry = await find(id);
-      const run = entry.run;
-      if (run === undefined) return resultOf(entry.state);
-      let reject: ((error: RackError) => void) | undefined;
-      const stop = new Promise<never>((_, fail) => {
-        reject = fail;
-        waits.add(fail);
-      });
-      const aborted = new Promise<never>((_, fail) => {
-        if (call.signal.aborted) fail(call.signal.reason);
-        call.signal.addEventListener("abort", () => fail(call.signal.reason), { once: true });
-      });
-      try {
-        return await Promise.race([run.done, stop, aborted]);
-      } finally {
-        if (reject !== undefined) waits.delete(reject);
+    async wait({ id }, { signal }) {
+      const entry = find(id);
+      if (entry.run === undefined) {
+        if (goesOn(entry.state)) return refuse();
+        return resultOf(entry.state);
       }
+      const left = new Promise<never>((_, fail) => {
+        const leave = () => fail(signal.reason);
+        if (signal.aborted) leave();
+        else signal.addEventListener("abort", leave, { once: true });
+      });
+      const result = await Promise.race([entry.run.done, left]);
+      if (goesOn(result.state)) throw closed();
+      return result;
     },
     async list() {
-      return [...entries.entries()].map(([id, entry]) =>
-        infoOf(id, entry.run?.state() ?? entry.state),
-      );
+      return [...entries].map(([id, entry]) => infoOf(id, stateOf(entry)));
     },
   };
 
@@ -328,88 +534,101 @@ export function agentHost(agent: Agent, options: AgentHostOptions = {}): AgentHo
       return dropped;
     },
     async start() {
-      if (!restored && options.store !== undefined) {
-        // After a crash or a reset no snapshot came: the store holds what the runs were.
-        for (const id of await options.store.list()) {
-          if (entries.has(id)) continue;
-          const stored = await options.store.get(id);
-          const parsed = v.safeParse(AgentStateSchema, stored);
-          if (!parsed.success) {
-            log("the agent host left out a stored state that doesn't fit", { run: id });
-            continue;
-          }
-          const state = parsed.output as AgentState;
-          if (state.held === true || state.status === "running") entries.set(id, { state, seq: 0 });
-        }
+      const own = ++turn;
+      try {
+        if (store !== undefined) await sync(store);
+      } catch (error) {
+        // A host that knows nothing of its runs would lose them; one with a snapshot goes on.
+        if (!loaded) throw error;
+        log("the agent host couldn't read its store, and goes on with the runs that it knows", {
+          error: messageOf(error),
+        });
       }
+      // A stop that came while the store answered holds.
+      if (own !== turn) return;
+      loaded = true;
       stopped = false;
-      for (const [id, entry] of entries) {
-        if (entry.run !== undefined) continue;
-        if (entry.state.held === true || entry.state.status === "running")
-          begin(id, entry, entry.state);
-      }
+      void giveWay();
+      // One that a `stop()` is still holding goes on once it's held.
+      for (const [id, entry] of entries)
+        if (entry.run === undefined && goesOn(entry.state)) goOn(id, entry);
     },
     async stop() {
+      turn++;
       stopped = true;
-      for (const fail of [...waits]) {
-        fail(hostError("stopped", "the agent host stopped, as its device is being replaced"));
+      const under = new Map<Run, Entry>();
+      for (const entry of entries.values()) {
+        const { run } = entry;
+        if (run === undefined) continue;
+        under.set(run, entry);
+        void run.done.then(() => under.delete(run));
+        run.hold("host stopped");
       }
-      waits.clear();
-      const runs = [...entries.values()]
-        .map((entry) => entry.run)
-        .filter((run) => run !== undefined);
-      for (const run of runs) run.hold("host stopped");
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const all = Promise.all(runs.map((run) => run.done));
-      const late = await Promise.race([
-        all.then(() => false),
-        new Promise<boolean>((resolve) => {
-          // A timer drops a delay's fraction: the wait is its value rounded up, never less.
-          timer = setTimeout(() => resolve(true), Math.ceil(stopTimeout));
-        }),
-      ]);
-      clearTimeout(timer);
-      if (late) for (const run of runs) run.interrupt("host stopped");
-      await all;
-      // Let the runs' ends update their entries.
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      const over = Promise.all([...under.keys()].map((run) => run.done));
+      await atMost(stopTimeout, over);
+      // A run that only writes its last state isn't interrupted: it pauses, or ends, by itself.
+      const cut = [...under.keys()].filter((run) => run.interrupt("host stopped"));
+      if (cut.length > 0) {
+        log("the agent host interrupted runs that didn't pause within its stopTimeout", {
+          stopTimeout,
+          ...named(cut),
+        });
+      }
+      await atMost(LAST_WRITES, over);
+      if (under.size > 0) {
+        log(
+          "the agent host stopped before the last states of runs were written",
+          named(under.keys()),
+        );
+        // The snapshot has these states, so those who wait for the runs, or read their events, hear
+        // now what became of them, which the next instance won't tell.
+        for (const { leave } of under.values()) leave?.();
+        await atMost(REFUSAL, over);
+      }
     },
     snapshot() {
-      const states = [...entries.values()].map((entry) => entry.run?.state() ?? entry.state);
+      // Those that ended come in that order, by which they give way in the next instance too.
+      const ids = [...[...entries.keys()].filter((id) => !ended.has(id)), ...ended];
+      const states = ids.map((id) => stateOf(entries.get(id) as Entry));
       let total = states.reduce((sum, state) => sum + weigh(state), 0);
       if (total > maxSnapshotBytes) {
+        // Without one whose end the store lacks, the next host would go on with it.
         const removable = states
-          .filter((state) => ENDED.has(state.status))
+          .filter(({ id, status }) => ENDED.has(status) && entries.get(id)?.behind !== true)
           .sort((a, b) => weigh(b) - weigh(a));
+        const removed: AgentState[] = [];
         for (const state of removable) {
           if (total <= maxSnapshotBytes) break;
           total -= weigh(state);
           states.splice(states.indexOf(state), 1);
-          log("the agent host left a large state of an ended run out of its snapshot", {
-            run: state.id,
-          });
+          removed.push(state);
         }
+        if (removed.length > 0)
+          log("the agent host left the largest ended runs out of its snapshot", named(removed));
       }
-      return { version: 1, states };
+      const seq = Object.fromEntries(states.map(({ id }) => [id, entries.get(id)?.seq ?? 0]));
+      return { version: 1, states, seq };
     },
     restore(snapshot) {
-      restored = true;
       if (!isRecord(snapshot) || snapshot.version !== 1 || !Array.isArray(snapshot.states)) {
         log("the agent host left out a snapshot in an unknown shape");
         return;
       }
+      loaded = true;
+      const sent = isRecord(snapshot.seq) ? snapshot.seq : {};
+      const unfit: { id: string }[] = [];
       for (const stored of snapshot.states) {
         const parsed = v.safeParse(AgentStateSchema, stored);
         if (!parsed.success) {
-          log("the agent host left out a state that doesn't fit", {
-            run: isRecord(stored) ? stored.id : undefined,
-          });
+          unfit.push({ id: isRecord(stored) ? String(stored.id) : "?" });
           continue;
         }
         const state = parsed.output as AgentState;
-        entries.set(state.id, { state, seq: 0 });
-        if (ENDED.has(state.status)) ended.push(state.id);
+        const seq = sent[state.id];
+        add(state.id, state, typeof seq === "number" ? seq : 0);
       }
+      if (unfit.length > 0)
+        log("the agent host left out states of a snapshot that don't fit", named(unfit));
     },
   };
 }

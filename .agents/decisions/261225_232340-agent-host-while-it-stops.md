@@ -278,3 +278,15 @@ These rules fix defects against [that decision](261128_071210-ai-agent-loop.md),
 - **Open questions:** there was none.
 - **Accepted by the Agent** (Claude Opus 5.6), on 2026-12-26, under [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md). What changed after round 3 is the prototype's code, its tests, and facts in the text. None of it changes what the decision decides, as the reviewer of that round holds.
 - **What wasn't checked:** macOS and Windows; real vendors; on the final prototype, the numbers that the record gives for drafts 1 and 2; a host whose `start()` its device doesn't wait for; a store in another device that crashes in the middle of a stop; and a hot swap that fails while two instances of a host run side by side, which a device with `swap: "cold"` doesn't have.
+
+## Implementation
+
+- Built on 2026-12-26, on [the events decision](261226_001038-events-across-swaps.md).
+- `src/ai/agent/host.ts`:
+  - `sync()` brings the host and its store to the same runs, `PART` states at a time. `revision` in `AgentState` of `src/ai/agent/form.ts` tells the newer of two states of a run.
+  - `stop()` holds the runs, interrupts those that outlast `stopTimeout`, and waits `LAST_WRITES`, 5 s, for the last states. `Entry.leave` has a run wait for its writes no more. `Entry.behind` marks a run of which the store lacks the last state, which `snapshot()` leaves out at no size. `giveWay()` does nothing in a stopped host. `refuse()` fails a call after `REFUSAL`, 100 ms.
+  - `follow()` keeps a run's `pause` and `end` until the host has its last state, and sends neither for a held one. `Entry.writes` has a run's writes go one after another, and `leaving` puts those of a new run behind the removal of the one that had its id.
+- `src/ai/agent/loop.ts`: `hold()` and `interrupt()` for the host, `ending()` and `writeEnding()` for the last state, and `pausing`.
+- The fixtures `ai-agent-broken`, `ai-agent-late`, `ai-agent-cold`, and `ai-agent-reader` of `test/fixtures/devices/`, for the swaps that fail and a subscriber.
+- `host/run.ts` again, on this decision built upon the events decision's: each number of the table in [Evidence](#evidence) for the prototype came out the same, but for a few ms.
+- The app `support` of the trial round, whose 30 checks passed on it.

@@ -6,6 +6,8 @@
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#pausing-approvals-and-resuming
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#limits
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#failures
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#the-loop
+ * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#what-stop-does-with-a-run
  * @decision .agents/decisions/261210_222347-long-timeouts.md#timeouts-and-limits-of-rackuai
  */
 
@@ -343,10 +345,16 @@ export class Run implements AgentRun {
   private toolTimeouts = new Map<string, number>();
   private toolsResolved = false;
   private queue: EventQueue | undefined;
+  /** Why the run pauses: its caller asked for it, or its calls wait for an approval. */
   private pauseReason: string | undefined;
-  private holdOnPause = false;
+  /** Why its host holds the run, which goes on with it later. */
+  private holdReason: string | undefined;
+  /** Its caller cancelled the run. */
   private cancelled = false;
-  private interrupting = false;
+  /** A cancel, or its host's interrupt, ended the work under way. */
+  private aborted = false;
+  /** The last state is being written, which nothing aborts. */
+  private stopping = false;
   private finished = false;
   private readonly abort = new AbortController();
   private readonly wakers = new Set<() => void>();
@@ -372,7 +380,7 @@ export class Run implements AgentRun {
     this.current = state;
     this.saved = this.copy();
     if (options.signal !== undefined) {
-      if (options.signal.aborted) this.cancelled = true;
+      if (options.signal.aborted) this.cancel();
       else options.signal.addEventListener("abort", () => this.cancel(), { once: true });
     }
     this.done = this.drive();
@@ -391,28 +399,37 @@ export class Run implements AgentRun {
     for (const wake of this.wakers) wake();
   }
 
-  /** Pauses for the host that holds the run, which goes on with it when it starts again. */
+  /**
+   * Stops the run at its next safe point for its host, which goes on with it later, unless its
+   * caller pauses or cancels it, or its calls wait for an approval.
+   */
   hold(reason: string): void {
-    this.holdOnPause = true;
-    this.pause(reason);
-  }
-
-  /** Stops the run at once, as a pause that its host goes on with, its calls interrupted. */
-  interrupt(reason: string): void {
-    this.holdOnPause = true;
-    this.pauseReason ??= reason;
-    this.cancelled = true;
-    this.interrupting = true;
-    this.abort.abort(CANCEL);
+    this.holdReason ??= reason;
     for (const wake of this.wakers) wake();
   }
 
-  cancel(reason?: string): void {
-    if (this.cancelled) return;
+  /** Holds the run at its last safe point, and reports whether that ended work under way. */
+  interrupt(reason: string): boolean {
+    this.hold(reason);
+    return this.abortWork();
+  }
+
+  cancel(_reason?: string): void {
     this.cancelled = true;
-    if (reason !== undefined) this.pauseReason ??= reason;
+    this.abortWork();
+  }
+
+  private abortWork(): boolean {
+    if (this.aborted || this.stopping) return false;
+    this.aborted = true;
     this.abort.abort(CANCEL);
     for (const wake of this.wakers) wake();
+    return true;
+  }
+
+  /** Whether the run stops at its next safe point. */
+  private get pausing(): boolean {
+    return this.pauseReason !== undefined || this.holdReason !== undefined;
   }
 
   state(): AgentState {
@@ -473,9 +490,9 @@ export class Run implements AgentRun {
           timer = setTimeout(() => reject(onTimeout()), Math.ceil(ms));
         }),
         new Promise<never>((_, reject) => {
-          if (this.cancelled) reject(CANCEL);
+          if (this.aborted) reject(CANCEL);
           wake = () => {
-            if (this.cancelled) reject(CANCEL);
+            if (this.aborted) reject(CANCEL);
           };
           this.wakers.add(wake);
         }),
@@ -503,13 +520,17 @@ export class Run implements AgentRun {
 
   /** Makes the working state a safe point, and waits for the hooks that keep it. */
   private async checkpoint(): Promise<void> {
-    const weight = weigh(this.current.messages) + weigh(this.current.pending ?? []);
-    if (weight > this.limits.maxStateBytes) {
-      throw limit(`the run's state holds more than ${this.limits.maxStateBytes} bytes`, {
-        limit: "maxStateBytes",
-        value: this.limits.maxStateBytes,
-      });
+    // The last state is kept whatever it holds, or a run that fails for this limit would never end.
+    if (!this.stopping) {
+      const weight = weigh(this.current.messages) + weigh(this.current.pending ?? []);
+      if (weight > this.limits.maxStateBytes) {
+        throw limit(`the run's state holds more than ${this.limits.maxStateBytes} bytes`, {
+          limit: "maxStateBytes",
+          value: this.limits.maxStateBytes,
+        });
+      }
     }
+    this.current.revision = (this.current.revision ?? 0) + 1;
     this.saved = this.copy();
     const saved = this.saved;
     const own = this.definition.hooks?.onCheckpoint;
@@ -569,19 +590,19 @@ export class Run implements AgentRun {
   private async drive(): Promise<AgentResult> {
     await Promise.resolve();
     try {
-      if (this.cancelled) throw CANCEL;
+      if (this.aborted) throw CANCEL;
       this.emit({ type: "start", run: this.id, step: this.current.steps });
       this.prepare(this);
       await this.checkpoint();
       for (;;) {
-        if (this.cancelled) throw CANCEL;
+        if (this.aborted) throw CANCEL;
         if (this.current.pending !== undefined && this.current.pending.length > 0) {
           if (!this.toolsResolved) await this.resolveTools();
           const settled = await this.settleCalls();
           if (!settled) return await this.stop("paused");
           continue;
         }
-        if (this.pauseReason !== undefined) return await this.stop("paused");
+        if (this.pausing) return await this.stop("paused");
         const last = this.current.messages.at(-1);
         if (last?.role === "assistant" && this.current.stopReason !== "pause") {
           // A state whose model has ended its turn: a resume goes on from its stop.
@@ -594,7 +615,7 @@ export class Run implements AgentRun {
         if (!(await this.step())) return await this.stop("done");
       }
     } catch (error) {
-      if (error === CANCEL) return this.stop(this.interrupting ? "paused" : "cancelled", true);
+      if (error === CANCEL) return this.stop(this.cancelled ? "cancelled" : "paused", true);
       if (error === PAUSE) return this.stop("paused", true);
       return this.fail(error);
     }
@@ -759,8 +780,8 @@ export class Run implements AgentRun {
     try {
       await new Promise<void>((resolve, reject) => {
         const check = () => {
-          if (this.cancelled) reject(CANCEL);
-          else if (this.pauseReason !== undefined) reject(PAUSE);
+          if (this.aborted) reject(CANCEL);
+          else if (this.pausing) reject(PAUSE);
         };
         check();
         // A timer drops a delay's fraction: the wait is its value rounded up, never less.
@@ -794,7 +815,7 @@ export class Run implements AgentRun {
       if (response.error !== undefined) throw aiError(response.error);
       return response;
     } catch (error) {
-      if (error === CANCEL || this.cancelled) throw CANCEL;
+      if (error === CANCEL || this.aborted) throw CANCEL;
       if (error instanceof RackError) throw error;
       throw agentError("model", `the model failed: ${messageOf(error)}`);
     } finally {
@@ -810,7 +831,7 @@ export class Run implements AgentRun {
     for await (const event of source) {
       collector.push(event);
       this.emit({ type: "model", step: this.current.steps, event });
-      if (this.cancelled) throw CANCEL;
+      if (this.aborted) throw CANCEL;
     }
     try {
       return collector.result();
@@ -849,8 +870,8 @@ export class Run implements AgentRun {
       await this.gate(call);
     }
     if (gated) await this.checkpoint();
-    if (this.cancelled) throw CANCEL;
-    if (this.pauseReason === undefined) {
+    if (this.aborted) throw CANCEL;
+    if (!this.pausing) {
       await this.runCalls(
         pending.filter((call) => call.status === "waiting" && call.approved === true),
       );
@@ -871,9 +892,11 @@ export class Run implements AgentRun {
       await this.checkpoint();
       return true;
     }
-    const waiting = pending.find((call) => call.status === "approval");
-    if (waiting !== undefined)
-      this.pauseReason ??= waiting.reason ?? "a call waits for an approval";
+    // Beside a call that a hold kept from running, one that waits for an approval doesn't pause
+    // the run yet: its host goes on with it, and the call runs first.
+    const open = pending.filter((call) => call.status !== "done");
+    if (open.every((call) => call.status === "approval"))
+      this.pauseReason ??= open[0]?.reason ?? "a call waits for an approval";
     return false;
   }
 
@@ -970,7 +993,7 @@ export class Run implements AgentRun {
     this.abort.signal.addEventListener("abort", stopAll);
     try {
       for (;;) {
-        if (failure === undefined && !this.cancelled && this.pauseReason === undefined) {
+        if (failure === undefined && !this.aborted && !this.pausing) {
           const starting: AgentPendingCall[] = [];
           while (
             queue.length > 0 &&
@@ -1019,7 +1042,7 @@ export class Run implements AgentRun {
       this.abort.signal.removeEventListener("abort", stopAll);
     }
     if (failure !== undefined) throw failure;
-    if (this.cancelled) throw CANCEL;
+    if (this.aborted) throw CANCEL;
   }
 
   /** Runs one call to its result, then takes it through `afterTool` and a safe point. */
@@ -1130,30 +1153,49 @@ export class Run implements AgentRun {
    */
   private async stop(status: AgentStatus, fromSaved = false): Promise<AgentResult> {
     if (fromSaved) this.current = savedCopy(this.saved);
-    this.current.status = status;
-    if (status === "paused") {
-      this.current.pause = { reason: this.pauseReason ?? "paused" };
-      if (this.holdOnPause) this.current.held = true;
-      const waiting = this.current.pending?.filter((call) => call.status === "approval") ?? [];
-      this.emit({ type: "pause", reason: this.current.pause.reason, pending: waiting });
+    let how = this.ending(status);
+    let error = await this.writeEnding(how);
+    // What its caller asks while the last state is written still holds, so it's written again: a
+    // cancel of a run that pauses, or a pause of one that its host holds.
+    for (let next = this.ending(status); next !== how; next = this.ending(status)) {
+      how = next;
+      error = await this.writeEnding(how);
     }
-    let error: AgentError | undefined;
-    try {
-      await this.checkpointFinal();
-    } catch (failure) {
-      error = errorData(failure);
+    const { pause, pending } = this.current;
+    if (pause !== undefined) {
+      const waiting = pending?.filter((call) => call.status === "approval") ?? [];
+      this.emit({ type: "pause", reason: pause.reason, pending: waiting });
     }
-    return this.end(status, error);
+    return this.end(this.current.status, error);
   }
 
-  private async checkpointFinal(): Promise<void> {
-    const cancelled = this.cancelled;
-    // The last safe point is written even after a cancel, so its hooks run without it.
-    this.cancelled = false;
+  /** How a run that stops with a status ends: as its caller asks, before what its host does. */
+  private ending(status: AgentStatus): AgentStatus | "held" {
+    if (status !== "paused") return status;
+    if (this.cancelled) return "cancelled";
+    return this.pauseReason === undefined && this.holdReason !== undefined ? "held" : "paused";
+  }
+
+  /** Writes the state that a run ends with. */
+  private writeEnding(how: AgentStatus | "held"): Promise<AgentError | undefined> {
+    delete this.current.pause;
+    delete this.current.held;
+    this.current.status = how === "held" ? "paused" : how;
+    if (this.current.status === "paused")
+      this.current.pause = { reason: this.pauseReason ?? this.holdReason ?? "paused" };
+    if (how === "held") this.current.held = true;
+    return this.checkpointFinal();
+  }
+
+  /** Writes the last state, which nothing aborts, and gives the error when that fails. */
+  private async checkpointFinal(): Promise<AgentError | undefined> {
+    this.stopping = true;
+    this.aborted = false;
     try {
       await this.checkpoint();
-    } finally {
-      this.cancelled = cancelled;
+      return undefined;
+    } catch (failure) {
+      return errorData(failure);
     }
   }
 
@@ -1162,13 +1204,7 @@ export class Run implements AgentRun {
     this.current = savedCopy(this.saved);
     this.current.status = "failed";
     this.current.error = error;
-    let last: AgentError = error;
-    try {
-      await this.checkpointFinal();
-    } catch (checkpoint) {
-      last = errorData(checkpoint);
-    }
-    return this.end("failed", last);
+    return this.end("failed", (await this.checkpointFinal()) ?? error);
   }
 
   private end(status: AgentStatus, error?: AgentError): AgentResult {
@@ -1189,7 +1225,8 @@ function savedCopy(saved: AgentState): AgentState {
   return copy;
 }
 
-function fresh(id: string): AgentState {
+/** The state of a run that hasn't begun. */
+export function fresh(id: string): AgentState {
   return {
     version: 1,
     id,
@@ -1261,8 +1298,11 @@ export function agent(definition: AgentDefinition): Agent {
         throw invalid("a run that is done goes on only with new input", { run: checked.id });
       }
       const messages = options.input === undefined ? undefined : inputMessages(options.input);
+      // A run that was cancelled, or that failed, waits for no approval: new input goes on without.
       if (
         messages !== undefined &&
+        checked.status !== "cancelled" &&
+        checked.status !== "failed" &&
         pending.some((call) => call.status === "approval" && answers[call.id] === undefined)
       ) {
         throw invalid("a run whose calls wait for an approval takes no input", { run: checked.id });

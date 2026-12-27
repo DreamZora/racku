@@ -396,7 +396,7 @@ if (result.status === "paused") {
 - `toolChoice` `required` in `request` makes the model call a tool every turn, so the run ends only at `maxSteps`.
 - `commandTools(port)` makes tools of another device's commands, from `commands/v1`, and a `tools` function asked before each model call follows the devices that come and go.
 
-`agentHost(agent, options?)` serves the runs of an agent from a device, as `AiAgent`, `ai-agent/v1`: `start`, `resume`, `pause`, `cancel`, `get`, `wait`, and `list`, and an `event` for each event. It starts stopped: the device calls `host.start()` in `activate` and `host.stop()` in `deactivate`, and passes `snapshot` and `restore` on, so that a run goes on in the next instance when the device is replaced, and never runs in two instances at once.
+`agentHost(agent, options?)` serves the runs of an agent from a device, as `AiAgent`, `ai-agent/v1`: `start`, `resume`, `pause`, `cancel`, `get`, `wait`, and `list`, and an `event` for each event. It starts stopped: the device calls `host.start()` in `activate` and `host.stop()` in `deactivate`, and passes `snapshot` and `restore` on, so that a run goes on in the next instance when the device is replaced, and never runs in two instances at once. A host that stops refuses calls, so the device declares `swap: "cold"`, with which the rack holds the calls that come meanwhile for the next instance.
 
 ## An agent device
 
@@ -423,7 +423,7 @@ export default device({
 });
 ```
 
-The assistant hosts the agent's runs, serves them as `ai-agent/v1` to other devices, and answers HTTP requests itself. It starts and stops the host in `activate` and `deactivate`, and passes its runs on through `snapshot` and `restore`, so that a run goes on when the assistant is replaced:
+The assistant hosts the agent's runs, serves them as `ai-agent/v1` to other devices, and offers nothing else. It starts and stops the host in `activate` and `deactivate`, and passes its runs on through `snapshot` and `restore`, so that a run goes on when the assistant is replaced, by a [cold swap](updates.md#hot-swaps-cold-swaps-and-restarts), which has the calls wait that come meanwhile:
 
 ```ts
 // gateway/devices/assistant.ts
@@ -438,16 +438,17 @@ import {
   chatClient,
   commandTools,
 } from "racku/ai";
-import { Commands, Http, httpHandler } from "racku/std";
+import { Commands } from "racku/std";
 import * as v from "valibot";
 
 let host: AgentHost | undefined;
 
 export default device({
   model: "assistant",
+  swap: "cold",
   config: v.object({ vendor: AiVendorSchema }),
   needs: { ai: AiChat, clock: Commands },
-  provides: { agent: AiAgent, http: Http },
+  provides: { agent: AiAgent },
   powerOn: (ctx) => {
     host = agentHost(
       agent({
@@ -457,23 +458,51 @@ export default device({
         // Asked before each model call, so that the tools follow the clock's commands.
         tools: () => commandTools(ctx.ports.clock, { prefix: "clock" }),
       }),
-      { emit: (event) => ctx.emit.agent.event(event) },
+      { emit: (event) => ctx.emit.agent.event(event), log: ctx.log.warn },
     );
-    const runs = host.port;
-    return {
-      agent: runs,
-      http: httpHandler(async (request) => {
-        const { input } = (await request.json()) as { input: string };
-        const { id } = await runs.start({ input });
-        const result = await runs.wait({ id }, { signal: request.signal });
-        return Response.json({ id, status: result.status, text: result.text });
-      }),
-    };
+    return { agent: host.port };
   },
   activate: () => host?.start(),
   deactivate: () => host?.stop(),
   snapshot: () => host?.snapshot(),
   restore: (_ctx, state) => host?.restore(state),
+});
+```
+
+The device above it, `ask`, takes questions over HTTP. A call that comes while the assistant's host stops fails with `AI_AGENT` and the reason `stopped`, and so does one that waits for a run which the next instance goes on with. Such a call has done nothing, so `ask` makes it again, and the next instance answers it:
+
+```ts
+// gateway/devices/ask.ts
+import { device, RackError } from "racku";
+import { AiAgent } from "racku/ai";
+import { Http, httpHandler } from "racku/std";
+
+/** Makes a call to the assistant, and makes it again when the assistant is being replaced. */
+async function again<T>(call: () => Promise<T>): Promise<T> {
+  for (;;) {
+    try {
+      return await call();
+    } catch (error) {
+      const data = error instanceof RackError ? error.data : undefined;
+      if ((data as { reason?: string } | undefined)?.reason !== "stopped") throw error;
+    }
+  }
+}
+
+export default device({
+  model: "ask",
+  needs: { assistant: AiAgent },
+  provides: { http: Http },
+  powerOn: (ctx) => ({
+    http: httpHandler(async (request) => {
+      const { assistant } = ctx.ports;
+      const { signal } = request;
+      const { input } = (await request.json()) as { input: string };
+      const { id } = await again(() => assistant.start({ input }, { signal }));
+      const result = await again(() => assistant.wait({ id }, { signal }));
+      return Response.json({ id, status: result.status, text: result.text });
+    }),
+  }),
 });
 ```
 
@@ -497,10 +526,11 @@ export default rack("gateway", {
     1: aiDevice(),
     2: slot("./devices/clock.ts"),
     3: slot("./devices/assistant.ts", { config: { vendor: claude } }),
-    4: slot("./devices/gateway.ts", { config: { vendor: claude } }),
-    5: httpPanel({
+    4: slot("./devices/ask.ts"),
+    5: slot("./devices/gateway.ts", { config: { vendor: claude } }),
+    6: httpPanel({
       port: 3000,
-      routes: { "/v1/chat/completions": "gateway.http", "/v1/agent": "assistant.http" },
+      routes: { "/v1/chat/completions": "gateway.http", "/v1/agent": "ask.http" },
     }),
   },
 });
@@ -514,4 +544,13 @@ curl -s localhost:3000/v1/chat/completions -H 'content-type: application/json' \
 curl -s localhost:3000/v1/agent -d '{"input":"What time is it?"}'
 ```
 
-The AI device, the gateway, and the assistant are separate devices, so each can be replaced while the rack runs. The AI device holds no setting, so a new version of it loses nothing, and the others don't change; the gateway and the assistant hold their settings, so another vendor, or another key, is another setting in their configurations, or a client's `use()` while they run, and a new build of the assistant goes on with the runs of the old one. A request that waits for a run when the assistant is replaced gets an error, `AI_AGENT` with the reason `stopped`, while the run itself goes on in the new instance; a client asks for it again by its id through `ai-agent/v1`.
+The AI device, the gateway, and the assistant are separate devices, so each can be replaced while the rack runs. The AI device holds no setting, so a new version of it loses nothing, and the others don't change; the gateway and the assistant hold their settings, so another vendor, or another key, is another setting in their configurations, or a client's `use()` while they run.
+
+A new build of the assistant goes on with the runs of the old one:
+
+- Each run stops once the model's answer, or the tools' calls, under way are over. One that ends with them answers those who wait for it. The next instance goes on with the others.
+- Calls that come meanwhile wait, and the next instance answers them. So they can take as long as the longest answer under way. That goes for everything that the device offers, which is why the assistant offers only its agent.
+- An answer that takes longer than the host's `stopTimeout`, 10 s by default, is interrupted, which the log says, and the next instance asks the model again, so a reader of the run's `model` events gets the answer once more from its start. Where answers take longer, give the host a longer `stopTimeout`, more than 5 s below the rack's `hookTimeout`, 30 s by default.
+- Only a caller in another device can make a call again: one in the assistant itself, such as an HTTP handler of its own, never reaches the next instance.
+
+The runs survive a swap, but not a crash, a restart, or an unplug, unless the host has a `store`, such as one on `kv/v1`, as [The agent connector](../reference/ai.md#the-agent-connector) says.

@@ -253,6 +253,7 @@ See [Testing a device](../guides/testing.md).
 | A request of the request functions, and the AI device's | `timeout` 600 000 ms, to the end of the answer, or between a stream's chunks; `maxBytes` 64 MiB of an answer | `AI_VENDOR` of the type `timeout`; `AI_LIMIT` |
 | A call of a client | `timeout` 600 000 ms for chat and generation, 30 000 ms for decisions | `RACK_TIMEOUT` |
 | An agent's run | the limits of [Limits of a run](ai.md#limits-of-a-run) | `AI_LIMIT`, or an error result for a tool |
-| The runs of an agent host | `maxRuns` 64, `maxEnded` 64, `stopTimeout` 10 000 ms, `maxSnapshotBytes` 256 MiB | `RACK_OVERLOADED` for a new run; an interrupted run; states of ended runs left out of a snapshot |
+| The runs of an agent host | `maxRuns` 64, those that wait for an approval included, `maxEnded` 64, `stopTimeout` 10 000 ms, then 5 000 ms for the last states to reach the store, `maxSnapshotBytes` 256 MiB | `RACK_OVERLOADED` for a new run; the oldest ended run gives way; a run that is interrupted, and goes on in the next instance; states that the next instance writes, from the snapshot; states of ended runs left out of a snapshot |
+| A call that a stopped agent host can't answer | 100 ms | `AI_AGENT` with the reason `stopped` |
 
 Every timeout of `racku/ai`, of the request functions, of a client and its calls, the limits `modelTimeout`, `toolTimeout`, and `hookTimeout`, a tool's, `commandTools()`'s, and an agent host's `stopTimeout`, takes a number of milliseconds from 1 to 2 147 483 647, about 24.8 days, the longest delay that a timer waits, and each wait of `retries` one from 0. Another value fails with `AI_INVALID` before anything waits; one left out, `undefined`, or `null` takes its default.
