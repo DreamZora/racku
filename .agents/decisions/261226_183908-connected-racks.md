@@ -1,6 +1,6 @@
 # Decision: Connected racks: a switch device offers ports of its rack to other racks, and an uplink device brings them into another one
 
-Status: proposed
+Status: accepted
 
 ## Background
 
@@ -379,10 +379,6 @@ Version 1 is racku's own, between its own two devices, and no part of the public
 - The reference's row of `RACK_LINK_DOWN` says that the call may have run. The agent loop of `racku/ai` counts that code as one that may pass, and asks its chat model again after it, up to three times by default, as it does today when a swap of the AI device cuts a call off. So a model in another rack may work on the same request twice when the connection breaks. A tool's call isn't sent again.
 - Follow-up, when an app needs it: Unix sockets, several addresses, tokens that overlap, connections whose protection lies elsewhere, and, on Linux and macOS, a port that no other user's program can take while a listener is replaced cold, as [a guard](261226_221627-listener-handover.md#guards-on-windows) keeps it on Windows, which concerns every listener of racku.
 
-## Open questions
-
-- Left for the user: the third review still asked for a change beyond wording. The Agent has made it, as that review words it, and tested it; no fourth review has read the result.
-
 ## Decision process
 
 - **Start:** the user asked for connected racks on 2026-11-19, as [What child processes and connected racks must meet](261119_054850-main-thread-runs-no-devices.md#child-processes-and-connected-racks) records, and approved them as the third step of a plan on 2026-12-25, with the words that [Background](#background) quotes.
@@ -462,5 +458,6 @@ Version 1 is racku's own, between its own two devices, and no part of the public
   7. Three smaller points of wording. → [Two devices](#two-devices), [A state that another instance went on from](#a-state-that-another-instance-went-on-from), and [Swaps, resets, and stops](#swaps-resets-and-stops).
 - **Draft 6,** by the Agent, on 2026-12-27, with these changes and no others. The prototype then ran together with [the decision on the ports of listeners](261226_221627-listener-handover.md), as 46ecba5, which merges it with that one's code, b188af8. Each of the 59 runs of the probes gave what it had given on the prototype alone, but for its times, which were longer beside up to 15 others. Two of them did so only in a run of their own: `catrust` with `NODE_EXTRA_CA_CERTS` had shared a directory with a run beside it, and failed; and in `unread`, the peer that doesn't read was cut off after 18.1 s, when nothing had come from it for 15 s, instead of after 10 s, at 256 MiB unsent. racku's own tests didn't run on 46ecba5.
 - **Left for the user:** by [the rules for decisions](261210_204253-agents-accept-decisions.md), one that still needs a change beyond wording after its third review is the user's. The Agent recommends to accept it, as the review does.
+- **Open questions:** there was none, but whether to accept the decision, which that left to the user.
+- **Accepted by the user, 2026-12-27**, as it stands, with the change of round 3 that no review has read: "1. Accept." The Agent's message of that day, in Chinese, had asked whether to accept it, and advised to. It named the two devices, the token that both sides prove to each other and that never crosses, TLS between machines, that racks on loopback without it trust the machine's other users, what the swaps under load showed, the wait of 15 s after which calls fail, and what a small call costs. It also said that Fable's third review had still asked for one change beyond wording, which the Agent had made and tested and no review had read, and that the implementation starts once 1.2.0 is out, as [the plan of 2026-12-25](#background) has it.
 - **Not checked:** Windows and macOS, on which nothing of this ran yet; two machines, or anything beyond loopback, but for the delays and rates of the proxy; Bun later than 1.5.0, such as whether its client's largest message, or its close codes, change; a rack that speaks a later version of the protocol, since there is none; and a run of hours.
-- **Open questions:** the one that [Open questions](#open-questions) has.
