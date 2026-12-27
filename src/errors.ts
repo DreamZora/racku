@@ -49,12 +49,37 @@ export interface WireError {
 }
 
 /**
+ * On the prototype of every copy of {@link RackError}, by which each copy knows the errors of the
+ * others. Firmware in an executable takes `racku` and `racku/std` from its Worker host, and holds a
+ * copy of its own of what `racku/ai` imports of racku, this module included.
+ *
+ * @decision .agents/decisions/261120_011627-single-executables.md#compiling-a-rack
+ */
+const RACK_ERROR: unique symbol = Symbol.for("racku.error");
+
+/**
  * An error with a stable code and optional structured-cloneable data.
  *
  * Devices throw `RackError` to give callers a code they can branch on; any other thrown
  * value reaches the caller as `RACK_DEVICE_FAULT`.
  */
 export class RackError extends Error {
+  /**
+   * Has `instanceof RackError` hold for the errors of every copy of racku in the process, whose
+   * codes and data cross the backplane then. A class that extends this one keeps to its own.
+   */
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    // biome-ignore lint/complexity/noThisInStatic: `this` is the class that `instanceof` names.
+    if (this !== RackError) return Function.prototype[Symbol.hasInstance].call(this, value);
+    if (typeof value !== "object" || value === null) return false;
+    // Only along the prototypes, as `instanceof` goes: a property of the value itself says nothing.
+    let prototype = Object.getPrototypeOf(value);
+    while (prototype !== null && !Object.hasOwn(prototype, RACK_ERROR)) {
+      prototype = Object.getPrototypeOf(prototype);
+    }
+    return prototype !== null;
+  }
+
   /** Stable machine-readable code, `RACK_*` for framework errors. */
   readonly code: string;
   /** Optional structured-cloneable details. */
@@ -72,6 +97,8 @@ export class RackError extends Error {
     this.data = data;
   }
 }
+
+Object.defineProperty(RackError.prototype, RACK_ERROR, { value: true });
 
 /**
  * Reports whether a value is a {@link RackError} instance.

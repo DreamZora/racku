@@ -38,6 +38,53 @@ describe("RackError", () => {
   });
 });
 
+// An executable's firmware holds a copy of this module, with racku/ai.
+// @decision .agents/decisions/261120_011627-single-executables.md#compiling-a-rack
+describe("the errors of another copy of racku", () => {
+  const load = async () => {
+    // A module that Bun loads under another name, with a class of its own.
+    const other = `${import.meta.dir}/../src/errors.ts?copy`;
+    return (await import(other)) as typeof import("../src/errors.ts");
+  };
+
+  test("are RackErrors in each copy, which keeps their codes and data", async () => {
+    const copy = await load();
+    expect(copy.RackError).not.toBe(RackError);
+    const theirs = new copy.RackError("ORDER_NOT_FOUND", "no order 7", { id: 7 });
+    expect(Object.getPrototypeOf(theirs)).not.toBe(RackError.prototype);
+    expect(theirs instanceof RackError).toBe(true);
+    expect(new RackError("RACK_TIMEOUT", "late") instanceof copy.RackError).toBe(true);
+    expect(isRackError(theirs)).toBe(true);
+    const wire = { code: "ORDER_NOT_FOUND", message: "no order 7", data: { id: 7 } };
+    expect(toWireError(theirs)).toEqual(wire);
+    expect(JSON.parse(reportedText(theirs))).toEqual(wire);
+    class Theirs extends copy.RackError {}
+    expect(toWireError(new Theirs("OWN", "of a class of theirs"))).toEqual({
+      code: "OWN",
+      message: "of a class of theirs",
+    });
+  });
+
+  test("aren't of a class that extends this copy's, nor is any other RackError", async () => {
+    class Missing extends RackError {}
+    const missing = new Missing("ORDER_NOT_FOUND", "no order 7");
+    expect(missing instanceof Missing).toBe(true);
+    expect(missing instanceof RackError).toBe(true);
+    expect(new RackError("ORDER_NOT_FOUND", "no order 7") instanceof Missing).toBe(false);
+    const copy = await load();
+    expect(new copy.RackError("ORDER_NOT_FOUND", "no order 7") instanceof Missing).toBe(false);
+  });
+
+  test("are told from values that only look like them", () => {
+    const mark = Symbol.for("racku.error");
+    const looks = { code: "ORDER_NOT_FOUND", message: "no order 7", [mark]: true };
+    const marked = Object.assign(new Error("no order 7"), looks);
+    for (const value of [looks, marked, Object.create(null), () => {}, "text", null, undefined]) {
+      expect(isRackError(value)).toBe(false);
+    }
+  });
+});
+
 describe("toWireError", () => {
   test("keeps the code, message, and data of a RackError", () => {
     const wire = toWireError(new RackError("ORDER_NOT_FOUND", "no order 7", { id: 7 }));

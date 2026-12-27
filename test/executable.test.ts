@@ -196,9 +196,14 @@ const LOADED_CRASHES = `if (process.env.HELLO_CRASHES === "loaded") {
   setTimeout(() => { throw new Error("packaged crash"); }, 1000);
 }`;
 
+/** What the packaged `hello` does on `/unpack`: it fails in `racku/ai`, which its firmware holds. */
+const UNPACKS = 'if (pathname === "/unpack") unpack(new Uint8Array([0xc1]));';
+
 /** What a copy of `hello` changes; tests put such copies in a base directory. */
 interface HelloChanges {
   imports?: string;
+  /** What it does for more paths. */
+  paths?: string;
   /** The device's other members, such as `selfTest`. */
   members?: string;
   activate?: string;
@@ -229,6 +234,7 @@ export default device({
       http: httpHandler(async (request) => {
         const { pathname } = new URL(request.url);
         if (pathname === "/fail") throw new RackError("HELLO_FAILED", "asked to fail");
+        ${more.paths ?? ""}
         if (pathname === "/crash") {
           setTimeout(() => {
             throw new Error("asked to crash");
@@ -271,7 +277,8 @@ beforeAll(async () => {
   await app.write(
     "devices/hello.ts",
     helloSource("packaged", {
-      imports: LOADED_CRASHES,
+      imports: `import { unpack } from "racku/ai";\n${LOADED_CRASHES}`,
+      paths: UNPACKS,
       activate: CRASHES,
       computesNeeds: true,
     }),
@@ -424,6 +431,17 @@ describe("an executable from rack compile", () => {
     const dir = await baseDir({ "name.txt": "Grace\n", "devices/greeting.txt": "Hi\n" });
     const { url } = await run(dir);
     expect(await greet(url)).toEqual({ text: "Hi, Grace", from: "packaged" });
+  }, 30_000);
+
+  // @doc docs/reference/errors.md#codes-of-rackuai
+  // @decision .agents/decisions/261120_011627-single-executables.md#compiling-a-rack
+  test("keeps the codes of racku/ai's errors, though its firmware holds a copy of racku/ai", async () => {
+    const { url } = await run(await baseDir());
+    const failed = await fetch(new URL("/unpack", url));
+    expect(await failed.json()).toEqual({
+      code: "AI_INVALID",
+      message: "the byte 0xc1 at byte 0 starts a type that the container doesn't hold",
+    });
   }, 30_000);
 
   // @doc docs/reference/reports.md#the-log
