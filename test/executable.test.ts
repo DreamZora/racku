@@ -186,9 +186,9 @@ function twinSource(from: "packaged" | "outside"): string {
   );
 }
 
-/** What the packaged `hello` does as it becomes active: it crashes 50 ms after, when asked to. */
+/** What the packaged `hello` does as it becomes active: it crashes 200 ms after, when asked to. */
 const CRASHES = `if (process.env.HELLO_CRASHES === "active") {
-      setTimeout(() => { throw new Error("packaged crash"); }, 50);
+      setTimeout(() => { throw new Error("packaged crash"); }, 200);
     }`;
 
 /** What the packaged `hello` does as it loads: it crashes 1 s after, when asked to. */
@@ -780,9 +780,9 @@ describe("an executable from rack compile", () => {
       ["from its outside file, and goes back alone", { HELLO_OUTSIDE: "1" }],
       ["from the executable, and resets up to its crash limit", { HELLO_CRASHES: "active" }],
     ])(
-      "a device that crashes 50 ms after it started %s, while the packaged firmware of another one's outside file loads slowly",
+      "a device that crashes 200 ms after it started %s, while the packaged firmware of another one's outside file loads slowly",
       async (_, env) => {
-        const activate = 'setTimeout(() => { throw new Error("outside crash"); }, 50);';
+        const activate = 'setTimeout(() => { throw new Error("outside crash"); }, 200);';
         const { cli, dir } = await runWith(
           {
             spare: SPARE.replaceAll(/^if .*\n/gm, ""),
