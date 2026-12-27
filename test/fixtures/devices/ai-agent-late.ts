@@ -10,7 +10,8 @@ export default device({
     for (;;) {
       const keys = await kv.keys("run/");
       const states = await Promise.all(keys.map((key) => kv.get(key)));
-      if (states.every((state) => state?.includes('"status":"done"'))) break;
+      // The run's own status: a call among its pending ones can be done before it.
+      if (states.every((state) => JSON.parse(state ?? "null")?.status === "done")) break;
       await Bun.sleep(5);
     }
     throw new Error("this version fails late");
