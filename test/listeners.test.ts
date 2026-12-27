@@ -38,7 +38,7 @@ import {
 import { buildFirmware } from "../src/firmware.ts";
 import { Instance } from "../src/instance.ts";
 import { ListenerHost } from "../src/listeners.ts";
-import type { InheritedListener, ReserveAsk } from "../src/protocol.ts";
+import type { InheritedListener, ListenerReport, ReserveAsk } from "../src/protocol.ts";
 import { errorOf, FIXTURES, useRacks, waitFor } from "./fixtures/app.ts";
 import { dripResponse, rawConnection, rawHead, UPGRADE_HEADERS } from "./fixtures/net.ts";
 import { blockingPipe } from "./fixtures/pipe.ts";
@@ -413,6 +413,30 @@ describe("listeners", () => {
   });
 
   // @doc docs/guides/listeners.md#swaps-and-faults
+  // The rack closes the WebSockets once their listener has stopped, with the device's own method
+  // where it has one.
+  // @decision .agents/decisions/261226_221627-listener-handover.md#failure-modes
+  test("a device whose own close() of a WebSocket throws restarts, leaves the rack, and stops with it all the same", async () => {
+    steer({ badClose: true });
+    const { running } = await startRack(listenerRack(), { drainTimeout: 200 });
+    const serves = async () => {
+      expect(statusOf(running).state).toBe("online");
+      await socketTo(await urlOf(running));
+    };
+    await serves();
+    await running.restart("listener");
+    await serves();
+    // It can't tell that its listeners have stopped, so the rack brings it back with a reset.
+    expect((await errorOf(running.swap("listener"))).code).toBe("RACK_SWAP_REJECTED");
+    await waitFor(() => statusOf(running).state === "online");
+    await serves();
+    await running.unplug("listener");
+    await running.plug(1, slot("./devices/listener.ts"));
+    await serves();
+    await running.stop();
+    expect(running.status()).toEqual([]);
+  });
+
   test("a crash and a watchdog bite end the connections, and the reset listens on the same port", async () => {
     const { running, rec } = await startRack(listenerRack(), { watchdog: 1_000 });
     const url = await urlOf(running);
@@ -473,7 +497,7 @@ describe("listeners", () => {
       onLog: () => {},
       onExit: () => {},
       onBite: () => {},
-      onAsk: () => Promise.resolve(undefined),
+      onAsk: () => Promise.resolve({ guarded: false }),
     };
     const terminate = spyOn(Worker.prototype, "terminate");
     try {
@@ -1025,28 +1049,36 @@ describe("listener conflicts", () => {
 // @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
 // @decision .agents/decisions/261118_070617-panels-as-devices.md#conflicts
 describe("serve() calls in the Worker host", () => {
-  /** A host of listeners whose probes `probe` answers, in `powerOn`, and the asks it made. */
+  /**
+   * A host of listeners whose probes `probe` answers, in `powerOn`, the asks it made, and what it
+   * last reported.
+   */
   function hostOf(
     probe: (hostname: string, port: number) => Promise<number>,
     inherited: InheritedListener[] = [],
     queueLimit = 1,
   ) {
     const asks: ReserveAsk[] = [];
+    let reports: ListenerReport[] = [];
     const host = new ListenerHost({
       name: () => "probed",
       queueLimit: () => queueLimit,
       ask: (ask) => {
         asks.push(ask);
-        return Promise.resolve(undefined);
+        return Promise.resolve({ guarded: false });
       },
-      report: () => {},
+      report: (listeners) => {
+        reports = listeners;
+      },
       log: () => {},
+      note: () => {},
       count: () => {},
       wake: () => {},
+      crash: () => {},
       probe,
     });
     host.begin(inherited);
-    return { host, asks };
+    return { host, asks, reported: () => reports };
   }
 
   /** A probe that gives the ports of `ports` in turn for port 0, and counts its probes. */
@@ -1137,7 +1169,7 @@ describe("serve() calls in the Worker host", () => {
     const { host } = hostOf(() => Promise.resolve(port), [], 100);
     await host.serve({ port: 0, fetch: () => new Response("served") });
     await host.end();
-    host.listen();
+    host.listen([{ port, shared: true }]);
     const answers = Array.from({ length: 100 }, () =>
       rawStatus(port, ["GET / HTTP/1.1", "Host: 127.0.0.1"]),
     );
@@ -1154,7 +1186,7 @@ describe("serve() calls in the Worker host", () => {
     const { host } = hostOf(() => Promise.resolve(port), [], 100);
     await host.serve({ port: 0, fetch: () => new Response("served") });
     await host.end();
-    host.listen();
+    host.listen([{ port, shared: true }]);
     const late = await rawConnection(port, "GET / HTTP/1.1\r\n");
     // Time for the server to take the connection.
     await Bun.sleep(20);
@@ -1162,6 +1194,37 @@ describe("serve() calls in the Worker host", () => {
     late.send("Host: 127.0.0.1\r\n\r\n");
     await late.closed;
     expect(late.received()).toStartWith("HTTP/1.1 503 ");
+  });
+
+  // @decision .agents/decisions/261226_221627-listener-handover.md#the-way-back
+  test("those that bind before another one fails are reported, and stop as any others", async () => {
+    const [port, taken] = [await freePort(), await freePort()];
+    const other = Bun.serve({
+      hostname: "127.0.0.1",
+      port: taken,
+      reusePort: false,
+      fetch: () => new Response(),
+    });
+    try {
+      const ports = [port, taken];
+      const { host, reported } = hostOf(() => Promise.resolve(ports.shift() as number), [], 100);
+      for (let i = 0; i < 2; i++) await host.serve({ port: 0, fetch: () => new Response("on") });
+      await host.end();
+      const orders = [port, taken].map((each) => ({ port: each, shared: false }));
+      expect(() => host.listen(orders)).toThrow(`127.0.0.1:${taken} did not bind`);
+      expect(reported().map((report) => report.listening)).toEqual([true, false]);
+      const answer = rawStatus(port, ["GET / HTTP/1.1", "Host: 127.0.0.1"]);
+      await waitFor(() => host.pending === 1);
+      expect(await host.unlisten(1012)).toEqual([`http://127.0.0.1:${port}/`]);
+      expect(await answer).toBe("HTTP/1.1 503 Service Unavailable");
+      expect(reported().map((report) => report.listening)).toEqual([false, false]);
+      // One that is back in service, as the old one of a swap that failed, serves at once.
+      expect(() => host.listen(orders)).toThrow("did not bind");
+      expect(await text(`http://127.0.0.1:${port}/`, { keepalive: false })).toBe("on");
+      await host.unlisten(1012);
+    } finally {
+      await other.stop(true);
+    }
   });
 
   test("a listener whose probes give such ports 8 times in a row fails, and powerOn with it", async () => {

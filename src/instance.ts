@@ -60,6 +60,7 @@ import {
   type LogNotice,
   type Marker,
   type MemberInfo,
+  type Reservation,
   type ReserveAsk,
   SHARED_LENGTH,
   SHARED_LISTENERS,
@@ -102,7 +103,7 @@ export interface InstanceHost {
   /** A watchdog of the active instance went `timeout` ms without a feed; it is no longer checked. */
   onBite(instance: Instance, name: string, timeout: number): void;
   /** The instance asks to reserve a listener's address; rejects with a `RackError` to refuse. */
-  onAsk(instance: Instance, ask: ReserveAsk): Promise<unknown>;
+  onAsk(instance: Instance, ask: ReserveAsk): Promise<Reservation>;
 }
 
 /**

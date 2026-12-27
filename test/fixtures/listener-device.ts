@@ -5,15 +5,20 @@
  *
  * A test steers the next instance through `RACKU_TEST_LISTENER` in the environment, which a
  * Worker copies when it starts: JSON with
- * - `fail`: the hook that the instance fails;
- * - `wait`: the hook that waits before it goes on, for how many ms, and logs that it does;
+ * - `fail`: the hook that the instance fails, with the URL of its first listener in the message,
+ *   and with `busyMs` how long its thread is busy after that;
+ * - `wait`: the hook that waits before it goes on, for how many ms, and logs that it does, or
+ *   `serve`, by which it does so between its first listener and the next;
  * - `spin`: the hook that keeps the thread busy, and for how many ms;
- * - `jam`: a pipe that `/jam` blocks the thread on;
+ * - `jam`: a pipe that `/jam` blocks the thread on, and with `jamIn` the hook of that name;
  * - `reverse`: the instance opens its listeners last to first;
+ * - `loads`: the file without which the device doesn't finish loading;
  * - `crashMs`: how long after its `activate` the instance crashes;
+ * - `endMs`: how long native code holds the thread when the rack asks it to end;
+ * - `badClose`: each WebSocket has a `close` of the device's own, which throws;
  * - `exited`: the file that the device's own listener of its thread's `exit` writes.
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   device,
@@ -62,15 +67,22 @@ type Data = { id: number };
 
 const steer = JSON.parse(process.env.RACKU_TEST_LISTENER ?? "{}") as {
   fail?: string;
+  busyMs?: number;
   wait?: { hook: string; ms: number };
   spin?: { hook: string; ms: number };
   jam?: string;
+  jamIn?: string;
   reverse?: boolean;
+  loads?: string;
   crashMs?: number;
+  endMs?: number;
+  badClose?: boolean;
   exited?: string;
 };
-const { exited } = steer;
+const { endMs, exited, loads } = steer;
 if (exited !== undefined) process.on("exit", () => writeFileSync(exited, "exited"));
+if (endMs !== undefined) process.exit = () => Bun.sleepSync(endMs) as never;
+if (loads !== undefined) while (!existsSync(loads)) await Bun.sleep(1);
 /** Which instance this is: every instance of the device has its own. */
 const instance = Math.random().toString(36).slice(2, 8);
 let label = "v1";
@@ -97,7 +109,11 @@ async function steered(hook: string, log: { info(message: string): void }): Prom
     await Bun.sleep(steer.wait.ms);
   }
   if (steer.spin?.hook === hook) spin(steer.spin.ms);
-  if (steer.fail === hook) throw new RackError("TEST_FAILED", `${hook} failed on purpose`);
+  if (steer.jamIn === hook && steer.jam !== undefined) readFileSync(steer.jam);
+  if (steer.fail !== hook) return;
+  // Once the failure has gone out, and before the rack's answer to it can come.
+  if (steer.busyMs !== undefined) setImmediate(spin, steer.busyMs);
+  throw new RackError("TEST_FAILED", `${hook} failed on purpose at ${first?.url.href}`);
 }
 
 function tlsOf(
@@ -191,6 +207,11 @@ function handlers(): ListenerHandlers<Data> {
     error: (error) => new Response(`handled: ${error.message}`, { status: 500 }),
     websocket: {
       open(ws) {
+        if (steer.badClose === true) {
+          ws.close = () => {
+            throw new Error("closing failed on purpose");
+          };
+        }
         sockets.set(ws.data.id, ws);
         ws.subscribe("news");
         ws.send(`${label}:${instance} open ${ws.data.id}`);
@@ -245,7 +266,8 @@ export function listenerDevice(model: string, handover: boolean, swap: "hot" | "
         const opened = await Promise.all(all.map((each) => ctx.serve(each)));
         first = opened[all.indexOf(main)];
       } else {
-        for (const each of all) {
+        for (const [place, each] of all.entries()) {
+          if (place === 1) await steered("serve", ctx.log);
           if (each !== main) await ctx.serve(each);
           else if (ctx.config.catchServe) {
             try {

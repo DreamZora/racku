@@ -142,11 +142,11 @@ bun run start
 The rack builds each device file into firmware under `.rack/`, starts the devices from the bottom up, and logs `rack notes started`. In another terminal:
 
 ```sh
-curl -X POST localhost:3000/notes -d 'Buy milk'
+curl -X POST 127.0.0.1:3000/notes -d 'Buy milk'
 # {"id":1,"text":"Buy milk"}
-curl -X POST localhost:3000/notes -d 'Call Ada'
+curl -X POST 127.0.0.1:3000/notes -d 'Call Ada'
 # {"id":2,"text":"Call Ada"}
-curl localhost:3000/notes
+curl 127.0.0.1:3000/notes
 # [{"id":1,"text":"Buy milk"},{"id":2,"text":"Call Ada"}]
 ```
 
@@ -201,7 +201,7 @@ const rows = await ctx.ports.db.query({ sql: "SELECT id, text FROM notes ORDER B
 The rack rebuilds every device, and replaces only `notes`, whose firmware changed. The database keeps the notes, and the panel keeps serving:
 
 ```sh
-curl localhost:3000/notes
+curl 127.0.0.1:3000/notes
 # [{"id":2,"text":"Call Ada"},{"id":1,"text":"Buy milk"}]
 ```
 

@@ -1160,7 +1160,7 @@ async function checkCertificates(ctx: Ctx): Promise<void> {
     try {
       await listener.setTls(tlsOf(next));
     } catch {
-      // setTls() logged the rejection; the old pairs stay, and the next change tries again.
+      // setTls() logged the rejection; the old pairs stay, and the next check tries again.
       return;
     }
   }

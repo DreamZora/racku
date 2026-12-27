@@ -551,3 +551,23 @@ Of other decisions:
   - Windows 10, and on Windows 11 the guard against another account, both of which Microsoft's page treats like the servers ("Windows 7 and newer"); a Windows without IPv6; other systems, such as FreeBSD, where listeners bind alone; root on macOS, and Bun after 1.5.0 for the fifth defect, both of which rest on their sources; a guard's fault in native code; and native add-ons that clean up as their thread ends, when it ends itself instead of being terminated.
   - Whether the rack must ask a new instance to stop its listeners also when it knows of none that listens, as [the way back](#the-way-back) has it: a test covers the case, and passes without the question, too, since the instance's answers come in time there.
   - No test of the suite has another account: that the guard keeps one off, that the kernels do, and that the check in `127.0.0.0/8` finds its program, the probes alone hold.
+
+## Implementation
+
+- Built on 2026-12-27, in three commits: how an instance with listeners ends, the requests that come late, and the ports.
+- `src/ports.ts`, new: `sharesPort()` has [the rule](#which-listeners-share-their-port), `refusalOf()` the host name that macOS can't protect, `guardable()` where a guard fits, and `neighborOf()` where [the check](#the-check-before-the-old-instance-stops) looks. `portOf()` gives a URL's port also where it leaves out its protocol's own, and `normalHost()`, which was in `src/listeners.ts`, compares host names. `setListenerPlatform()` is the tests' seam for the rules of another system.
+- `src/guard.ts`, new: `guardPort()` takes [a guard](#guards-on-windows) through `ws2_32.dll`, and `PortGuards` holds those of a rack, by port, with `has()`, `guard()`, `keep()`, and `clear()`. `setPortGuard()` is the tests' seam for the calls.
+- `src/rack.ts`:
+  - `onAsk()` refuses the host name that macOS can't protect, and answers a reservation with a `Reservation`, whose `guarded` says that the rack guards the port of a listener at `::`.
+  - `#ordersFor()` says how each listener binds that doesn't listen, and takes or lets go of the guard of a port on which nothing of the rack listens. `#listen()` sends that to the instance, with `beside` only for the listeners that can bind beside the other instance's.
+  - `#freePorts()` lets go of the guards of the ports that no device has any more, as `#settle()` ends and as a stuck thread does.
+  - In `#swapSlot()`, `switchListeners()` has [the switch](#the-switch-in-a-hot-swap), `untilGone()` the wait for the thread of an old instance that has died, and `listenAgain()` [the way back](#the-way-back), with `LAST_ANSWERS_MS` for the new instance's last answers. `#unlisten()` takes `again`, `within`, and `late` for these.
+- `src/listeners.ts`:
+  - `listen()` takes the rack's orders, and reports the listeners that have bound also when a later one fails. `#checkAgain()` is the check, with an address of `loopbackBut()`, and `bindFailure()` gives an error its `cause` and `holder`. `ALONE` has the options of the binds that are to be alone.
+  - `#requests` says what becomes of a request that comes: `install()` lets those that waited go on, and `refuse()` has later ones answered with 503. `#leave()` counts the servers whose connections haven't all closed, `expecting` says whether a retirement still waits for these, for `FIRST_REQUEST_MS` at most, and `hurry()` ends that wait.
+- `src/worker.ts`: `checkDrains()` counts what `expecting` says as an open stream, and has late requests refused once the instance has drained, except after the `first` of the two drains of an instance with calls from outside the rack in flight. `endThread()` ends the thread as the rack asks.
+- `src/instance.ts`: `terminate()` asks a `sled` instance with listeners to end its thread, and terminates it `OWN_END_MS` later at the latest; `end()` gives it half of its own wait when that is shorter; and `hurry()` tells an old instance that the new one has ended.
+- `src/protocol.ts`: `Reservation`, `Neighbor`, `ListenOrder`, `HurryRequest`, `again` of `UnlistenRequest`, `first` of `DrainRequest`, and `EndRequest`, which goes to both forms now.
+- `src/control.ts` says `reusePort: false` for the management endpoint's port.
+- `.github/workflows/check.yml`: a step of the Linux job runs the two tests that need settings of the system, with `RACKU_TEST_LINUX_SETTINGS`, by which they fail there instead of being left out.
+- Tests: `test/ports.test.ts`, new, which `SET` of `scripts/test-chassis.ts` has too, with `test/fixtures/port-taker.ts`; `test/listeners.test.ts`, with `test/fixtures/late-client.ts`; and the `describe` "CI" of `test/test-chassis.test.ts`. `test/fixtures/listener-device.ts` lists what a test can have an instance do.

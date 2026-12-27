@@ -351,7 +351,7 @@ async function powerOn(
     },
     onExit: (_instance, _deliberate, detail) => lone.exits.push(detail),
     onBite: () => {},
-    onAsk: () => Promise.resolve(undefined),
+    onAsk: () => Promise.resolve({ guarded: false }),
   };
   const instance = new Instance(firmware, model, host, form);
   try {

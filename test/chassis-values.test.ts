@@ -496,7 +496,7 @@ describe("requests of the rack, and replies, whose value can't cross", () => {
         onLog: () => {},
         onExit: () => {},
         onBite: () => {},
-        onAsk: () => Promise.resolve(undefined),
+        onAsk: () => Promise.resolve({ guarded: false }),
       };
       const instance = new Instance(firmware, "values", host, "chassis");
       try {

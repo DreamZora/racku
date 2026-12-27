@@ -122,6 +122,7 @@ The tests block a device in native code with a FIFO, as the watchdog tests do, a
 - `test/ending.test.ts` holds the tests above. They block a thread with a pipe from `test/fixtures/pipe.ts`: a FIFO on Linux and macOS, and on Windows, which has no FIFOs, a named pipe that the test process serves.
 - After `terminate()`, JavaScriptCore signals the thread about every half millisecond to deliver the termination, and a thread blocked opening a FIFO leaves the open for an instant each time, when the FIFO has no reader. Measured on 2026-11-18 on Bun 1.4.4 and Linux. `releaseFifo` in `test/fixtures/pipe.ts` therefore retries its non-blocking open for up to 100 ms, so such an instant doesn't look like a thread that isn't blocked.
 - **An instance with listeners ends its own thread,** since 2026-12-27, by [the decision on the ports of listeners](261226_221627-listener-handover.md#how-an-instance-with-listeners-ends): `terminate()` asks a `sled` one to, which `endThread()` of `src/worker.ts` does, and terminates its Worker only when that takes longer than `OWN_END_MS`, 100 ms, or than half of the wait of `end()` when that is shorter.
+- **An old instance that dies as its hot swap runs,** since 2026-12-27, by [The switch in a hot swap](261226_221627-listener-handover.md#the-switch-in-a-hot-swap): `untilGone()` in `#swapSlot()` waits for its thread before the new one's `powerOn`, and before listeners bind that share no port. One that is stuck fails the swap with `RACK_SWAP_REJECTED`, whose message names it.
 
 ## Confirmation
 

@@ -45,13 +45,13 @@ Start the rack with hot reload, and ask it:
 
 ```sh
 bun src/cli.ts dev hello/rack.ts
-curl localhost:3000     # Hello
+curl 127.0.0.1:3000     # Hello
 ```
 
 Change `"Hello\n"` to `"Hello again\n"` in `hello/devices/hello.ts`, and save:
 
 ```sh
-curl localhost:3000     # Hello again
+curl 127.0.0.1:3000     # Hello again
 ```
 
 - **Same process, same port:** the rack built the new firmware, started it beside the old one, and moved the calls over. Its log says `hello swapped`.
@@ -91,14 +91,14 @@ bun src/cli.ts start examples/shop-api/rack.ts   # PORT=4000 to change the port
 ```
 
 ```sh
-curl -X POST localhost:3000/api/orders \
+curl -X POST 127.0.0.1:3000/api/orders \
   -H 'content-type: application/json' \
   -d '{"item":"book","quantity":2,"price":12.5}'
 # {"id":1,"item":"book","quantity":2,"price":12.5}
 
-curl localhost:3000/api/orders/1     # served from the cache: "cached":true
-curl localhost:3000/api/orders       # {"currency":"USD","orders":[...]}
-curl localhost:3000/api/stats        # {"served":4,"firmware":"..."}
+curl 127.0.0.1:3000/api/orders/1     # served from the cache: "cached":true
+curl 127.0.0.1:3000/api/orders       # {"currency":"USD","orders":[...]}
+curl 127.0.0.1:3000/api/stats        # {"served":4,"firmware":"..."}
 ```
 
 - **Stop:** Ctrl-C powers the devices off from the top down.

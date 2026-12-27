@@ -162,6 +162,7 @@ Measured on 2026-11-17 on Bun 1.4.4 and Linux, with probes outside the repositor
   - `test/control.test.ts` covers both transports. Spawned `rack` processes and in-process racks keep their sockets in a temporary runtime directory, `CONTROL_DIR` in `test/fixtures/app.ts`.
   - Ten parts of the implementation were each taken out in turn, and each time at least one test failed.
   - The Windows defaults are tested as choices through the platform parameter on every system, and on Windows itself by a test that runs only in CI's Windows job.
+- Since 2026-12-27, the endpoint's port over TCP says `reusePort: false`, by [Which listeners share their port](261226_221627-listener-handover.md#which-listeners-share-their-port): Bun shares the port of a server that doesn't say when `NODE_UNIQUE_ID` is in the environment, as for the workers of `node:cluster`.
 
 ## Confirmation
 

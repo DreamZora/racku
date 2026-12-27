@@ -40,14 +40,14 @@ jobs:
           bun-version: ${{ env.BUN_MINIMUM }}
       - run: bun install --frozen-lockfile
       - run: bun run check
-      # The test that the suite leaves out unless Linux has this setting, as
-      # .agents/decisions/261226_221627-listener-handover.md decides. Here, it fails without it.
+      # The tests that the suite leaves out unless Linux has these settings, as
+      # .agents/decisions/261226_221627-listener-handover.md decides. Here, they fail without them.
       - if: ${{ !cancelled() }}
         env:
           RACKU_TEST_LINUX_SETTINGS: "1"
         run: >-
-          sudo sysctl -w net.ipv4.tcp_migrate_req=1 &&
-          bun test test/listeners.test.ts -t "migrate_req"
+          sudo sysctl -w net.ipv4.tcp_migrate_req=1 net.ipv4.ip_unprivileged_port_start=80 &&
+          bun test test/listeners.test.ts test/ports.test.ts -t "migrate_req|own port"
 
   linux-chassis:
     name: Linux, chassis

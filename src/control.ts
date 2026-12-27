@@ -275,6 +275,10 @@ async function openTcp(
     Bun.serve({
       hostname: "127.0.0.1",
       port: options.port ?? 0,
+      // No other program may have the port, which gets the token with each request. Bun shares it
+      // by default when `NODE_UNIQUE_ID` is set.
+      // @decision .agents/decisions/261226_221627-listener-handover.md#which-listeners-share-their-port
+      reusePort: false,
       fetch: (request) => serve(handle, options, request, { token, host }),
       error: (error) => failedAnswer(error, options),
     }),

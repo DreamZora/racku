@@ -369,8 +369,8 @@ describe("CI", () => {
               { run: "bun run check" },
               {
                 ...second(
-                  "sudo sysctl -w net.ipv4.tcp_migrate_req=1 && " +
-                    'bun test test/listeners.test.ts -t "migrate_req"',
+                  "sudo sysctl -w net.ipv4.tcp_migrate_req=1 net.ipv4.ip_unprivileged_port_start=80 && " +
+                    'bun test test/listeners.test.ts test/ports.test.ts -t "migrate_req|own port"',
                 ),
                 env: { RACKU_TEST_LINUX_SETTINGS: "1" },
               },

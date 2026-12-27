@@ -120,6 +120,7 @@ import {
   type NeedLinkRequest,
   type NeedMembersRequest,
   QUEUE_LIMIT,
+  type Reservation,
   type ReserveAsk,
   SHARED_LISTENERS,
   SHARED_LOOP,
@@ -406,7 +407,7 @@ let malformedData = false;
 /** Requests to the main thread that wait for their answers, by id. */
 const asking = new Map<
   number,
-  { resolve: (value: unknown) => void; reject: (error: unknown) => void }
+  { resolve: (value: Reservation) => void; reject: (error: unknown) => void }
 >();
 let nextAsk = 1;
 /** The device's listeners. */
@@ -416,11 +417,13 @@ const listeners = new ListenerHost({
   ask,
   report: (reports) => post({ op: "listeners", listeners: reports }),
   log,
+  note,
   count(index, requests, webSockets) {
     Atomics.store(gauge, SHARED_LISTENERS + 2 * index, requests);
     Atomics.store(gauge, SHARED_LISTENERS + 2 * index + 1, webSockets);
   },
   wake: () => checkDrains(),
+  crash: () => process.exit(1),
 });
 const served = new Map<string, Map<string, ServedRpcMetrics>>();
 const emitted = new Map<string, Map<string, EmittedEventMetrics>>();
@@ -586,7 +589,7 @@ function endThread(): void {
 }
 
 /** Asks the main thread, which answers on the control port. */
-function ask(question: ReserveAsk): Promise<unknown> {
+function ask(question: ReserveAsk): Promise<Reservation> {
   const id = nextAsk++;
   return new Promise((resolve, reject) => {
     asking.set(id, { resolve, reject });
@@ -666,9 +669,9 @@ function handle(request: ControlRequest): unknown {
       early = undefined;
       return undefined;
     case "listen":
-      return listeners.listen();
+      return listeners.listen(request.listeners);
     case "unlisten":
-      return listeners.unlisten(request.code);
+      return listeners.unlisten(request.code, request.again === true);
     case "drain":
       return drain(request);
     case "hurry":

@@ -87,9 +87,9 @@ Every fault has a path that ends in a known state: a reset, a fallback to known-
 
 ### Panels as devices
 
-External connections are held by devices, which open listeners that the rack hands over across swaps with `reusePort`. So the HTTP panel can be replaced like any device, and a device can serve its own port without one.
+External connections are held by devices, which open listeners that the rack hands over across swaps. So the HTTP panel can be replaced like any device, and a device can serve its own port without one. The new instance listens before the old one stops, with `reusePort`, where no program of another user can share the port with them: on Linux, on macOS at one address, and on Windows at any address but `::`, where the rack guards the port with a socket of its own. Elsewhere, any user's program could take the listener's connections in that way, so the old listener stops first.
 
-**Cost:** the handover has limits: WebSockets on a swapped listener close and must reconnect, and a connection queued just as an old listener stops can be reset, as [Listeners](guides/listeners.md#swaps-and-faults) describes.
+**Cost:** the handover has limits: WebSockets on a swapped listener close and must reconnect, a connection queued just as an old listener stops can be reset, and where the old one stops first, connections are refused for a moment, up to about a tenth of a second as measured, as [Listeners](guides/listeners.md#swaps-and-faults) describes.
 
 ### No devices on the main thread
 

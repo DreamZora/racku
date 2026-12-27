@@ -47,6 +47,7 @@ import { basename, join, relative, resolve as resolvePath, sep } from "node:path
 import { pathToFileURL } from "node:url";
 import { Backplane, type Slot as BaseSlot, type EveryWiring } from "./backplane.ts";
 import { processId } from "./chassis/entries.ts";
+import { failedText } from "./chassis/windows.ts";
 import { type ConnectorInfo, isConnectorId } from "./connector.ts";
 import { alive, type Control, openControl } from "./control.ts";
 import type { CallOptions } from "./device.ts";
@@ -70,6 +71,7 @@ import {
   within,
 } from "./firmware.ts";
 import { CodeForms, type FilePaths } from "./forms.ts";
+import { PortGuards } from "./guard.ts";
 import { type Form, Instance, type InstanceHost, timedOut, type Wire } from "./instance.ts";
 import { consoleLogger, type LogEntry, type Logger } from "./log.ts";
 import { isLogLimit, LOG_LIMIT } from "./logbudget.ts";
@@ -107,16 +109,19 @@ import {
   placeHotplug,
   type RunningInstance,
 } from "./plan.ts";
+import { guardable, listenerPlatform, neighborOf, portOf, refusalOf, sharesPort } from "./ports.ts";
 import {
   type DataFromWorker,
   type Fru,
   type InheritedListener,
   type InjectedFault,
+  type ListenOrder,
   type LogNotice,
   type Marker,
   type MemberInfo,
   type NeedInfo,
   QUEUE_LIMIT,
+  type Reservation,
   type ReserveAsk,
   WATCHDOG_MIN,
 } from "./protocol.ts";
@@ -367,6 +372,13 @@ export interface RackHandle {
 
 const CRASH_WINDOW = 60_000;
 const CRASH_LIMIT = 3;
+/**
+ * How long the new instance of a hot swap that failed has to stop its listeners and answer the
+ * requests that it holds, in ms; one that answers at all does so within a turn of its event loop.
+ *
+ * @decision .agents/decisions/261226_221627-listener-handover.md#the-way-back
+ */
+const LAST_ANSWERS_MS = 1_000;
 
 /**
  * The window of the crash limit: 60 s, or four times the longest watchdog timeout if that is
@@ -654,6 +666,15 @@ class Rack implements InstanceHost {
    * @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
    */
   readonly #ports = new Map<string, Omit<InheritedListener, "held">[]>();
+  /** The guards of the devices' ports, on Windows, which stay while a device has no instance. */
+  readonly #guards = new PortGuards((device, port, failed) =>
+    this.#log(
+      "warn",
+      `the rack can't guard port ${port}: ${failedText(failed)}; a hot swap leaves it free for a moment, and any program can take it while nothing of the rack listens`,
+      { port },
+      device,
+    ),
+  );
   #phase: Phase = "starting";
   readonly #controlOption: StartOptions["control"];
   #control: Control | undefined;
@@ -839,7 +860,8 @@ class Rack implements InstanceHost {
    * instances of one device, as in a hot swap. An address that the instance reserved already,
    * by its hostname, declared port, and order, is refused too: the Worker host asks once for each
    * `serve()` call, each with an order of its own, so only code that took the instance's control
-   * port, by replacing built-ins of its Worker, can ask for one again.
+   * port, by replacing built-ins of its Worker, can ask for one again. So is a host name at which
+   * the system lets any user's program join, without anything that tells of it.
    *
    * A refusal holds the host name cut to 16,384 characters, in its message and in its
    * `data.listener`, since it goes back to the device's thread, which has the whole name; the
@@ -849,8 +871,9 @@ class Rack implements InstanceHost {
    * @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
    * @decision .agents/decisions/261210_222556-worker-channels.md#the-control-channel
    * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+   * @decision .agents/decisions/261226_221627-listener-handover.md#which-listeners-share-their-port
    */
-  onAsk(instance: Instance, ask: ReserveAsk): Promise<unknown> {
+  onAsk(instance: Instance, ask: ReserveAsk): Promise<Reservation> {
     const device = instance.slot;
     const { hostname, declared, ordinal, port } = ask;
     const host = cutMessage(hostname);
@@ -859,6 +882,11 @@ class Rack implements InstanceHost {
       a.hostname === hostname && a.declared === declared && a.ordinal === ordinal;
     if (this.#addresses.get(instance)?.some(same) === true) {
       const message = `${device}: ctx.serve: the instance asked twice for listener ${ordinal} of ${host}:${declared}`;
+      return Promise.reject(new RackError("RACK_HOOK_FAILED", message, { listener }));
+    }
+    const refusal = refusalOf(hostname, listenerPlatform());
+    if (refusal !== undefined) {
+      const message = `${device}: ctx.serve: ${refusal}`;
       return Promise.reject(new RackError("RACK_HOOK_FAILED", message, { listener }));
     }
     for (const [other, addresses] of this.#addresses) {
@@ -879,14 +907,15 @@ class Rack implements InstanceHost {
       // The thread holds its ports until it stops, even after its Worker is gone.
       void instance.closed.then(() => this.#addresses.delete(instance));
     }
-    addresses.push({ device, hostname, declared, ordinal, port });
+    addresses.push({ device, hostname, declared, ordinal, port, shared: false });
     // Kept for the device's later instances, which reserve the same address again.
     const ports = this.#ports.get(device) ?? [];
     const kept = ports.find(same);
     if (kept === undefined) ports.push({ hostname, declared, ordinal, port });
     else kept.port = port;
     this.#ports.set(device, ports);
-    return Promise.resolve(undefined);
+    const guarded = this.#guards.has(port) && !guardable(hostname, listenerPlatform());
+    return Promise.resolve({ guarded });
   }
 
   /**
@@ -896,17 +925,77 @@ class Rack implements InstanceHost {
    * @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
    */
   #inherited(device: string): InheritedListener[] {
-    return (this.#ports.get(device) ?? []).map((kept) => {
-      let held = false;
-      for (const instance of this.#addresses.keys()) {
-        if (instance.dead || instance.slot !== device) continue;
-        const port = String(kept.port);
-        if (instance.listenerReports.some((r) => r.listening && new URL(r.url).port === port)) {
-          held = true;
-        }
-      }
-      return { ...kept, held };
-    });
+    return (this.#ports.get(device) ?? []).map((kept) => ({
+      ...kept,
+      held: this.#listensAt(device, kept.port),
+    }));
+  }
+
+  /** Whether a running instance of a device listens on a port. */
+  #listensAt(device: string, port: number): boolean {
+    for (const instance of this.#addresses.keys()) {
+      if (!instance.dead && instance.slot === device && listensAt(instance, port)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Lets go of the guards of the ports that no device of the rack has any more, and forgets the
+   * ports of the devices that have left, as an operation, a reset, or a fallback ends: until then,
+   * an instance that starts can still be to reserve its ports, and a change can go back. A device
+   * has the ports of its instances, until their threads have stopped, and while it has none, as
+   * between two of them or once it is faulted, those that the rack keeps for its next one.
+   *
+   * @decision .agents/decisions/261226_221627-listener-handover.md#guards-on-windows
+   */
+  #freePorts(): void {
+    const ports = new Set<number>();
+    for (const addresses of this.#addresses.values()) {
+      for (const { port } of addresses) ports.add(port);
+    }
+    for (const [device, kept] of this.#ports) {
+      const slot = this.#slots.get(device);
+      if (slot === undefined) this.#ports.delete(device);
+      else if (slot.installed === null) for (const { port } of kept) ports.add(port);
+    }
+    this.#guards.keep(ports);
+  }
+
+  /** Removes the slot of a device that has no instance left, and what the rack keeps for one. */
+  #dropSlot(device: string): void {
+    this.#slots.delete(device);
+    this.#backplane.forget(device);
+    this.#ports.delete(device);
+  }
+
+  /**
+   * How those listeners of an instance bind that don't listen: with the port shared where no
+   * program of another user can join it, and alone elsewhere. A port on which nothing of the rack
+   * listens gets its guard first, or loses the one that would be in the way.
+   *
+   * @param other Another instance of the device, whose listeners may still have their ports: only
+   *   those bind then that can do so beside them.
+   * @decision .agents/decisions/261226_221627-listener-handover.md#which-listeners-share-their-port
+   */
+  #ordersFor(instance: Instance, other?: Instance): ListenOrder[] {
+    const platform = listenerPlatform();
+    const orders: ListenOrder[] = [];
+    for (const address of this.#addresses.get(instance) ?? []) {
+      const { device, hostname, port } = address;
+      if (listensAt(instance, port) !== false) continue;
+      const there =
+        other !== undefined && listensAt(other, port)
+          ? this.#addresses.get(other)?.find((each) => each.port === port)
+          : undefined;
+      const guarded =
+        there === undefined ? this.#guards.guard(device, hostname, port) : this.#guards.has(port);
+      const shared = sharesPort(hostname, platform, guarded);
+      if (there !== undefined && !(there.shared && shared)) continue;
+      address.shared = shared;
+      const neighbor = shared ? undefined : neighborOf(hostname, platform);
+      orders.push({ port, shared, ...(neighbor === undefined ? {} : { neighbor }) });
+    }
+    return orders;
   }
 
   /** Runs `powerOn`, handing the instance the listeners of the device's earlier instances. */
@@ -920,13 +1009,18 @@ class Rack implements InstanceHost {
    * Puts an instance's listeners into service: those that don't listen bind. Logs `listening`
    * for each, unless `quiet`, as in a hot swap, which logs the handover instead.
    *
+   * @param beside Another instance of the device that may listen: only those bind that can do so
+   *   beside its listeners.
    * @returns The URLs of the listeners that bound.
    * @throws RackError `RACK_HOOK_FAILED` when a bind fails, as when `activate` fails.
    * @decision .agents/decisions/261118_070617-panels-as-devices.md#when-listeners-listen
    */
-  async #listen(instance: Instance, quiet = false): Promise<string[]> {
-    if (instance.dead || instance.listenerReports.length === 0) return [];
-    const bound = (await instance.request({ op: "listen" }, this.#hookTimeout)) as string[];
+  async #listen(instance: Instance, quiet = false, beside?: Instance): Promise<string[]> {
+    if (instance.dead) return [];
+    const listeners = this.#ordersFor(instance, beside);
+    if (listeners.length === 0) return [];
+    const request = { op: "listen" as const, listeners };
+    const bound = (await instance.request(request, this.#hookTimeout)) as string[];
     if (!quiet) for (const url of bound) this.#log("info", "listening", { url }, instance.slot);
     return bound;
   }
@@ -936,25 +1030,39 @@ class Rack implements InstanceHost {
    * for the install get 503, and the WebSockets close with `code` once their messages in flight
    * are handled.
    *
-   * @param logClosed Log `listener closed` for each, as when no other instance takes it over.
+   * @param options `log` logs `listener closed` for each, as when no other instance takes it
+   *   over; `again` stops them only if they could listen again, as when the next instance fails;
+   *   `within` is how long the instance has to confirm the stop, `hookTimeout` by default; and
+   *   `late` asks an instance also when it hasn't told that one listens, as one that answered no
+   *   request to listen, which it can still carry out.
    * @returns The URLs of the listeners that stopped, or `undefined` when the instance didn't
-   *   confirm the stop within `hookTimeout`.
+   *   confirm the stop: it didn't answer in time, or failed on the way.
+   * @throws RackError `RACK_HOOK_FAILED` with `again`, when another program would keep one from
+   *   listening again; all of them listen on.
    * @decision .agents/decisions/261118_070617-panels-as-devices.md#when-listeners-listen
    */
   async #unlisten(
     instance: Instance,
     code: number,
-    logClosed: boolean,
+    options: { log?: boolean; again?: boolean; within?: number; late?: boolean } = {},
   ): Promise<string[] | undefined> {
-    if (instance.dead || !instance.listenerReports.some((r) => r.listening)) return [];
+    const { log = false, again = false, within = this.#hookTimeout, late = false } = options;
+    const { listenerReports: reports } = instance;
+    if (instance.dead || !reports.some((r) => late || r.listening)) return [];
     let stopped: string[];
     try {
-      stopped = (await instance.request({ op: "unlisten", code }, this.#hookTimeout)) as string[];
-    } catch {
-      // An instance that is gone took its listeners with it; one that didn't answer didn't stop.
-      return instance.dead ? [] : undefined;
+      const request = { op: "unlisten" as const, code, again };
+      stopped = (await instance.request(request, within)) as string[];
+    } catch (error) {
+      // An instance that is gone took its listeners with it.
+      if (instance.dead) return [];
+      // A refusal comes before any of them has stopped. Another failure, as of a `close` of the
+      // device's own on a WebSocket, can come after, and must not keep the caller from going on.
+      const refused = again && !timedOut(error) && asRackError(error).code === "RACK_HOOK_FAILED";
+      if (refused) throw error;
+      return undefined;
     }
-    if (logClosed) {
+    if (log) {
       for (const url of stopped) this.#log("info", "listener closed", { url }, instance.slot);
     }
     return stopped;
@@ -1304,6 +1412,7 @@ class Rack implements InstanceHost {
     this.#plan = undefined;
     this.#patch = this.#manifest.patch;
     this.#ports.clear();
+    this.#guards.clear();
     this.#forgetOutside();
   }
 
@@ -1974,8 +2083,7 @@ class Rack implements InstanceHost {
       const instance = slot.installed;
       slot.installed = null;
       if (instance !== null) await this.#end(instance, slot.name);
-      this.#slots.delete(slot.name);
-      this.#backplane.forget(slot.name);
+      this.#dropSlot(slot.name);
     }
   }
 
@@ -2383,6 +2491,7 @@ class Rack implements InstanceHost {
     }
     await this.#endAll(anew);
     this.#slots.clear();
+    this.#guards.clear();
     this.#phase = "stopped";
   }
 
@@ -2409,6 +2518,7 @@ class Rack implements InstanceHost {
     await this.#endAll();
     this.#slots.clear();
     this.#ports.clear();
+    this.#guards.clear();
     this.#phase = "stopped";
     this.#log("info", `rack ${this.#manifest.name} stopped`);
   }
@@ -3628,10 +3738,10 @@ class Rack implements InstanceHost {
 
   /**
    * Ends the start, an operation, a fallback, or a reset: wires the needs without a provider, moves
-   * the devices to where what runs fits, when it doesn't where they sit, and brings what their every
-   * needs reach up to date. A device whose replacement failed still needs what its old firmware
-   * does, one that a change left out can stay, and one that went back to earlier firmware can need
-   * another order.
+   * the devices to where what runs fits, when it doesn't where they sit, brings what their every
+   * needs reach up to date, and lets go of the ports that no device has any more. A device whose
+   * replacement failed still needs what its old firmware does, one that a change left out can stay,
+   * and one that went back to earlier firmware can need another order.
    *
    * @decision .agents/decisions/261223_010700-where-devices-sit.md#when-the-devices-move
    * @decision .agents/decisions/261121_065823-hot-plug-directories.md#every-needs
@@ -3642,6 +3752,7 @@ class Rack implements InstanceHost {
       await this.#wireUnserved();
       this.#moveToFit();
     }
+    this.#freePorts();
     const synced = this.#syncEvery();
     this.#backplane.settled();
     await synced;
@@ -4443,7 +4554,7 @@ class Rack implements InstanceHost {
     }
     // Its listeners leave service with its calls held; nothing listens until the next instance.
     // @decision .agents/decisions/261118_070617-panels-as-devices.md#cold-swaps-restarts-and-resets
-    await this.#unlisten(old, 1012, true);
+    await this.#unlisten(old, 1012, { log: true });
     const alive = !old.dead;
     const saved = await this.#powerDown(old, markers, takeSnapshot);
     fill(slot, null);
@@ -4681,17 +4792,29 @@ class Rack implements InstanceHost {
     let switched = false;
     let unconfirmed = false;
     /**
-     * Binds the new instance's listeners while the slot is held, then stops the old ones: make
-     * before break, with reusePort. A bind that fails fails the swap while the old ones listen.
+     * Waits until an old instance that has died meanwhile, as by a watchdog's bite, holds its ports
+     * no more, which it does until its thread has stopped.
      *
-     * @decision .agents/decisions/261118_070617-panels-as-devices.md#hot-swaps
+     * @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
+     */
+    const untilGone = async () => {
+      if (!old?.dead || (await this.#end(old, slot.name))) return;
+      const stuck = this.#stuckDevice(slot.name) as Stuck;
+      throw new RackError("RACK_SWAP_REJECTED", this.#stuckMessage(slot.name, stuck));
+    };
+    /**
+     * Binds the new instance's listeners while the slot is held, then stops the old ones: make
+     * before break, where the two share a port. A bind that fails then fails the swap while the
+     * old ones listen. The other listeners bind once the old ones have stopped.
+     *
+     * @decision .agents/decisions/261226_221627-listener-handover.md#the-switch-in-a-hot-swap
      */
     const switchListeners = async (next: Instance) => {
-      const bound = await this.#listen(next, true);
+      const bound = await this.#listen(next, true, old ?? undefined);
       let stopped: string[] = [];
       if (old !== null && !old.dead) {
+        const confirmed = await this.#unlisten(old, 1012, { again: true });
         switched = true;
-        const confirmed = await this.#unlisten(old, 1012, false);
         if (confirmed === undefined) {
           unconfirmed = true;
           throw new RackError(
@@ -4701,6 +4824,8 @@ class Rack implements InstanceHost {
         }
         stopped = confirmed;
       }
+      if (silent(next)) await untilGone();
+      bound.push(...(await this.#listen(next, true)));
       handover = { bound, stopped };
     };
     try {
@@ -4714,6 +4839,8 @@ class Rack implements InstanceHost {
       this.#checkFit(wired);
       // A standby instance can call its needs from powerOn on; events reach it once installed.
       await this.#backplane.connect(neo);
+      // It checks the ports at which no instance of the device listens.
+      await untilGone();
       await this.#powerOnHook(neo);
       neo.poweredOn = true;
       await neo.hook("selfTest", this.#hookTimeout);
@@ -4759,29 +4886,45 @@ class Rack implements InstanceHost {
       this.#checkFit(wired);
     } catch (error) {
       // A switch goes back: the old instance listens again while the new one still holds the
-      // ports, then the new one answers the requests it held with 503.
-      // @decision .agents/decisions/261118_070617-panels-as-devices.md#hot-swaps
+      // ports, then the new one answers the requests it held with 503. Those of the old
+      // instance's listeners that can't bind beside the new one's wait until these have stopped.
+      // @decision .agents/decisions/261226_221627-listener-handover.md#the-way-back
       let lost: RackError | undefined;
-      if (unconfirmed && old !== null) {
-        lost = new RackError(
-          "RACK_DEVICE_FAULT",
-          `${slot.name}: the old instance did not confirm within ${this.#hookTimeout} ms that its listeners stopped`,
-        );
-      } else if (switched && old !== null && !old.dead) {
+      const listenAgain = async (beside?: Instance) => {
+        if (!switched || lost !== undefined || old === null) return;
         try {
-          await this.#listen(old, true);
+          await this.#listen(old, true, beside);
         } catch (relisten) {
+          // What can't bind beside the new instance's listeners tries again once those are gone.
+          if (beside !== undefined) return;
           // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
           lost = new RackError(
             "RACK_DEVICE_FAULT",
             `${slot.name}: the old instance did not listen again: ${cutMessage(asRackError(relisten).message)}`,
           );
         }
+      };
+      if (unconfirmed && old !== null) {
+        lost = new RackError(
+          "RACK_DEVICE_FAULT",
+          `${slot.name}: the old instance did not confirm within ${this.#hookTimeout} ms that its listeners stopped`,
+        );
       }
-      if (neo !== undefined) await this.#unlisten(neo, 1012, false);
+      if (neo !== undefined) await listenAgain(neo);
+      // One that blocks its thread doesn't answer, and clients wait meanwhile.
+      const within = Math.min(LAST_ANSWERS_MS, this.#hookTimeout);
+      const quiet = neo && (await this.#unlisten(neo, 1012, { within, late: switched }));
+      // A new instance that crashed, or didn't confirm the stop, holds its ports until its thread
+      // has stopped.
+      const holding = quiet === undefined || neo?.dead === true;
       // The new instance goes at once, but the wait for its thread comes after the old instance
-      // serves again, so that a stuck new instance doesn't keep the old one waiting.
+      // serves again, so that a stuck new instance doesn't keep the old one waiting. Only when a
+      // listener of the old one can't bind meanwhile does that wait come first.
       const neoStopped = neo === undefined ? Promise.resolve(true) : this.#end(neo, slot.name);
+      if (switched && old !== null && !old.dead && silent(old)) {
+        if (holding) await neoStopped;
+        await listenAgain();
+      }
       const failure = asRackError(error);
       // An old instance that began to deactivate activates again, which also has its watchdogs
       // watch it again. One that didn't answer deactivate, or doesn't activate again, can't keep
@@ -5073,9 +5216,7 @@ class Rack implements InstanceHost {
     await this.#stopping(name);
     const stuck = this.#stuckDevice(name);
     if (stuck !== undefined) throw jammed(stuck);
-    this.#slots.delete(name);
-    this.#backplane.forget(name);
-    this.#ports.delete(name);
+    this.#dropSlot(name);
     this.#emit({ type: "swap", device: name, action: "unplug", mode: "unplug", from, to: null });
     this.#log("info", `${name} unplugged`);
   }
@@ -5853,7 +5994,7 @@ class Rack implements InstanceHost {
     // An unplug and stop() take the listeners out of service as the power-down starts; after a
     // hot swap or for a cold replacement, they are out already.
     // @decision .agents/decisions/261118_070617-panels-as-devices.md#when-listeners-listen
-    await this.#unlisten(instance, 1001, true);
+    await this.#unlisten(instance, 1001, { log: true });
     const silent = () =>
       this.#backplane.fail(
         instance,
@@ -5986,6 +6127,7 @@ class Rack implements InstanceHost {
     }
     void instance.closed.then(() => {
       if (!this.#stuck.delete(instance)) return;
+      void this.#serialize(async () => this.#freePorts());
       if (stuck.form === "chassis") {
         this.#log("info", `${what}: the stuck process of firmware ${stuck.firmware} ended`, {
           ...(stuck.pid === undefined ? {} : { pid: stuck.pid }),
@@ -6948,6 +7090,8 @@ interface Ending {
 /** A listener's address in the rack's table, and the device whose instance reserved it. */
 interface Address extends Omit<InheritedListener, "held"> {
   device: string;
+  /** Whether its listener shares the port, as the rack last had it bind. */
+  shared: boolean;
 }
 
 /**
@@ -7654,6 +7798,16 @@ function wasBelow(
 /** Whether a device is being unplugged, or was: a device that is to leave serves until then. */
 function gone(slot: Slot): boolean {
   return slot.removed && !slot.leaving;
+}
+
+/** Whether an instance has listeners that don't listen. */
+function silent(instance: Instance): boolean {
+  return instance.listenerReports.some((report) => !report.listening);
+}
+
+/** Whether an instance listens on a port, or `undefined` when none of its listeners has it. */
+function listensAt(instance: Instance, port: number): boolean | undefined {
+  return instance.listenerReports.find(({ url }) => portOf(url) === port)?.listening;
 }
 
 /** Gives a slot an instance, or takes its, and notes when the device goes down or comes back. */

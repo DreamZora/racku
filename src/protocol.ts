@@ -107,7 +107,10 @@ export interface InheritedListener {
   ordinal: number;
   /** The port it got. */
   port: number;
-  /** An instance of the device listens on it now, so no check for other processes runs. */
+  /**
+   * An instance of the device listens on that port now, at whatever host name, so no check for
+   * other processes runs.
+   */
   held: boolean;
 }
 
@@ -129,6 +132,17 @@ export interface ReserveAsk {
   ordinal: number;
   /** The port it gets. */
   port: number;
+}
+
+/** What the main thread answers a {@link ReserveAsk} with. */
+export interface Reservation {
+  /**
+   * The rack guards the port, and this listener can't bind beside the guard, which goes as it
+   * binds: a check of the port would find the guard until then.
+   *
+   * @decision .agents/decisions/261226_221627-listener-handover.md#guards-on-windows
+   */
+  guarded: boolean;
 }
 
 /** A need in FRU data: its connector, and whether it owns a copy of its provider. */
@@ -236,14 +250,36 @@ export interface HookRequest {
 }
 
 /**
- * Main thread to Worker: the instance goes into service; its listeners that don't listen bind.
- * The reply is the URLs of the ones that bound.
+ * Where a program listens that has joined the port of a listener which binds alone: at `::`, which
+ * a bind for IPv6 only finds, or at every address, which a bind at any one of `127.0.0.0/8` finds.
+ */
+export type Neighbor = "::" | "127.0.0.0/8";
+
+/**
+ * How an instance binds one of its listeners, which the rack decides, since it knows the system and
+ * which ports it guards.
+ *
+ * @decision .agents/decisions/261226_221627-listener-handover.md#which-listeners-share-their-port
+ */
+export interface ListenOrder {
+  /** The listener's port, which no other listener of the instance has. */
+  port: number;
+  /** With `reusePort`, so that a listener of another instance of the device can have it too. */
+  shared: boolean;
+  /** For one that binds alone, where a program would be that keeps it from binding again. */
+  neighbor?: Neighbor;
+}
+
+/**
+ * Main thread to Worker: the instance goes into service, and binds the listeners that the request
+ * names. The reply is the URLs of the ones that bound.
  *
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#when-listeners-listen
  */
 export interface ListenRequest {
   id: number;
   op: "listen";
+  listeners: ListenOrder[];
 }
 
 /**
@@ -254,6 +290,8 @@ export interface UnlistenRequest {
   id: number;
   op: "unlisten";
   code: number;
+  /** Refuse, and listen on, when another program would keep the instance from listening again. */
+  again?: boolean;
 }
 
 /**
@@ -643,7 +681,7 @@ export interface AskNotice {
 
 /** Main thread to Worker: the answer to an {@link AskNotice}. */
 export type AnswerMessage =
-  | { op: "answer"; id: number; ok: true; value: unknown }
+  | { op: "answer"; id: number; ok: true; value: Reservation }
   | { op: "answer"; id: number; ok: false; error: WireError };
 
 /** Worker to main thread: what the instance's listeners are now. */

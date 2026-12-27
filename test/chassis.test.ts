@@ -290,7 +290,7 @@ async function chassisTaker(): Promise<{ instance: Instance; logs: LogNotice[] }
     onLog: (_instance, notice) => logs.push(notice),
     onExit: () => {},
     onBite: () => {},
-    onAsk: () => Promise.resolve(undefined),
+    onAsk: () => Promise.resolve({ guarded: false }),
   };
   const instance = new Instance(firmware, "taker", host, "chassis");
   try {

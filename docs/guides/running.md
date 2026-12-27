@@ -52,7 +52,7 @@ import manifest from "./rack.ts";
 
 const running = await start(manifest, { baseDir: import.meta.dir });
 await running.call("greeter.greeter", "greet", { name: "Ada" }); // "Hello, Ada"
-await fetch("http://localhost:3000/greet?name=Grace").then((r) => r.text()); // "Hello, Grace"
+await fetch("http://127.0.0.1:3000/greet?name=Grace").then((r) => r.text()); // "Hello, Grace"
 await running.stop();
 ```
 
@@ -166,5 +166,6 @@ racku runs on Windows as it does on Linux and macOS, with these differences:
 - **Stopping.** Ctrl-C and Ctrl-Break stop `rack start` and `rack dev` in order, as `rack ctl stop` does. Windows has no `SIGTERM`. A process ended from outside, such as by Task Manager or `taskkill /F`, ends at once, as with `SIGKILL` elsewhere. Closing its console window ends the rack without an orderly shutdown, as a hangup does elsewhere.
 - **The management endpoint** listens on loopback TCP with a token, since Windows has no Unix sockets. See [Managing a running rack](managing.md).
 - **The control file.** Windows has no file modes: the control file is as private as `%LOCALAPPDATA%`, the local application data folder of your user profile.
+- **The ports of listeners.** The rack guards the port of each listener with a socket of its own, which takes no connections, so no program of another user can take the port, also while the device restarts. It can't for a listener at `::`, whose hot swaps refuse connections for a moment, up to about 25 ms as measured. See [Other programs and the port](listeners.md#other-programs-and-the-port).
 - **Paths.** The rack reports paths with `\`, such as `source` in `status()`. Manifests may write relative paths with `/` on every system.
 - **`chassis` devices.** Every program that such a device starts ends with its instance, those started `detached` included, as [The processes of chassis devices](#the-processes-of-chassis-devices) says. Windows has no signals, so the report of a crash in native code gives the exit code of the process, in hexadecimal above 255, such as `0xC0000005`.

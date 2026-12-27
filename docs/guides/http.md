@@ -208,7 +208,7 @@ In a hot swap, the rooms move to the new instance with the list, when `snapshot`
 
 With `tls`, the panel serves HTTPS and WSS, and a pair that doesn't load fails its `powerOn`.
 
-- Every `certificateCheck` seconds, the panel reads the files again. A pair that changed and loads replaces the old one without a restart: new connections get it, and connections opened before keep working. With SNI, each pair is checked on its own, and unknown names get the first.
+- Every `certificateCheck` seconds, the panel reads the files again. A pair that changed and loads replaces the old one without a restart: new connections get it, and connections opened before keep working. Where a hot swap [stops the old listener first](listeners.md#other-programs-and-the-port), so does this change, and connections are refused for a moment; when another program would keep the panel from listening again, the old pair stays, and the panel tries again at each check. With SNI, each pair is checked on its own, and unknown names get the first.
 - A pair that changed and doesn't load, such as a key that doesn't match its certificate, leaves the old pair serving. If it still doesn't load at the next check, the log has an error, `certificates rejected`, once until its files change again. So a renewal that writes the certificate and then the key loads at the check after the second write, without an error.
 - Tools that renew certificates should write each file under a temporary name and rename it, so that the panel never reads half a file.
 - `status()` shows each certificate's subject and expiry, `notAfter`, in the entry of the panel's listener.

@@ -186,7 +186,9 @@ The rack's entries that a program or an operator may look for:
 | `listener handed over` | info | A hot swap moved a listener to the new instance. | `url` |
 | `listener closed` | info | A listener stopped for good. | `url` |
 | `certificates replaced` | info | A listener took new certificates. | |
-| `certificates rejected` | error | Changed certificates didn't load at the HTTP panel's second check; the old ones stay. | |
+| `certificates rejected` | error | Changed certificates didn't load, at the HTTP panel's second check, or another program would keep the listener from listening again; the old ones stay. | |
+| `<url> lost its port while its certificates changed: <reason>` | error | Another program took the port of a listener that stops before it listens with new certificates, as [Other programs and the port](../guides/listeners.md#other-programs-and-the-port) describes. The device crashes. | |
+| `the rack can't guard port <port>: <reason>; a hot swap leaves it free for a moment, and any program can take it while nothing of the rack listens` | warn | On Windows, the rack couldn't take the socket that keeps other users' programs off the port of a listener, as [Other programs and the port](../guides/listeners.md#other-programs-and-the-port) describes. It tries again whenever that listener is to listen. | `port` |
 | `<device> powered on`, `<device> powered off` | info | A device started, or stopped. | `firmware` |
 | `<device> swapped` | info | A hot swap installed a new instance of the device. | |
 | `<device> crashed: <detail>` | error | A device crashed. | |

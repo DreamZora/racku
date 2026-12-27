@@ -4,10 +4,11 @@
  *
  * A device declares its listeners in `powerOn`. The host checks their options and certificates
  * and reserves their addresses with the rack, but binds them only when the rack puts the
- * instance into service, always with `reusePort`, so that a new instance can bind before the
- * old one stops. Requests that arrive before the instance is installed wait here. When the
- * instance leaves service, its servers stop listening, and its WebSockets close once the
- * messages in flight on them have been handled.
+ * instance into service, and as the rack says: with `reusePort` where no program of another user
+ * can join the port, so that a new instance can bind before the old one stops, and alone
+ * elsewhere, once the old one has stopped. Requests that arrive before the instance is installed
+ * wait here. When the instance leaves service, its servers stop listening, and its WebSockets
+ * close once the messages in flight on them have been handled.
  *
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#listeners
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#defaults-and-bounds
@@ -29,11 +30,15 @@ import {
   toWireError,
   type WireError,
 } from "./errors.ts";
+import { normalHost } from "./ports.ts";
 import {
   type CertificateInfo,
   type InheritedListener,
   LISTENER_LIMIT,
   type ListenerReport,
+  type ListenOrder,
+  type Neighbor,
+  type Reservation,
   type ReserveAsk,
 } from "./protocol.ts";
 import type { ReportedError } from "./reports.ts";
@@ -190,9 +195,13 @@ export interface Listener<T = unknown> {
   reload(handlers: ListenerHandlers<T>): void;
   /**
    * Replaces the certificates: a second server with the new ones takes over the address, and
-   * the connections opened under the old ones keep working.
+   * the connections opened under the old ones keep working. Where the listener doesn't share its
+   * port, as on macOS at `0.0.0.0` and `::`, the first server stops before the second one listens,
+   * and connections are refused for a moment.
    *
-   * @throws RackError `RACK_INVALID_CONFIG` when the certificates don't load; the old ones stay.
+   * @throws RackError `RACK_INVALID_CONFIG` when the certificates don't load, and
+   *   `RACK_HOOK_FAILED` when another program has the port too and would keep the second server
+   *   from listening; the old ones stay.
    */
   setTls(tls: ListenerTls | ListenerTls[]): Promise<void>;
 }
@@ -348,6 +357,10 @@ interface State {
   readonly declared: number;
   readonly ordinal: number;
   readonly port: number;
+  /** Whether it shares its port, as the rack last had it bind. */
+  shared: boolean;
+  /** For one that binds alone, where a program would be that keeps it from binding again. */
+  neighbor: Neighbor | undefined;
   readonly url: URL;
   readonly limits: Limits;
   readonly allowed: ReadonlySet<string> | undefined;
@@ -401,10 +414,12 @@ export interface ListenerHostOptions {
   /** The most requests that may wait for the install, per listener: the rack's `queueLimit`. */
   queueLimit: () => number;
   /** Asks the rack's main thread; rejects with the `RackError` it answers with. */
-  ask: (ask: ReserveAsk) => Promise<unknown>;
+  ask: (ask: ReserveAsk) => Promise<Reservation>;
   /** Tells the main thread what the listeners are now. */
   report: (listeners: ListenerReport[]) => void;
   log: (level: LogLevel, message: string, data?: unknown) => void;
+  /** Logs an entry whatever the instance logged before, such as why it is about to crash. */
+  note: (level: LogLevel, message: string, data?: unknown) => void;
   /** Writes a listener's counters into the memory the main thread reads for `status()`. */
   count: (index: number, requests: number, webSockets: number) => void;
   /** Called when requests or messages finish, so that drains can resolve. */
@@ -414,6 +429,8 @@ export interface ListenerHostOptions {
    * {@link checkBind} does, which is the default; tests give one that returns the ports they pick.
    */
   probe?: (hostname: string, port: number, listener: string) => Promise<number>;
+  /** Ends the instance as a crash: a listener lost its port while it changed servers. */
+  crash: () => void;
 }
 
 function invalid(message: string, data?: unknown): RackError {
@@ -457,23 +474,6 @@ export function errorEntryData(url: string, error: unknown): { url: string; erro
 
 function isFunction(value: unknown): value is (...args: never[]) => unknown {
   return typeof value === "function";
-}
-
-/**
- * A listener's host name as Bun normalizes it in the listener's URL, without brackets: `127.1`
- * gives `127.0.0.1`, and `0:0:0:0:0:0:0:1` gives `::1`. A name that no URL takes stays as it is,
- * in lower case.
- */
-function normalHost(hostname: string): string {
-  const bracketed =
-    hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
-  try {
-    const host = new URL(`http://${bracketed}/`).hostname;
-    return host.startsWith("[") ? host.slice(1, -1) : host;
-  } catch {
-    // Not a host name that a URL takes; Bun's bind reports it.
-    return hostname.toLowerCase();
-  }
 }
 
 /**
@@ -654,12 +654,7 @@ export function describePairs(pairs: Pair[] | undefined): CertificateInfo[] {
 export async function checkPairs(pairs: Pair[]): Promise<void> {
   let server: Bun.Server<unknown>;
   try {
-    server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      tls: bunTls(pairs),
-      fetch: () => new Response(null, { status: 503 }),
-    });
+    server = Bun.serve({ hostname: "127.0.0.1", port: 0, tls: bunTls(pairs), ...ALONE });
   } catch (error) {
     throw invalid(`the certificates don't load: ${toWireError(error).message}`);
   }
@@ -724,6 +719,19 @@ function seconds(
   return value as number;
 }
 
+/** What a bind that failed says of the port: the system's code, and that a program has the port. */
+function bindFailure(error: unknown): { cause: string; holder?: string } {
+  const { code } = error as { code?: unknown };
+  const cause = typeof code === "string" ? code : "EADDRNOTAVAIL";
+  return cause === "EADDRINUSE" ? { cause, holder: "another process" } : { cause };
+}
+
+/**
+ * The options of a server that binds alone, and only for a moment. Bun shares the port of one that
+ * doesn't say when `NODE_UNIQUE_ID` is set, as for the workers of `node:cluster`.
+ */
+const ALONE = { reusePort: false, fetch: () => new Response(null, { status: 503 }) };
+
 /**
  * Binds a port without `reusePort` and closes it at once: a check that no other process holds
  * the address, which also picks the port for port 0.
@@ -734,20 +742,32 @@ function seconds(
 async function checkBind(hostname: string, port: number, listener: string): Promise<number> {
   let server: Bun.Server<unknown>;
   try {
-    server = Bun.serve({ hostname, port, fetch: () => new Response(null, { status: 503 }) });
+    server = Bun.serve({ hostname, port, ...ALONE });
   } catch (error) {
-    const code = (error as { code?: unknown }).code;
-    const cause = typeof code === "string" ? code : "EADDRNOTAVAIL";
-    const holder = cause === "EADDRINUSE" ? { holder: "another process" } : {};
     throw new RackError(
       "RACK_HOOK_FAILED",
       `ctx.serve: ${listener} can't be reserved: ${toWireError(error).message}`,
-      { listener, cause, ...holder },
+      { listener, ...bindFailure(error) },
     );
   }
   const actual = server.port as number;
   await server.stop(true);
   return actual;
+}
+
+/**
+ * An address of `127.0.0.0/8`, all of which Windows has, other than the listener's own, which can
+ * be written as an IPv6 one too. It is another one each time, so that no program can sit at it and
+ * make every check fail.
+ *
+ * @param own The listener's host name, as {@link normalHost} gives it.
+ */
+function loopbackBut(own: string): string {
+  const some = () => 1 + Math.floor(Math.random() * 254);
+  for (;;) {
+    const address = `127.${some()}.${some()}.${some()}`;
+    if (address !== own && normalHost(`::ffff:${address}`) !== own) return address;
+  }
 }
 
 /** The listeners of one instance. */
@@ -917,11 +937,14 @@ export class ListenerHost {
       const reserve = () =>
         this.#options.ask({ kind: "reserve", hostname, declared, ordinal, port });
       // A port the rack knows is reserved first, so that a device that holds it is named.
-      if (port !== 0) await reserve();
-      // An instance of the device that holds the port listens with reusePort; any other holder
-      // makes a bind without it fail. Port 0 is checked first, since the check picks the port.
+      const guarded = port !== 0 && (await reserve()).guarded;
+      // An instance of the device that holds the port gives it up at the switch, and the rack a
+      // guard that is in the way as the listener binds; any other holder makes a bind without
+      // reusePort fail. Port 0 is checked first, since the check picks the port.
+      const held =
+        guarded || this.#inherited.some((earlier) => earlier.held && earlier.port === port);
       if (port === 0) port = await this.#freePort(claim, listener);
-      else if (inherited?.held !== true) port = await this.#probe(hostname, port, listener);
+      else if (!held) port = await this.#probe(hostname, port, listener);
       if (declared === 0 && inherited === undefined) await reserve();
       const protocol = pairs === undefined ? "http" : "https";
       const host = hostname.includes(":") ? `[${hostname}]` : hostname;
@@ -931,6 +954,8 @@ export class ListenerHost {
         declared,
         ordinal,
         port,
+        shared: false,
+        neighbor: undefined,
         url: new URL(`${protocol}://${host}:${port}/`),
         limits,
         allowed,
@@ -1026,39 +1051,42 @@ export class ListenerHost {
   }
 
   /**
-   * The rack puts the instance into service: every listener that doesn't listen binds, with
-   * `reusePort`, and its paused WebSockets read again.
+   * The rack puts the instance into service: the listeners that it orders bind, and their paused
+   * WebSockets read again.
    *
+   * @param orders Which bind, and how; one that listens already stays as it is.
    * @returns The URLs of the listeners that bound.
-   * @throws RackError `RACK_HOOK_FAILED` when a bind fails; listeners bound before it stay.
+   * @throws RackError `RACK_HOOK_FAILED` when a bind fails; those that bound before it listen, and
+   *   the rack has their reports.
    */
-  listen(): string[] {
+  listen(orders: readonly ListenOrder[]): string[] {
     const bound: string[] = [];
-    for (const state of this.#states) {
-      if (state.listening) continue;
-      let server: Bun.Server<unknown>;
-      try {
-        server = this.#bind(state, state.pairs);
-      } catch (error) {
-        const listener = `${state.hostname}:${state.port}`;
-        throw new RackError(
-          "RACK_HOOK_FAILED",
-          `${this.#options.name()}: ${listener} did not bind: ${toWireError(error).message}`,
-          { listener, cause: toWireError(error).message },
-        );
+    try {
+      for (const state of this.#states) {
+        const order = orders.find((each) => each.port === state.port);
+        if (order === undefined || state.listening) continue;
+        state.shared = order.shared;
+        state.neighbor = order.neighbor;
+        let server: Bun.Server<unknown>;
+        try {
+          server = this.#bind(state, state.pairs);
+        } catch (error) {
+          throw this.#didNotBind(state, error);
+        }
+        state.servers.unshift(server);
+        state.listening = true;
+        state.closing = undefined;
+        for (const ws of state.sockets.keys()) ws.resume();
+        bound.push(state.url.href);
       }
-      state.servers.unshift(server);
-      state.listening = true;
-      state.closing = undefined;
-      for (const ws of state.sockets.keys()) ws.resume();
-      bound.push(state.url.href);
+    } finally {
+      if (bound.length > 0) {
+        // An instance that listens again after a failed swap goes on with its own state.
+        if (this.#requests === "refused") this.#requests = "go";
+        this.#startTicker();
+        this.#report();
+      }
     }
-    if (bound.length > 0) {
-      // An instance that listens again after a failed swap goes on with its own state.
-      if (this.#requests === "refused") this.#requests = "go";
-      this.#startTicker();
-    }
-    this.#report();
     return bound;
   }
 
@@ -1068,10 +1096,14 @@ export class ListenerHost {
    * flight have been handled. Requests that still come, on connections taken before, go to the
    * device until {@link refuse}.
    *
+   * @param again Stop only if every listener could bind again, as when the next instance fails.
    * @returns The URLs of the listeners that stopped, once Bun has written the 503s. The rack can
    *   end the instance as soon as it has them.
+   * @throws RackError `RACK_HOOK_FAILED` with `again`, when another program would keep one from
+   *   binding again; all of them listen on.
    */
-  async unlisten(code: number): Promise<string[]> {
+  async unlisten(code: number, again = false): Promise<string[]> {
+    if (again) for (const state of this.#states) if (state.listening) this.#checkAgain(state);
     const stopped: string[] = [];
     let refused = false;
     if (this.#requests === "wait") this.#requests = "refused";
@@ -1111,6 +1143,39 @@ export class ListenerHost {
    */
   refuse(): void {
     if (!this.#states.some((state) => state.listening)) this.#requests = "refused";
+  }
+
+  /**
+   * Checks that a listener which binds alone could bind again once it has stopped: that no program
+   * has joined its port meanwhile. Only a program that comes in between then takes the port.
+   *
+   * @throws RackError `RACK_HOOK_FAILED` when one has.
+   */
+  #checkAgain({ hostname, port, shared, neighbor }: State): void {
+    if (shared || neighbor === undefined) return;
+    const listener = `${hostname}:${port}`;
+    const where = neighbor === "127.0.0.0/8" ? loopbackBut(normalHost(hostname)) : neighbor;
+    try {
+      void Bun.serve({ hostname: where, ipv6Only: where === "::", port, ...ALONE }).stop(true);
+    } catch (error) {
+      const failure = bindFailure(error);
+      // Any other error says nothing of the port, such as that the system has no IPv6.
+      if (failure.holder === undefined) return;
+      throw new RackError(
+        "RACK_HOOK_FAILED",
+        `${this.#options.name()}: another process listens on port ${port} beside ${listener}, and could keep it from listening again; end that process, or move the listener with a restart`,
+        { listener, ...failure },
+      );
+    }
+  }
+
+  #didNotBind({ hostname, port }: State, error: unknown): RackError {
+    const listener = `${hostname}:${port}`;
+    return new RackError(
+      "RACK_HOOK_FAILED",
+      `${this.#options.name()}: ${listener} did not bind: ${toWireError(error).message}`,
+      { listener, ...bindFailure(error) },
+    );
   }
 
   /** Has a server listen no more, and counts it until all its connections have closed. */
@@ -1166,7 +1231,7 @@ export class ListenerHost {
     const options = {
       hostname: state.hostname,
       port: state.port,
-      reusePort: true,
+      reusePort: state.shared,
       maxRequestBodySize: state.limits.maxRequestBodySize,
       idleTimeout: state.limits.idleTimeout,
       ...(pairs === undefined ? {} : { tls: bunTls(pairs) }),
@@ -1401,19 +1466,37 @@ export class ListenerHost {
     let pairs: Pair[];
     try {
       pairs = await readPairs(tls);
+      // Where the second server can bind only once the first has stopped, that one goes on until
+      // the pairs have loaded.
+      if (!state.shared || !state.listening) await checkPairs(pairs);
       if (!state.listening) {
         // Not bound yet: the pairs take effect when it binds.
-        await checkPairs(pairs);
         state.pairs = pairs;
         state.certificates = describePairs(pairs);
         this.#report();
         return;
       }
+      this.#checkAgain(state);
       const [current, ...older] = state.servers;
       for (const server of older) this.#closeServer(state, server);
-      const next = this.#bind(state, pairs);
+      if (!state.shared) void current?.stop();
+      let next: Bun.Server<unknown>;
+      try {
+        next = this.#bind(state, pairs);
+      } catch (error) {
+        // The pairs loaded, so another process took the port, and nothing of the device listens.
+        if (!state.shared) {
+          const { message } = toWireError(error);
+          this.#options.note(
+            "error",
+            `${where} lost its port while its certificates changed: ${message}`,
+          );
+          this.#options.crash();
+        }
+        throw bindFailure(error).holder === undefined ? error : this.#didNotBind(state, error);
+      }
       state.servers = [next, ...(current === undefined ? [] : [current])];
-      if (current !== undefined) void current.stop();
+      if (state.shared) void current?.stop();
     } catch (error) {
       const failure =
         error instanceof RackError
@@ -1422,7 +1505,10 @@ export class ListenerHost {
       // @decision .agents/decisions/261210_222701-error-data-in-reports.md#where-the-reported-form-applies
       // @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
       this.#options.log("error", "certificates rejected", errorEntryData(where, failure));
-      throw failure.code === "RACK_INVALID_CONFIG" ? failure : invalid(failure.message);
+      const { code, message } = failure;
+      throw code === "RACK_INVALID_CONFIG" || code === "RACK_HOOK_FAILED"
+        ? failure
+        : invalid(message);
     }
     state.pairs = pairs;
     state.certificates = describePairs(pairs);

@@ -29,7 +29,10 @@ const ROOT = join(import.meta.dir, "..");
 
 /**
  * The set: the suites of the nine kinds that the chassis decision names, the file of the checks of
- * a device's control channel, and the file of the worker-channels decision's checks.
+ * a device's control channel, the file of the worker-channels decision's checks, and the file of
+ * the ports of listeners.
+ *
+ * @decision .agents/decisions/261226_221627-listener-handover.md#tests
  */
 export const SET: readonly string[] = [
   "test/swap.test.ts",
@@ -44,6 +47,7 @@ export const SET: readonly string[] = [
   "test/streams.test.ts",
   "test/backlogs.test.ts",
   "test/listeners.test.ts",
+  "test/ports.test.ts",
   "test/watchdog.test.ts",
   "test/metrics.test.ts",
   "test/http-panel.test.ts",

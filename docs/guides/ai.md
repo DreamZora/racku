@@ -542,9 +542,9 @@ export default rack("gateway", {
 An OpenAI client then talks to the rack, and anyone can ask the assistant:
 
 ```sh
-curl -s localhost:3000/v1/chat/completions -H 'content-type: application/json' \
+curl -s 127.0.0.1:3000/v1/chat/completions -H 'content-type: application/json' \
   -d '{"messages":[{"role":"user","content":"Hello"}]}'
-curl -s localhost:3000/v1/agent -d '{"input":"What time is it?"}'
+curl -s 127.0.0.1:3000/v1/agent -d '{"input":"What time is it?"}'
 ```
 
 The AI device, the gateway, and the assistant are separate devices, so each can be replaced while the rack runs. The AI device holds no setting, so a new version of it loses nothing, and the others don't change; the gateway and the assistant hold their settings, so another vendor, or another key, is another setting in their configurations, or a client's `use()` while they run.

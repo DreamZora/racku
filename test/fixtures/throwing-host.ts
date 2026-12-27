@@ -33,7 +33,7 @@ async function run(): Promise<void> {
     onLog: () => {},
     onExit: () => {},
     onBite: () => {},
-    onAsk: () => Promise.resolve(undefined),
+    onAsk: () => Promise.resolve({ guarded: false }),
   };
   const instance = new Instance(firmware, "taker", host);
   try {
