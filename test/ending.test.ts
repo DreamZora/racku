@@ -491,7 +491,8 @@ else while (existsSync(holds)) await Bun.sleep(5);`;
   test("a device whose next start waits for the old instance is faulted when that one gets stuck as it ends", async () => {
     const created = await app();
     const pipe = await pipeIn(created);
-    await created.write("devices/jam.ts", jam(created, { powerOff: `readFileSync("${pipe}");` }));
+    const powerOff = `readFileSync(${JSON.stringify(pipe)});`;
+    await created.write("devices/jam.ts", jam(created, { powerOff }));
     const { running, rec } = await startRack(
       RACK,
       options(created, { hookTimeout: 500, drainTimeout: 10_000, probation: 0 }),
