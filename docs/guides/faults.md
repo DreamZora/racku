@@ -77,7 +77,7 @@ By default, each instance of a device runs in a Worker of the rack's process, th
 
 A device of the form `chassis` keeps both to itself. Each of its instances runs in a child process of its own, which the rack can end at any moment:
 
-- **After a crash,** the rack resets the device, or falls back during probation, as after any [crash](#crashes), and the other devices serve on.
+- **After a crash,** the rack resets the device, or falls back during probation, as after any [crash](#crashes), and the other devices serve on. A crash that an input causes counts like any other: one during probation takes an update back, and more than 3 within 60 seconds leave the device `faulted`, for every input. So when inputs come from outside, such as uploaded files, have the caller remember which ones ended the device, and not send them again.
 - **After a hang,** the watchdog bites, the rack kills the process, and the device starts again.
 - **While the device's file loads,** a crash in its native code fails only the start, the swap, or the plug that loads it, since the rack reads the file in a child process too.
 - **The programs that the device starts** end with its instance, also after a crash, where those of a `sled` device run on. [The processes of chassis devices](running.md#the-processes-of-chassis-devices) gives the exceptions.

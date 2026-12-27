@@ -340,6 +340,7 @@ describe("status", () => {
     expect((await whoami(running, "nat")).pid).toBe(after?.pid as number);
   });
 
+  // @doc docs/guides/faults.md#faults-in-native-code
   // @doc docs/reference/reports.md#status
   // @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
   test("a faulted chassis slot keeps its form, and has no process id while no instance is installed", async () => {
