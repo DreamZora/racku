@@ -13,15 +13,17 @@ import { RackError } from "../src/errors.ts";
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 const bytes = (text: string) => new Uint8Array(Buffer.from(text.replaceAll(" ", ""), "hex"));
 
-function codeOf(run: () => unknown): string {
+function errorOf(run: () => unknown): RackError {
   try {
     run();
   } catch (error) {
-    if (error instanceof RackError) return error.code;
+    if (error instanceof RackError) return error;
     throw error;
   }
   throw new Error("expected an error");
 }
+
+const codeOf = (run: () => unknown) => errorOf(run).code;
 
 describe("the bytes of each type", () => {
   const cases: [unknown, string][] = [
@@ -213,6 +215,28 @@ describe("what the container refuses", () => {
     ]) {
       expect(codeOf(() => decode(bytes(bad)))).toBe("AI_INVALID");
     }
+  });
+
+  test("nested counts that together go beyond the bytes left fail before anything is allocated for them", () => {
+    // Each of 100 arrays says that it has as many entries as bytes are left.
+    const hostile = new Uint8Array(64 * 1024).fill(0xc0);
+    const view = new DataView(hostile.buffer);
+    for (let at = 0; at < 500; at += 5) {
+      hostile[at] = 0xdd;
+      view.setUint32(at + 1, hostile.length - at - 5);
+    }
+    // The first one can be true. The second one can't, behind whose head, at byte 10, this ends.
+    const arrays = errorOf(() => decode(hostile));
+    expect([arrays.code, arrays.data]).toEqual(["AI_INVALID", { offset: 10 }]);
+    // Two maps of 30 entries each, the second one in the first, in 68 bytes.
+    const maps = errorOf(() => decode(bytes(`de001ea0de001ea0${"c0".repeat(60)}`)));
+    expect([maps.code, maps.data]).toEqual(["AI_INVALID", { offset: 7 }]);
+  });
+
+  test("nested counts that need every byte that is left decode", () => {
+    expect(decode(bytes("9292c0c0c0"))).toEqual([[null, null], null]);
+    expect(decode(bytes("9392c0c090c0"))).toEqual([[null, null], [], null]);
+    expect(decode(bytes("82a081a0c0a16190"))).toEqual({ "": { "": null }, a: [] });
   });
 
   test("a __proto__ key becomes an own property, and changes no prototype", () => {

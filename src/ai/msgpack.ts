@@ -248,6 +248,8 @@ export function encode(value: unknown, limits?: CodecLimits): Uint8Array {
 
 class Reader {
   position = 0;
+  /** The entries that the open containers still wait for, each of which takes at least one byte. */
+  private owed = 0;
   private readonly view: DataView;
 
   constructor(
@@ -347,14 +349,19 @@ class Reader {
         value: this.maxDepth,
       });
     }
-    // Each entry takes at least one byte, so a count beyond the bytes left can't be true.
-    if (count * perEntry > this.bytes.length - this.position) this.short();
+    // Each entry takes at least one byte, so counts that together go beyond the bytes left can't be
+    // true. Checked one by one, a few nested heads would each allocate for all of those bytes.
+    this.owed += count * perEntry;
+    if (this.owed > this.bytes.length - this.position) this.short();
   }
 
   private array(count: number, depth: number): unknown[] {
     this.open(count, 1, depth);
     const result: unknown[] = new Array(count);
-    for (let index = 0; index < count; index++) result[index] = this.value(depth + 1);
+    for (let index = 0; index < count; index++) {
+      this.owed--;
+      result[index] = this.value(depth + 1);
+    }
     return result;
   }
 
@@ -363,6 +370,7 @@ class Reader {
     const result: Record<string, unknown> = {};
     for (let index = 0; index < count; index++) {
       const at = this.position;
+      this.owed--;
       const key = this.value(depth + 1);
       if (typeof key !== "string") {
         throw invalid(`the map key at byte ${at} isn't a string`, { offset: at });
@@ -370,6 +378,7 @@ class Reader {
       if (Object.hasOwn(result, key)) {
         throw invalid(`the map key "${key}" at byte ${at} appears twice`, { offset: at });
       }
+      this.owed--;
       define(result, key, this.value(depth + 1));
     }
     return result;
