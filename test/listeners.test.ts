@@ -17,7 +17,8 @@
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#observation
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#tests
  */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { connect as netConnect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -34,10 +35,12 @@ import {
   start,
   wholeResponse,
 } from "racku";
+import { buildFirmware } from "../src/firmware.ts";
+import { Instance } from "../src/instance.ts";
 import { ListenerHost } from "../src/listeners.ts";
 import type { InheritedListener, ReserveAsk } from "../src/protocol.ts";
 import { errorOf, FIXTURES, useRacks, waitFor } from "./fixtures/app.ts";
-import { dripResponse, rawHead } from "./fixtures/net.ts";
+import { dripResponse, rawConnection, rawHead } from "./fixtures/net.ts";
 import { blockingPipe } from "./fixtures/pipe.ts";
 
 const startRack = useRacks();
@@ -429,6 +432,78 @@ describe("listeners", () => {
     }, 10_000);
   }, 20_000);
 
+  // A thread that takes no message can't end itself, so the rack terminates it.
+  // @doc docs/guides/listeners.md#swaps-and-faults
+  // @doc docs/reference/limits.md#listeners
+  // @decision .agents/decisions/261226_221627-listener-handover.md#how-an-instance-with-listeners-ends
+  test("a device whose event loop never turns again is reset, and its thread isn't stuck", async () => {
+    const options = { watchdog: 1_000, hookTimeout: 2_000 };
+    const { running, rec } = await startRack(listenerRack(), options);
+    const url = await urlOf(running);
+    const old = (await text(new URL("/who", url))).split(" ")[0] as string;
+    await text(new URL("/block?ms=60000", url), { keepalive: false }).catch(() => "cut");
+    const who = () => text(new URL("/who", url), { keepalive: false }).catch(() => "");
+    await waitFor(async () => {
+      const answer = await who();
+      return answer !== "" && !answer.startsWith(old);
+    }, 10_000);
+    expect(statusOf(running).stuck).toEqual([]);
+    expect(rec.logs.map((entry) => entry.message).filter((m) => m.includes("stuck"))).toEqual([]);
+  }, 20_000);
+
+  // As with a hookTimeout of 60 ms, for which no rack of the tests starts reliably. How long the
+  // thread takes to stop then is up to the system: on a busy macOS, often more than 50 ms.
+  // @doc docs/reference/limits.md#listeners
+  // @decision .agents/decisions/261226_221627-listener-handover.md#how-an-instance-with-listeners-ends
+  test("the rack terminates such a thread before its wait for the thread's end is over, also when that is short", async () => {
+    steer({ spin: { hook: "activate", ms: 60_000 } });
+    const firmware = await buildFirmware(join(FIXTURES, "devices", "listener.ts"), FIXTURES);
+    const host = {
+      onData: () => {},
+      onLog: () => {},
+      onExit: () => {},
+      onBite: () => {},
+      onAsk: () => Promise.resolve(undefined),
+    };
+    const terminate = spyOn(Worker.prototype, "terminate");
+    try {
+      const instance = new Instance(firmware, "listener", host);
+      const boot = { name: "listener", u: 1, config: undefined, baseDir: FIXTURES };
+      const bounds = { callTimeout: 5_000, watchdog: 0, queueLimit: 100, logLimit: 1_000 };
+      await instance.boot({ ...boot, ...bounds, timeout: 10_000 });
+      await instance.hook("powerOn", 10_000, { listeners: [] });
+      const activated = instance.hook("activate", 10_000).catch(() => "ended");
+      await Bun.sleep(50);
+      const ending = instance.end(60);
+      expect(terminate).not.toHaveBeenCalled();
+      await ending;
+      expect(terminate).toHaveBeenCalledTimes(1);
+      expect(await activated).toBe("ended");
+      await instance.closed;
+    } finally {
+      terminate.mockRestore();
+    }
+  }, 30_000);
+
+  // @decision .agents/decisions/261226_221627-listener-handover.md#how-an-instance-with-listeners-ends
+  test("no code of the device runs as the rack ends its instance, such as its own listener of the thread's exit", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "racku-test-"));
+    const exited = join(dir, "exited");
+    try {
+      steer({ exited });
+      const { running } = await startRack(listenerRack());
+      const url = await urlOf(running);
+      await running.swap("listener");
+      await running.restart("listener");
+      expect(existsSync(exited)).toBe(false);
+      // The end of its own that the device's code asks for does run it.
+      await text(new URL("/crash", url));
+      await waitFor(() => existsSync(exited));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   // @doc docs/guides/listeners.md#swaps-and-faults
   test("a listener on port 0 keeps its port through swaps, restarts, resets, and fallbacks", async () => {
     const { running } = await startRack(listenerRack({ port: 0 }));
@@ -587,6 +662,58 @@ describe("listeners", () => {
       await rm(dir, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+// @doc docs/guides/listeners.md#swaps-and-faults
+describe("requests that are still coming as their instance leaves service", () => {
+  const WHO = "GET /who HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+
+  // Bun, up to 1.5.0, answers a request without a body with `204 No Content` when another thread
+  // terminates the one that is taking it, and its client can't tell that from the device's answer.
+  // The last part of each request here comes at another moment around the end of the old instance.
+  // @decision .agents/decisions/261226_221627-listener-handover.md#how-an-instance-with-listeners-ends
+  test("one that comes just as its instance ends gets the device's answer, a 503, or a closed connection", async () => {
+    const { running, rec } = await startRack(listenerRack());
+    const port = Number((await urlOf(running)).port);
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+    const answers = new Set<string>();
+    for (let round = 0; round < 40; round++) {
+      const begun = await rawConnection(port, WHO.slice(0, 20));
+      // Time for the instance to take the connection, so that only the last part is to come.
+      await Bun.sleep(5);
+      const from = rec.logs.length;
+      const restarted = running.restart("listener");
+      while (!rec.logs.slice(from).some((entry) => entry.message === "listener closed")) {
+        await turn();
+      }
+      const until = performance.now() + (round % 10) / 10;
+      while (performance.now() < until) await turn();
+      begun.send(WHO.slice(20));
+      await Promise.all([begun.closed, restarted]);
+      answers.add(begun.received().slice(0, "HTTP/1.1 200".length));
+    }
+    for (const answer of answers) expect(["HTTP/1.1 200", "HTTP/1.1 503", ""]).toContain(answer);
+  }, 60_000);
+
+  // A busy machine can take longer than the rack waits, so one restart without it is enough.
+  // @decision .agents/decisions/261226_221627-listener-handover.md#how-an-instance-with-listeners-ends
+  test("the thread of a sled device with listeners ends itself, and the rack terminates none", async () => {
+    const { running } = await startRack({
+      slots: { 1: slot("./devices/listener.ts", { form: "sled" }) },
+    });
+    const terminate = spyOn(Worker.prototype, "terminate");
+    try {
+      const terminated: number[] = [];
+      while (!terminated.includes(0) && terminated.length < 5) {
+        terminate.mockClear();
+        await running.restart("listener");
+        terminated.push(terminate.mock.calls.length);
+      }
+      expect(terminated).toContain(0);
+    } finally {
+      terminate.mockRestore();
+    }
+  });
 });
 
 // @doc docs/guides/listeners.md#conflicts

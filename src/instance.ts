@@ -78,6 +78,14 @@ const WORKER_URL = new URL("./worker.ts", import.meta.url).href;
 const WINDOWS = process.platform === "win32";
 
 /**
+ * How long an instance with listeners has to end its own thread before the rack terminates it, in
+ * ms. One whose event loop turns does so at once.
+ *
+ * @decision .agents/decisions/261226_221627-listener-handover.md#how-an-instance-with-listeners-ends
+ */
+const OWN_END_MS = 100;
+
+/**
  * How a device's instances run: `sled`, each in a Worker of the rack's process, or `chassis`, each
  * in a child process of its own, which a Worker of the rack's process, the bridge, starts.
  *
@@ -623,9 +631,15 @@ export class Instance {
    * its child instead, which the bridge does by killing the child's process group, or on Windows
    * the child, whose job object ends the rest.
    *
+   * A `sled` instance with listeners ends its thread itself, and the rack terminates it only when
+   * it hasn't within `within` ms. Bun, up to 1.5.0, answers a request without a body with `204 No
+   * Content` when another thread terminates the one that is taking it, as if the device had handled
+   * it; the thread's own end closes the request's connection instead.
+   *
    * @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
+   * @decision .agents/decisions/261226_221627-listener-handover.md#how-an-instance-with-listeners-ends
    */
-  terminate(): void {
+  terminate(within = OWN_END_MS): void {
     if (this.dead) return;
     this.#deliberate = true;
     this.terminatedAt = Date.now();
@@ -635,6 +649,10 @@ export class Instance {
       } catch {
         // A closed port: the bridge's work is done, and the child has ended.
       }
+    } else if (this.listenerReports.length > 0) {
+      this.#control.postMessage({ op: "end" } satisfies EndRequest);
+      const timer = setTimeout(() => this.#worker.terminate(), within);
+      void this.closed.then(() => clearTimeout(timer));
     } else {
       this.#worker.terminate();
     }
@@ -650,15 +668,16 @@ export class Instance {
   }
 
   /**
-   * Ends the instance: terminates the Worker, as {@link terminate} does, and waits for its thread
-   * to stop. A Worker that hangs in JavaScript stops within milliseconds, but one blocked in
-   * native code only when that call returns. A `chassis` instance's thread counts as stopped once
-   * its bridge has ended, after its child and its child's process group have.
+   * Ends the instance, as {@link terminate} does, and waits for its thread to stop. A Worker that
+   * hangs in JavaScript stops within milliseconds, or a tenth of a second when the instance has
+   * listeners, but one blocked in native code only when that call returns. A `chassis` instance's
+   * thread counts as stopped once its bridge has ended, after its child and its child's process
+   * group have.
    *
    * @returns Whether the Worker's thread stopped within `timeout` ms.
    */
   async end(timeout: number): Promise<boolean> {
-    this.terminate();
+    this.terminate(Math.min(OWN_END_MS, timeout / 2));
     let timer: LongTimer | undefined;
     const expired = new Promise<boolean>((resolve) => {
       timer = armTimer(timeout, () => resolve(false));

@@ -467,10 +467,14 @@ export interface ControlHandOver {
 }
 
 /**
- * Main thread to the chassis bridge, on the control port: end the instance's child, which the
- * bridge does by killing its process group, or on Windows the child, and then waiting for them.
- * It carries no id, and gets no reply: the bridge's notices report the child's end.
+ * Main thread to an instance's Worker, on the control port: the instance ends. It carries no id,
+ * and gets no reply.
+ * - A `sled` instance with listeners ends its thread itself, which the Worker's `close` event
+ *   reports.
+ * - A chassis bridge ends the instance's child, by killing its process group, or on Windows the
+ *   child, and then waits for them; its notices report the child's end.
  *
+ * @decision .agents/decisions/261226_221627-listener-handover.md#how-an-instance-with-listeners-ends
  * @decision .agents/decisions/261210_082430-chassis-form.md#ending-and-crashes
  * @decision .agents/decisions/261210_142909-chassis-processes.md#what-ends-with-an-instance
  */

@@ -101,6 +101,7 @@ import {
   controlPortOf,
   type DescribeRequest,
   type DrainRequest,
+  type EndRequest,
   type Fru,
   type HoldEventsRequest,
   type HookRequest,
@@ -558,14 +559,26 @@ function takeControlPort(event: MessageEvent<unknown>): void {
   }
   controlPort = port;
   port.addEventListener("message", (message) => {
-    const request = (message as MessageEvent<ControlRequest | AnswerMessage>).data;
+    const request = (message as MessageEvent<ControlRequest | AnswerMessage | EndRequest>).data;
     if (request.op === "answer") answered(request);
+    else if (request.op === "end") endThread();
     else void control(request);
   });
   port.start();
 }
 
 addEventListener("message", takeControlPort);
+
+/**
+ * Ends the thread, as the rack asks of an instance with listeners. As when the rack terminates it,
+ * which it does soon if this doesn't end it, no code of the device runs any more.
+ *
+ * @decision .agents/decisions/261226_221627-listener-handover.md#how-an-instance-with-listeners-ends
+ */
+function endThread(): void {
+  process.removeAllListeners("exit");
+  process.exit(0);
+}
 
 /** Asks the main thread, which answers on the control port. */
 function ask(question: ReserveAsk): Promise<unknown> {

@@ -129,6 +129,45 @@ export function dripResponse(
   });
 }
 
+/** A connection to a server on 127.0.0.1, on which a test sends a request piece by piece. */
+export interface RawConnection {
+  send(text: string): void;
+  /** What the server has sent on it so far, with each byte as one character. */
+  received(): string;
+  /** Resolves once the connection has closed, whoever closed it. */
+  closed: Promise<void>;
+  close(): void;
+}
+
+/**
+ * Opens a connection, over TLS with `secure`, and sends `first` on it, which can be a part of a
+ * request, or nothing.
+ */
+export function rawConnection(port: number, first = "", secure = false): Promise<RawConnection> {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    const address = { host: "127.0.0.1", port };
+    const socket: Socket = secure
+      ? tlsConnect({ ...address, rejectUnauthorized: false })
+      : netConnect(address);
+    const closed = new Promise<void>((done) => socket.on("close", () => done()));
+    socket.on(secure ? "secureConnect" : "connect", () => {
+      if (first !== "") socket.write(first);
+      resolve({
+        send: (text) => void socket.write(text),
+        received: () => data,
+        closed,
+        close: () => void socket.destroy(),
+      });
+    });
+    socket.on("data", (chunk) => {
+      data += chunk.toString("latin1");
+    });
+    // Once the connection is open, a reset closes it, which the test sees.
+    socket.on("error", reject);
+  });
+}
+
 /** Sends raw request lines on a new connection and returns the head of the response. */
 export function rawHead(port: number, lines: string[]): Promise<string> {
   return new Promise((resolve, reject) => {

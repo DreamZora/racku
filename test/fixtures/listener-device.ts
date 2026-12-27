@@ -4,10 +4,11 @@
  *
  * A test steers the next instance through `RACKU_TEST_LISTENER` in the environment, which a
  * Worker copies when it starts: JSON with `fail`, the hook the instance fails, `activateMs`, how
- * long its `activate` takes, `jam`, a pipe that `/jam` blocks the thread on, and `reverse`, which
- * makes the instance open its listeners last to first.
+ * long its `activate` takes, `spin`, the hook that keeps the thread busy, and for how many ms, `jam`,
+ * a pipe that `/jam` blocks the thread on, `reverse`, which makes the instance open its listeners last
+ * to first, and `exited`, the file that the device's own listener of its thread's `exit` writes.
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   device,
@@ -57,9 +58,13 @@ type Data = { id: number };
 const steer = JSON.parse(process.env.RACKU_TEST_LISTENER ?? "{}") as {
   fail?: string;
   activateMs?: number;
+  spin?: { hook: string; ms: number };
   jam?: string;
   reverse?: boolean;
+  exited?: string;
 };
+const { exited } = steer;
+if (exited !== undefined) process.on("exit", () => writeFileSync(exited, "exited"));
 /** Which instance this is: every instance of the device has its own. */
 const instance = Math.random().toString(36).slice(2, 8);
 let label = "v1";
@@ -77,7 +82,9 @@ function spin(ms: number): void {
   }
 }
 
-function fail(hook: string): void {
+/** Has a hook do what the test steers it to: keep the thread busy, or fail. */
+function steered(hook: string): void {
+  if (steer.spin?.hook === hook) spin(steer.spin.ms);
   if (steer.fail === hook) throw new RackError("TEST_FAILED", `${hook} failed on purpose`);
 }
 
@@ -234,7 +241,7 @@ export function listenerDevice(model: string, handover: boolean, swap: "hot" | "
           } else first = await ctx.serve(main);
         }
       }
-      fail("powerOn");
+      steered("powerOn");
       return {
         control: {
           url: () => first?.url.href ?? "",
@@ -267,11 +274,11 @@ export function listenerDevice(model: string, handover: boolean, swap: "hot" | "
       };
     },
     selfTest() {
-      fail("selfTest");
+      steered("selfTest");
     },
     async activate(ctx) {
       if (steer.activateMs) await Bun.sleep(steer.activateMs);
-      fail("activate");
+      steered("activate");
       if (ctx.config.lateServe) {
         await ctx.serve({ port: 0, fetch: () => new Response("late") }).then(
           () => {
@@ -291,7 +298,7 @@ export function listenerDevice(model: string, handover: boolean, swap: "hot" | "
             return { served };
           },
           restore(_ctx, state) {
-            fail("restore");
+            steered("restore");
             const parsed = v.safeParse(v.object({ served: v.number() }), state);
             if (parsed.success) served = parsed.output.served;
           },

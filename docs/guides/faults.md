@@ -53,7 +53,7 @@ A device can hang without crashing: its event loop stays blocked, or one of its 
 
 ## Stuck threads
 
-Wherever the rack stops an instance, in a swap, restart, rollback, unplug, reset, watchdog bite, or `stop()`, it ends it the same way: it terminates the instance's Worker and waits up to `hookTimeout` for the Worker's thread to stop. For a [`chassis` device](#faults-in-native-code), it kills the instance's process, and waits as long for the process to end.
+Wherever the rack stops an instance, in a swap, restart, rollback, unplug, reset, watchdog bite, or `stop()`, it does so in the same way: it ends the instance's Worker, and waits up to `hookTimeout` for the Worker's thread to stop. For a [`chassis` device](#faults-in-native-code), it kills the instance's process, and waits as long for the process to end.
 
 - **Unanswered hooks.** While an instance stops, a hook that it doesn't answer within `hookTimeout` is its last. Its calls in flight fail with `RACK_DEVICE_FAULT`, and the rack ends it without waiting for its calls to drain or sending it `snapshot` or `powerOff`.
 - **Stuck threads.** A thread blocked inside native code, such as a long SQLite query or a blocking file read, stops only when that call returns. One that hasn't stopped within `hookTimeout` of its termination is stuck. The rack logs it, emits a `fault` event, and lists it among the device's `stuck` threads in `status()`, with its `firmware` and `since`, when the rack terminated it. When the thread stops, the rack logs that too.
