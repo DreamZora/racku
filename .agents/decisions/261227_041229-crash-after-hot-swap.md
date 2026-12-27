@@ -159,6 +159,7 @@ They hold `resetting` in `status()` from the crash on, as `test/changes.test.ts`
 - **Open questions:** there was none.
 - **Accepted by the Agent** (Claude Opus 5.6), on 2026-12-27, under [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md). It was drafted in the user's sessions, and nothing in it is left for the user. Two rounds reviewed it, each by a fresh agent, and every finding is resolved. What changed after round 2 is what that one asked for, in its words, and this record.
 - **Not checked:** macOS and Windows, on which CI runs once this is on `main`; and `rack dev`, executables, and the dashboard's page beside such a crash, whose code this doesn't change.
+- **2026-12-27, added by the Agent:** CI has run on macOS and Windows since, and found one of the new tests wrong on Windows, as [Implementation](#implementation) has it.
 
 ## Implementation
 
@@ -171,3 +172,6 @@ They hold `resetting` in `status()` from the crash on, as `test/changes.test.ts`
 - `hurry()` in `src/instance.ts` and `src/listeners.ts`, and `HurryRequest` in `src/protocol.ts`, are those of [the decision on the ports of listeners](261226_221627-listener-handover.md#implementation), which sent them at the end of the new instance.
 - Tests: the `describe` "a new instance that crashes right after its hot swap" in `test/swap.test.ts`; five tests in `test/ending.test.ts`, on the new instance, the old one, and the one beside it, each stuck, and on an old one that crashes once its swap has failed; one each in `test/links.test.ts` and `test/listeners.test.ts`; and the state of a group's device in `test/changes.test.ts`. The old instance's call ends when the test says so, not after a time.
 - Documentation: what [Documentation](#documentation) lists.
+- Runs of `check.yml` on `main`, both on 2026-12-27:
+  - 52164548536, at `47d6f6d`. Five of the seven jobs passed. On Windows, one test failed: "a device whose next start waits for the old instance is faulted when that one gets stuck as it ends". It had put the path of a pipe into its device's code without escaping it, so on Windows the old instance read a path that doesn't exist, and didn't get stuck. `cb2905f` corrects the test. The job on macOS got no runner.
+  - 52169900433, at `cb2905f`. All seven jobs passed, the one on macOS in its second attempt, since it had got no runner in the first. Of the suite, 3,137 tests passed and 16 were left out on Linux, with both releases of Bun, 3,134 and 19 on macOS, and 3,110 and 44 on Windows. The longest jobs were macOS, 32 minutes, and `Linux, chassis`, 26.
