@@ -4,15 +4,16 @@ This folder holds trial apps built on racku by agents that know racku only from 
 
 ## Your app
 
-- You build one app, in its subfolder, `links/`, `chat/`, `watcher/`, `files/`, or `bot/`, as its `SPEC.md` asks.
+- You build one app, in its subfolder, `links/`, `chat/`, `watcher/`, `files/`, `bot/`, `support/`, or `thumbs/`, as its `SPEC.md` asks.
 - Work only in that subfolder. Don't look at the other apps, and don't change anything outside your subfolder.
 - Another trial runs at the same time, with an app of its own: never count on a fixed port being free, and use free ports in tests and checks.
+- Send nothing to a real vendor of AI models, and use no key that the environment, or a file outside your app's folder, holds. An app that needs a vendor talks to a stand-in that you write, on this machine, with keys that you make up.
 
 ## What you know of racku
 
 - The skill `racku`. Load it with the Skill tool: its files lie outside this folder, through a link, so reading them directly may be denied.
 - Once you've added racku to your app: its documentation, in your app's `node_modules/racku/README.md` and `node_modules/racku/docs/`.
-- Nothing else. When the skill and the documentation don't answer a question, you may read racku's source, in `node_modules/racku/src/`; record in `TRIAL.md` that you had to, and why.
+- Nothing else. When the skill and the documentation don't answer a question, you may read racku's source, in `node_modules/racku/src/`; record in `TRIAL.md` that you had to, and why. Never read `node_modules/racku/.agents/`, the records of racku's own development, which tell of these trials too.
 - Don't change anything under `node_modules/`.
 
 ## Adding racku
@@ -23,9 +24,10 @@ This folder holds trial apps built on racku by agents that know racku only from 
 ## Commands
 
 - You may run `bun`, `bunx`, `curl`, `echo`, and commands that list or read files. Other commands are denied, and so is reading outside this folder, such as racku's own files, except the skill's.
-- Keep each call simple: allowed commands, after `cd <your app's folder> &&` if need be, joined with `&&` or `;`, and piped into `grep`, `head`, or `tail`. Loops, heredocs, writing into a file with `>`, `rm`, and an environment variable before a command, such as `PORT=0 bun …`, are denied.
+- Keep each call simple: allowed commands, after `cd <your app's folder> &&` if need be, joined with `&&` or `;`, and piped into `grep`, `head`, or `tail`. Loops, heredocs, writing into a file with `>`, `cp`, `rm`, and an environment variable before a command, such as `PORT=0 bun …`, are or may be denied.
 - A command that fails shows `Exit code <n>` at the top of its result, and a result without it means that the command exited with 0, so `$?` isn't needed; an unquoted one is denied.
-- To bound how long a command runs, give the Bash tool its own timeout. To run your app while you try it, start it with the Bash tool in the background, and stop it with `TaskStop`. To give a program environment variables, start it from a script, such as with `Bun.spawn(cmd, { env: { ...process.env, PORT: "0" } })`.
+- To bound how long a command runs, put `timeout -k 5 <seconds>` before it, such as `timeout -k 5 60 bun check.ts`. The Bash tool's own timeout doesn't end a command: it only moves it to the background, where it runs on until `TaskStop` ends it.
+- To run your app while you try it, start it with the Bash tool in the background, and stop it with `TaskStop`. To give a program environment variables, start it from a script, such as with `Bun.spawn(cmd, { env: { ...process.env, PORT: "0" } })`.
 - Change files with the editing tools, which create the folders they need, not with `sed` or shell redirection.
 - Keep scratch files, such as a probe of how Bun behaves, in your app's `scratch/` folder, which git ignores. Don't write outside your app's folder.
 - A call that is denied is a problem of the trial setup: record it in `TRIAL.md`, and go on another way. Stop only when no way is left, and say so in `TRIAL.md`.

@@ -1,21 +1,23 @@
 export const meta = {
   name: 'racku-trials',
-  description: 'Build the five trial apps on racku, two at a time, and merge the problems they meet into issues.json',
-  whenToUse: 'When the user asks, in .agents/trials/ of the racku repository, to run a round of trials. Pass the token budget the user names as args, such as "2M", or { budget, apps } to run only some apps; the workflow does not start without a budget.',
+  description: 'Build the trial apps on racku, two at a time, and merge the problems they meet into issues.json',
+  whenToUse: 'When the user asks, in .agents/trials/ of the racku repository, to run a round of trials. Pass the token budget the user names as args, such as "3M", or { budget, apps } to run only some apps; the workflow does not start without a budget.',
   phases: [
     { title: 'Trials', detail: 'one agent per app, two at a time', model: 'sonnet' },
     { title: 'Merge', detail: 'the problems of every app, merged into issues.json', model: 'sonnet' },
   ],
 }
 
-// The trials of racku, as .agents/decisions/261119_074252-trial-apps.md decides: five apps, as
-// .agents/decisions/261122_005441-trials-of-the-newer-features.md adds bot, two at a time, on
-// Sonnet 5.5, within the token budget that the user gives the run.
+// The trials of racku, as .agents/decisions/261119_074252-trial-apps.md decides: seven apps, as
+// .agents/decisions/261122_005441-trials-of-the-newer-features.md adds bot, and
+// .agents/decisions/261225_233420-trials-of-ai-and-chassis.md support and thumbs, two at a time,
+// within the token budget that the user gives the run.
 
 const ROUNDS = [
   ['links', 'chat'],
   ['watcher', 'files'],
-  ['bot'],
+  ['bot', 'support'],
+  ['thumbs'],
 ]
 // The output tokens that one trial, and the merge, may take; no round starts that the rest of the
 // budget can't cover together with the merge.
@@ -114,8 +116,13 @@ const MERGED = {
   required: ['issues', 'leftOut'],
 }
 
+// Claude Code gives each agent the user's request to run this workflow, above what the workflow
+// asks of it, and an agent once took that for its task.
+const STARTED = "The workflow that the user asks for is running, and has started you as one of its agents: don't start it again. Your part of it is this:"
+
 function trialPrompt(app) {
   return [
+    STARTED,
     `Build the trial app \`${app}\`, in the subfolder \`${app}/\` of this folder, as \`${app}/SPEC.md\` asks.`,
     `This folder's CLAUDE.md says how to work: what you may know of racku, how to add it, which commands you may run, and how to keep \`${app}/TRIAL.md\`. Write each problem into \`${app}/TRIAL.md\` when you meet it.`,
     `When the app is done, or when you can't take it further, finish \`${app}/TRIAL.md\` with its summary.`,
@@ -125,6 +132,7 @@ function trialPrompt(app) {
 
 function mergePrompt(results) {
   return [
+    STARTED,
     'These are the results of a round of trials, in which agents built apps on racku, knowing it only from its skill and its documentation:',
     '```json\n' + JSON.stringify(results, null, 2) + '\n```',
     "You can also read each app's `TRIAL.md` in its subfolder of this folder, but change nothing there.",

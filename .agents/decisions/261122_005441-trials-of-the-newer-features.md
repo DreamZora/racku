@@ -93,6 +93,7 @@ Its spec, `bot/SPEC.md`, asks for:
   - #27 was a bug of racku since v0.7.0: `privateRackDir()` in `src/firmware.ts` didn't make `.rack/` again after a test removed its base directory. It now makes it at every build.
   - #24, #25, #26, #28, #29, and #30 are fixed in the documentation and its tests: an outside file's own imports, a device behind a panel on the bench, what `reload()` replaces, a file store and the 413 row, where tests go beside a scanned rack, and the package that gives Valibot's schemas JSON Schemas.
   - The Agent fixed them after the user's go-ahead of 2026-11-22, on `release/1.0.0`, and they close when it merges into `main`.
+- [Trials of racku/ai and of devices in child processes](261225_233420-trials-of-ai-and-chassis.md), of 2026-12-26, makes the five apps seven.
 
 ## Confirmation
 

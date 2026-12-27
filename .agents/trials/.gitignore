@@ -14,3 +14,13 @@ scratch/
 # Executables that the apps build, such as links', about 100 MB each with Bun's runtime.
 dist/
 .claude/settings.local.json
+# Empty files that Claude Code leaves in this folder as it takes the keys out of the environment.
+/.env.*
+/.gitmodules
+/.npmrc
+/.yarnrc
+/.yarnrc.yml
+/bunfig.toml
+/package-lock.json
+/pnpm-lock.yaml
+/yarn.lock

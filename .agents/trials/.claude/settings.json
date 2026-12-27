@@ -1,4 +1,5 @@
 {
+  "autoMemoryEnabled": false,
   "claudeMdExcludes": [
     "**/rack42u/CLAUDE.md",
     "**/rack42u/AGENTS.md",

@@ -194,3 +194,10 @@ Those decisions stay, and this one comes first where they differ:
 11. **Open questions:** there was none.
 12. **Accepted by the Agent** (Claude Opus 5.6), on 2026-12-26, under [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md). The changes after round 3 are of wording, as its findings asked.
 13. **What wasn't checked:** what round 3 names; and both apps' prototypes on anything but the Agent's machine, with Linux.
+
+## Implementation
+
+- Built on 2026-12-26, once [the events decision](261226_001038-events-across-swaps.md) and [the agent host's](261225_232340-agent-host-while-it-stops.md) were, and the guide's example was corrected:
+  - `.agents/trials/support/SPEC.md`, and `.agents/trials/thumbs/` with `SPEC.md`, `native/thumb.c`, and the four images of `samples/`;
+  - `.agents/trials/.claude/unattended.json`; `ROUNDS` in `.agents/trials/.claude/workflows/racku-trials.js`; and `CLAUDE.md`, `README.md`, `.gitignore`, and `.claude/settings.json` in `.agents/trials/`.
+- The Agent's prototypes of both apps passed their tests and their checks on racku as the round gets it: `support` 4 tests and 30 checks, and `thumbs` 5 tests and every check.
