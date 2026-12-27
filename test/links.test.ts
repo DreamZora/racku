@@ -958,6 +958,19 @@ export default device({
 });
 `;
 
+/** Passes calls on to the ticker below it, over its link. */
+const CALLER = `import { connector, device, rpc } from "racku";
+import * as v from "valibot";
+import { Ticker } from "../connectors.ts";
+
+export default device({
+  model: "caller",
+  needs: { ticker: Ticker },
+  provides: { caller: connector("test.caller/v1", { work: rpc(v.any(), v.number()) }) },
+  powerOn: (ctx) => ({ caller: { work: (input) => ctx.ports.ticker.work(input) } }),
+});
+`;
+
 /** What the follower heard of each instance, in the order in which their first events came. */
 async function heardBy(running: RackHandle, follower = "follower"): Promise<Run[]> {
   const heard = (await running.call(`${follower}.follower`, "heard", undefined)) as Tick[];
@@ -1147,6 +1160,41 @@ describe("events when a device that emits is replaced", () => {
     expect(await Promise.all(calls)).toEqual([1, 2, 3].map((more) => (n as number) + more));
     expect(runs).toMatchObject([
       { to: (n as number) + 3, breaks: [] },
+      { from: 1, breaks: [] },
+    ]);
+  });
+
+  // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#what-stays
+  test("a subscriber gets each event once, in order, when the new instance crashes and the next one starts beside the old one, which answers the calls that it took", async () => {
+    const app = await appWith({ "devices/caller.ts": CALLER });
+    const { running, rec } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/ticker.ts"),
+          3: slot("./devices/follower.ts"),
+          5: slot("./devices/caller.ts"),
+        },
+      },
+      { baseDir: app.dir },
+    );
+    await heardOf(running, 1);
+    const calls = [500, 700].map((ms) =>
+      running.call("caller.caller", "work", { ms, stopped: true }),
+    );
+    const swapped = running.swap("ticker");
+    await heardOf(running, 2);
+    await running.call("ticker.ticker", "crash", undefined).catch(() => undefined);
+    await heardOf(running, 3);
+    await swapped;
+    const runs = await waitFor(async () => {
+      const runs = await heardBy(running);
+      return runs[0]?.late === 2 && runs;
+    });
+    const [n] = stopped(rec);
+    expect(await Promise.all(calls)).toEqual([1, 2].map((more) => (n as number) + more));
+    expect(runs).toMatchObject([
+      { to: (n as number) + 2, breaks: [] },
+      { from: 1, breaks: [], late: 0 },
       { from: 1, breaks: [] },
     ]);
   });

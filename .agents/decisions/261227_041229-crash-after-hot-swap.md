@@ -159,3 +159,15 @@ They hold `resetting` in `status()` from the crash on, as `test/changes.test.ts`
 - **Open questions:** there was none.
 - **Accepted by the Agent** (Claude Opus 5.6), on 2026-12-27, under [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md). It was drafted in the user's sessions, and nothing in it is left for the user. Two rounds reviewed it, each by a fresh agent, and every finding is resolved. What changed after round 2 is what that one asked for, in its words, and this record.
 - **Not checked:** macOS and Windows, on which CI runs once this is on `main`; and `rack dev`, executables, and the dashboard's page beside such a crash, whose code this doesn't change.
+
+## Implementation
+
+- Built on 2026-12-27.
+- `src/rack.ts`:
+  - `retiring`, a field of a slot, has the instance that a hot swap has replaced, until it has ended: `old`, that instance; `ended`, its end; and `beside`, whether the device has had its one start beside it. `#swapSlot()` waits for that end, or for the end of the new instance, whichever comes first, then reports the swap, and has `#recover()` bring back a device whose new instance has crashed. It ends once the old instance has.
+  - `#runReset()`, which the fallback of one device uses too, starts once beside the old instance, and then waits for `ended`, as it does at once for firmware that declares `cold`. `#countCrash()` gives the device its start beside the old instance back after a failure for want of a provider, which `#lacked()` finds.
+  - `#waitsForOld()` logs that the device waits, and has `hurry()` tell the old instance so. `#runReset()` calls it, and `#recover()` for a device that shares its probation with others.
+  - `#crashed()` sets the slot `resetting` when an operation still holds it.
+- `hurry()` in `src/instance.ts` and `src/listeners.ts`, and `HurryRequest` in `src/protocol.ts`, are those of [the decision on the ports of listeners](261226_221627-listener-handover.md#implementation), which sent them at the end of the new instance.
+- Tests: the `describe` "a new instance that crashes right after its hot swap" in `test/swap.test.ts`; five tests in `test/ending.test.ts`, on the new instance, the old one, and the one beside it, each stuck, and on an old one that crashes once its swap has failed; one each in `test/links.test.ts` and `test/listeners.test.ts`; and the state of a group's device in `test/changes.test.ts`. The old instance's call ends when the test says so, not after a time.
+- Documentation: what [Documentation](#documentation) lists.

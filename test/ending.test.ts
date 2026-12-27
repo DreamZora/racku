@@ -45,6 +45,7 @@ export const Jam = connector("demo.jam/v1", {
   spin: rpc(v.undefined(), v.null()),
   crash: rpc(v.undefined(), v.null()),
   version: rpc(v.undefined(), v.string()),
+  wait: rpc(v.undefined(), v.null()),
 });
 `;
 
@@ -57,6 +58,8 @@ interface JamOptions {
   powerOn?: string;
   /** The body of `deactivate`. */
   deactivate?: string;
+  /** The body of `powerOff`. */
+  powerOff?: string;
 }
 
 /**
@@ -91,11 +94,19 @@ export default device({
           process.exit(3);
         },
         version: () => VERSION,
+        // Answers once the test has written \`go\`, however long its steps take until then.
+        async wait() {
+          while (!(await Bun.file(${JSON.stringify(join(app.dir, "go"))}).exists())) await Bun.sleep(5);
+          return null;
+        },
       },
     };
   },
   async deactivate() {
     ${options.deactivate ?? ""}
+  },
+  powerOff() {
+    ${options.powerOff ?? ""}
   },
 });
 `;
@@ -404,6 +415,139 @@ else while (existsSync(holds)) await Bun.sleep(5);`;
     await created.write("devices/jam.ts", jam(created, { version: "v3" }));
     await running.swap("jam");
     expect(await running.call("jam.jam", "version", undefined)).toBe("v3");
+  }, 15_000);
+
+  // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#what-an-operator-sees
+  test("an old instance that crashes once its hot swap has failed leaves the device resetting while the rack still ends the new one", async () => {
+    const created = await app();
+    const pipe = await pipeIn(created);
+    const { running } = await startRack(RACK, options(created));
+    const stuck = `readFileSync(${JSON.stringify(pipe)});`;
+    await created.write("devices/jam.ts", jam(created, { version: "v2", powerOn: stuck }));
+    const swapped = codeOf(running.swap("jam"));
+    await waitFor(() => jamStatus(running).state === "degraded");
+    await codeOf(running.call("jam.jam", "crash", undefined));
+    expect(jamStatus(running)).toMatchObject({ state: "resetting", firmware: null, crashes: 1 });
+    expect(await swapped).toBe("RACK_HOOK_FAILED");
+    await waitFor(() => jamStatus(running).state === "faulted");
+    expect(await release(pipe)).toBe(true);
+    await waitFor(() => jamStatus(running).stuck.length === 0);
+  }, 15_000);
+
+  // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#failure-modes
+  test("a new instance that gets stuck right after its hot swap faults the device once the old one has ended", async () => {
+    const created = await app();
+    const pipe = await pipeIn(created);
+    const { running } = await startRack(
+      RACK,
+      options(created, { watchdog: 1_000, drainTimeout: 10_000 }),
+    );
+    const wait = running.call("jam.jam", "wait", undefined);
+    await created.write("devices/jam.ts", jam(created, { version: "v2" }));
+    const swapped = running.swap("jam");
+    await waitFor(async () => (await running.call("jam.jam", "version", undefined)) === "v2");
+    void codeOf(running.call("jam.jam", "read", pipe));
+    await waitFor(() => jamStatus(running).stuck.length === 1);
+    expect(jamStatus(running)).toMatchObject({ state: "resetting", firmware: null, crashes: 1 });
+    await created.write("go", "");
+    expect(await wait).toBeNull();
+    await swapped;
+    await waitFor(() => jamStatus(running).state === "faulted");
+    expect(jamStatus(running)).toMatchObject({ firmware: null, crashes: 1 });
+    expect(await release(pipe)).toBe(true);
+    await waitFor(() => jamStatus(running).stuck.length === 0);
+    await running.swap("jam");
+    expect(jamStatus(running).state).toBe("online");
+  }, 15_000);
+
+  // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#failure-modes
+  test("a device that has started again beside the old instance serves on when that one gets stuck as it ends", async () => {
+    const created = await app();
+    const pipe = await pipeIn(created);
+    const holds = join(created.dir, "holds");
+    const powerOff = `if (existsSync(${JSON.stringify(holds)})) readFileSync(${JSON.stringify(pipe)});`;
+    const top = `import { existsSync } from "node:fs";`;
+    await created.write("devices/jam.ts", jam(created, { top, powerOff }));
+    const { running } = await startRack(RACK, options(created, { drainTimeout: 10_000 }));
+    const wait = running.call("jam.jam", "wait", undefined);
+    await created.write("holds", "");
+    await created.write("devices/jam.ts", jam(created, { version: "v2" }));
+    const swapped = running.swap("jam");
+    await waitFor(async () => (await running.call("jam.jam", "version", undefined)) === "v2");
+    await codeOf(running.call("jam.jam", "crash", undefined));
+    await waitFor(() => jamStatus(running).state === "degraded");
+    await created.write("go", "");
+    expect(await wait).toBeNull();
+    await swapped;
+    expect(jamStatus(running)).toMatchObject({ state: "degraded", crashes: 1 });
+    expect(jamStatus(running).stuck).toHaveLength(1);
+    expect(await running.call("jam.jam", "version", undefined)).toBe("v1");
+    await rm(holds);
+    expect(await release(pipe)).toBe(true);
+    await waitFor(() => jamStatus(running).stuck.length === 0);
+  }, 15_000);
+
+  // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#failure-modes
+  test("a device whose next start waits for the old instance is faulted when that one gets stuck as it ends", async () => {
+    const created = await app();
+    const pipe = await pipeIn(created);
+    await created.write("devices/jam.ts", jam(created, { powerOff: `readFileSync("${pipe}");` }));
+    const { running, rec } = await startRack(
+      RACK,
+      options(created, { hookTimeout: 500, drainTimeout: 10_000, probation: 0 }),
+    );
+    const wait = running.call("jam.jam", "wait", undefined);
+    await created.write("devices/jam.ts", jam(created, { version: "v2" }));
+    const swapped = running.swap("jam");
+    await waitFor(async () => (await running.call("jam.jam", "version", undefined)) === "v2");
+    await codeOf(running.call("jam.jam", "crash", undefined));
+    await waitFor(() => jamStatus(running).state === "online");
+    await codeOf(running.call("jam.jam", "crash", undefined));
+    await waitFor(() =>
+      rec.logs.some(({ message }) => message.startsWith("jam waits for its old instance")),
+    );
+    await created.write("go", "");
+    expect(await wait).toBeNull();
+    await swapped;
+    await waitFor(() => jamStatus(running).state === "faulted");
+    expect(jamStatus(running)).toMatchObject({ firmware: null, crashes: 2 });
+    expect(jamStatus(running).stuck).toHaveLength(1);
+    expect((await powerOns(created)).map(({ version }) => version)).toEqual(["v1", "v2", "v2"]);
+    expect(await release(pipe)).toBe(true);
+    await waitFor(() => jamStatus(running).stuck.length === 0);
+    await running.swap("jam");
+    expect(jamStatus(running).state).toBe("online");
+  }, 15_000);
+
+  // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#failure-modes
+  test("a device whose instance gets stuck beside the old one is faulted at once, while that one still answers", async () => {
+    const created = await app();
+    const pipe = await pipeIn(created);
+    const { running } = await startRack(
+      RACK,
+      options(created, { hookTimeout: 500, drainTimeout: 10_000, watchdog: 1_000 }),
+    );
+    let answered = false;
+    const wait = running.call("jam.jam", "wait", undefined).finally(() => {
+      answered = true;
+    });
+    await created.write("devices/jam.ts", jam(created, { version: "v2" }));
+    const swapped = running.swap("jam");
+    await waitFor(async () => (await running.call("jam.jam", "version", undefined)) === "v2");
+    await codeOf(running.call("jam.jam", "crash", undefined));
+    await waitFor(() => jamStatus(running).state === "degraded");
+    void codeOf(running.call("jam.jam", "read", pipe));
+    await waitFor(() => jamStatus(running).state === "faulted");
+    expect(jamStatus(running).stuck).toHaveLength(1);
+    expect(answered).toBe(false);
+    await created.write("go", "");
+    expect(await wait).toBeNull();
+    await swapped;
+    expect(jamStatus(running)).toMatchObject({ state: "faulted", firmware: null });
+    expect(await release(pipe)).toBe(true);
+    await waitFor(() => jamStatus(running).stuck.length === 0);
+    await running.swap("jam");
+    expect(jamStatus(running).state).toBe("online");
   }, 15_000);
 
   test("unplugging a device whose thread is stuck fails with RACK_DEVICE_FAULT and keeps it in the rack until the thread stops", async () => {

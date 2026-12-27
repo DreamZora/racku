@@ -873,6 +873,26 @@ describe("requests that are still coming as their instance leaves service", () =
     expect(await text(new URL("/who", url), INSECURE)).toStartWith("v1:");
   });
 
+  // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#starting-again-beside-the-old-instance
+  test("so is one that crashes again, whose next start waits for the old instance", async () => {
+    const { running, rec } = await startRack(listenerRack({ tls: ONE }));
+    const url = await urlOf(running);
+    const silent = await rawConnection(Number(url.port), "", true);
+    const said = (what: string) =>
+      rec.logs.filter(({ message }) => message === `listener ${what}`).length;
+    steer({ crashMs: 50 });
+    const swapped = running.swap("listener");
+    await waitFor(() => said("waits for its old instance to end before it starts again") === 1);
+    const since = performance.now();
+    steer({});
+    await waitFor(() => said("resetting") === 2);
+    // The old instance would have waited until a second after the switch.
+    expect(performance.now() - since).toBeLessThan(500);
+    await Promise.all([swapped, silent.closed]);
+    await waitFor(() => statusOf(running).state === "online");
+    expect(await text(new URL("/who", url), INSECURE)).toStartWith("v1:");
+  });
+
   // Bun, up to 1.5.0, answers a request without a body with `204 No Content` when another thread
   // terminates the one that is taking it, and its client can't tell that from the device's answer.
   // The last part of each request here comes at another moment around the end of the old instance.

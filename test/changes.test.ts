@@ -4413,6 +4413,8 @@ export default device({
       await waitFor(() => states().join(" ") === "online swapping");
       await created.write("crash", "");
       await waitFor(() => statusOf(running, "b").firmware === null);
+      // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#what-an-operator-sees
+      expect(states()).toEqual(["resetting", "swapping"]);
       await rm(join(created.dir, "crash"));
       await rm(join(created.dir, "stall"));
       expect(summary(await reload)).toEqual(["a", "b", "c"].map((name) => [name, "cold", null]));

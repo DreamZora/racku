@@ -515,6 +515,13 @@ interface Slot extends BaseSlot {
   /** The reset or the fallback that runs or ran last, for whose end the device's unplug waits. */
   reset: Promise<boolean> | undefined;
   /**
+   * The instance that a hot swap has replaced, until it has ended, and whether the device has had its
+   * one start beside it.
+   *
+   * @decision .agents/decisions/261227_041229-crash-after-hot-swap.md
+   */
+  retiring: { readonly old: Instance; readonly ended: Promise<void>; beside: boolean } | undefined;
+  /**
    * Since its last update, the rack took it back with others, or failed to, so that a crash of its
    * own resets it. It still goes back with another one that crashes.
    */
@@ -1215,6 +1222,9 @@ class Rack implements InstanceHost {
     // A running swap installs its new instance, or recovers the slot when it fails.
     // @decision .agents/decisions/261115_222025-p0-api-details.md#resets
     if (!slot.busy) this.#recover(slot);
+    // An operation that still holds the slot recovers it later, and nothing serves until then.
+    // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#what-an-operator-sees
+    else if (slot.state === "online" || slot.state === "degraded") slot.state = "resetting";
   }
 
   // ---- Start and stop ----
@@ -4995,11 +5005,16 @@ class Rack implements InstanceHost {
     await this.#backplane.install(slot, neo, old);
     if (!neo.dead) this.#powered(neo);
     this.#logHandover(slot.name, handover, from, firmware.hash);
+    // The calls and requests in flight at the old one can take as long as `drainTimeout`, for which
+    // the device doesn't stay down when the new one crashes meanwhile.
+    // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#starting-again-beside-the-old-instance
     if (old !== null) {
-      // Once the new one has crashed, the device serves again only when the old one has ended.
-      void neo.closed.then(() => old.hurry(this.#hookTimeout));
-      await this.#retire(old, markers);
+      const ended = this.#retire(old, markers).then(() => {
+        slot.retiring = undefined;
+      });
+      slot.retiring = { old, ended, beside: false };
     }
+    await Promise.race([slot.retiring?.ended, neo.closed]);
     slot.busy = false;
     this.#emit({
       type: "swap",
@@ -5013,6 +5028,8 @@ class Rack implements InstanceHost {
     // A crash while the slot was busy was counted but not reset; the reset starts now.
     // @decision .agents/decisions/261115_222025-p0-api-details.md#resets
     if (neo.dead && slot.installed === null) this.#recover(slot);
+    // What comes next in the queue finds the old one gone.
+    await slot.retiring?.ended;
   }
 
   /**
@@ -6219,6 +6236,10 @@ class Rack implements InstanceHost {
     slot.error = error;
     slot.failed = performance.now();
     slot.tried = instance?.began ?? Number.POSITIVE_INFINITY;
+    // A failure for want of a provider has nothing to do with the old instance that still retires, so
+    // the device starts beside that one again, once the provider runs.
+    // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#starting-again-beside-the-old-instance
+    if (slot.retiring !== undefined && this.#lacked(slot, slot.tried)) slot.retiring.beside = false;
     const reset = slot.crashes.length <= CRASH_LIMIT;
     if (!reset) slot.state = "faulted";
     const { hash: firmware } = instance?.firmware ?? slot.firmware;
@@ -6259,12 +6280,25 @@ class Rack implements InstanceHost {
     if (probation.group.length > 1) {
       const { hash } = slot.firmware;
       slot.state = "resetting";
+      if (slot.retiring !== undefined) this.#waitsForOld(slot);
       void this.#operate("fallback", () => this.#fallBackGroup(slot, hash, crash));
       return;
     }
     this.#endProbation(probation);
     const context = { cause: "fallback" as const, started: Date.now(), crash };
     void updates.run(context, () => this.#fallBack(slot, crash));
+  }
+
+  /**
+   * Says that a device stays down until the instance that a hot swap has replaced has ended, which
+   * then waits no longer for connections that have sent no request.
+   *
+   * @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#starting-again-beside-the-old-instance
+   * @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#what-an-operator-sees
+   */
+  #waitsForOld({ name, retiring }: Slot): void {
+    this.#log("warn", `${name} waits for its old instance to end before it starts again`);
+    retiring?.old.hurry(this.#hookTimeout);
   }
 
   /**
@@ -6291,6 +6325,17 @@ class Rack implements InstanceHost {
     try {
       while (!over()) {
         if (slot.startsServed && !(await this.#untilServed(slot, over))) return false;
+        // Beside the instance that a hot swap has replaced, which still answers what came to it, the
+        // device starts once. That one can hold something that no two instances have at a time, so
+        // when the start fails, or its instance crashes, the next one waits.
+        // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#starting-again-beside-the-old-instance
+        const { retiring } = slot;
+        if (retiring !== undefined) {
+          if (retiring.beside || slot.fru.swap === "cold") {
+            this.#waitsForOld(slot);
+            await retiring.ended;
+          } else retiring.beside = true;
+        }
         // @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
         await this.#stopping(slot.name);
         if (over()) return false;
@@ -7770,6 +7815,7 @@ function newSlot({ u, config, firmware, instance, hotplug, owner, declared }: Bo
     leaving: false,
     owner,
     reset: undefined,
+    retiring: undefined,
     fellBack: false,
     turned: 0,
     ported: 0,

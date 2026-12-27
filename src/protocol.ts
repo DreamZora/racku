@@ -466,9 +466,10 @@ export interface DrainRequest {
 
 /**
  * Main thread to Worker: a drain waits no longer for connections that have sent no request, since
- * nothing of the device serves until the instance has ended.
+ * the device's next start waits for the instance to end.
  *
  * @decision .agents/decisions/261226_221627-listener-handover.md#requests-that-come-to-an-instance-that-has-left-service
+ * @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#starting-again-beside-the-old-instance
  */
 export interface HurryRequest {
   id: number;

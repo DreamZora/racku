@@ -7,13 +7,15 @@
  * @decision .agents/decisions/261115_222025-p0-api-details.md#error-codes
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
-import { slot } from "racku";
+import { type StartOptions, slot } from "racku";
 import { httpPanel } from "racku/std";
 import {
   codeOf,
   errorOf,
   FIXTURES,
+  type Recorder,
   type TempApp,
   tempApp,
   useRacks,
@@ -483,5 +485,372 @@ describe("reload", () => {
     ]);
     expect(running.status()[0]?.state).toBe("degraded");
     expect(await running.call("counter.counter", "inc", undefined)).toBe(1);
+  });
+});
+
+// @doc docs/guides/faults.md#crashes
+// @doc docs/guides/updates.md#fallback
+// @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#tests
+describe("a new instance that crashes right after its hot swap", () => {
+  const PROBE = "devices/probe.ts";
+
+  /** A probe whose `wait` answers once `go` has been called, however long a test takes until then. */
+  async function gatedApp() {
+    const app = await fixtureApp();
+    const answers = 'resolve("done")';
+    const gate = `setInterval(() => existsSync(join(ctx.baseDir, "go")) && ${answers}, 5)`;
+    await edit(app, PROBE, `setTimeout(() => ${answers}, ms)`, gate);
+    const imports = [
+      '{ existsSync, rmSync, writeFileSync } from "node:fs"',
+      '{ join } from "node:path"',
+    ];
+    await edit(
+      app,
+      PROBE,
+      "import",
+      `${imports.map((what) => `import ${what};\n`).join("")}import`,
+    );
+    return { app, go: () => app.write("go", "") };
+  }
+
+  /**
+   * A probe whose new instance crashes, or hangs, as it does in `double` for 0, while the old one
+   * still answers a call. The new one's `double` gives three times the number. `ended` lists what
+   * has ended since, in order.
+   */
+  async function crashed(options: StartOptions = {}, how = "crash") {
+    const { app, go } = await gatedApp();
+    const { running, rec } = await startRack(
+      { slots: { 1: slot(`./${PROBE}`) } },
+      { baseDir: app.dir, ...options },
+    );
+    const good = running.status()[0]?.firmware;
+    const ended: string[] = [];
+    const call = running.call("probe.probe", "wait", { ms: 0 }).finally(() => ended.push("call"));
+    await edit(app, PROBE, "n * 2", "(n === 0 ? (() => { for (;;); })() : n * 3)");
+    const swapped = running.swap("probe").finally(() => ended.push("swap"));
+    const doubled = () => running.call("probe.probe", "double", 1);
+    await waitFor(async () => (await doubled()) === 3);
+    if (how === "hang") void codeOf(running.call("probe.probe", "double", 0));
+    else {
+      expect(await codeOf(running.call("probe.probe", "crash", "exit"))).toBe("RACK_DEVICE_FAULT");
+      expect(running.status()[0]).toMatchObject({ state: "resetting", firmware: null });
+    }
+    return { app, running, rec, good, go, call, swapped, ended, doubled };
+  }
+
+  /** The states of the power events in `rec`, in order. */
+  const power = (rec: Recorder) => rec.events.flatMap((e) => (e.type === "power" ? [e.state] : []));
+
+  /** How often the log says that a device waits for its old instance. */
+  const waits = ({ logs }: Recorder) =>
+    logs.filter(({ message }) =>
+      /^\w+ waits for its old instance to end before it starts again$/.test(message),
+    ).length;
+
+  test("falls back at once, beside the old instance, which still answers", async () => {
+    const { running, rec, good, go, call, swapped, ended, doubled } = await crashed();
+    await waitFor(() => running.status()[0]?.state === "degraded");
+    expect(running.status()[0]).toMatchObject({ firmware: good, crashes: 1 });
+    expect(await doubled()).toBe(2);
+    expect(ended).toEqual([]);
+    expect(waits(rec)).toBe(0);
+    await go();
+    expect(await call).toBe("done");
+    await swapped;
+    expect(running.history("probe").map(({ cause, ok }) => [cause, ok])).toEqual([
+      ["fallback", true],
+      ["swap", true],
+    ]);
+    expect(running.status()[0]).toMatchObject({ state: "degraded", firmware: good });
+    // Nothing waits for the old instance once it has ended.
+    for (const crashes of [2, 3]) {
+      await codeOf(running.call("probe.probe", "crash", "exit"));
+      await waitFor(() => running.status()[0]?.firmware !== null);
+      expect(running.status()[0]).toMatchObject({ state: "online", crashes });
+    }
+    expect(waits(rec)).toBe(0);
+  });
+
+  test("falls back beside the old instance, too, when a watchdog bites", async () => {
+    const { running, good, go, call, swapped, ended } = await crashed({ watchdog: 1_000 }, "hang");
+    await waitFor(() => running.status()[0]?.state === "degraded");
+    expect(running.status()[0]).toMatchObject({ firmware: good, crashes: 1 });
+    expect(ended).toEqual([]);
+    await go();
+    expect(await call).toBe("done");
+    await swapped;
+  });
+
+  test("resets at once with probation off, and only once the old instance has ended when it crashes again", async () => {
+    const { running, rec, go, call, swapped, ended, doubled } = await crashed({ probation: 0 });
+    await waitFor(() => running.status()[0]?.state === "online");
+    expect(await doubled()).toBe(3);
+    expect(ended).toEqual([]);
+    await codeOf(running.call("probe.probe", "crash", "exit"));
+    rec.events.length = 0;
+    // Longer than a start takes.
+    await Bun.sleep(300);
+    expect(running.status()[0]).toMatchObject({ state: "resetting", crashes: 2 });
+    expect(waits(rec)).toBe(1);
+    await go();
+    expect(await call).toBe("done");
+    await swapped;
+    await waitFor(() => power(rec).length === 2);
+    expect(power(rec)).toEqual(["off", "on"]);
+    expect(await doubled()).toBe(3);
+  });
+
+  test("starts again once the old instance has ended when it can't start beside it", async () => {
+    const { app, go } = await gatedApp();
+    const probe = await app.read(PROBE);
+    // Only one instance of the first version can run, though it doesn't say so.
+    await edit(
+      app,
+      PROBE,
+      "async powerOn(ctx) {",
+      `powerOff: ({ baseDir }) => rmSync(join(baseDir, "lock")),
+  async powerOn(ctx) {
+    const lock = join(ctx.baseDir, "lock");
+    if (existsSync(lock)) throw new Error("another instance has the lock");
+    writeFileSync(lock, "");`,
+    );
+    const { running, rec } = await startRack(
+      { slots: { 1: slot(`./${PROBE}`) } },
+      { baseDir: app.dir },
+    );
+    const good = running.status()[0]?.firmware;
+    const call = running.call("probe.probe", "wait", { ms: 0 });
+    await app.write(PROBE, probe.replace("n * 2", "n * 3"));
+    const swapped = running.swap("probe");
+    await waitFor(async () => (await running.call("probe.probe", "double", 1)) === 3);
+    await codeOf(running.call("probe.probe", "crash", "exit"));
+    await waitFor(() => running.status()[0]?.crashes === 2);
+    await waitFor(() => waits(rec) === 1);
+    await go();
+    expect(await call).toBe("done");
+    await swapped;
+    await waitFor(() => running.status()[0]?.state === "degraded");
+    expect(running.status()[0]).toMatchObject({ firmware: good, crashes: 2 });
+    expect(await running.call("probe.probe", "double", 1)).toBe(2);
+    expect(rec.events.filter(({ type }) => type === "fault")).toHaveLength(2);
+  });
+
+  test("an operation that comes meanwhile waits until the old instance has ended", async () => {
+    const { app, running, go, call, swapped, ended, doubled } = await crashed();
+    await edit(app, PROBE, "n * 3", "n * 4");
+    const next = running.swap("probe").finally(() => ended.push("next"));
+    // Longer than a swap takes.
+    await Bun.sleep(300);
+    expect(ended).toEqual([]);
+    await go();
+    await Promise.all([call, swapped, next]);
+    expect(ended).toEqual(["call", "swap", "next"]);
+    expect(await doubled()).toBe(4);
+  });
+
+  test("so does stop()", async () => {
+    const { running, go, call, swapped, ended } = await crashed();
+    await waitFor(() => running.status()[0]?.state === "degraded");
+    const stopped = running.stop().finally(() => ended.push("stop"));
+    await Bun.sleep(100);
+    expect(ended).toEqual([]);
+    await go();
+    expect(await call).toBe("done");
+    await Promise.all([swapped, stopped]);
+    expect(ended).toEqual(["call", "swap", "stop"]);
+  });
+
+  test("goes back to firmware that declares cold only once the old instance has ended", async () => {
+    const { app, go } = await gatedApp();
+    const probe = await app.read(PROBE);
+    const version = (n: number, cold = false) =>
+      app.write(
+        PROBE,
+        probe
+          .replace("n * 2", `n * ${n}`)
+          .replace('model: "probe",', `model: "probe",${cold ? ' swap: "cold",' : ""}`),
+      );
+    await version(1, true);
+    const { running, rec } = await startRack(
+      { slots: { 1: slot(`./${PROBE}`) } },
+      { baseDir: app.dir },
+    );
+    const cold = running.status()[0]?.firmware;
+    await version(2);
+    await running.swap("probe");
+    const call = running.call("probe.probe", "wait", { ms: 0 });
+    await version(3);
+    const swapped = running.swap("probe");
+    await waitFor(async () => (await running.call("probe.probe", "double", 1)) === 3);
+    await codeOf(running.call("probe.probe", "crash", "exit"));
+    rec.events.length = 0;
+    // Longer than a start takes.
+    await Bun.sleep(300);
+    expect(running.status()[0]).toMatchObject({ state: "resetting", crashes: 1 });
+    expect(waits(rec)).toBe(1);
+    await go();
+    expect(await call).toBe("done");
+    await swapped;
+    await waitFor(() => power(rec).length === 2);
+    expect(power(rec)).toEqual(["off", "on"]);
+    expect(running.status()[0]).toMatchObject({ state: "degraded", firmware: cold });
+  });
+
+  describe("above a device that it uses", () => {
+    const CONTRACTS = `import { connector, rpc } from "racku";
+import * as v from "valibot";
+
+const members = {
+  say: rpc(v.undefined(), v.string()),
+  wait: rpc(v.undefined(), v.string()),
+  crash: rpc(v.undefined(), v.null()),
+};
+export const A = connector("test.a/v1", members);
+export const B = connector("test.b/v1", members);
+export const C = connector("test.c/v1", members);
+`;
+
+    /**
+     * A device whose `say` answers its version, and whose `wait` does once the test has written `go`.
+     *
+     * @param first What its `powerOn` does first.
+     */
+    const part = (version: string, needs: string, provides: string, first = "") =>
+      `import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { device } from "racku";
+import { A, B, C } from "./contracts.ts";
+
+const provides = { ${provides} };
+export default device({
+  model: "part",
+  needs: { ${needs} },
+  provides,
+  async powerOn(ctx) {
+    const until = async (there, file) => {
+      while (existsSync(join(ctx.baseDir, file)) !== there) await Bun.sleep(5);
+    };
+    ${first}
+    const port = {
+      say: () => "${version}",
+      wait: () => until(true, "go").then(() => "${version}"),
+      crash: () => process.exit(3),
+    };
+    return Object.fromEntries(Object.keys(provides).map((name) => [name, port]));
+  },
+});
+`;
+
+    /**
+     * `p`, whose start waits while there is a file `hold`, and `c` above it, whose first version has a
+     * call in flight, and runs `first` as it starts. `change` brings `c`'s next version.
+     */
+    async function pair(
+      first: string,
+      change: (app: TempApp) => Promise<void>,
+      how: "swap" | "reload",
+    ) {
+      const app = await tempApp();
+      apps.push(app);
+      await app.write("contracts.ts", CONTRACTS);
+      await app.write("p.ts", part("p1", "", "a: A", 'await until(false, "hold");'));
+      await app.write("c.ts", part("c1", "a: A", "c: C", first));
+      const { running, rec } = await startRack(
+        { slots: { 1: slot("./p.ts", { name: "p" }), 2: slot("./c.ts", { name: "c" }) } },
+        { baseDir: app.dir },
+      );
+      const ended: string[] = [];
+      const call = running.call("c.c", "wait", undefined).finally(() => ended.push("call"));
+      await change(app);
+      const changed = how === "swap" ? running.swap("c") : running.reload();
+      const says = (port: string) => running.call(port, "say", undefined);
+      await waitFor(async () => (await says("c.c")) === "c2");
+      const crash = (port: string) => codeOf(running.call(port, "crash", undefined));
+      const status = () => running.status().find(({ name }) => name === "c");
+      return { app, running, rec, ended, call, changed, says, crash, status };
+    }
+
+    // @decision .agents/decisions/261224_055131-starting-once-providers-run.md#after-a-crash
+    test.each([
+      ["a start that fails", "await ctx.ports.a.say();"],
+      ["an instance that crashes", ""],
+    ])("%s for want of that one isn't its only start beside the old instance", async (_, first) => {
+      const { app, rec, ended, call, changed, says, crash, status } = await pair(
+        first,
+        (app) => app.write("c.ts", part("c2", "a: A", "c: C")),
+        "swap",
+      );
+      await app.write("hold", "");
+      await crash("p.a");
+      await crash("c.c");
+      if (first === "") {
+        await waitFor(() => status()?.state === "degraded");
+        await crash("c.c");
+      }
+      const message = "c waits for p before it starts again";
+      await waitFor(() => rec.logs.some((entry) => entry.message === message));
+      await rm(join(app.dir, "hold"));
+      await waitFor(() => status()?.firmware !== null);
+      expect(await says("c.c")).toBe("c1");
+      expect(status()?.crashes).toBe(0);
+      expect(ended).toEqual([]);
+      expect(waits(rec)).toBe(0);
+      await app.write("go", "");
+      expect(await call).toBe("c1");
+      await changed;
+    });
+
+    // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#starting-again-beside-the-old-instance
+    test("a start that began while that one was down, and fails once it runs again, isn't its only start beside the old instance, either", async () => {
+      const first = `await ctx.ports.a.say().catch(async (error) => {
+      await Bun.write(join(ctx.baseDir, "failing"), "");
+      while ((await ctx.ports.a.say().catch(() => "")) === "") await Bun.sleep(5);
+      throw error;
+    });`;
+      const { app, rec, ended, call, changed, says, crash, status } = await pair(
+        first,
+        (app) => app.write("c.ts", part("c2", "a: A", "c: C")),
+        "swap",
+      );
+      await app.write("hold", "");
+      await crash("p.a");
+      await crash("c.c");
+      await waitFor(() => Bun.file(join(app.dir, "failing")).exists());
+      await rm(join(app.dir, "hold"));
+      await waitFor(() => status()?.firmware !== null);
+      expect(await says("c.c")).toBe("c1");
+      expect(rec.logs.filter(({ message }) => message === "c resetting")).toHaveLength(2);
+      expect(status()?.crashes).toBe(0);
+      expect(ended).toEqual([]);
+      expect(waits(rec)).toBe(0);
+      await app.write("go", "");
+      expect(await call).toBe("c1");
+      await changed;
+    });
+
+    test("waits for the old instance after an update that changed their contract, also when it goes back alone", async () => {
+      const { app, running, rec, ended, call, changed, says, crash, status } = await pair(
+        "",
+        async (app) => {
+          await app.write("p.ts", part("p2", "", "a: A, b: B"));
+          await app.write("c.ts", part("c2", "a: A, b: B", "c: C"));
+        },
+        "reload",
+      );
+      await crash("c.c");
+      expect(status()).toMatchObject({ state: "resetting", firmware: null });
+      await waitFor(() => waits(rec) === 1);
+      // Longer than a start takes.
+      await Bun.sleep(300);
+      expect(status()).toMatchObject({ state: "resetting", firmware: null, crashes: 1 });
+      expect(ended).toEqual([]);
+      await app.write("go", "");
+      expect(await call).toBe("c1");
+      await changed;
+      await waitFor(() => status()?.state === "degraded");
+      expect([await says("p.a"), await says("c.c")]).toEqual(["p2", "c1"]);
+      expect(running.history("c")[0]).toMatchObject({ cause: "fallback", ok: true });
+    });
   });
 });
