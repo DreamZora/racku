@@ -4852,7 +4852,11 @@ class Rack implements InstanceHost {
     await this.#backplane.install(slot, neo, old);
     if (!neo.dead) this.#powered(neo);
     this.#logHandover(slot.name, handover, from, firmware.hash);
-    if (old !== null) await this.#retire(old, markers);
+    if (old !== null) {
+      // Once the new one has crashed, the device serves again only when the old one has ended.
+      void neo.closed.then(() => old.hurry(this.#hookTimeout));
+      await this.#retire(old, markers);
+    }
     slot.busy = false;
     this.#emit({
       type: "swap",

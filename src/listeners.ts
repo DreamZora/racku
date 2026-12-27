@@ -15,6 +15,7 @@
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#port-0
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#conflicts
  * @decision .agents/decisions/261119_205344-file-responses.md#fileresponse
+ * @decision .agents/decisions/261226_221627-listener-handover.md#requests-that-come-to-an-instance-that-has-left-service
  */
 import { X509Certificate } from "node:crypto";
 import { resolve } from "node:path";
@@ -46,6 +47,11 @@ const DEFAULT_WS_IDLE = 120;
 const DEFAULT_WS_BUFFERED = MiB;
 /** How often the counters in shared memory catch up with Bun's, for what no event reports. */
 const TICK_MS = 100;
+/**
+ * How long an instance that has left service waits for connections that it took and that have sent
+ * no request yet, before it ends, in ms: a request comes a round trip behind a TLS handshake.
+ */
+const FIRST_REQUEST_MS = 1_000;
 /**
  * How many times a listener on port 0 asks the system for a free port, at most, while the
  * system gives it ports that other listeners of its device have.
@@ -758,7 +764,17 @@ export class ListenerHost {
   #inherited: InheritedListener[] = [];
   /** The `serve()` calls of the `powerOn` that runs; unset outside `powerOn`. */
   #declaring: Promise<unknown>[] | undefined;
-  #installed = false;
+  /**
+   * What becomes of a request that comes. It waits until the rack has installed the instance; from
+   * then on the device gets it, also on a connection that the instance took before it left service,
+   * while it drains; once it has drained, the request gets 503, since the device's state may have
+   * gone to the next instance.
+   */
+  #requests: "wait" | "go" | "refused" = "wait";
+  /** Servers that listen no more and whose connections haven't all closed. */
+  #leaving = 0;
+  /** Until when a retirement waits for connections that have sent no request. */
+  #patience = 0;
   /** Request handlers and WebSocket message handlers that haven't returned. */
   #handling = 0;
   /** The server that took each request, for the methods of the listener. */
@@ -787,6 +803,20 @@ export class ListenerHost {
       for (const server of state.servers) count += server.pendingRequests;
     }
     return count;
+  }
+
+  /**
+   * Whether a request may still come, on a connection that a server took before it stopped
+   * listening: Bun leaves those open that have sent none, and a retirement waits for them, but not
+   * for long, since such a connection can stay silent.
+   */
+  get expecting(): boolean {
+    return this.#leaving > 0 && performance.now() < this.#patience;
+  }
+
+  /** Has a retirement wait no longer for connections that have sent no request. */
+  hurry(): void {
+    this.#patience = 0;
   }
 
   /** `powerOn` starts: `serve()` may be called, and `inherited` gives the device's earlier ports. */
@@ -1023,7 +1053,11 @@ export class ListenerHost {
       for (const ws of state.sockets.keys()) ws.resume();
       bound.push(state.url.href);
     }
-    if (bound.length > 0) this.#startTicker();
+    if (bound.length > 0) {
+      // An instance that listens again after a failed swap goes on with its own state.
+      if (this.#requests === "refused") this.#requests = "go";
+      this.#startTicker();
+    }
     this.#report();
     return bound;
   }
@@ -1031,7 +1065,8 @@ export class ListenerHost {
   /**
    * The instance leaves service: its servers stop listening, requests waiting for the install
    * get 503, and its WebSockets stop reading and close with `code` once their messages in
-   * flight have been handled.
+   * flight have been handled. Requests that still come, on connections taken before, go to the
+   * device until {@link refuse}.
    *
    * @returns The URLs of the listeners that stopped, once Bun has written the 503s. The rack can
    *   end the instance as soon as it has them.
@@ -1039,6 +1074,7 @@ export class ListenerHost {
   async unlisten(code: number): Promise<string[]> {
     const stopped: string[] = [];
     let refused = false;
+    if (this.#requests === "wait") this.#requests = "refused";
     for (const state of this.#states) {
       for (const held of state.held.splice(0)) {
         held(false);
@@ -1048,13 +1084,14 @@ export class ListenerHost {
       state.listening = false;
       state.closing = code;
       // A graceful stop: requests in flight and WebSockets go on; the promise is the connections'.
-      for (const server of state.servers) void server.stop();
+      for (const server of state.servers) this.#leave(server);
       for (const [ws, socket] of state.sockets) {
         ws.pause();
         if (socket.inFlight === 0) ws.close(code, reason(code));
       }
       stopped.push(state.url.href);
     }
+    this.#patience = performance.now() + FIRST_REQUEST_MS;
     this.#report();
     this.#count();
     // The answers go out as this turn of the event loop ends.
@@ -1062,11 +1099,28 @@ export class ListenerHost {
     return stopped;
   }
 
-  /** Whether the instance is installed; requests wait for it, and go on in order once it is. */
-  setInstalled(installed: boolean): void {
-    this.#installed = installed;
-    if (!installed) return;
+  /** The rack has installed the instance: the requests that waited for it go on in order. */
+  install(): void {
+    this.#requests = "go";
     for (const state of this.#states) for (const held of state.held.splice(0)) held(true);
+  }
+
+  /**
+   * The instance has drained, or gives its state away, or powers off: a request that comes from now
+   * on gets 503. It does nothing while the instance listens, as after a swap that failed.
+   */
+  refuse(): void {
+    if (!this.#states.some((state) => state.listening)) this.#requests = "refused";
+  }
+
+  /** Has a server listen no more, and counts it until all its connections have closed. */
+  #leave(server: Bun.Server<unknown>): void {
+    this.#leaving++;
+    const gone = () => {
+      this.#leaving--;
+      this.#options.wake();
+    };
+    server.stop().then(gone, gone);
   }
 
   /** The listeners as `status()` shows them, without their counters. */
@@ -1199,7 +1253,7 @@ export class ListenerHost {
         state.lastHost = raw;
       }
     }
-    if (!this.#installed) {
+    if (this.#requests === "wait") {
       if (state.held.length >= this.#options.queueLimit()) {
         return new Response("Service Unavailable", { status: 503 });
       }
@@ -1210,13 +1264,15 @@ export class ListenerHost {
       server.timeout(request, state.limits.idleTimeout);
       if (!go) return new Response("Service Unavailable", { status: 503 });
     }
-    // A handler that is still running when the Worker ends gets Bun's placeholder answer, a 200
-    // "Welcome to Bun!", instead of a failure. Run outside Bun's callback, the request fails.
-    await this.#outside();
+    // It came on a connection from before the instance left service, too late.
+    if (this.#requests === "refused") return new Response("Service Unavailable", { status: 503 });
     // The counters that status() shows catch up on the ticker, not per request, which saves a
     // copy of every listener's counters twice per request.
     this.#handling++;
     try {
+      // A handler that is still running when the Worker ends gets Bun's placeholder answer, a 200
+      // "Welcome to Bun!", instead of a failure. Run outside Bun's callback, the request fails.
+      await this.#outside();
       if (handler === undefined) return new Response("Not Found", { status: 404 });
       return await handler(request, state.listener);
     } finally {
@@ -1255,7 +1311,10 @@ export class ListenerHost {
         state.sockets.set(ws, { server: taken(), inFlight: 0 });
         guardSends(ws, wsBuffered);
         this.#count();
-        return handlers()?.open?.(ws);
+        const opened = handlers()?.open?.(ws);
+        // Its request came before the instance left service, or on a connection from before.
+        if (state.closing !== undefined) ws.close(state.closing, reason(state.closing));
+        return opened;
       },
       message: async (ws: Bun.ServerWebSocket<unknown>, message: string | Buffer<ArrayBuffer>) => {
         const socket = state.sockets.get(ws);

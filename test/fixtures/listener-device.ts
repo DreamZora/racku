@@ -1,12 +1,17 @@
 /**
  * The device of the listener tests, which serves HTTP and WebSocket on listeners of its own.
- * `devices/listener.ts` mounts it without a state handover, `devices/listener-state.ts` with one.
+ * `devices/listener.ts` mounts it without a state handover, `devices/listener-state.ts` with one,
+ * and `devices/listener-cold.ts` with one in cold swaps.
  *
  * A test steers the next instance through `RACKU_TEST_LISTENER` in the environment, which a
- * Worker copies when it starts: JSON with `fail`, the hook the instance fails, `activateMs`, how
- * long its `activate` takes, `spin`, the hook that keeps the thread busy, and for how many ms, `jam`,
- * a pipe that `/jam` blocks the thread on, `reverse`, which makes the instance open its listeners last
- * to first, and `exited`, the file that the device's own listener of its thread's `exit` writes.
+ * Worker copies when it starts: JSON with
+ * - `fail`: the hook that the instance fails;
+ * - `wait`: the hook that waits before it goes on, for how many ms, and logs that it does;
+ * - `spin`: the hook that keeps the thread busy, and for how many ms;
+ * - `jam`: a pipe that `/jam` blocks the thread on;
+ * - `reverse`: the instance opens its listeners last to first;
+ * - `crashMs`: how long after its `activate` the instance crashes;
+ * - `exited`: the file that the device's own listener of its thread's `exit` writes.
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -57,10 +62,11 @@ type Data = { id: number };
 
 const steer = JSON.parse(process.env.RACKU_TEST_LISTENER ?? "{}") as {
   fail?: string;
-  activateMs?: number;
+  wait?: { hook: string; ms: number };
   spin?: { hook: string; ms: number };
   jam?: string;
   reverse?: boolean;
+  crashMs?: number;
   exited?: string;
 };
 const { exited } = steer;
@@ -74,6 +80,8 @@ const sockets = new Map<number, Bun.ServerWebSocket<Data>>();
 let nextSocket = 1;
 let first: Listener<Data> | undefined;
 let lateServe: string | undefined;
+/** What the calls of `hold` wait for, until a request for `/let-go` comes. */
+const letGo = Promise.withResolvers<undefined>();
 
 function spin(ms: number): void {
   const until = Date.now() + ms;
@@ -82,8 +90,12 @@ function spin(ms: number): void {
   }
 }
 
-/** Has a hook do what the test steers it to: keep the thread busy, or fail. */
-function steered(hook: string): void {
+/** Has a hook do what the test steers it to: wait, block the thread, or fail. */
+async function steered(hook: string, log: { info(message: string): void }): Promise<void> {
+  if (steer.wait?.hook === hook) {
+    log.info(`waiting in ${hook}`);
+    await Bun.sleep(steer.wait.ms);
+  }
   if (steer.spin?.hook === hook) spin(steer.spin.ms);
   if (steer.fail === hook) throw new RackError("TEST_FAILED", `${hook} failed on purpose`);
 }
@@ -161,6 +173,9 @@ function handlers(): ListenerHandlers<Data> {
           // Blocks the thread in a system call until the test releases the pipe.
           if (steer.jam !== undefined) readFileSync(steer.jam);
           return new Response("jammed");
+        case "/let-go":
+          letGo.resolve(undefined);
+          return new Response("let go");
         case "/crash":
           setTimeout(() => process.exit(3), 10);
           return new Response("crashing");
@@ -241,7 +256,7 @@ export function listenerDevice(model: string, handover: boolean, swap: "hot" | "
           } else first = await ctx.serve(main);
         }
       }
-      steered("powerOn");
+      await steered("powerOn", ctx.log);
       return {
         control: {
           url: () => first?.url.href ?? "",
@@ -265,6 +280,7 @@ export function listenerDevice(model: string, handover: boolean, swap: "hot" | "
             }
             return { sent, closed: !sockets.has(id) };
           },
+          hold: () => letGo.promise,
           state: () => ({
             label: lateServe === undefined ? label : `${label} ${lateServe}`,
             served,
@@ -273,12 +289,16 @@ export function listenerDevice(model: string, handover: boolean, swap: "hot" | "
         },
       };
     },
-    selfTest() {
-      steered("selfTest");
+    async selfTest(ctx) {
+      await steered("selfTest", ctx.log);
     },
     async activate(ctx) {
-      if (steer.activateMs) await Bun.sleep(steer.activateMs);
-      steered("activate");
+      await steered("activate", ctx.log);
+      if (steer.crashMs !== undefined) {
+        setTimeout(() => {
+          throw new Error("crashed on purpose");
+        }, steer.crashMs);
+      }
       if (ctx.config.lateServe) {
         await ctx.serve({ port: 0, fetch: () => new Response("late") }).then(
           () => {
@@ -297,12 +317,15 @@ export function listenerDevice(model: string, handover: boolean, swap: "hot" | "
             if (ctx.config.snapshotMs > 0) await Bun.sleep(ctx.config.snapshotMs);
             return { served };
           },
-          restore(_ctx, state) {
-            steered("restore");
+          async restore(ctx, state) {
+            await steered("restore", ctx.log);
             const parsed = v.safeParse(v.object({ served: v.number() }), state);
             if (parsed.success) served = parsed.output.served;
           },
         }
       : {}),
+    async powerOff(ctx) {
+      await steered("powerOff", ctx.log);
+    },
   });
 }

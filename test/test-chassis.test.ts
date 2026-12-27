@@ -329,8 +329,10 @@ describe("a pass", () => {
 // @doc README.md#development
 // @decision .agents/decisions/261222_235446-chassis-passes-in-jobs-of-their-own.md#jobs
 // @decision .agents/decisions/261224_201424-ci-jobs-end-after-45-minutes.md
+// @decision .agents/decisions/261226_221627-listener-handover.md#tests
 describe("CI", () => {
   interface Step {
+    env?: Record<string, string>;
     if?: string;
     run?: string;
   }
@@ -361,7 +363,19 @@ describe("CI", () => {
     ).toEqual(
       (
         [
-          ["Linux", [{ run: "bun run check" }]],
+          [
+            "Linux",
+            [
+              { run: "bun run check" },
+              {
+                ...second(
+                  "sudo sysctl -w net.ipv4.tcp_migrate_req=1 && " +
+                    'bun test test/listeners.test.ts -t "migrate_req"',
+                ),
+                env: { RACKU_TEST_LINUX_SETTINGS: "1" },
+              },
+            ],
+          ],
           [
             "Linux, chassis",
             [{ run: "bun run test:chassis" }, second("bun run test:chassis --alternate")],

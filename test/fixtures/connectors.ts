@@ -425,6 +425,8 @@ export const ListenerControl = connector("test.listener/v1", {
     v.object({ id: v.number(), size: v.number(), count: v.number() }),
     v.object({ sent: v.number(), closed: v.boolean() }),
   ),
+  /** Answers once the same instance has got a request for `/let-go`. */
+  hold: rpc(v.undefined(), v.undefined()),
   /** What the instance saw: its label, the requests it served, and its WebSockets' close codes. */
   state: rpc(
     v.undefined(),

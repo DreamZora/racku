@@ -145,3 +145,4 @@ Status: accepted
 
   - The macOS job got no runner, and GitHub cancelled it after 15 minutes.
   - So no job came near its bound of 20 minutes, or took the 15 at which [Jobs](#jobs) calls for another decision.
+- Since 2026-12-27, the Linux job runs a step after `bun run check`, by [Tests](261226_221627-listener-handover.md#tests) of the decision on the ports of listeners: the tests that need settings of the system, with these.

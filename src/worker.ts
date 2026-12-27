@@ -391,7 +391,12 @@ const consumers = new Map<number, ConsumerLink>();
 const outboxes = new Map<string, Outbox>();
 /** The token of the last hold marker each link brought. */
 const markers = new Map<number, number>();
-const drains = new Set<{ markers: Marker[]; streams: boolean; resolve: () => void }>();
+const drains = new Set<{
+  markers: Marker[];
+  streams: boolean;
+  first: boolean;
+  resolve: () => void;
+}>();
 /** How many drains wait for what had come to the device as they began. */
 let behind = 0;
 /** The streams of calls from outside the rack, on the data channel; set at boot. */
@@ -654,8 +659,8 @@ function handle(request: ControlRequest): unknown {
         emitting = true;
         if (!request.keep) early = undefined;
         for (const state of needStates()) tellReady(state);
+        listeners.install();
       }
-      listeners.setInstalled(installed);
       return undefined;
     case "settled":
       early = undefined;
@@ -666,6 +671,9 @@ function handle(request: ControlRequest): unknown {
       return listeners.unlisten(request.code);
     case "drain":
       return drain(request);
+    case "hurry":
+      listeners.hurry();
+      return checkDrains();
     case "metrics":
       return snapshot();
     case "fault":
@@ -2167,7 +2175,7 @@ function abortReason(signal: AbortSignal, address: string): RackError {
 
 // ---- Draining and metrics ----
 
-function drain({ markers: expected, streams }: DrainRequest): Promise<void> {
+function drain({ markers: expected, streams, first = false }: DrainRequest): Promise<void> {
   const needed = [...needStates()].flatMap((state) => [...state.links.values()]);
   const ports = [...consumers.values(), ...needed].map((link) => link.port);
   return new Promise((resolve) => {
@@ -2177,7 +2185,7 @@ function drain({ markers: expected, streams }: DrainRequest): Promise<void> {
     behind++;
     afterAll(ports, () => {
       behind--;
-      drains.add({ markers: expected, streams, resolve });
+      drains.add({ markers: expected, streams, first, resolve });
       checkDrains();
     });
   });
@@ -2214,13 +2222,15 @@ function checkDrains(): void {
   let streaming: boolean | undefined;
   for (const entry of [...drains]) {
     if (entry.streams) {
-      // A response that still streams counts as an open stream.
-      streaming ??= openStreams() > 0 || listeners.pending > 0;
+      // A response that still streams counts as an open stream, and so does, for a moment, a
+      // connection that has sent no request yet.
+      streaming ??= openStreams() > 0 || listeners.pending > 0 || listeners.expecting;
       if (streaming) continue;
     }
     // A link that closed brings no marker, and no call either.
     if (entry.markers.every(([link, token]) => markers.get(link) === token || !hasLink(link))) {
       drains.delete(entry);
+      if (!entry.first) listeners.refuse();
       entry.resolve();
     }
   }
@@ -2399,12 +2409,14 @@ async function runHook(request: HookRequest): Promise<unknown> {
     case "snapshot":
       // One that fails, or that ends too late, has the rack activate the device again.
       handedOver = true;
+      listeners.refuse();
       return await def.snapshot?.(ctx);
     case "restore":
       await def.restore?.(ctx, request.state, request.from ?? "");
       return undefined;
     case "powerOff":
       stopScope();
+      listeners.refuse();
       // The next instance has the state, such as the sockets, and speaks for the device by now.
       // @decision .agents/decisions/261226_001038-events-across-swaps.md#which-events-go-out
       if (handedOver && !installed) emitting = false;

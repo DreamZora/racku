@@ -18,7 +18,7 @@
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#tests
  */
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { connect as netConnect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -40,12 +40,19 @@ import { Instance } from "../src/instance.ts";
 import { ListenerHost } from "../src/listeners.ts";
 import type { InheritedListener, ReserveAsk } from "../src/protocol.ts";
 import { errorOf, FIXTURES, useRacks, waitFor } from "./fixtures/app.ts";
-import { dripResponse, rawConnection, rawHead } from "./fixtures/net.ts";
+import { dripResponse, rawConnection, rawHead, UPGRADE_HEADERS } from "./fixtures/net.ts";
 import { blockingPipe } from "./fixtures/pipe.ts";
 
 const startRack = useRacks();
 
 const LINUX = process.platform === "linux";
+/**
+ * Whether Linux hands the connections that wait for a listener that closes to the port's other one,
+ * as a step of its own in `check.yml` has it do.
+ */
+const MIGRATES = LINUX && readFileSync("/proc/sys/net/ipv4/tcp_migrate_req", "utf8").trim() === "1";
+/** Set in that step, so that the test fails there, rather than being left out, without the setting. */
+const SETTINGS = process.env.RACKU_TEST_LINUX_SETTINGS !== undefined;
 const WINDOWS = process.platform === "win32";
 const ONE = { cert: "certs/one.crt", key: "certs/one.key" };
 const TWO = { cert: "certs/two.crt", key: "certs/two.key" };
@@ -83,6 +90,9 @@ async function text(url: URL | string, init?: RequestInit): Promise<string> {
   const response = await fetch(url, init);
   return await response.text();
 }
+
+/** For a request to a listener with one of the tests' certificates, on a connection of its own. */
+const INSECURE = { keepalive: false, tls: { rejectUnauthorized: false } };
 
 /** A free port, which a test then asks a listener for. */
 async function freePort(): Promise<number> {
@@ -375,7 +385,7 @@ describe("listeners", () => {
       const file = how === "restart" ? "./devices/listener.ts" : "./devices/listener-cold.ts";
       const { running, rec } = await startRack(listenerRack({}, file));
       const url = await urlOf(running);
-      steer({ activateMs: 600 });
+      steer({ wait: { hook: "activate", ms: 600 } });
       const replaced =
         how === "restart"
           ? running.restart("listener", { cascade: false })
@@ -664,9 +674,180 @@ describe("listeners", () => {
   }, 30_000);
 });
 
+// As a server stops, Bun closes the connections that wait between two requests, and leaves those
+// open on which a request has only begun, or none has. The connections here speak TLS, since Linux
+// gives a server one that has sent nothing only after a second, and until then it closes with the
+// server.
 // @doc docs/guides/listeners.md#swaps-and-faults
+// @decision .agents/decisions/261226_221627-listener-handover.md#requests-that-come-to-an-instance-that-has-left-service
 describe("requests that are still coming as their instance leaves service", () => {
   const WHO = "GET /who HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+  const UPGRADE = `${["GET /ws HTTP/1.1", "Host: 127.0.0.1", ...UPGRADE_HEADERS].join("\r\n")}\r\n\r\n`;
+
+  const switched = (rec: { logs: { message: string }[] }) =>
+    waitFor(() => rec.logs.some((entry) => entry.message === "listener handed over"));
+
+  test("the old instance answers them, and closes a WebSocket among them with 1012", async () => {
+    const { running, rec } = await startRack(listenerRack({ tls: ONE }));
+    const url = await urlOf(running);
+    const old = (await text(new URL("/who", url), INSECURE)).split(" ")[0];
+    const port = Number(url.port);
+    const begun = await rawConnection(port, WHO.slice(0, 20), true);
+    const silent = await rawConnection(port, "", true);
+    const socket = await rawConnection(port, UPGRADE.slice(0, -2), true);
+    const swapped = running.swap("listener");
+    await switched(rec);
+    begun.send(WHO.slice(20));
+    silent.send(WHO);
+    socket.send("\r\n");
+    await Promise.all([begun.closed, silent.closed, socket.closed]);
+    for (const { received } of [begun, silent]) {
+      expect(received()).toStartWith("HTTP/1.1 200 OK\r\n");
+      expect(received()).toContain(`\r\n\r\n${old} `);
+    }
+    expect(socket.received()).toStartWith("HTTP/1.1 101 ");
+    // The device's message as it opens, then a close frame with the code 0x03f4, which is 1012.
+    expect(socket.received()).toContain(`${old} open `);
+    expect(socket.received()).toEndWith("\x88\x11\x03\xf4service restart");
+    await swapped;
+    expect((await text(new URL("/who", url), INSECURE)).split(" ")[0]).not.toBe(old);
+  });
+
+  test("the old instance answers them, too, once the calls that were in flight have ended", async () => {
+    const { running, rec } = await startRack(listenerRack({ tls: ONE }));
+    const url = await urlOf(running);
+    const old = (await text(new URL("/who", url), INSECURE)).split(" ")[0];
+    const letGo = await rawConnection(Number(url.port), "", true);
+    const silent = await rawConnection(Number(url.port), "", true);
+    const call = control(running, "hold");
+    const swapped = running.swap("listener");
+    await switched(rec);
+    letGo.send(WHO.replace("/who", "/let-go"));
+    await call;
+    silent.send(WHO);
+    await silent.closed;
+    expect(silent.received()).toStartWith("HTTP/1.1 200 OK\r\n");
+    expect(silent.received()).toContain(`\r\n\r\n${old} `);
+    await swapped;
+  });
+
+  for (const [how, file, device] of [
+    ["a hot swap", "./devices/listener-state.ts", "listener-state"],
+    ["a cold swap whose drain ran out", "./devices/listener-cold.ts", "listener"],
+  ] as const) {
+    test(`they get 503 once the device's state goes to the next instance, in ${how}`, async () => {
+      const { running, rec } = await startRack(listenerRack({ snapshotMs: 500, tls: ONE }, file), {
+        drainTimeout: 200,
+      });
+      const url = await urlOf(running, device);
+      // A hot swap that hands the state over fails when a request outlasts the drain.
+      const outlasting =
+        device === "listener" &&
+        text(new URL("/long?ms=5000", url), INSECURE).catch(() => "cut off");
+      const begun = await rawConnection(Number(url.port), WHO.slice(0, 20), true);
+      const silent = await rawConnection(Number(url.port), "", true);
+      const swapped = running.swap(device);
+      await waitFor(() => rec.logs.some((entry) => entry.message === "hook"));
+      begun.send(WHO.slice(20));
+      silent.send(WHO);
+      await Promise.all([begun.closed, silent.closed]);
+      expect(begun.received()).toStartWith("HTTP/1.1 503 ");
+      expect(silent.received()).toStartWith("HTTP/1.1 503 ");
+      await swapped;
+      if (outlasting !== false) expect(await outlasting).toBe("cut off");
+    });
+  }
+
+  test("they get 503 as the old instance powers off, also when its drain ran out", async () => {
+    steer({ wait: { hook: "powerOff", ms: 500 } });
+    const { running, rec } = await startRack(listenerRack({ tls: ONE }), { drainTimeout: 200 });
+    const url = await urlOf(running);
+    const outlasting = text(new URL("/long?ms=5000", url), INSECURE).catch(() => "cut off");
+    const silent = await rawConnection(Number(url.port), "", true);
+    await waitFor(() => statusOf(running).listeners[0]?.requests === 1);
+    steer({});
+    const swapped = running.swap("listener");
+    await waitFor(() => rec.logs.some((entry) => entry.message === "waiting in powerOff"));
+    silent.send(WHO);
+    await silent.closed;
+    expect(silent.received()).toStartWith("HTTP/1.1 503 ");
+    await swapped;
+    expect(await outlasting).toBe("cut off");
+  });
+
+  // The rack's thread is busy here from the switch on, so that it learns late that the instance has
+  // drained, a second after the switch, and has the instance power off later still.
+  test("they get 503 from when the old instance has drained", async () => {
+    const { running, rec } = await startRack(listenerRack({ tls: ONE }));
+    const { port } = await urlOf(running);
+    const client = Bun.spawn([process.execPath, `${FIXTURES}/late-client.ts`, port, "1500"], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const output = client.stdout.getReader();
+    expect(new TextDecoder().decode((await output.read()).value)).toStartWith("connected");
+    const swapped = running.swap("listener");
+    await switched(rec);
+    client.stdin.write("go");
+    await client.stdin.flush();
+    Bun.sleepSync(2_500);
+    expect(new TextDecoder().decode((await output.read()).value)).toStartWith("HTTP/1.1 503 ");
+    await client.stdin.end();
+    await client.exited;
+    await swapped;
+  });
+
+  test.skipIf(!MIGRATES && !SETTINGS)(
+    "with net.ipv4.tcp_migrate_req, the new instance answers on a connection that waited for the old one's listener",
+    async () => {
+      expect(MIGRATES).toBe(true);
+      const { running } = await startRack(listenerRack());
+      const url = await urlOf(running);
+      const old = (await text(new URL("/who", url))).split(" ")[0];
+      const waiting = await rawConnection(Number(url.port));
+      await running.swap("listener");
+      waiting.send(WHO);
+      await waitFor(() => waiting.received().includes("\r\n\r\nv1:"));
+      expect(waiting.received()).toStartWith("HTTP/1.1 200 OK\r\n");
+      expect(waiting.received()).not.toContain(`${old} `);
+      waiting.close();
+    },
+  );
+
+  test("a connection that stays silent holds the end of a swap for a second", async () => {
+    const { running, rec } = await startRack(listenerRack({ tls: ONE }));
+    const { port } = await urlOf(running);
+    const silent = await rawConnection(Number(port), "", true);
+    const swapped = running.swap("listener");
+    await switched(rec);
+    const since = performance.now();
+    await swapped;
+    const took = performance.now() - since;
+    expect(took).toBeGreaterThan(900);
+    expect(took).toBeLessThan(5_000);
+    // It ends with the instance.
+    await silent.closed;
+    expect(silent.received()).toBe("");
+  });
+
+  test("a new instance that crashes meanwhile is brought back at once, without that wait", async () => {
+    const { running, rec } = await startRack(listenerRack({ tls: ONE }));
+    const url = await urlOf(running);
+    const silent = await rawConnection(Number(url.port), "", true);
+    steer({ crashMs: 50 });
+    const swapped = running.swap("listener");
+    await switched(rec);
+    steer({});
+    await waitFor(() => rec.logs.some((entry) => /^listener crashed/.test(entry.message)));
+    const since = performance.now();
+    await waitFor(() => rec.logs.some((entry) => entry.message === "listener resetting"));
+    // The old instance would have waited until a second after the switch.
+    expect(performance.now() - since).toBeLessThan(700);
+    await Promise.all([swapped, silent.closed]);
+    await waitFor(() => statusOf(running).state === "online");
+    expect(await text(new URL("/who", url), INSECURE)).toStartWith("v1:");
+  });
 
   // Bun, up to 1.5.0, answers a request without a body with `204 No Content` when another thread
   // terminates the one that is taking it, and its client can't tell that from the device's answer.
@@ -966,6 +1147,21 @@ describe("serve() calls in the Worker host", () => {
     expect(new Set(await Promise.all(answers))).toEqual(
       new Set(["HTTP/1.1 503 Service Unavailable"]),
     );
+  });
+
+  test("a request that comes on a connection of theirs after that gets 503 too, and isn't held", async () => {
+    const port = await freePort();
+    const { host } = hostOf(() => Promise.resolve(port), [], 100);
+    await host.serve({ port: 0, fetch: () => new Response("served") });
+    await host.end();
+    host.listen();
+    const late = await rawConnection(port, "GET / HTTP/1.1\r\n");
+    // Time for the server to take the connection.
+    await Bun.sleep(20);
+    await host.unlisten(1012);
+    late.send("Host: 127.0.0.1\r\n\r\n");
+    await late.closed;
+    expect(late.received()).toStartWith("HTTP/1.1 503 ");
   });
 
   test("a listener whose probes give such ports 8 times in a row fails, and powerOn with it", async () => {

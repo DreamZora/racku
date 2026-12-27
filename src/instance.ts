@@ -597,7 +597,8 @@ export class Instance {
         // Such a call can outlast the drain. So a first request has the instance know what had come
         // to it by now, since the log counts by that what it hasn't taken once it powers off.
         // @decision .agents/decisions/261226_001038-events-across-swaps.md#what-operators-see
-        this.request({ op: "drain", markers: [], streams: false }, timeout).catch(() => {
+        const first = { op: "drain" as const, markers: [], streams: false, first: true };
+        this.request(first, timeout).catch(() => {
           // The next request waits for the drain, and fails as this one does.
         });
         await this.#externalDrained();
@@ -616,6 +617,16 @@ export class Instance {
     } finally {
       timer?.clear();
     }
+  }
+
+  /**
+   * Has a {@link drain} of the instance wait no longer for connections to its listeners that have
+   * sent no request.
+   */
+  hurry(timeout: number): void {
+    this.request({ op: "hurry" }, timeout).catch(() => {
+      // It has ended, or it doesn't answer, which its drain tells.
+    });
   }
 
   /** Wakes {@link drain} waiters when no call from outside the rack is in flight any more. */

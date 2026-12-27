@@ -422,6 +422,19 @@ export interface DrainRequest {
   markers: Marker[];
   /** Wait for the open streams too: the instance retires. */
   streams: boolean;
+  /** Only to have the instance know what has come to it by now: another request waits further. */
+  first?: boolean;
+}
+
+/**
+ * Main thread to Worker: a drain waits no longer for connections that have sent no request, since
+ * nothing of the device serves until the instance has ended.
+ *
+ * @decision .agents/decisions/261226_221627-listener-handover.md#requests-that-come-to-an-instance-that-has-left-service
+ */
+export interface HurryRequest {
+  id: number;
+  op: "hurry";
 }
 
 /** Main thread to Worker: reply with the call and event counters. */
@@ -569,6 +582,7 @@ export type ControlRequest =
   | InstalledRequest
   | SettledRequest
   | DrainRequest
+  | HurryRequest
   | MetricsRequest
   | FaultRequest
   | ListenRequest

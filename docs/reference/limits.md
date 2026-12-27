@@ -49,6 +49,7 @@ See [Streams](../guides/data.md#streams).
 | `websocket.maxPayloadLength` | 1 MiB | The WebSocket closes with 1009. |
 | `websocket.maxBuffered`, bytes unsent to a WebSocket | 1 MiB | The WebSocket closes with 1013. |
 | Servers of a listener after `setTls()` | 2 | A further `setTls()` closes the WebSockets opened before the previous one, with 1012. |
+| The wait of an instance that retires for requests on connections that it took and that have sent none yet | 1 s after its listeners stopped, within `drainTimeout`, and no longer once the instance that replaced it has ended; not configurable | The connections close with the instance. |
 | The wait for the thread of an instance with listeners to end itself, once the rack ends the instance | 100 ms, or half of `hookTimeout` when that is shorter; not configurable | The rack terminates the thread, such as one that hangs in JavaScript. A request without a body that the thread is taking at that very moment can get an empty `204 No Content` of Bun's instead of a closed connection. |
 
 See [Listeners](../guides/listeners.md).
