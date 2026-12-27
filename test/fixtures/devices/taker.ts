@@ -32,7 +32,7 @@ const Taker = connector("test.taker/v1", {
   peer: rpc(v.unknown(), v.unknown()),
   /**
    * Posts, on its data channel, a failed result whose error is `null` for the call itself, which
-   * is in flight, then `null`, and answers once the call is cancelled.
+   * is in flight, then `null`, and answers once the call is cancelled and `echo` has been called.
    */
   stall: rpc(v.undefined(), v.null()),
 });
@@ -41,6 +41,8 @@ const Taker = connector("test.taker/v1", {
 const taken: MessagePort[] = [];
 /** The id of the last call from outside the rack, as the host received it. */
 let lastCall = 0;
+/** Ends the wait of `stall` for the next call of `echo`. */
+let echoed = () => {};
 
 const listen = EventTarget.prototype.addEventListener;
 EventTarget.prototype.addEventListener = function (
@@ -102,7 +104,10 @@ export default device({
     const ports = ctx.ports as { peer?: { echo(input: unknown): Promise<unknown> } };
     return {
       taker: {
-        echo: (input) => input,
+        echo(input) {
+          echoed();
+          return input;
+        },
         post({ on, messages }) {
           const port = end(on);
           for (const message of messages) port.postMessage(revive(message));
@@ -118,9 +123,15 @@ export default device({
         },
         async stall(_input, call) {
           const port = end("data");
+          const next = new Promise<void>((resolve) => {
+            echoed = resolve;
+          });
           port.postMessage({ t: "result", id: lastCall, ok: false, error: null });
           port.postMessage(null);
           await new Promise((resolve) => call.signal.addEventListener("abort", resolve));
+          // The deadline aborts the call here as its caller's own timer is due, and an answer could
+          // get there before that has fired. The caller's next call comes only after.
+          await next;
           return null;
         },
       },
