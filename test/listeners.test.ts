@@ -390,7 +390,10 @@ describe("listeners", () => {
         how === "restart"
           ? running.restart("listener", { cascade: false })
           : running.swap("listener");
-      await waitFor(() => rec.logs.some((e) => e.message === "listener closed"));
+      // Not before the new instance has powered on: as it does, it listens for a moment, to check
+      // the port, and a connection that comes just then is reset, or comes through a second later.
+      await waitFor(() => rec.logs.some((e) => e.message === "waiting in activate"));
+      expect(rec.logs.some((e) => e.message === "listener closed")).toBe(true);
       expect(await fetch(new URL("/who", url), { keepalive: false }).catch(() => "refused")).toBe(
         "refused",
       );
