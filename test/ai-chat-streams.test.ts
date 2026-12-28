@@ -10,6 +10,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   type ChatApi,
+  type ChatPart,
+  type ChatStopReason,
   type ChatStreamEvent,
   chatEvents,
   collectChat,
@@ -18,6 +20,7 @@ import {
   readChatStream,
   type SseEvent,
   SseReader,
+  writeChatResponse,
   writeChatStream,
 } from "racku/ai";
 import { RackError } from "../src/errors.ts";
@@ -340,6 +343,123 @@ describe("collecting streams", () => {
       cacheReadTokens: 0,
       outputTokens: 89,
     });
+  });
+
+  test("a collected stream of each API writes back as a response of that API with the same content", () => {
+    for (const [api, text] of [
+      ["anthropic.messages", F.anthropicStream],
+      ["openai.chat", F.chatStream],
+      ["openai.chat", F.chatTextStream],
+      ["openai.responses", F.responsesCallStream],
+    ] as const) {
+      const collector = collectChat();
+      for (const event of read(api, text)) collector.push(event);
+      const response = collector.result();
+      const again = readChatResponse(api, writeChatResponse(api, response));
+      // Anthropic's responses hold a call's input as JSON, not as the text that the model wrote.
+      const parts = (content: ChatPart[] = []) =>
+        content.map((part) =>
+          part.type === "tool_call" ? { ...part, input: JSON.parse(part.input) } : part,
+        );
+      expect(parts(again.choices[0]?.content)).toEqual(parts(response.choices[0]?.content));
+      expect(again.choices[0]?.stopReason).toBe(response.choices[0]?.stopReason as ChatStopReason);
+      expect(again).toMatchObject({ id: response.id, model: response.model });
+    }
+  });
+
+  // OpenAI's first chunk holds an empty content, which is no content of the response.
+  test("a collected stream of Chat Completions writes back with the fields of its chunks where a response has them", () => {
+    const collector = collectChat();
+    const chunk = (choice: object) => ({
+      data: JSON.stringify({
+        id: "chatcmpl-1",
+        object: "chat.completion.chunk",
+        created: 1795000000,
+        model: "gpt-6.2-sol",
+        service_tier: "default",
+        system_fingerprint: "fp_1",
+        choices: [{ index: 0, delta: {}, logprobs: null, finish_reason: null, ...choice }],
+        obfuscation: "x7Tq",
+      }),
+    });
+    const reader = readChatStream("openai.chat");
+    for (const event of [
+      chunk({ delta: { role: "assistant", content: "", refusal: null } }),
+      chunk({ delta: { content: "Hel" }, logprobs: { content: [{ token: "Hel" }] } }),
+      chunk({ delta: { content: "lo" }, logprobs: { content: [{ token: "lo" }] } }),
+      chunk({ delta: { audio: null }, finish_reason: "stop", native_finish_reason: "end_turn" }),
+      { data: "[DONE]" },
+    ]) {
+      for (const read of reader.push(event)) collector.push(read);
+    }
+    const response = collector.result();
+    expect(response).toEqual({
+      id: "chatcmpl-1",
+      model: "gpt-6.2-sol",
+      created: 1795000000,
+      choices: [
+        {
+          content: [{ type: "text", text: "Hello" }],
+          stopReason: "end",
+          extensions: {
+            "openai.chat": { native_finish_reason: "end_turn", message: { audio: null } },
+          },
+        },
+      ],
+      extensions: { "openai.chat": { service_tier: "default", system_fingerprint: "fp_1" } },
+    });
+    expect(writeChatResponse("openai.chat", response)).toEqual({
+      id: "chatcmpl-1",
+      object: "chat.completion",
+      created: 1795000000,
+      model: "gpt-6.2-sol",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "Hello", refusal: null, audio: null },
+          logprobs: null,
+          finish_reason: "stop",
+          native_finish_reason: "end_turn",
+        },
+      ],
+      service_tier: "default",
+      system_fingerprint: "fp_1",
+    });
+  });
+
+  test("the events of a response of Chat Completions write its choice's fields into the choice of its last chunk", () => {
+    const body = {
+      ...F.chatResponse,
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: "Hello", refusal: null, annotations: [] },
+          logprobs: { content: [{ token: "Hello" }], refusal: null },
+          finish_reason: "function_call",
+        },
+      ],
+    };
+    const response = readChatResponse("openai.chat", body);
+    const writer = writeChatStream("openai.chat");
+    const events = chatEvents(response);
+    const last = json(events.flatMap((event) => writer.push(event))).at(-2);
+    expect(last).toEqual({
+      id: body.id,
+      object: "chat.completion.chunk",
+      created: body.created,
+      model: body.model,
+      choices: [
+        {
+          index: 0,
+          delta: { annotations: [] },
+          logprobs: { content: [{ token: "Hello" }], refusal: null },
+          finish_reason: "function_call",
+        },
+      ],
+    });
+    const collector = collectChat();
+    for (const event of events) collector.push(event);
+    expect(collector.result()).toEqual(response);
   });
 
   test("a stream that hasn't ended gives no response", () => {

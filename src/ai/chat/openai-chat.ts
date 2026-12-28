@@ -1088,6 +1088,56 @@ export function writeError(error: AiError): { status: number; body: Record<strin
 
 // --- Streams ----------------------------------------------------------------------------------
 
+/**
+ * The fields that a stream's `start` or `finish` event keeps, where a response keeps them. The
+ * event holds them in the shape of its chunk: the chunk's own, those of its choice in a list of one
+ * under `choices`, and those of the choice's `delta` within, which a response has in its message.
+ *
+ * The first chunk's choice only begins what the later ones bring, so none of it goes to the
+ * response, and neither do empty content and `obfuscation`, which pads a chunk.
+ *
+ * @param type The event's type.
+ * @param fields The event's extension fields of this API.
+ * @returns The fields of the response, and those of the event's choice.
+ * @decision .agents/decisions/261128_013446-ai-chat-formats.md#implementation
+ */
+export function responseFields(
+  type: "start" | "finish",
+  fields: Record<string, unknown>,
+): { response: Record<string, unknown>; choice: Record<string, unknown> } {
+  const { choices, finish_reason: reason, obfuscation: _, ...response } = fields;
+  if (type === "start") return { response, choice: {} };
+  const { delta, ...choice } = Array.isArray(choices) && isRecord(choices[0]) ? choices[0] : {};
+  if (reason !== undefined) choice.finish_reason = reason;
+  if (isRecord(delta)) {
+    const message = Object.fromEntries(
+      Object.entries(delta).filter(
+        ([key, value]) =>
+          !((key === "content" || key === "refusal") && (value === "" || value === null)),
+      ),
+    );
+    if (Object.keys(message).length > 0) choice.message = message;
+  }
+  return { response, choice };
+}
+
+/**
+ * The fields that a response keeps for a choice, in the shape in which the choice's `finish` event
+ * keeps them, as {@link responseFields} reads it.
+ *
+ * @param fields The choice's extension fields of this API.
+ * @returns The event's extension fields.
+ * @decision .agents/decisions/261128_013446-ai-chat-formats.md#implementation
+ */
+export function finishFields(fields: Record<string, unknown>): Record<string, unknown> {
+  const { finish_reason: reason, message, ...choice } = fields;
+  if (message !== undefined) choice.delta = message;
+  return {
+    ...(Object.keys(choice).length === 0 ? {} : { choices: [choice] }),
+    ...(reason === undefined ? {} : { finish_reason: reason }),
+  };
+}
+
 /** Reports whether the writer writes an event as a chunk of its own. */
 function writesChunk(event: ChatStreamEvent): boolean {
   if (event.type === "part") return event.part.type === "tool_call";

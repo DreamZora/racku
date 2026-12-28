@@ -5,7 +5,15 @@
  * @decision .agents/decisions/261128_013446-ai-chat-formats.md#apis-and-functions
  * @decision .agents/decisions/261203_194801-ai-endpoints.md#chat-requests-as-descriptions
  */
-import { type AiError, check, invalid, isRecord, mergeInto, type VendorItem } from "../common.ts";
+import {
+  type AiError,
+  check,
+  type Extensions,
+  extend,
+  invalid,
+  isRecord,
+  type VendorItem,
+} from "../common.ts";
 import type { AiHttpRequest } from "../http.ts";
 import { formatSse, type SseEvent, SseReader, type SseReadOptions } from "../sse.ts";
 import * as anthropic from "./anthropic.ts";
@@ -44,6 +52,12 @@ interface ChatModule {
   writeError(error: AiError): { status: number; body: Record<string, unknown> };
   StreamReader: new () => StreamReaderLike;
   StreamWriter: new (options?: ChatWriteOptions) => StreamWriterLike;
+  /**
+   * For an API whose stream events keep fields in another shape than its responses: those of a
+   * `start` or `finish` event as a response and its choice keep them, and back.
+   */
+  responseFields?: typeof chat.responseFields;
+  finishFields?: typeof chat.finishFields;
 }
 
 const MODULES: Record<ChatApi, ChatModule> = {
@@ -372,16 +386,16 @@ export function collectChat(options: { maxBytes?: number } = {}): ChatCollector 
       throw invalid(`an event came for the part ${index}, which hasn't begun`, { index });
     return part;
   };
+  /** Adds the fields of a `start`, `finish`, or `end` event to the response, and to its choice. */
   const merge = (
-    target: { extensions?: Record<string, Record<string, unknown>> },
-    extensions: Record<string, Record<string, unknown>> | undefined,
+    type: "start" | "finish" | "end",
+    extensions: Extensions | undefined,
+    target: { extensions?: Extensions } = response,
   ) => {
-    if (extensions === undefined) return;
-    target.extensions ??= {};
-    for (const [api, fields] of Object.entries(extensions)) {
-      const own = target.extensions[api] ?? {};
-      mergeInto(own, fields);
-      target.extensions[api] = own;
+    for (const [api, fields] of Object.entries(extensions ?? {})) {
+      const split = type === "end" ? undefined : chatModule(api)?.responseFields?.(type, fields);
+      extend(target, api, split === undefined ? fields : split.choice);
+      extend(response, api, split?.response);
     }
   };
   return {
@@ -395,7 +409,7 @@ export function collectChat(options: { maxBytes?: number } = {}): ChatCollector 
           if (event.model !== undefined) response.model = event.model;
           if (event.created !== undefined) response.created = event.created;
           if (event.usage !== undefined) response.usage = { ...response.usage, ...event.usage };
-          merge(response, event.extensions);
+          merge("start", event.extensions);
           break;
         case "part": {
           const content = choiceAt(choice).content;
@@ -447,7 +461,7 @@ export function collectChat(options: { maxBytes?: number } = {}): ChatCollector 
           const target = choiceAt(choice);
           if (event.stopReason !== undefined) target.stopReason = event.stopReason;
           if (event.stopSequence !== undefined) target.stopSequence = event.stopSequence;
-          merge(target, event.extensions);
+          merge("finish", event.extensions, target);
           break;
         }
         case "usage":
@@ -455,7 +469,7 @@ export function collectChat(options: { maxBytes?: number } = {}): ChatCollector 
           break;
         case "end":
           ended = true;
-          merge(response, event.extensions);
+          merge("end", event.extensions);
           break;
         case "error":
           response.error = event.error;
@@ -542,7 +556,8 @@ export function chatEvents(response: ChatResponse): ChatStreamEvent[] {
     const finish: ChatStreamEvent = { type: "finish", ...(choice === 0 ? {} : { choice }) };
     if (value.stopReason !== undefined) finish.stopReason = value.stopReason;
     if (value.stopSequence !== undefined) finish.stopSequence = value.stopSequence;
-    if (value.extensions !== undefined) finish.extensions = value.extensions;
+    for (const [api, fields] of Object.entries(value.extensions ?? {}))
+      extend(finish, api, chatModule(api)?.finishFields?.(fields) ?? fields);
     events.push(finish);
   }
   if (response.usage !== undefined)
