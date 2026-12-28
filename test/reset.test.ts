@@ -1307,8 +1307,11 @@ describe("resets while a provider is down", () => {
         { stalls: true },
       );
       await created.write("stall", "");
-      for (const name of ["x", "p", "q"]) await crash(name);
-      await waitFor(() => waited(["p", "q"]));
+      for (const name of ["x", "p"]) await crash(name);
+      // `q` crashes once the next start of `p` has failed, so that `p` is the one that failed first.
+      await waitFor(() => waited(["p"]));
+      await crash("q");
+      await waitFor(() => waited(["q"]));
       const before = starts(rec).length;
       // Its instance that waits in its `powerOn`, so that it is the last one to fail.
       await crash("x");
