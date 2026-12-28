@@ -111,7 +111,7 @@ A vendor's setting, `AiVendor`, names the vendor of a request: its API, where it
 | `fallback` | none | The writer's fallback. |
 
 - A `timeout` left out, or given as `undefined` or `null`, takes its default; one out of its range, `NaN`, `Infinity`, and a string included, fails with `AI_INVALID` before anything is sent.
-- `sendChat` and `streamChat` set the request's `stream`. A stream's events end with those of the reader's end; a vendor's error event is its last, and bytes that end before the closing event fail with `AI_INVALID`.
+- `sendChat` and `streamChat` set the request's `stream`. A stream's events end with those of the reader's end. After a vendor's error event only an `end` can come, and bytes that end before the closing event fail with `AI_INVALID`.
 - `sendGeneration` fails with `AI_UNMAPPED`, before it sends anything, on a request whose answer wouldn't read as a task: Seedream's with `stream: true`, its one item at the path `stream`.
 - A poll's task keeps what its next poll needs where the vendor's answer lacks it: the task's id, which xAI's video polls don't repeat, and BFL's `polling_url`. So a task that `sendGenerationPoll` answered with can be polled again.
 - `sendGenerationPoll` reads BFL's `503` whose body is a task as that task, which failed; every other answer of 400 or above fails, as [Failures](#failures) says.

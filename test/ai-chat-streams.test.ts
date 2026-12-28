@@ -107,6 +107,98 @@ describe("round trips of streams", () => {
     });
   });
 
+  // @doc docs/reference/ai.md#streams-of-the-chat-apis
+  test("an error in the middle of a part ends the stream of Chat Completions, whose [DONE] gives only an end, and the response holds both", () => {
+    const text = `${F.chatTextStream.split("\n\n").slice(0, 2).join("\n\n")}\n\n`;
+    const failure = { message: "The server had an error", type: "server_error", code: null };
+    const broken = `${text}data: ${JSON.stringify({ error: failure })}\n\n`;
+    for (const end of ["", "data: [DONE]\n\n"]) {
+      const events = read("openai.chat", broken + end);
+      expect(events.map((event) => event.type).join(" ")).toBe(
+        end === "" ? "start part delta error" : "start part delta error end",
+      );
+      const collector = collectChat();
+      const writer = writeChatStream("openai.chat");
+      const written = events.flatMap((event) => {
+        collector.push(event);
+        return writer.push(event);
+      });
+      const said = events.flatMap((event) => (event.type === "delta" ? [event.text] : [])).join("");
+      expect(said).not.toBe("");
+      expect(collector.result().choices).toEqual([{ content: [{ type: "text", text: said }] }]);
+      expect(collector.result().error).toEqual({ message: failure.message, type: "server" });
+      expect(json(written)).toHaveLength(3);
+    }
+  });
+
+  // @doc docs/reference/ai.md#streams-of-the-chat-apis
+  test("a failed response's usage comes before its error, and after an error event stays among the end's own fields", () => {
+    const usage = { input_tokens: 5, output_tokens: 2, total_tokens: 7 };
+    const [created, error, failed] = sseOf(F.responsesFailedStream) as [
+      SseEvent,
+      SseEvent,
+      SseEvent,
+    ];
+    const closing = JSON.parse(failed.data);
+    closing.response.usage = usage;
+    const last = { ...failed, data: JSON.stringify(closing) };
+    const readAll = (events: SseEvent[]) => {
+      const reader = readChatStream("openai.responses");
+      return events.flatMap((event) => reader.push(event));
+    };
+    const alone = readAll([created, last]);
+    expect(alone.map((event) => event.type)).toEqual(["start", "usage", "error", "end"]);
+    const both = readAll([created, error, last]);
+    expect(both.map((event) => event.type)).toEqual(["start", "error", "end"]);
+    const collected = [alone, both].map((events) => {
+      const collector = collectChat();
+      for (const event of events) collector.push(event);
+      return collector.result();
+    });
+    expect(collected.map((response) => response.error?.message)).toEqual([
+      "The server had an error",
+      "The server had an error",
+    ]);
+    expect(collected[0]?.usage).toEqual({ inputTokens: 5, outputTokens: 2, totalTokens: 7 });
+    expect(collected[1]?.extensions?.["openai.responses"]?.usage).toEqual(usage);
+  });
+
+  test("the parts that an error breaks off keep what came of them in a stream of Responses", () => {
+    const writer = writeChatStream("openai.responses");
+    const events: ChatStreamEvent[] = [
+      { type: "start", id: "resp_1", model: "m", created: 1 },
+      { type: "part", index: 0, part: { type: "text", text: "" } },
+      { type: "delta", index: 0, field: "text", text: "Let me" },
+      { type: "delta", index: 0, field: "text", text: " look." },
+      { type: "part_end", index: 0 },
+      { type: "part", index: 1, part: { type: "tool_call", id: "a", name: "look", input: "" } },
+      { type: "delta", index: 1, field: "input", text: '{"at":' },
+      { type: "part", index: 2, part: { type: "text", text: "" } },
+      { type: "delta", index: 2, field: "text", text: "It" },
+      { type: "error", error: { message: "Overloaded", type: "overloaded" } },
+    ];
+    const written = json(events.flatMap((event) => writer.push(event)));
+    const failed = written.at(-1);
+    expect(failed.type).toBe("response.failed");
+    expect(
+      failed.response.output.map((item: Record<string, unknown>) => [
+        item.type,
+        item.status,
+        item.arguments ?? (item.content as { text: string }[]).map((part) => part.text),
+      ]),
+    ).toEqual([
+      ["message", "completed", ["Let me look."]],
+      ["function_call", "incomplete", '{"at":'],
+      ["message", "incomplete", ["It"]],
+    ]);
+    // A caller that runs the calls of the items that are done runs none that broke off.
+    const done = written.filter((event) => event.type === "response.output_item.done");
+    expect(done.map((event) => [event.item.type, event.item.status])).toEqual([
+      ["message", "completed"],
+      ["message", "incomplete"],
+    ]);
+  });
+
   test("an Anthropic error event ends its stream, and end() then succeeds", () => {
     const text = `event: error\ndata: ${JSON.stringify(F.anthropicError.body)}\n\n`;
     expect(read("anthropic.messages", text)).toEqual([

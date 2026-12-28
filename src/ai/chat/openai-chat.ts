@@ -1201,8 +1201,11 @@ export class StreamReader {
     if (this.state === "ended") throw invalid(`a chunk of ${API} came after [DONE]`, { api: API });
     const events: ChatStreamEvent[] = [];
     if (event.data.trim() === "[DONE]") {
-      for (const [choice, state] of [...this.choices.entries()].sort((a, b) => a[0] - b[0]))
-        this.close(choice, state, events);
+      // Only the end follows an error: the parts that it broke off never ended.
+      if (this.state !== "failed") {
+        for (const [choice, state] of [...this.choices.entries()].sort((a, b) => a[0] - b[0]))
+          this.close(choice, state, events);
+      }
       events.push({ type: "end" });
       this.state = "ended";
       return events;

@@ -1411,11 +1411,20 @@ export class StreamReader {
         const inner = new Source(response, "response");
         inner.take("id", "object", "created_at", "model", "output");
         const parts = readOutputItems(Array.isArray(response.output) ? response.output : []);
+        const usage = inner.record("usage");
+        const used: ChatStreamEvent[] = [];
+        if (usage === undefined) inner.isNull("usage");
+        else if (!this.failed) {
+          inner.take("usage");
+          used.push({ type: "usage", usage: readUsage(usage, "usage") });
+        }
         if (type === "response.failed") {
           const error = inner.record("error");
           inner.take("error");
+          // Only the end follows an error: the usage comes before the error, or, when an error
+          // event came earlier, stays among the end's own fields.
           if (!this.failed)
-            events.push({
+            events.push(...used, {
               type: "error",
               error:
                 error === undefined ? { message: "the response failed" } : readResponseError(error),
@@ -1432,13 +1441,8 @@ export class StreamReader {
           )
             inner.take("incomplete_details");
           inner.isNull("error");
-          events.push(finish);
+          events.push(finish, ...used);
         }
-        const usage = inner.record("usage");
-        if (usage !== undefined) {
-          inner.take("usage");
-          events.push({ type: "usage", usage: readUsage(usage, "usage") });
-        } else inner.isNull("usage");
         const end: ChatStreamEvent = { type: "end" };
         if (type === "response.failed") inner.take("status");
         takeEchoDefaults(inner);
@@ -1510,6 +1514,7 @@ interface WrittenPart {
   reasoningText?: string;
   annotations: unknown[];
   part?: ChatPart;
+  ended?: true;
 }
 
 /** Writes events of the form as the events of a stream of OpenAI's Responses API. */
@@ -1763,7 +1768,13 @@ export class StreamWriter {
       }
       case "error": {
         this.ended = true;
-        // An open message ends incomplete, before the error and the failed response.
+        // The parts that the error breaks off keep what came of them, and an open message ends
+        // incomplete, before the error and the failed response.
+        for (const part of this.parts.values()) {
+          if (part === null || part.ended) continue;
+          this.fill(part);
+          if (part.kind === "tool_call") part.item.status = "incomplete";
+        }
         if (this.started) this.closeMessage(result, "incomplete");
         const error = writeOpenAiError(API, event.error).body.error as Record<string, unknown>;
         this.emit(
@@ -1943,14 +1954,34 @@ export class StreamWriter {
     }
   }
 
-  private endPart(part: WrittenPart, final: ChatPart | undefined, result: SseEvent[]): void {
-    const base = { item_id: part.item.id, output_index: part.outputIndex };
+  /** Gives a part's item what has come of the part, and the part as its item holds it. */
+  private fill(part: WrittenPart): Record<string, unknown> {
+    const { item } = part;
     if (part.kind === "text" || part.kind === "refusal") {
-      const content = part.item.content as Record<string, unknown>[];
+      const content = item.content as Record<string, unknown>[];
       const written = content[part.contentIndex ?? 0] as Record<string, unknown>;
       if (part.kind === "text") {
         written.text = part.text;
         written.annotations = part.annotations;
+      } else written.refusal = part.text;
+      return written;
+    }
+    if (part.kind === "tool_call")
+      item[item.type === "custom_tool_call" ? "input" : "arguments"] = part.text;
+    else if (part.kind === "reasoning") {
+      item.summary = part.summaries.map((text) => ({ type: "summary_text", text }));
+      if (part.reasoningText !== undefined)
+        item.content = [{ type: "reasoning_text", text: part.reasoningText }];
+    }
+    return item;
+  }
+
+  private endPart(part: WrittenPart, final: ChatPart | undefined, result: SseEvent[]): void {
+    part.ended = true;
+    const base = { item_id: part.item.id, output_index: part.outputIndex };
+    const written = this.fill(part);
+    if (part.kind === "text" || part.kind === "refusal") {
+      if (part.kind === "text") {
         this.emit(
           {
             type: "response.output_text.done",
@@ -1962,7 +1993,6 @@ export class StreamWriter {
           result,
         );
       } else {
-        written.refusal = part.text;
         this.emit(
           {
             type: "response.refusal.done",
@@ -1986,7 +2016,6 @@ export class StreamWriter {
     }
     if (part.kind === "tool_call") {
       const freeform = part.item.type === "custom_tool_call";
-      part.item[freeform ? "input" : "arguments"] = part.text;
       this.emit(
         {
           type: freeform
@@ -2035,9 +2064,6 @@ export class StreamWriter {
           result,
         );
       }
-      part.item.summary = part.summaries.map((text) => ({ type: "summary_text", text }));
-      if (part.reasoningText !== undefined)
-        part.item.content = [{ type: "reasoning_text", text: part.reasoningText }];
       if (final?.type === "reasoning") {
         if (final.encrypted !== undefined) part.item.encrypted_content = final.encrypted;
         mergeInto(part.item, own(final.extensions));
