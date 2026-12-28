@@ -10,7 +10,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { renameSync } from "node:fs";
-import { mkdir, realpath, rename, rm, stat, symlink, unlink } from "node:fs/promises";
+import { chmod, mkdir, realpath, rename, rm, stat, symlink, unlink } from "node:fs/promises";
 import { join, relative } from "node:path";
 import {
   type EventRecord,
@@ -18,6 +18,7 @@ import {
   type RackManifest,
   type RackSpec,
   rack,
+  type SlotStatus,
   slot,
   start,
 } from "racku";
@@ -2455,6 +2456,56 @@ export default device({
       ["host", "chassis"],
     ]);
   }, 60_000);
+
+  // Only a directory that can't be read fails a reload of the hot-plug devices as a whole, and on
+  // Windows a directory's mode doesn't keep it from being read.
+  // @doc docs/guides/hotplug.md#watching-hot-plug-devices
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#an-edited-manifest
+  test.skipIf(WINDOWS)(
+    "rack start runs with the manifest's options, and the feed has a failing reload of the hot-plug devices once, and again after one that went well",
+    async () => {
+      const app = await hotplugApp();
+      await manifest(app, { ...SPEC, options: { watchdog: 30_000 } });
+      // The directory is there before the watch starts: Bun's watch ends, on Linux, when one
+      // comes that can't be read.
+      const closed = join(app.dir, "plugins", "closed");
+      await mkdir(closed);
+      const cli = await watching("start", app);
+      const devices = JSON.parse(await ctl(app, "status")) as SlotStatus[];
+      expect(devices.map(({ watchdogs }) => watchdogs[0]?.timeout)).toEqual(
+        devices.map(() => 30_000),
+      );
+      const failure = /reload failed: cannot scan \S+\/plugins\/closed: EACCES/;
+      /** Changes a file below the hot-plug directory until the console says so once more. */
+      const fails = async () => {
+        const count = () => cli.output.split(failure).length;
+        const before = count();
+        for (let n = 0; n < 10 && count() === before; n++) {
+          await app.write("plugins/notes.json", `${n}`);
+          await waitFor(() => count() > before, 1_500).catch(() => undefined);
+        }
+        expect(count()).toBeGreaterThan(before);
+      };
+      try {
+        await chmod(closed, 0);
+        await fails();
+        await fails();
+        await chmod(closed, 0o755);
+        await applied(cli, app, "plugins/twice.ts", "twice");
+        await chmod(closed, 0);
+        await fails();
+      } finally {
+        await chmod(closed, 0o755);
+      }
+      const events = JSON.parse(await ctl(app, "events")) as EventRecord[];
+      const reloads = events.flatMap((event) =>
+        event.type === "log" && event.message.startsWith("reload") ? [event.message] : [],
+      );
+      expect(reloads).toEqual([expect.stringMatching(failure), expect.stringMatching(failure)]);
+    },
+    60_000,
+  );
 
   // Each build writes in .rack, so a watch that counted that reloaded without end.
   // @doc docs/reference/limits.md#watching

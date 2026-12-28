@@ -46,16 +46,21 @@ useControlDir();
 
 /**
  * The manifest: a name from the environment or from a file next to it, routes that it imports,
- * and so carries inside the executable, a database at a path relative to the base directory, and
- * two devices of the app, `store` below `hello`.
+ * and so carries inside the executable, a database at a path relative to the base directory, two
+ * devices of the app, `store` below `hello`, and options that only the environment gives.
  */
 const RACK = `import { rack, slot } from "racku";
 import { httpPanel, sqlite } from "racku/std";
 import routes from "./routes.json";
 
 const named = await Bun.file(new URL("./name.txt", import.meta.url)).text().catch(() => "world");
+const { PROBATION, WATCHDOG } = process.env;
 
 export default rack("hello", {
+  options: {
+    probation: PROBATION === undefined ? undefined : Number(PROBATION),
+    watchdog: WATCHDOG === undefined ? undefined : Number(WATCHDOG),
+  },
   slots: {
     1: sqlite({ path: "data/hello.db" }),
     2: slot("./devices/store.ts"),
@@ -613,6 +618,33 @@ describe("an executable from rack compile", () => {
     expect([record.cause, record.to]).toEqual(["fallback", hello.firmware]);
     expect(record.from).not.toBe(hello.firmware);
   }, 30_000);
+
+  // @doc docs/guides/racks.md#options-that-tune-the-rack
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#what-probation-0-switches-off
+  test("runs with the manifest's options, here from its environment: with a probation of 0, a file that fails at the start runs its packaged device, and one whose device keeps crashing later ends faulted", async () => {
+    const dir = await baseDir({
+      "devices/store.ts": `throw new Error("no load");\n${storeSource()}`,
+      "devices/hello.ts": helloSource("outside"),
+    });
+    const { url } = await run(dir, { env: { PROBATION: "0", WATCHDOG: "30000" } });
+    const devices = await ctl<SlotStatus[]>(dir, "status");
+    expect(devices.map((slot) => slot.watchdogs.map(({ timeout }) => timeout))).toEqual(
+      devices.map(() => [30_000]),
+    );
+    const store = devices.find((slot) => slot.name === "store");
+    expect([store?.state, store?.packaged, store?.error?.code]).toEqual([
+      "degraded",
+      true,
+      "RACK_MANIFEST",
+    ]);
+    const hello = await waitFor(async () => {
+      await fetch(new URL("/crash", url), { signal: AbortSignal.timeout(500) }).catch(() => null);
+      const slot = await statusOf(dir, "hello");
+      return slot.state === "faulted" && slot;
+    }, 20_000);
+    expect([hello.crashes, hello.packaged]).toEqual([4, undefined]);
+    expect(await ctl<UpdateRecord[]>(dir, "history", "hello")).toEqual([]);
+  }, 60_000);
 
   // The packaged one computes its needs, so the rack has to read them with its configuration.
   test("falls back to a packaged device with a need that the outside file lacks", async () => {
@@ -1420,6 +1452,44 @@ describe("an executable with --watch", () => {
     await Bun.write(join(dir, "settings.json"), "{}");
     await cli.waitFor(/reload: no firmware changed/);
   }, 60_000);
+
+  // On Windows, a directory whose database is open can't be removed.
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#which-value-holds
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#an-edited-manifest
+  test.skipIf(WINDOWS)(
+    "runs with --no-watchdog over the manifest's watchdog, and has in its feed that it stopped watching a base directory that was removed",
+    async () => {
+      const dir = await baseDir();
+      const token = "a token for the control port, long enough";
+      const { cli } = await run(dir, {
+        cwd: tmpdir(),
+        env: { RACK_CONTROL_TOKEN: token, WATCHDOG: "30000" },
+        flags: ["--watch", "--no-watchdog", "--control-port", "0"],
+      });
+      const [, address = ""] = await cli.waitFor(/control listening \{"address":"([^"]+)"/);
+      await cli.waitFor(/watching .* for changes/);
+      // rack ctl looks for a rack by its base directory, which is gone in the end.
+      const read = async <T>(op: string): Promise<T> => {
+        const response = await fetch(`${address}/v1/${op}`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          body: JSON.stringify({ args: [] }),
+        });
+        return ((await response.json()) as { value: T }).value;
+      };
+      const devices = await read<SlotStatus[]>("status");
+      expect(devices.map((slot) => slot.watchdogs)).toEqual(devices.map(() => []));
+      await rm(dir, { recursive: true });
+      await cli.waitFor(/stopped watching/);
+      const stopped = /^stopped watching \S+: it was removed$/;
+      const events = await read<EventRecord[]>("events");
+      expect(events.filter((event) => event.type === "log" && stopped.test(event.message))).toEqual(
+        [expect.objectContaining({ level: "error" })],
+      );
+      expect(cli.output.split("stopped watching")).toHaveLength(2);
+    },
+    60_000,
+  );
 
   test("without --watch, a device file written while the rack runs waits for ctl reload", async () => {
     const dir = await baseDir();

@@ -6,7 +6,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { join, parse, resolve } from "node:path";
-import { RackError, rack, slot } from "racku";
+import { RackError, type RackSpec, rack, slot } from "racku";
 import { isRackManifest, parseAddress } from "../src/manifest.ts";
 import { fileKey, keyOfSource, type Packaged, sourceOfKey } from "../src/packaged.ts";
 import { formsOf } from "../src/rack.ts";
@@ -86,6 +86,81 @@ describe("rack", () => {
       ),
     );
     expect(rejectionCode(() => rack("r", old))).toBe("RACK_MANIFEST");
+  });
+});
+
+// The values that each option takes have their tests in test/options.test.ts.
+// @doc docs/reference/api.md#manifests
+// @doc docs/guides/racks.md#options-that-tune-the-rack
+// @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#the-field
+describe.each([
+  ["placed", { slots: {} }],
+  ["scanned", { devices: ["./devices"] }],
+])("the options of a %s rack", (_kind, spec) => {
+  /** Every option, each with a value other than its default. */
+  const all = {
+    callTimeout: 45_000,
+    hookTimeout: 60_000,
+    drainTimeout: 5_000,
+    probation: 0,
+    historyLimit: 32,
+    watchdog: 30_000,
+    queueLimit: 500,
+    logLimit: 2_000,
+  };
+  const define = (fields: object) => () => rack("library", { ...spec, ...fields } as RackSpec);
+  const refused = (fields: object) => {
+    try {
+      define(fields)();
+    } catch (error) {
+      if (error instanceof RackError) return `${error.code}: ${error.message}`;
+      throw error;
+    }
+    return undefined;
+  };
+
+  test("the manifest keeps each that has a value, frozen, and one that is undefined or null counts as left out, as do options themselves", () => {
+    const { options } = define({ options: all })();
+    expect(options).toStrictEqual(all);
+    expect(Object.isFrozen(options)).toBe(true);
+    for (const fields of [
+      {},
+      { options: undefined },
+      { options: null },
+      { options: { watchdog: undefined, probation: null, watchdgo: undefined, plan: null } },
+      // Beside `options`, too, a name without a value does nothing.
+      { watchdog: undefined, probation: null },
+    ]) {
+      expect(define(fields)().options).toStrictEqual({});
+    }
+  });
+
+  test.each(["watchdgo", "Watchdog", "toString", "baseDir", "plan", "control", "faultInjection"])(
+    "a name that isn't one of them, such as %s, fails with RACK_MANIFEST, which lists them",
+    (name) => {
+      expect(refused({ options: { watchdog: 30_000, [name]: true } })).toBe(
+        `RACK_MANIFEST: rack library: options.${name} is not one of the options that a manifest gives: ${Object.keys(all).join(", ")}`,
+      );
+    },
+  );
+
+  test("one of them beside options fails with RACK_MANIFEST, which shows where it goes, and any other field that rack() doesn't know does nothing", () => {
+    for (const [name, value] of Object.entries(all)) {
+      expect(refused({ [name]: value })).toBe(
+        `RACK_MANIFEST: rack library: ${name} goes into options, as options: { ${name}: ... }`,
+      );
+    }
+    expect(define({ option: { watchdog: 5 }, plan: false, notes: "x" })().options).toEqual({});
+  });
+
+  test.each([
+    ["a number", 30_000],
+    ["a string", "watchdog"],
+    ["false", false],
+    ["an array", [30_000]],
+    ["a function", () => all],
+  ])("options that are %s fail with RACK_MANIFEST", (_label, options) => {
+    expect(refused({ options })).toBe("RACK_MANIFEST: rack library: options must be an object");
   });
 });
 

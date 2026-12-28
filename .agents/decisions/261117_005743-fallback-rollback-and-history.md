@@ -101,7 +101,7 @@ Status: accepted
 
 ## Implementation
 
-- **API.** `rollback`, `history`, `UpdateRecord`, `UpdateCause`, and `RollbackOptions`, `knownGood` and `probationUntil` in `SlotStatus`, and the start options `probation` and `historyLimit` are all in `src/rack.ts`.
+- **API.** `rollback`, `history`, `UpdateRecord`, `UpdateCause`, and `RollbackOptions`, and `knownGood` and `probationUntil` in `SlotStatus` are all in `src/rack.ts`. The start options `probation` and `historyLimit` are in `src/options.ts` since 2026-12-28, when a manifest came to give them too, by [A manifest can give the start options that tune its rack](261227_205737-start-options-in-the-manifest.md).
 - **Records.** Every update emits one `swap` event per device, whether it succeeded or failed, so `#record` turns those events into history records.
   - The cause travels in an `AsyncLocalStorage` context that `#operate` sets for each management operation. A fallback that a crash starts in the middle of a reload therefore keeps its own cause.
   - `time` is when the operation that made the record started.

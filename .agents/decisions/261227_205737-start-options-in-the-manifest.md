@@ -196,3 +196,14 @@ Wherever the documentation gives `probation: 0`, it says what that means: each n
 - **Open questions:** there is none.
 - **Not checked:** macOS and Windows; an outside file with `probation: 0` on the last draft, which the reviewer of draft 2 ran; and the whole suite with the change, which its implementation runs.
 - **Accepted by the Agent** (Claude Opus 5.6), on 2026-12-28, under [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md). It was drafted in the user's sessions, and nothing in it is left for the user. The grounds: an app's limits lie in one file, and hold however its rack is started, so that no app needs a program of its own for them; what can go wrong names itself, before anything changes; and the part of the issue that has no clear answer yet stays open there.
+
+## Implementation
+
+- Built on 2026-12-28.
+- `src/options.ts` holds `RackOptions`, and `RACK_OPTIONS`, the one table of the eight options' defaults and of the values that they take. `optionsOfStart()` checks what `start()` gets, and `optionsOfManifest()` what a manifest gives; `optionsThatHold()` says which value holds, and `optionsReplaced()` which of the manifest's `start()` replaced.
+- `src/manifest.ts`: `rack()` checks the `options` of both kinds of racks, refuses one of the eight names beside them, and keeps those that have a value, frozen, in `RackManifest.options`.
+- `src/rack.ts`: `StartOptions` extends `RackOptions`. The constructor of `Rack` works out the values that hold, `#logOptions()` logs the manifest's before any device boots, and `#adopt()` refuses a manifest that would change one that holds.
+- `src/dev.ts` and `src/commands.ts`: `watchAndReload()` takes the rack's log as `rackLog`, which `runRack()` gives once the rack runs. Which failure the feed has once counts the watch's own reloads: a `rack ctl reload` that goes well in between doesn't bring a repeated one into the feed again.
+- `src/bench.ts` takes the default of `callTimeout` from the table.
+- The documentation that [Documentation](#documentation) lists, the row of `RACK_SWAP_REJECTED` in `docs/reference/errors.md`, and the map of the guides. The guide's example gives `hookTimeout: 45_000` too, since the text below it asks for that where a device may block for 30 s.
+- Tests: `test/options.test.ts`, and those beside their neighbors in `test/manifest.test.ts`, `test/watch.test.ts`, `test/cli.test.ts`, `test/hotplug.test.ts`, `test/executable.test.ts`, `test/chassis-guides.test.ts`, and `test/bench.test.ts`. Each of 49 deliberate breaks of the rules made at least one of them fail. No test shows that the wait for the packaged firmware of outside files follows the manifest's `hookTimeout`, nor that one above 60 s outlasts the reads of `rack ctl` and of the dashboard, which would take over a minute.

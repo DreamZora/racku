@@ -39,6 +39,7 @@
  * @decision .agents/decisions/261223_010700-where-devices-sit.md#during-a-change
  * @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
  * @decision .agents/decisions/261223_052414-configurations-that-ran.md#which-configuration-a-new-instance-gets
+ * @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#which-value-holds
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Dirent } from "node:fs";
@@ -74,7 +75,6 @@ import { CodeForms, type FilePaths } from "./forms.ts";
 import { PortGuards } from "./guard.ts";
 import { type Form, Instance, type InstanceHost, timedOut, type Wire } from "./instance.ts";
 import { consoleLogger, type LogEntry, type Logger } from "./log.ts";
-import { isLogLimit, LOG_LIMIT } from "./logbudget.ts";
 import {
   checkDeviceName,
   checkForm,
@@ -88,6 +88,15 @@ import {
   type SlotSpec,
 } from "./manifest.ts";
 import type { DeviceMetrics, RackMetrics } from "./metrics.ts";
+import {
+  listOptions,
+  OPTION_NAMES,
+  optionsOfManifest,
+  optionsOfStart,
+  optionsReplaced,
+  optionsThatHold,
+  type RackOptions,
+} from "./options.ts";
 import {
   fileKey,
   hasOutsideFile,
@@ -110,20 +119,18 @@ import {
   type RunningInstance,
 } from "./plan.ts";
 import { guardable, listenerPlatform, neighborOf, portOf, refusalOf, sharesPort } from "./ports.ts";
-import {
-  type DataFromWorker,
-  type Fru,
-  type InheritedListener,
-  type InjectedFault,
-  type ListenOrder,
-  type LogNotice,
-  type Marker,
-  type MemberInfo,
-  type NeedInfo,
-  QUEUE_LIMIT,
-  type Reservation,
-  type ReserveAsk,
-  WATCHDOG_MIN,
+import type {
+  DataFromWorker,
+  Fru,
+  InheritedListener,
+  InjectedFault,
+  ListenOrder,
+  LogNotice,
+  Marker,
+  MemberInfo,
+  NeedInfo,
+  Reservation,
+  ReserveAsk,
 } from "./protocol.ts";
 import type {
   EventRecord,
@@ -169,8 +176,11 @@ export interface RestartOptions {
   cascade?: boolean;
 }
 
-/** Options of {@link start}. */
-export interface StartOptions {
+/**
+ * Options of {@link start}: those of one run of the rack, and those that tune it, of which each one
+ * that is given wins over the manifest's.
+ */
+export interface StartOptions extends RackOptions {
   /** Base directory: relative slot paths resolve against it; defaults to the working directory. */
   baseDir?: string;
   /**
@@ -178,15 +188,6 @@ export interface StartOptions {
    * message of at most 16,384 characters; defaults to one console line per entry.
    */
   logger?: Logger;
-  /** Timeout of calls that set none, in ms; default 30 000. */
-  callTimeout?: number;
-  /** Timeout of boot, of each lifecycle hook, and of each metrics request, in ms; default 30 000. */
-  hookTimeout?: number;
-  /**
-   * How long retiring instances may finish their calls, and take the events that have come to them,
-   * in ms; default 10 000.
-   */
-  drainTimeout?: number;
   /**
    * How a scanned rack uses its plan file, `<rack name>.plan` in the base directory:
    * - `true`, the default: follow the file while it fits the dependency graph, write it when it
@@ -198,34 +199,6 @@ export interface StartOptions {
    * A rack whose manifest places devices by hand has no plan file and ignores this option.
    */
   plan?: boolean | "update";
-  /**
-   * How long a new instance stays on probation after an update, in ms; default 60 000. A crash
-   * during probation falls back to the device's known-good firmware. 0 turns fallback off.
-   */
-  probation?: number;
-  /** Most update records the history keeps, a positive integer; default 256. */
-  historyLimit?: number;
-  /**
-   * The most calls a need of a device has unfinished, sent or held, and the most events that wait
-   * for one subscriber, a positive integer; default 10 000. Calls from outside the rack are
-   * counted per device. A call beyond the limit fails at once with `RACK_OVERLOADED`; an event
-   * beyond it is dropped for that subscriber and counted in `dropped`.
-   */
-  queueLimit?: number;
-  /**
-   * The most entries of one level that an instance of a device logs in each window of 10 seconds,
-   * an integer of at least 1 000; default 1 000. Together, their messages and data hold at most 250
-   * characters for each entry of the limit, so 250 000 by default. The instance's further entries
-   * of that level are dropped until the window ends, and the log says so, and how many.
-   */
-  logLimit?: number;
-  /**
-   * Timeout of every device's event-loop watchdog, in ms, at least 1 000; default 10 000. A
-   * device whose event loop stays blocked that long, or whose own watchdog goes unfed for its
-   * timeout, is reset as after a crash. 0 turns off every watchdog, for example while a debugger
-   * holds devices at breakpoints.
-   */
-  watchdog?: number;
   /**
    * Opens the management endpoint that `rack ctl` uses, once the rack runs: `true` for the
    * platform's default, a Unix socket on Linux and macOS and loopback TCP on Windows, or
@@ -266,8 +239,8 @@ export interface RackHandle {
    * it runs, so a later reload has to bring the refused one again.
    *
    * @throws RackError `RACK_SWAP_REJECTED` when the plan file of a rack run by `rack start` no
-   *   longer fits, or when the manifest changes the rack's name or kind, or names a device file
-   *   that doesn't build.
+   *   longer fits, or when the manifest changes the rack's name or kind, or the value that holds for
+   *   one of its options, or names a device file that doesn't build.
    */
   reload(manifest?: RackManifest): Promise<ReloadResult[]>;
   /**
@@ -463,7 +436,8 @@ export function reloadHotplug(running: RackHandle): Promise<ReloadResult[]> {
  * bottom up; each device's listeners listen once it is active.
  *
  * @param manifest A manifest created by `rack()`.
- * @param options Base directory, logger, and timeouts.
+ * @param options Base directory, logger, and the options that tune the rack, each of which wins over
+ *   the manifest's.
  * @returns The rack handle.
  * @throws RackError `RACK_MANIFEST`, `RACK_INVALID_CONFIG`, or `RACK_HOOK_FAILED`; devices
  *   that were already powered on are powered off again first.
@@ -592,6 +566,10 @@ interface Use extends Wire {
 
 class Rack implements InstanceHost {
   #manifest: RackManifest;
+  /** What `start()` got of the options that a manifest can give, over which it wins. */
+  readonly #given: Readonly<RackOptions>;
+  /** The value that holds for each of them, from the rack's start to its end. */
+  readonly #options: ReturnType<typeof optionsThatHold>;
   readonly #baseDir: string;
   /** When this rack began to start; firmware written before it may be an earlier run's. */
   readonly #begun = Date.now();
@@ -750,44 +728,26 @@ class Rack implements InstanceHost {
     this.#manifest = manifest;
     this.#baseDir = resolvePath(options.baseDir ?? process.cwd());
     this.#logger = options.logger ?? consoleLogger;
-    this.#callTimeout = positive("callTimeout", options.callTimeout ?? 30_000);
-    this.#hookTimeout = positive("hookTimeout", options.hookTimeout ?? 30_000);
-    this.#drainTimeout = positive("drainTimeout", options.drainTimeout ?? 10_000);
+    this.#given = optionsOfStart(options);
+    this.#options = optionsThatHold(
+      this.#given,
+      optionsOfManifest(manifest.name, manifest.options),
+    );
+    this.#callTimeout = this.#options.callTimeout;
+    this.#hookTimeout = this.#options.hookTimeout;
+    this.#drainTimeout = this.#options.drainTimeout;
+    this.#probationMs = this.#options.probation;
+    this.#historyLimit = this.#options.historyLimit;
+    this.#watchdog = this.#options.watchdog;
+    this.#queueLimit = this.#options.queueLimit;
+    this.#logLimit = this.#options.logLimit;
     this.#planMode = options.plan ?? true;
     if (this.#planMode !== true && this.#planMode !== false && this.#planMode !== "update") {
       throw new RackError("RACK_MANIFEST", 'start option plan must be true, false, or "update"');
     }
     this.#patch = manifest.patch;
     this.#controlOption = options.control;
-    this.#probationMs = options.probation ?? 60_000;
-    if (!(Number.isFinite(this.#probationMs) && this.#probationMs >= 0)) {
-      throw new RackError("RACK_MANIFEST", "start option probation must be a number >= 0");
-    }
-    this.#historyLimit = options.historyLimit ?? 256;
-    if (!(Number.isSafeInteger(this.#historyLimit) && this.#historyLimit >= 1)) {
-      throw new RackError("RACK_MANIFEST", "start option historyLimit must be a positive integer");
-    }
-    this.#watchdog = options.watchdog ?? 10_000;
     this.#faultInjection = options.faultInjection === true;
-    if (
-      !(this.#watchdog === 0 || (Number.isFinite(this.#watchdog) && this.#watchdog >= WATCHDOG_MIN))
-    ) {
-      throw new RackError(
-        "RACK_MANIFEST",
-        `start option watchdog must be 0 or at least ${WATCHDOG_MIN} ms`,
-      );
-    }
-    this.#queueLimit = options.queueLimit ?? QUEUE_LIMIT;
-    if (!(Number.isSafeInteger(this.#queueLimit) && this.#queueLimit >= 1)) {
-      throw new RackError("RACK_MANIFEST", "start option queueLimit must be a positive integer");
-    }
-    this.#logLimit = options.logLimit ?? LOG_LIMIT;
-    if (!isLogLimit(this.#logLimit)) {
-      throw new RackError(
-        "RACK_MANIFEST",
-        `start option logLimit must be an integer of at least ${LOG_LIMIT}`,
-      );
-    }
     this.#backplane = new Backplane(
       this.#slots,
       this.#instances,
@@ -1230,6 +1190,7 @@ class Rack implements InstanceHost {
   // ---- Start and stop ----
 
   async start(): Promise<void> {
+    this.#logOptions();
     try {
       await this.#powerUpFallingBack();
       this.#settleKnownGood();
@@ -1256,6 +1217,26 @@ class Rack implements InstanceHost {
     } catch (error) {
       await this.#abortStart();
       throw error;
+    }
+  }
+
+  /**
+   * Logs the options that the manifest gives, and those of them that `start()` gave another value.
+   *
+   * @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#what-an-operator-sees
+   */
+  #logOptions(): void {
+    const manifest = optionsOfManifest(this.#manifest.name, this.#manifest.options);
+    const replaced = optionsReplaced(this.#given, manifest);
+    const given = listOptions(manifest);
+    const instead = listOptions(replaced);
+    if (instead !== "") {
+      this.#log("info", `the manifest's options: ${given}; replaced at the start: ${instead}`, {
+        manifest,
+        replaced,
+      });
+    } else if (given !== "") {
+      this.#log("info", `the manifest's options: ${given}`, { manifest });
     }
   }
 
@@ -3960,10 +3941,12 @@ class Rack implements InstanceHost {
   }
 
   /**
-   * Takes over an edited manifest. The rack keeps its name and its kind, which need a restart to
-   * change; its size, devices, and wiring follow the new manifest.
+   * Takes over an edited manifest. The rack keeps its name, its kind, and the values that hold for
+   * its options, which need a restart to change; its size, devices, and wiring follow the new
+   * manifest.
    *
-   * @throws RackError `RACK_SWAP_REJECTED` for a change that needs a restart.
+   * @throws RackError `RACK_SWAP_REJECTED` for a change that needs a restart; `RACK_MANIFEST` for
+   *   options that `rack()` refuses, in a manifest that another copy of racku made.
    */
   #adopt(manifest: RackManifest): void {
     if (!isRackManifest(manifest)) {
@@ -3975,6 +3958,15 @@ class Rack implements InstanceHost {
     if (manifest.name !== old.name) throw restart("rename it");
     if ((manifest.scan === undefined) !== (old.scan === undefined)) {
       throw restart("switch between slots and scanned devices");
+    }
+    // What the devices run with, such as a watchdog, they got as they booted. An edit that changes
+    // no value that holds passes, such as one of an option that start() gave.
+    // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#an-edited-manifest
+    const next = optionsThatHold(this.#given, optionsOfManifest(manifest.name, manifest.options));
+    const changed = OPTION_NAMES.filter((name) => next[name] !== this.#options[name]);
+    if (changed.length > 0) {
+      const changes = changed.map((name) => `${name} from ${this.#options[name]} to ${next[name]}`);
+      throw restart(`change its options: ${changes.join(", ")}`);
     }
     this.#manifest = manifest;
   }
@@ -7615,7 +7607,7 @@ export interface PlanReport {
 
 /**
  * Works out a rack's plan without starting it: builds, boots, and wires every device as
- * `start()` would, then terminates them. Used by `rack plan`.
+ * `start()` would, with the manifest's options too, then terminates them. Used by `rack plan`.
  *
  * @param manifest A manifest created by `rack()`.
  * @param options Start options; `plan` is ignored.
@@ -7976,13 +7968,6 @@ function groupsOf(instances: readonly RunningInstance[]): Map<string, string> {
     groups.set(instance.name, root);
   }
   return groups;
-}
-
-function positive(name: string, value: number): number {
-  if (!(typeof value === "number" && Number.isFinite(value) && value > 0)) {
-    throw new RackError("RACK_MANIFEST", `${name} must be a positive number of milliseconds`);
-  }
-  return value;
 }
 
 /**

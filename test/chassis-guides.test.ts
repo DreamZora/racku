@@ -245,6 +245,44 @@ export default device({
       );
   }, 60_000);
 
+  // The guide's timeout and timer, scaled to the least timeout of a watchdog. The scan hangs in
+  // native code for longer than the watchdogs of the rack, 10 s by default, take to bite.
+  // @doc docs/guides/faults.md#faults-in-native-code
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#no-options-per-device
+  test("a watchdog that a chassis device feeds from a timer, as the guide has it, ends a hang in native code, with no stuck instance, in a rack whose own watchdogs wait for longer", async () => {
+    const guide = await Bun.file(join(ROOT, "docs", "guides", "faults.md")).text();
+    const section = guide.split("\n## Faults in native code\n")[1]?.split("\n## ")[0] ?? "";
+    const activate = /```ts\n\/\/ In devices\/scanner\.ts: [^\n]+\n([\s\S]*?)```/.exec(
+      section,
+    )?.[1];
+    if (activate === undefined) throw new Error("the guide has no watchdog of the scanner's own");
+    const app = await tempApp(["chassis/guard.ts"], FIXTURES);
+    apps.push(app);
+    await app.write("connectors.ts", SCAN_CONNECTORS);
+    await app.write(
+      "devices/scanner.ts",
+      SCANNER.replace("for (;;);", "Bun.sleepSync(60_000);").replace(
+        "  powerOn:",
+        () => `${activate.replace("3_000", "1_000").replace("500", "250")}  powerOn:`,
+      ),
+    );
+    const { running } = await startRack(
+      { slots: { 1: slot("./devices/scanner.ts", { form: "chassis" }) } },
+      { baseDir: app.dir },
+    );
+    const scan = (image: number) =>
+      running.call("scanner.scanner", "scan", new Uint8Array([image]));
+    expect((await errorOf(scan(2))).code).toBe("RACK_DEVICE_FAULT");
+    await waitFor(() => running.status()[0]?.state === "online", 10_000);
+    expect(running.status()[0]).toMatchObject({
+      crashes: 1,
+      stuck: [],
+      error: { data: { watchdog: "scans", timeout: 1_000 } },
+      watchdogs: [{ timeout: 10_000 }, { name: "scans", timeout: 1_000 }],
+    });
+    expect(await scan(3)).toBe("scanned 3");
+  }, 30_000);
+
   // The thread of a sled device would be stuck until the query returned, as test/ending.test.ts
   // has it of a read that blocks.
   // @doc docs/guides/storage.md#sqlite

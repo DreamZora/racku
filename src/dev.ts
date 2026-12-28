@@ -12,6 +12,7 @@
  * @decision .agents/decisions/261120_221450-watching-outside-files.md
  * @decision .agents/decisions/261121_034144-watching-the-parent-directory.md
  * @decision .agents/decisions/261217_111526-watches-of-hot-plug-directories.md
+ * @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#an-edited-manifest
  */
 import { type FSWatcher, statSync, watch } from "node:fs";
 import { copyFile, rm } from "node:fs/promises";
@@ -21,7 +22,7 @@ import { cutMessage } from "./errors.ts";
 import { buildFirmware } from "./firmware.ts";
 import type { LogEntry } from "./log.ts";
 import { isRackManifest, type RackManifest } from "./manifest.ts";
-import type { RackHandle } from "./rack.ts";
+import type { RackHandle, RackLog } from "./rack.ts";
 
 /** Milliseconds of quiet after the last change before a reload starts. */
 export const DEBOUNCE_MS = 100;
@@ -108,6 +109,12 @@ export interface WatchOptions {
   started?: Promise<unknown>;
   /** Writes the watcher's own log entries. */
   log: (entry: LogEntry) => void;
+  /**
+   * The rack's log, or `undefined` before the rack runs. What says that the watch or a reload
+   * failed goes through it, so that the rack's feed of recent events shows it; `log` gets the rest,
+   * and all of it without a rack's log.
+   */
+  rackLog?: () => RackLog | undefined;
 }
 
 /**
@@ -122,7 +129,9 @@ export interface WatchOptions {
  * `cannot watch <dir>`; a base directory that is removed, or a watch that fails, stops watching
  * and logs `stopped watching <dir>`; a parent that can't be watched logs a warning, and watching
  * goes on; a reload that fails logs `reload failed: <message>`, with at most 16,384 characters of
- * the message, and watching goes on.
+ * the message, and watching goes on. These go through the rack's log once the rack runs, but for a
+ * reload that fails with the message of its last failure, when none has gone well since: that one
+ * goes to `log`, so that the rack's feed of recent events has each failure once until it changes.
  *
  * An edited manifest counts until a reload takes it in full: one that can't be read, that the rack
  * refuses, or that a device's failure keeps from applying whole is brought again at each change.
@@ -140,15 +149,20 @@ export function watchAndReload(
   const manifestPath =
     options.manifestPath === undefined ? undefined : resolve(options.manifestPath);
   const counts = options.counts ?? (() => true);
-  const log = (level: LogEntry["level"], message: string, data?: unknown) => {
+  const log: RackLog = (level, message, data) => {
     const entry: LogEntry = { time: Date.now(), level, message };
     if (data !== undefined) entry.data = data;
     options.log(entry);
   };
-  /** Logs what the watch says of itself as it begins, once the rack runs. */
-  const announce = (level: LogEntry["level"], message: string) => {
-    if (options.started === undefined) log(level, message);
-    else void options.started.then(() => log(level, message));
+  /** Logs that the watch or a reload failed, through the rack's log once the rack runs. */
+  const logFailure = (level: "error" | "warn", message: string) => {
+    const write = options.rackLog?.() ?? log;
+    write(level, message);
+  };
+  /** Does what logs what the watch says of itself as it begins, once the rack runs. */
+  const onceStarted = (say: () => void) => {
+    if (options.started === undefined) say();
+    else void options.started.then(say);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   /** When the first change that the next reload applies arrived. */
@@ -159,6 +173,8 @@ export function watchAndReload(
   let manifestChanged = false;
   /** Whether no reload has taken the manifest's last edit in full yet. */
   let manifestDue = false;
+  /** The message with which the last reload failed; `undefined` once one has gone well. */
+  let lastFailure: string | undefined;
   let watcher: FSWatcher | undefined;
   /** The parent's watch, for the base directory's own removal. */
   let parentWatcher: FSWatcher | undefined;
@@ -182,7 +198,7 @@ export function watchAndReload(
   const stopWatching = (reason: string) => {
     if (closed) return;
     close();
-    log("error", `stopped watching ${where}: ${reason}`);
+    logFailure("error", `stopped watching ${where}: ${reason}`);
   };
 
   const reload = async () => {
@@ -197,11 +213,14 @@ export function watchAndReload(
       again = false;
       try {
         await reloadOnce();
+        lastFailure = undefined;
       } catch (error) {
         // Cut before it is joined, as the line of a failed operation cuts its error's message.
         // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
         const message = cutMessage(String(error instanceof Error ? error.message : error));
-        log("error", `reload failed: ${message}`);
+        const write = message === lastFailure ? log : logFailure;
+        write("error", `reload failed: ${message}`);
+        lastFailure = message;
       }
     } while (again && !closed);
     reloading = false;
@@ -274,7 +293,8 @@ export function watchAndReload(
     });
   } catch (error) {
     closed = true;
-    announce("error", `cannot watch ${where}: ${error instanceof Error ? error.message : error}`);
+    const reason = error instanceof Error ? error.message : error;
+    onceStarted(() => logFailure("error", `cannot watch ${where}: ${reason}`));
     return () => undefined;
   }
   watcher.on("error", (error: unknown) => {
@@ -288,12 +308,14 @@ export function watchAndReload(
       if (gone !== undefined) stopWatching(gone);
     },
     (reason) =>
-      announce(
-        "warn",
-        `cannot watch ${dirname(baseDir)}${sep} for the removal of ${where}: ${reason}`,
+      onceStarted(() =>
+        logFailure(
+          "warn",
+          `cannot watch ${dirname(baseDir)}${sep} for the removal of ${where}: ${reason}`,
+        ),
       ),
   );
-  announce("info", `watching ${options.what ?? where} for changes`);
+  onceStarted(() => log("info", `watching ${options.what ?? where} for changes`));
 
   return close;
 }

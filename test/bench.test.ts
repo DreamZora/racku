@@ -9,7 +9,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type LogEntry, RackError, type RackHandle, type SlotStatus } from "racku";
+import { type LogEntry, RackError, type RackHandle, rack, type SlotStatus } from "racku";
 import { bench, stub } from "racku/bench";
 import { Kv } from "racku/std";
 import { resetSeams, setSeams } from "../src/chassis/entries.ts";
@@ -188,6 +188,18 @@ describe("the bench", () => {
       ),
     ).toBe("RACK_HOOK_FAILED");
     expect(existsSync(BENCHES)).toBe(false);
+  });
+
+  // @doc docs/guides/testing.md#the-bench
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#the-field
+  test("runs with the options of an app's manifest that a test spreads into its own", async () => {
+    const manifest = rack("app", { options: { watchdog: 30_000 }, slots: {} });
+    await using counter = await bench("./devices/counter.ts", {
+      baseDir: FIXTURES,
+      ...manifest.options,
+    });
+    const status = counter.rack.status().find((slot) => slot.name === counter.name);
+    expect(status?.watchdogs.map(({ timeout }) => timeout)).toEqual([30_000]);
   });
 
   // @doc docs/guides/testing.md#stubs

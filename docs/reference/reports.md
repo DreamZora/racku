@@ -92,7 +92,7 @@ A running rack reports what it does in five ways: `status()`, `metrics()`, `hist
 | `error` | Why it failed, or why the device fell back, in its reported form, as [Errors in reports](#errors-in-reports) describes. |
 | `group` | For a group replaced together, the `seq` of the group's first record. |
 
-The history keeps at most `historyLimit` records, 256 by default, in memory, and a restart of the rack starts it empty.
+The history keeps at most `historyLimit` records, an [option of the rack](../guides/racks.md#options-that-tune-the-rack), 256 by default, in memory, and a restart of the rack starts it empty.
 
 ## events()
 
@@ -113,6 +113,7 @@ The history keeps at most `historyLimit` records, 256 by default, in memory, and
 - With `after`, it lists the records whose `seq` is greater; without it, every record the rack keeps. `after` is a whole number, 0 or more, and another value fails with `RACK_INVALID_INPUT`.
 - It answers at once, not with a promise, and still answers after `stop()`.
 - The rack keeps the last 1 000 records, in memory: a new one beyond them drops the oldest. A restart of the rack starts the feed empty, from `seq` 1, as it does the history.
+- Of what a watch logs, that of `rack dev`, of an executable's `--watch`, or of the hot-plug directories, the feed has the entries of the levels `error` and `warn` once the rack runs, such as `reload failed: <reason>` and `stopped watching <directory>: <reason>`. A reload that fails with the message of its last failure, when none has gone well since, adds no record. The rest, such as `watching <directory> for changes` and `reload: no firmware changed`, goes to the command's output alone.
 - A reader that asks for the records after the last `seq` it read, and gets a first record whose `seq` is greater than that `seq` plus 1, knows that the records between them dropped out before it read them.
 - A record's error is in its reported form, as [Errors in reports](#errors-in-reports) describes, and the record carries `cut: true` whenever its error does.
 - A record holds at most 4 096 characters as JSON. A longer one loses its `data` and its error's `data`, and its message and its error's message are cut to 1 024 characters, the last of them `…`; it then carries `cut: true`, and so does an error that this cut changed. One that is still longer, as when its messages are full of characters that JSON escapes, or its device's name, its error's code, or a swap's `to` runs to thousands of characters, has those texts cut shorter until it fits, and a `to` that isn't a string is cut as its `String()`. So a record can hold less of an error than `subscribe()` and `history()` do: of an error near its own bound, 1 024 characters of the message.
@@ -171,7 +172,7 @@ In each window of 10 seconds, an instance logs at most `logLimit` entries of eac
 - The device's own thread counts them, and drops the first one beyond, with every later one of the same level until the window ends; the entries of the other levels go on. A window starts with the first entry after the last one has ended.
 - Two entries of level `warn` say what the log lacks, as the table below has them.
 - The Worker host's entries about the device's code, such as `a request handler failed`, count too, but not those that come once for a link or an instance. `console.log` doesn't pass the rack, so it doesn't count.
-- A device that logs a line for each of hundreds of requests a second needs more. Raise the limit with the `start()` option `logLimit`, or with `--log-limit` for `rack start`, `rack dev`, and an executable. It holds for every instance in the rack, and none is below 1 000. The cost of a device that logs in a loop grows with the limit, which has no upper bound: with a very large one, such a device can fill the memory of the rack's process.
+- A device that logs a line for each of hundreds of requests a second needs more. Raise the limit with `logLimit`, an [option of the rack](../guides/racks.md#options-that-tune-the-rack), or with `--log-limit` for `rack start`, `rack dev`, and an executable. It holds for every instance in the rack, and none is below 1 000. The cost of a device that logs in a loop grows with the limit, which has no upper bound: with a very large one, such a device can fill the memory of the rack's process.
 
 The Worker host's own entries that carry a device's error, `a request handler failed` and `certificates rejected`, hold `{ url, error }`: the listener's URL, cut to 1 024 characters when it is longer, and the error in its reported form, within the rest of the 4 096 characters. So such an entry keeps the error's code and the start of its message, and the error carries `cut: true` when it was cut.
 
@@ -179,6 +180,8 @@ The rack's entries that a program or an operator may look for:
 
 | Message | Level | When | `data` |
 |---|---|---|---|
+| `the manifest's options: <options>` | info | At start, before any device boots, when the manifest gives [options that tune the rack](../guides/racks.md#options-that-tune-the-rack): `<options>` lists them, such as `callTimeout 45000, watchdog 30000`. | `manifest`, the options that the manifest gives |
+| `the manifest's options: <options>; replaced at the start: <options>` | info | The same, when `start()`, or a flag, gave some of them another value, which holds, such as `watchdog 0`. | `manifest`, and `replaced`, those options with the values that hold |
 | `rack <name> started` | info | Every device is online. | |
 | `rack <name> stopped` | info | The rack has shut down. | |
 | `control listening` | info | The management endpoint listens. | `address` |
@@ -202,6 +205,10 @@ The rack's entries that a program or an operator may look for:
 | `<device> fell back without a provider for <device>.<need> (<connector>)` | warn | Nothing provides what the known-good firmware of a device that fell back needs, as [Fallback](../guides/updates.md#fallback) describes. | |
 | `<device> runs without a provider for <device>.<need> (<connector>)` | warn | A device that runs has lost the provider of a need, such as one that went back to firmware without the port, and no device that runs provides the connector, also while one that does is still starting. Once, until the need gets a provider, and not after the warning above. | |
 | `watching <directory> for changes` | info | `rack dev` watches the base directory, and `rack start` the hot-plug directories, which it names as `the hot-plug directories plugins/`. | |
+| `reload failed: <reason>` | error | A reload that a watch started failed as a whole, such as for an edited manifest that throws, or that the rack refuses. The watch goes on. | |
+| `cannot watch <directory>: <reason>` | error | A watch couldn't start, such as at the system's limit of watches. The rack runs on, and changes apply at `rack ctl reload`. | |
+| `cannot watch <parent> for the removal of <directory>: <reason>` | warn | The base directory's parent can't be watched. The watch of the base directory goes on, but on macOS it doesn't notice that the directory itself is removed. | |
+| `stopped watching <directory>: <reason>` | error | The base directory was removed, or its watch failed. The rack runs on, and no change applies by itself any more. | |
 | `hot-plug directory <directory>/ holds <n> device files` | info | At start, for each hot-plug directory: `holds 1 device file` for one, and `doesn't exist` for a directory that doesn't. | |
 | `hot-plug directory <directory>/ leads out of the base directory, to <place>, where no watch sees a change: its changes apply at the next reload, such as rack ctl reload` | warn | A scan of the hot-plug directories, at start or at a reload, finds the directory's real path outside the base directory, where the scan before didn't find it. | `dir` and `place` |
 | `<path> left out: <reason>` | warn | A hot-plug file can't run; at start, and at a reload when the file changed or its reason, cut to 16 384 characters as the rack keeps it, changed. | `code` |

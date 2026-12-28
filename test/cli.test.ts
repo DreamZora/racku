@@ -10,6 +10,7 @@ import { lstat, rm, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { EventRecord, ReloadResult, SlotStatus } from "racku";
 import { boundOf, OPERATION_TIMEOUT_MS, READ_TIMEOUT_MS, unanswered } from "../src/commands.ts";
 import {
   Cli,
@@ -19,6 +20,7 @@ import {
   tempApp,
   useControlDir,
   WINDOWS,
+  waitFor,
 } from "./fixtures/app.ts";
 
 const MANIFEST = `import { rack, slot } from "racku";
@@ -82,6 +84,7 @@ describe("rack start", () => {
   // @doc docs/guides/running.md#a-layout-that-follows-data
   // @doc docs/guides/running.md#running-a-rack-from-another-program
   // @doc docs/guides/updates.md#hot-swaps-cold-swaps-and-restarts
+  // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
   test("rack ctl reload replaces a device whose file changed, and doesn't read an edited manifest", async () => {
     const created = await app();
     const cli = run(["start"], created.dir);
@@ -802,6 +805,113 @@ export default device({
     await cli.waitFor(/swap of web failed: firmware build failed/);
     expect(await greeting(url)).toBe("hello");
   });
+});
+
+// @doc docs/guides/racks.md#options-that-tune-the-rack
+// @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#tests
+describe("the options that a manifest gives", () => {
+  /** A manifest, whose rack gets these options. */
+  const tuned = (options: string, manifest = MANIFEST) =>
+    manifest.replace(" slots: {", ` options: ${options}, slots: {`);
+
+  /** What `rack ctl` prints for the rack of an app, parsed. */
+  async function ctl<T>(dir: string, ...args: string[]): Promise<T> {
+    const cli = run(["ctl", ...args], dir);
+    expect(await cli.exited()).toBe(0);
+    return JSON.parse(cli.output) as T;
+  }
+
+  /** The timeouts of the devices' watchdogs, each device's in a list. */
+  const watchdogs = async (dir: string) =>
+    (await ctl<SlotStatus[]>(dir, "status")).map((device) =>
+      device.watchdogs.map(({ timeout }) => timeout),
+    );
+
+  // @doc docs/reference/cli.md#flags-of-rack-start-and-rack-dev
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#which-value-holds
+  test("lose to --no-watchdog and --log-limit under rack start, whose log says so, and can come from the environment", async () => {
+    const options = "{ watchdog: Number(process.env.WATCHDOG), logLimit: 2_000 }";
+    const created = await app(tuned(options, CHATTY_MANIFEST));
+    await created.write("devices/chatty.ts", CHATTY);
+    const flags = ["--no-watchdog", "--log-limit", "1500"];
+    const cli = run(["start", ...flags], created.dir, { WATCHDOG: "30000" });
+    await cli.waitFor(/control listening/);
+    expect(await watchdogs(created.dir)).toEqual([[]]);
+    expect(cli.output).toContain(
+      "[rack] info the manifest's options: watchdog 30000, logLimit 2000; replaced at the start: watchdog 0, logLimit 1500 {",
+    );
+    const said = cli.output.split("\n").filter((line) => line.startsWith("[chatty] info line "));
+    expect(said).toHaveLength(1_500);
+  });
+
+  // @doc docs/reference/cli.md#commands
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#which-value-holds
+  test("give rack plan its hookTimeout, and a wrong value ends rack plan and rack compile with code 1", async () => {
+    const created = await app(tuned("{ hookTimeout: 300 }", CHATTY_MANIFEST));
+    await created.write("devices/chatty.ts", `await Bun.sleep(60_000);\n${CHATTY}`);
+    const plan = run(["plan"], created.dir);
+    expect(await plan.exited()).toBe(1);
+    expect(plan.output).toContain("timed out after 300 ms");
+    await created.write("rack.ts", tuned("{ watchdog: 5 }"));
+    for (const command of ["plan", "compile"]) {
+      const cli = run([command], created.dir);
+      expect(await cli.exited()).toBe(1);
+      expect(cli.output).toContain("rack cli: options.watchdog must be 0 or at least 1000 ms");
+    }
+  });
+
+  // @doc docs/guides/running.md#hot-reload-with-rack-dev
+  // @doc docs/guides/updates.md#changed-plans-and-edited-manifests
+  // @doc docs/reference/reports.md#the-log
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#an-edited-manifest
+  test("hold under rack dev until it restarts: an edit of them, or a wrong value, holds back what changes after it until it is taken back, but not rack ctl reload, and the feed says so once until it changes", async () => {
+    const options = "{ watchdog: 30_000 }";
+    const created = await app(tuned(options));
+    const { dir } = created;
+    const cli = run(["dev"], dir);
+    const url = await cli.panelUrl();
+    await cli.waitFor(/watching /);
+    expect(await watchdogs(dir)).toEqual([[30_000], [30_000], [30_000]]);
+    /** Writes a file, and waits until the console says `line` once more. */
+    const change = async (path: string, content: string, line: string) => {
+      const count = () => cli.output.split(line).length;
+      const before = count();
+      await created.write(path, content);
+      await waitFor(() => count() > before, 15_000);
+    };
+    const wrong = "reload failed: rack cli: options.watchdog must be 0 or at least 1000 ms";
+    const refused =
+      "reload failed: restart the rack to change its options: watchdog from 30000 to 45000";
+    const swapped = (device: string) => `[rack] info ${device} swapped`;
+
+    await change("rack.ts", tuned("{ watchdog: 5 }"), wrong);
+    const narrow = MANIFEST.replace('"/web/*"', '"/web/greeting"');
+    await change("rack.ts", tuned("{ watchdog: 45_000 }", narrow), refused);
+    const web = (await created.read("devices/web.ts")).replace('"hello"', '"hello again"');
+    await change("devices/web.ts", web, refused);
+    expect([await greeting(url), cli.output.includes(swapped("web"))]).toEqual(["hello", false]);
+
+    // The manifest that the rack holds routes all of /web still.
+    expect(await ctl<ReloadResult[]>(dir, "reload")).toEqual([
+      expect.objectContaining({ device: "web", mode: "hot" }),
+    ]);
+    expect(await greeting(url)).toBe("hello again");
+    expect((await fetch(new URL("/web/echo", url))).status).toBe(200);
+
+    await change("rack.ts", tuned(options, narrow), swapped("http-panel"));
+    expect((await fetch(new URL("/web/echo", url))).status).toBe(404);
+
+    await change("rack.ts", tuned("{ watchdog: 45_000 }", narrow), refused);
+    const said = (await ctl<EventRecord[]>(dir, "events")).flatMap((event) =>
+      event.type === "log" ? [event.message] : [],
+    );
+    expect(said.filter((message) => message.startsWith("reload"))).toEqual([
+      wrong,
+      refused,
+      refused,
+    ]);
+    expect(said.filter((message) => /watching|the manifest changed/.test(message))).toEqual([]);
+  }, 60_000);
 });
 
 describe("rack ctl", () => {

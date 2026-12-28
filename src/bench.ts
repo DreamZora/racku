@@ -37,6 +37,7 @@ import {
 import { fromWireError, RackError, toWireError, type WireError } from "./errors.ts";
 import type { LogEntry } from "./log.ts";
 import { checkDeviceName, checkForm, rack, type SlotSpec, slot } from "./manifest.ts";
+import { RACK_OPTIONS } from "./options.ts";
 import type { Fru } from "./protocol.ts";
 import type { RackHandle, ReloadResult, StartOptions } from "./rack.ts";
 import type { ReportedError } from "./reports.ts";
@@ -692,7 +693,7 @@ export async function bench<N extends BenchNeeds = Record<never, Stub>>(
     else if (data.kind === "cancel") stubs.get(data.stub)?.handleCancel(data);
     else if (data.kind === "emitted") stubs.get(data.stub)?.handleEmitted(data);
   });
-  const timeout = startOptions.callTimeout ?? 30_000;
+  const timeout = startOptions.callTimeout ?? RACK_OPTIONS.callTimeout.fallback;
   for (const [need, target] of stubs) target.attach({ channel, need, timeout });
   const release = async () => {
     channel.close();

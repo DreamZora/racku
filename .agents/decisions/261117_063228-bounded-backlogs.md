@@ -83,7 +83,7 @@ Status: accepted
 
 ## Implementation
 
-- `queueLimit` is a start option in `src/rack.ts`. The rack passes it to each Worker in the boot request, and to the backplane.
+- `queueLimit` is a start option, in `src/options.ts` since 2026-12-28, when a manifest came to give it too, by [A manifest can give the start options that tune its rack](261227_205737-start-options-in-the-manifest.md). The rack passes it to each Worker in the boot request, and to the backplane.
 - `src/worker.ts`:
   - Each need counts its unfinished calls. `callOut()` refuses a call beyond the limit with `RACK_OVERLOADED` after the call has taken its buffers, as other early failures do, so held calls need no bound of their own.
   - Each subscriber link counts the events its provider sent. The subscriber's host reports the events it took in `taken` messages, once per quarter of `queueLimit` events and at least once per 256, so a subscriber that keeps up never looks full. A provider drops an event for a link whose backlog has reached the limit, and events for a held subscriber use the same limit.

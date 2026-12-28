@@ -1,17 +1,17 @@
 # Limits
 
-Every queue, backlog, retry, record, and wait in racku has a fixed bound, and every timeout a defined outcome. This page lists them, with their defaults and what happens beyond them; the guides that it links to explain each.
+Every queue, backlog, retry, record, and wait in racku has a fixed bound, and every timeout a defined outcome. This page lists them, with their defaults and what happens beyond them; the guides that it links to explain each. An option of the rack, such as `callTimeout`, stands in the manifest's `options`, or goes to `start()`, as [Options that tune the rack](../guides/racks.md#options-that-tune-the-rack) describes.
 
 ## Timeouts
 
 | Timeout | Default | Beyond it |
 |---|---|---|
-| `callTimeout`, a `start()` option | 30 000 ms | A call that sets no `timeout` fails with `RACK_TIMEOUT`, and is cancelled at its provider. A call whose input streams times out from the end of that stream. |
+| `callTimeout`, an option of the rack | 30 000 ms | A call that sets no `timeout` fails with `RACK_TIMEOUT`, and is cancelled at its provider. A call whose input streams times out from the end of that stream. |
 | `streamTimeout`, a call option | the call's timeout | A stream that moves nothing for so long fails at both ends with `RACK_TIMEOUT`. |
-| `hookTimeout`, a `start()` option | 30 000 ms | Boot, a lifecycle hook, or a `metrics()` request that takes longer fails. A stopping instance gets no further hooks, and a thread that hasn't stopped within it of its termination is stuck. |
-| `drainTimeout`, a `start()` option | 10 000 ms | Calls still running, or waiting, on a retired instance fail with `RACK_LINK_DOWN`, and the events that it hasn't taken are lost, which the log says with their number once it has powered off. |
-| `probation`, a `start()` option | 60 000 ms | A new instance that crashes or hangs within it falls back to known-good firmware; 0 turns fallback off. |
-| `watchdog`, a `start()` option | 10 000 ms, at least 1 000 | A device whose event loop stays blocked for so long is reset; 0 turns off every watchdog. |
+| `hookTimeout`, an option of the rack | 30 000 ms | Boot, a lifecycle hook, or a `metrics()` request that takes longer fails. A stopping instance gets no further hooks, and a thread that hasn't stopped within it of its termination is stuck. One above 60 s outlasts the waits of [`rack ctl`](#rack-ctl) and of [the dashboard](#the-dashboard) for a read. A short one bounds the `stopTimeout` of an agent host, as [An agent device](../guides/ai.md#an-agent-device) says. |
+| `drainTimeout`, an option of the rack | 10 000 ms | Calls still running, or waiting, on a retired instance fail with `RACK_LINK_DOWN`, and the events that it hasn't taken are lost, which the log says with their number once it has powered off. |
+| `probation`, an option of the rack | 60 000 ms | A new instance that crashes or hangs within it falls back to known-good firmware. With 0, none does: a crash resets the new firmware, until the crash limit, as [Fallback](../guides/updates.md#fallback) says. |
+| `watchdog`, an option of the rack | 10 000 ms, at least 1 000 | A device whose event loop stays blocked for so long is reset; 0 turns off every watchdog. |
 | `scope.watchdog(ms)` | at least 1 000 ms | A work loop that doesn't call `feed()` for so long gets its device reset. A watchdog bites between 1 and 1.25 times its timeout after its last feed. One that the instance arms after 100 others in the same second can bite later, as [Supervision and history](#supervision-and-history) says. |
 | `idleTimeout` of a listener | 10 s, from 1 to 255 | The connection closes. Bun applies it in steps of 4 s. |
 
@@ -23,7 +23,7 @@ Every timeout of the table but `idleTimeout`, which Bun applies in seconds from 
 
 | Bound | Default | Beyond it |
 |---|---|---|
-| `queueLimit`, a `start()` option: calls a need has unfinished, with those it gave up until the provider has taken them; calls from outside the rack per device, counted the same way; events waiting for one subscriber, also while it's replaced; and those waiting in a new instance until it's in service | 10 000 | A call fails at once with `RACK_OVERLOADED`, which the HTTP panel answers with 503. A subscriber misses the next events, which its provider counts as `dropped`. |
+| `queueLimit`, an option of the rack: calls a need has unfinished, with those it gave up until the provider has taken them; calls from outside the rack per device, counted the same way; events waiting for one subscriber, also while it's replaced; and those waiting in a new instance until it's in service | 10 000 | A call fails at once with `RACK_OVERLOADED`, which the HTTP panel answers with 503. A subscriber misses the next events, which its provider counts as `dropped`. |
 | Calls, results, events, and pieces of streams that a device handles in a row | 10 ms, or one that takes longer; not configurable | The rest waits, in order, until the device's event loop has turned. So its timers, its sockets, and the rack's requests get their turn, however many calls wait. |
 | Requests that wait for a listener's instance | `queueLimit` per listener | They get 503. |
 | Unfinished calls of one WebSocket at the HTTP panel | 16 | The panel stops reading the socket, so the client sees backpressure. |
@@ -97,12 +97,12 @@ See [Changed plans and edited manifests](../guides/updates.md#changed-plans-and-
 | Fallbacks per update, a start in an executable included | 1 | |
 | Tries of a change of configuration that an edited manifest makes | One at each reload that compares the devices with the manifest, each reload of a scanned rack and each reload of a placed rack that brings a manifest, and one at each swap, restart, and rollback of the device | A change that fails leaves the device serving with the configuration that it runs, `degraded`, and the operation reports the failure. |
 | Error codes that each counter of `metrics()` keeps apart | The first 100, and racku's own always, each of at most 256 characters | The failures with further codes count together, under `other`. |
-| `historyLimit`, a `start()` option: update records | 256 | The oldest records go. A record whose error is at its bound takes up to about 16 KiB of memory, so the history takes about 4 MiB at most by default, and about 16 KiB more for each record of a larger `historyLimit`. |
+| `historyLimit`, an option of the rack: update records | 256 | The oldest records go. A record whose error is at its bound takes up to about 16 KiB of memory, so the history takes about 4 MiB at most by default, and about 16 KiB more for each record of a larger `historyLimit`. |
 | An error in a report, as JSON: in `status()`, `history()`, `events()`, an event, or a result | 4 096 characters | It loses its data, then a code longer than 256 characters is cut to 256, and then the end of its message, and it carries `cut: true`. |
 | Records of the feed of recent events, which `events()` reads | 1 000 | The oldest records go. A reader sees how many by the gap in `seq`. |
 | One record of the feed, as JSON | 4 096 characters | The record loses its details, its messages are cut to 1 024 characters, and it carries `cut: true`. |
 | A device's log data, as JSON, which its own thread writes as it calls `ctx.log` | 4 096 characters | The entry carries `cut: true` without its data, in the logger's entry, the event of `subscribe()`, the record of `events()`, and `--log json`, and the text log writes `(data cut)`. |
-| `logLimit`, a `start()` option, and `--log-limit`: entries of one level that an instance logs in a window of 10 s, through `ctx.log` or as its Worker host's about its code, such as a request handler that failed | 1 000, also the least that it takes. Their messages and data, as JSON, hold at most 250 characters for each entry of the limit, all together, so 250 000 by default | The level's further entries are dropped until the window ends, and the log says so, and how many, as [The log](reports.md#the-log) describes. A window starts with the first entry after the last one has ended. |
+| `logLimit`, an option of the rack, and `--log-limit`: entries of one level that an instance logs in a window of 10 s, through `ctx.log` or as its Worker host's about its code, such as a request handler that failed | 1 000, also the least that it takes. Their messages and data, as JSON, hold at most 250 characters for each entry of the limit, all together, so 250 000 by default | The level's further entries are dropped until the window ends, and the log says so, and how many, as [The log](reports.md#the-log) describes. A window starts with the first entry after the last one has ended. |
 | A log entry's message, whoever writes it: a device through `ctx.log`, its Worker host, the rack, the management endpoint, or `rack start` and `rack dev` | 16 384 characters | The message keeps its first 16 383 characters and `…`, or its first 16 382 and `…` when the 16 383rd is the first half of a pair of surrogates, in the logger's entry, the event of `subscribe()`, the bench's `logs`, the text log, and `--log json`; a cut message adds no `cut`. A device's thread cuts its message before the rack gets it, and the rack drops a log entry that holds a longer one, which only code that took the device's control port posts, with the control port's warning. |
 | A device's text that the rack joins into a message or an error of its own: an error's message, a crash's report, a hot-plug file's reason, a watchdog's name, and a host name that `ctx.serve` asks for | 16 384 characters | The rack cuts it so before it joins it, so its lines, the errors that it builds around it, and their rejections hold at most 16 384 characters of it, the last `…`. A wrap of a hook's error of another code and the error of a file that fails to load or boot keep the device's whole message at `data.cause.message`, a watchdog's bite keeps the whole name at `data.watchdog`, and a device's own error that the rack passes on keeps its whole message. |
 | Firmware bundles under `.rack/firmware/`, with every file that their builds wrote | those that an instance, a known-good firmware, or a kept record needs | The rack deletes the others. A rack that holds its base directory's management endpoint, as under `rack start`, also deletes at its start those that earlier runs and `rack plan` left. |
@@ -175,7 +175,7 @@ A call whose result was dropped fails at its timeout, with `RACK_TIMEOUT`.
 |---|---|---|
 | Requests of `rack dashboard` that wait for the rack | 16 | 503; the page asks again at its next tick. |
 | A request's body | 64 KiB | 413. |
-| A read's wait for the rack | 60 s, more than the default `hookTimeout` for which `metrics()` waits for a device | 504; the page keeps what it showed, with its age. |
+| A read's wait for the rack | 60 s, more than the default `hookTimeout` for which `metrics()` waits for a device | 504; the page keeps what it showed, with its age. A `hookTimeout` above 60 s outlasts this wait: while one device blocks its event loop for that long, the page gets no device's counters. |
 | An operation's wait for the rack | 10 minutes | 504; the operation may still run, and the history shows its outcome. |
 | Records of the feed that the page keeps | 1 000 | The oldest go. |
 | Readings of the counters that the page keeps per device, for its charts | 60 | The oldest go. |
@@ -186,7 +186,7 @@ The page asks for the rack's state, its history, and its events every second, an
 
 | Bound | Value | Beyond it |
 |---|---|---|
-| A read's wait of `rack ctl`: `status`, `metrics`, `history`, and `events` | 60 s | `rack ctl` exits with code 1, saying that the rack didn't answer within it. |
+| A read's wait of `rack ctl`: `status`, `metrics`, `history`, and `events` | 60 s | `rack ctl` exits with code 1, saying that the rack didn't answer within it. A `hookTimeout` above 60 s outlasts this wait: while one device blocks its event loop for that long, `rack ctl metrics` fails so, instead of leaving that device out. |
 | An operation's wait of `rack ctl`: `reload`, `swap`, `restart`, `rollback`, and `stop` | 10 minutes | `rack ctl` exits with code 1, saying that the operation may still run, and that `rack ctl history` will show its outcome. |
 
 An executable's `ctl` waits as long. See [rack ctl](../guides/managing.md#rack-ctl).
@@ -197,7 +197,7 @@ An executable's `ctl` waits as long. See [rack ctl](../guides/managing.md#rack-c
 |---|---|---|
 | Starts of a rack in an executable | One, and one more for each outside file that fails while the rack starts, which then starts from its packaged firmware | The rack fails to start, as under `rack start`, when a packaged firmware fails. |
 | Builds of outside files | One per device at start, and at each `reload()` or `swap(name)`, with no timeout of its own, as under `rack start` | |
-| The wait of each of these starts for what the packaged firmware of the outside files declares, before it starts any device | 30 000 ms, the default `hookTimeout`, and as long again for a thread that doesn't end | The rack starts, the log warns, and a crash on probation resets the device from its outside file. |
+| The wait of each of these starts for what the packaged firmware of the outside files declares, before it starts any device | `hookTimeout`, by default 30 000 ms, and as long again for a thread that doesn't end | The rack starts, the log warns, and a crash on probation resets the device from its outside file. |
 | The executable's size | About 100 MiB on Linux x64, most of it Bun's runtime | |
 | Packages that an outside file imports and the executable doesn't carry | Only from inside the base directory | The file fails to build, and its device starts from its packaged firmware. |
 | The child process of each instance of a `chassis` device | The file at the executable's path, which the executable starts with `--racku-chassis-host`, and which runs the chassis host packaged inside it, within the bounds of [Chassis devices](#chassis-devices) | A file that replaced the executable while its rack runs is of another build: every new `chassis` instance fails its start until the rack restarts. |
@@ -214,6 +214,7 @@ See [A rack in one executable](../guides/running.md#a-rack-in-one-executable).
 | The wait before a reload | 100 ms after the last change, and at most 1 s after the first | Changes made while the rack starts wait until it runs, and one reload applies them. |
 | Reloads | One at a time, and one more waiting, which applies the changes made during the one that runs | |
 | Builds per reload | One per device file, as at `ctl reload` | |
+| Records in the feed of recent events of a watch's reloads that fail | One, until a reload fails for another reason, or goes well | The command's output still says each time that the reload failed. |
 | Links that a watch follows | Those that lead within the base directory, to a hot-plug directory. Where one leads is read as the watch starts, at a change on the way to the directory, and at each edited manifest | A change outside the base directory, of any file, applies at the next reload, and so does one that moves where a link further along leads. The log warns of a hot-plug directory that leads out, once for each place where a scan finds it. Under `rack start`, one that leads to the base directory itself isn't watched either. |
 | Reloads by the rack's own builds | None: `.rack` itself, `.rack/firmware/`, and the names in `.rack/` that start with `firmware-` don't count, also in a hot-plug directory | Where `.rack` is itself a link to another place in the base directory, the builds count there, so that each reload can bring the next. |
 

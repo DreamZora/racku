@@ -406,3 +406,108 @@ test("a change during a reload that fails starts one more after it", async () =>
   await waitFor(() => fail.length === 2);
   fail[1]?.(new Error("on purpose"));
 }, 10_000);
+
+// The rack's log keeps an entry in the feed of recent events, and writes it to the console too.
+// @doc docs/reference/reports.md#the-log
+// @doc docs/guides/running.md#hot-reload-with-rack-dev
+// @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#an-edited-manifest
+describe("the failures of a watch", () => {
+  /** What a watch has written: on the console, and of that in the feed of a rack that runs. */
+  class Logs {
+    readonly console: string[] = [];
+    readonly feed: string[] = [];
+    runs = true;
+
+    readonly options: Pick<WatchOptions, "log" | "rackLog"> = {
+      log: (entry) => this.console.push(`${entry.level} ${entry.message}`),
+      rackLog: () =>
+        this.runs
+          ? (level, message) => {
+              this.feed.push(`${level} ${message}`);
+              this.console.push(`${level} ${message}`);
+            }
+          : undefined,
+    };
+  }
+
+  /** Watches a new directory, whose reloads `reload` answers, and which has reloaded once. */
+  async function watching(
+    logs: Logs,
+    reload: () => Promise<ReloadResult[]> = async () => [],
+  ): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "racku-test-watch-"));
+    dirs.push(dir);
+    stops.push(watchAndReload({ reload }, { baseDir: dir, ...logs.options }));
+    await reported(dir, () => logs.console.at(-1) === "info reload: no firmware changed");
+    return dir;
+  }
+
+  test("a reload that fails is in the feed once, until it fails for another reason or one has gone well, and on the console each time, as what the watch says otherwise", async () => {
+    const logs = new Logs();
+    let failure: string | undefined;
+    const dir = await watching(logs, async () => {
+      if (failure !== undefined) throw new RackError("RACK_SWAP_REJECTED", failure);
+      return [];
+    });
+    const steps = ["no file", "no file", "no name", "no file", undefined, "no file"];
+    for (const [step, message] of steps.entries()) {
+      failure = message;
+      const before = logs.console.length;
+      await Bun.write(join(dir, `${step}.ts`), "export {};\n");
+      await waitFor(() => logs.console.length > before);
+    }
+    const [none, unnamed] = ["error reload failed: no file", "error reload failed: no name"];
+    expect(logs.feed).toEqual([none, unnamed, none, none]);
+    // At least, since macOS can report a change twice, which brings another reload.
+    expect(logs.console.filter((line) => line === none).length).toBeGreaterThanOrEqual(4);
+    expect(logs.console[0]).toBe(`info watching ${dir}${sep} for changes`);
+    expect(logs.console).toContain("info reload: no firmware changed");
+  }, 15_000);
+
+  test("a watch that can't start, or that stops, is in the feed too once the rack runs, and before that on the console alone", async () => {
+    const missing = join(tmpdir(), `racku-test-watch-missing-${process.pid}`);
+    const logs = new Logs();
+    logs.runs = false;
+    const started = Promise.withResolvers<void>();
+    const options = { baseDir: missing, ...logs.options, started: started.promise };
+    stops.push(watchAndReload(new StubRack(), options));
+    const early = await watching(logs);
+    await rm(early, { recursive: true });
+    const stopped = (dir: string) => `error stopped watching ${dir}${sep}: it was removed`;
+    await waitFor(() => logs.console.includes(stopped(early)));
+    expect(logs.feed).toEqual([]);
+
+    logs.runs = true;
+    started.resolve();
+    await waitFor(() => logs.feed.length === 1);
+    expect(logs.feed[0]).toStartWith(`error cannot watch ${missing}${sep}: ENOENT`);
+    const late = await watching(logs);
+    await rm(late, { recursive: true });
+    await waitFor(() => logs.feed.length === 2);
+    expect(logs.feed[1]).toBe(stopped(late));
+    for (const line of logs.feed)
+      expect(logs.console.filter((other) => other === line)).toEqual([line]);
+  }, 15_000);
+
+  // @decision .agents/decisions/261121_034144-watching-the-parent-directory.md
+  test.skipIf(WINDOWS)(
+    "the warning that the base directory's parent can't be watched is in the feed too",
+    async () => {
+      const parent = await mkdtemp(join(tmpdir(), "racku-test-watch-parent-"));
+      dirs.push(parent);
+      const dir = join(parent, "base");
+      await mkdir(dir);
+      await chmod(parent, 0o311);
+      const logs = new Logs();
+      try {
+        stops.push(watchAndReload(new StubRack(), { baseDir: dir, ...logs.options }));
+      } finally {
+        await chmod(parent, 0o755);
+      }
+      expect(logs.feed).toEqual([
+        expect.stringContaining(`warn cannot watch ${parent}${sep} for the removal of ${dir}`),
+      ]);
+      expect(logs.console).toEqual([...logs.feed, `info watching ${dir}${sep} for changes`]);
+    },
+  );
+});

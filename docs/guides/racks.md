@@ -102,3 +102,26 @@ The rack keeps the plan in `<rack name>.plan` next to the manifest, one line per
 - `rack dev` rewrites the file whenever the devices or the priorities give another plan, and leaves it as it is otherwise. It applies a new order to the running rack by moving slot numbers.
 - `rack plan` prints the plan without starting the rack. `rack plan --write` writes the file, and `rack plan --check` exits with code 1 while the file is missing or no longer fits, for CI.
 - `rack start --no-plan`, `rack dev --no-plan`, and `start(manifest, { plan: false })` run without a plan file; the graph and the priorities alone decide the order.
+
+## Options that tune the rack
+
+A manifest of either kind can give the options that tune its rack, such as the timeout of the watchdogs, so that they hold however the rack is started:
+
+```ts
+import { rack } from "racku";
+
+export default rack("library", {
+  // A search may block its device for 30 s, so a call and a hook wait longer than its watchdog does.
+  options: { watchdog: 30_000, callTimeout: 45_000, hookTimeout: 45_000 },
+  devices: ["./devices"],
+  roots: ["http-panel"],
+});
+```
+
+- **Which options:** `callTimeout`, `hookTimeout`, `drainTimeout`, `probation`, `historyLimit`, `watchdog`, `queueLimit`, and `logLimit`, each with the meaning and the default that it has in [start()](../reference/api.md#start). Another name, or a value that an option doesn't take, fails with `RACK_MANIFEST`, also in `rack plan` and `rack compile`. The other options of `start()` say how one run is operated, and stay there.
+- **Which value holds:** for each option on its own, the one that `start()` gets, else the manifest's, else the default. A flag sets an option of `start()`, so `--no-watchdog` and `--log-limit` win over the manifest. `rack plan` boots the devices with the manifest's values too. As it starts, the rack logs the options that the manifest gives, and those of them that got another value.
+- **From the environment:** a manifest is code, so it can read an option there, such as `callTimeout: Number(process.env.CALL_TIMEOUT ?? 45_000)`. Whoever starts the rack, or its executable, can then set it. An option that is `undefined` or `null` counts as left out.
+- **An edit** of the options needs a restart of the rack: `rack dev` and `reload(manifest)` refuse a manifest that would change a value that holds, as [Changed plans and edited manifests](updates.md#changed-plans-and-edited-manifests) describes.
+- **What goes up with `watchdog`:** a watchdog bites at most 1.25 times its timeout after its last feed, so 37.5 s here.
+  - `callTimeout` goes past that, and so does each `timeout` that a caller gives its own call to a device that may block so long. Then a hang fails the call with `RACK_DEVICE_FAULT`, and not with `RACK_TIMEOUT` before the watchdog bites.
+  - `hookTimeout`, 30 s by default, goes past the longest that such a device may block. A change that comes meanwhile, such as a swap, waits no longer than that for the device, then ends its instance, and fails its calls.

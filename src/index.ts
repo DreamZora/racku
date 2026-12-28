@@ -101,6 +101,7 @@ export type {
   ServedRpcMetrics,
   StreamMetrics,
 } from "./metrics.ts";
+export type { RackOptions } from "./options.ts";
 export type { CertificateInfo } from "./protocol.ts";
 export {
   type EventRecord,

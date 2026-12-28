@@ -148,19 +148,12 @@ test("the API reference lists every export of the four entry points, and nothing
 // @doc docs/reference/limits.md#queues-and-backlogs
 // @doc docs/reference/limits.md#supervision-and-history
 test("the defaults of start() in the reference are the ones the code has", async () => {
-  const source = await read("src/rack.ts");
-  const from = source.indexOf("constructor(manifest: RackManifest, options: StartOptions)");
-  const body = source.slice(from, source.indexOf("\n  }\n", from));
-  const defaults: Record<string, number> = {};
-  for (const [, name = "", value = ""] of body.matchAll(/options\.(\w+) \?\? ([\d_]+)\b/g)) {
-    defaults[name] = Number(value.replaceAll("_", ""));
-  }
-  expect(body).toContain("options.queueLimit ?? QUEUE_LIMIT");
-  const limit =
-    /export const QUEUE_LIMIT = ([\d_]+);/.exec(await read("src/protocol.ts"))?.[1] ?? "";
-  defaults.queueLimit = Number(limit.replaceAll("_", ""));
-  expect(body).toContain("options.logLimit ?? LOG_LIMIT");
-  defaults.logLimit = (await import("../src/logbudget.ts")).LOG_LIMIT;
+  // The table that a manifest's options, too, are checked by, and take their defaults from.
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#the-field
+  const { RACK_OPTIONS } = await import("../src/options.ts");
+  const defaults = Object.fromEntries(
+    Object.entries(RACK_OPTIONS).map(([name, { fallback }]) => [name, fallback]),
+  );
 
   const api = await read("docs/reference/api.md");
   const listed: Record<string, number> = {};

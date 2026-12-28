@@ -12,10 +12,12 @@
  * @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
  * @decision .agents/decisions/261211_025602-chassis-details.md#placed-racks
  * @decision .agents/decisions/261211_025602-chassis-details.md#what-a-chassis-path-covers
+ * @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#the-field
  */
 import { posix } from "node:path";
 import { isConnectorId, isIdentifierName } from "./connector.ts";
 import { RackError } from "./errors.ts";
+import { OPTION_NAMES, type OptionName, optionsOfManifest, type RackOptions } from "./options.ts";
 
 const SLOT: unique symbol = Symbol.for("racku.slot");
 const RACK: unique symbol = Symbol.for("racku.rack");
@@ -53,6 +55,8 @@ export interface SlotSpec {
 export interface PlacedRackSpec {
   /** Capacity in U; default 42. */
   size?: number;
+  /** The options that tune the rack, such as `watchdog`. A reload can't change them. */
+  options?: RackOptions | undefined;
   /** Slot number (from 1 at the bottom) mapped to the device mounted there. */
   slots: Record<number, SlotSpec>;
   /** Explicit wiring: `[<consumer device>.<need>, <provider device>.<port>]`. */
@@ -67,6 +71,8 @@ export interface PlacedRackSpec {
 export interface ScannedRackSpec {
   /** Capacity in U; default 42. */
   size?: number;
+  /** The options that tune the rack, such as `watchdog`. A reload can't change them. */
+  options?: RackOptions | undefined;
   /**
    * Where device models come from: directories, whose device files are found at any depth, and
    * `slot()` or standard-device specs, whose `config` becomes the model's default configuration.
@@ -131,6 +137,8 @@ export interface RackManifest {
   readonly [RACK]: true;
   readonly name: string;
   readonly size: number;
+  /** The options that it gives, each checked; empty when it gives none. */
+  readonly options: Readonly<RackOptions>;
   /** Mounted slots, ordered from the bottom up. */
   readonly slots: readonly ManifestSlot[];
   readonly patch: ReadonlyArray<readonly [string, string]>;
@@ -187,12 +195,14 @@ export function checkForm(form: unknown): asserts form is "sled" | "chassis" | u
  * Declares a rack manifest.
  *
  * @param name Rack name. A scanned rack also uses it to name its plan file, `<name>.plan`.
- * @param spec Size, with either slots and patches, or the devices to scan.
+ * @param spec Size and options, with either slots and patches, or the devices to scan.
  * @returns The validated manifest.
- * @throws RackError `RACK_MANIFEST` when a field is malformed, when a spec has both `slots`
- *   and `devices`, when it has a `panel` section, which `httpPanel()` replaces, or when a placed
- *   rack has `chassis`, since a slot's spec gives its device's form. Checks that need the
- *   devices' FRU data, such as overlap and wiring, run when the rack starts.
+ * @throws RackError `RACK_MANIFEST` when a field is malformed, when `options` holds a value that an
+ *   option doesn't take, or a name that isn't one of them, or when one of them stands beside
+ *   `options`; when a spec has both `slots` and `devices`, when it has a `panel` section, which
+ *   `httpPanel()` replaces, or when a placed rack has `chassis`, since a slot's spec gives its
+ *   device's form. Checks that need the devices' FRU data, such as overlap and wiring, run when the
+ *   rack starts.
  */
 export function rack(name: string, spec: RackSpec): RackManifest {
   if (typeof name !== "string" || name === "") {
@@ -213,6 +223,17 @@ export function rack(name: string, spec: RackSpec): RackManifest {
       `rack ${name}: the panel section is gone; mount httpPanel() from racku/std in a slot, or list it in a scanned rack's devices and roots`,
     );
   }
+  // Ignored beside `options`, an option would do nothing, without a word.
+  // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#the-field
+  for (const option of OPTION_NAMES) {
+    const value = (spec as Partial<Record<OptionName, unknown>>)[option];
+    if (value === undefined || value === null) continue;
+    throw new RackError(
+      "RACK_MANIFEST",
+      `rack ${name}: ${option} goes into options, as options: { ${option}: ... }`,
+    );
+  }
+  const options = optionsOfManifest(name, spec.options);
   if (spec.devices !== undefined) {
     if (spec.slots !== undefined || spec.patch !== undefined) {
       throw new RackError(
@@ -224,6 +245,7 @@ export function rack(name: string, spec: RackSpec): RackManifest {
       [RACK]: true as const,
       name,
       size,
+      options,
       slots: Object.freeze([]),
       patch: Object.freeze([]),
       scan: checkScan(name, spec),
@@ -284,6 +306,7 @@ export function rack(name: string, spec: RackSpec): RackManifest {
     [RACK]: true as const,
     name,
     size,
+    options,
     slots: Object.freeze(slots),
     patch: Object.freeze(patch.map((entry) => Object.freeze([entry[0], entry[1]] as const))),
     scan: undefined,

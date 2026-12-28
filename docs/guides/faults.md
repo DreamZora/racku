@@ -1,5 +1,7 @@
 # Faults and overload
 
+The options that this guide names, `watchdog`, `hookTimeout`, `drainTimeout`, `queueLimit`, and `logLimit`, stand in the manifest's `options`, as [Options that tune the rack](racks.md#options-that-tune-the-rack) describes, or go to `start()`.
+
 ## Crashes
 
 When a device crashes (an uncaught exception, an unhandled rejection, or `process.exit`, and for a [`chassis` device](#faults-in-native-code) also a crash in native code), its calls in flight fail with `RACK_DEVICE_FAULT` and the rack resets it from the same firmware. Calls during the reset fail with `RACK_LINK_DOWN`. In-memory state does not survive a reset, so keep state that matters in a storage device. A test makes a device crash on purpose with `injectFault()`, as [Crashes and hangs](testing.md#crashes-and-hangs) describes. After more than 3 crashes within 60 seconds, the slot is marked `faulted` until a swap succeeds. When a device's longest watchdog timeout is longer than 15 seconds, the window is four times that timeout instead, so a device that hangs after every reset reaches the limit too.
@@ -49,7 +51,7 @@ A device can hang without crashing: its event loop stays blocked, or one of its 
 - **Hangs in native code.** A device blocked inside native code, such as a long SQLite query or a blocking file read, stops only when that call returns. If its thread hasn't stopped within `hookTimeout` of the bite, the thread is stuck, and the slot is `faulted` until the thread stops and a swap or restart succeeds, as [Stuck threads](#stuck-threads) describes. A [`chassis` device](#faults-in-native-code) leaves no such thread: the rack kills its process, and resets the device.
 - **Large messages of a `chassis` device.** The device's process reports every 100 ms that its loops run, and a report waits while a message crosses to or from the device. So a message that takes longer to cross than a watchdog's timeout makes the watchdog bite, though nothing hangs. Send large data as a stream, or raise the timeout, as [What crosses a process](data.md#what-crosses-a-process) describes.
 - **When watchdogs watch.** From the end of `activate` to the start of `deactivate`; `hookTimeout` bounds the hooks instead.
-- **Turning them off.** `watchdog: 0`, or `--no-watchdog` for `rack start` and `rack dev`, turns off every watchdog, for example while a debugger holds devices at breakpoints. Raise `watchdog` instead for devices with long synchronous work, such as large SQLite queries.
+- **Turning them off.** `watchdog: 0`, or `--no-watchdog` for `rack start` and `rack dev`, turns off every watchdog, for example while a debugger holds devices at breakpoints. Raise `watchdog` instead for devices with long synchronous work, such as large SQLite queries, and with it the timeouts that [Options that tune the rack](racks.md#options-that-tune-the-rack) names.
 - **Observing them.** `status()` lists each device's `watchdogs`, the event loop's first, with their `name`, `timeout`, and `lastFed`. `metrics()` reports each device's event-loop delay as `loop: { delayMs, maxDelayMs }`, the delay of the last tick of the event-loop watchdog's timer and the largest since the instance booted.
 - **What they can't see.** The event-loop watchdog reads a counter that the device's Worker shares with the rack. Code of the device that replaces the built-ins that racku uses in its Worker can reach that counter, and feed it from a thread of its own, which hides a hang of the device's event loop, as [A Worker shared with racku](devices.md#a-worker-shared-with-racku) says.
 
@@ -97,6 +99,18 @@ slots: {
 
 [Racks](racks.md#placing-devices-by-hand) describes the option, which the standard devices take too, and the `chassis` paths of a scanned rack. [The bench](testing.md#the-bench) takes it as well, so a test can crash the device and run on.
 
+The event-loop watchdog gives every device the same `watchdog` milliseconds. A device that is to be caught sooner in its native code arms a [watchdog of its own](#hangs-and-watchdogs) as it starts, and feeds it from a timer, which doesn't run while a native call holds the device's thread:
+
+```ts
+// In devices/scanner.ts: no scan takes longer than 2 s.
+activate(_ctx, scope) {
+  const scans = scope.watchdog(3_000, "scans");
+  scope.every(500, () => scans.feed());
+},
+```
+
+Its timeout is at least 1 000 ms. Like every watchdog, it watches from the end of `activate` to the start of `deactivate` only, so not while a change replaces the device, and not under `watchdog: 0`. The code of the device arms it, so only a device that the app writes can have one: no standard device does. For a device that may block for longer than the others, raise `watchdog` instead.
+
 - **When to use `chassis`:** for a device whose native code can crash or block, such as one with a native extension, one that calls a library through `bun:ffi`, one that drives hardware, or a database whose queries can outlast the watchdog.
 - **When to keep `sled`:** for every other device, and for devices that [share memory](data.md#sharing-buffers), which no two processes do.
 - **What `chassis` costs:** a process for each instance, and a longer way for each call. On a Linux workstation with Bun 1.4.4, the process took about 10 MiB of memory and about 20 ms more to start, and a call of 1 KiB took 62 µs there and back, where one between two Workers took 16 µs. Data is always copied, and a few kinds of values can't cross, as [What crosses a process](data.md#what-crosses-a-process) lists.
@@ -120,7 +134,7 @@ function scan(ctx: Context, image: Uint8Array<ArrayBuffer>): Promise<string> {
 ```
 
 - **`RACK_DEVICE_FAULT`** then blames the input of its own call. Keep the input's hash, and refuse the input the next time.
-- **The timeout** is longer than the event-loop watchdog takes to bite, at most 1.25 times `watchdog`, which is 12.5 s by default. So a hang fails its call with `RACK_DEVICE_FAULT` too.
+- **The timeout** is longer than the event-loop watchdog takes to bite, at most 1.25 times `watchdog`, which is 12.5 s by default. So a hang fails its call with `RACK_DEVICE_FAULT` too. When the manifest raises `watchdog`, this timeout goes up with it, such as past 37.5 s for `watchdog: 30_000`. With a shorter one, a hang fails its own call with `RACK_TIMEOUT`, and the next one, whose input can be good, with `RACK_DEVICE_FAULT`.
 - **Other codes of the rack** don't blame the input, and the caller can send it again: `RACK_LINK_DOWN` comes while the device starts again, and `RACK_TIMEOUT` when a swap held the call up.
 - **An exception in the device's own code** also fails its call with `RACK_DEVICE_FAULT`, though the device runs on, unless it's a `RackError`. So have the device refuse an input with a [code of its own](devices.md#data-and-errors).
 
@@ -138,5 +152,5 @@ A device that falls behind can't take the rack down with it: every backlog betwe
   - A refused call counts under `RACK_OVERLOADED` among the errors of its need in `metrics()`, and an expired call under `RACK_TIMEOUT` among the errors of the provider's member.
   - A refused call from outside the rack counts in the `outside` counters of `metrics()`, under its port and member.
   - `pending`, `active`, and the event-loop delay `loop` show load building up. A call that timed out or was cancelled is finished, so `pending` doesn't count it, also while it still waits at its provider and counts toward `queueLimit`.
-- **Log entries.** An instance logs at most `logLimit` entries of each level in each window of 10 seconds, 1 000 by default. The rest are dropped, and the log says so, and how many, as [The log](../reference/reports.md#the-log) describes. Raise the limit, also with `--log-limit` for `rack start` and `rack dev`, for devices whose normal work logs more.
+- **Log entries.** An instance logs at most `logLimit` entries of each level in each window of 10 seconds, 1 000 by default. The rest are dropped, and the log says so, and how many, as [The log](../reference/reports.md#the-log) describes. Raise the limit in the manifest's `options`, or with `--log-limit` for `rack start` and `rack dev`, for devices whose normal work logs more.
 - **Policy stays in devices.** The rack doesn't retry, open circuit breakers, or limit the rate of calls on its own, since whether to retry, wait, or degrade depends on the device. A device can refuse work for a limit of its own, such as a pool of connections, by throwing `RACK_OVERLOADED`; callers and the HTTP panel treat it the same way.

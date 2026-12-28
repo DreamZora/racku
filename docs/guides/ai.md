@@ -580,7 +580,7 @@ A new build of the assistant goes on with the runs of the old one:
 
 - Each run stops once the model's answer, or the tools' calls, under way are over. One that ends with them answers those who wait for it. The next instance goes on with the others.
 - Calls that come meanwhile wait, and the next instance answers them. So they can take as long as the longest answer under way. That goes for everything that the device offers, which is why the assistant offers only its agent.
-- An answer that takes longer than the host's `stopTimeout`, 10 s by default, is interrupted, which the log says, and the next instance asks the model again, so a reader of the run's `model` events gets the answer once more from its start. Where answers take longer, give the host a longer `stopTimeout`, more than 5 s below the rack's `hookTimeout`, 30 s by default.
+- An answer that takes longer than the host's `stopTimeout`, 10 s by default, is interrupted, which the log says, and the next instance asks the model again, so a reader of the run's `model` events gets the answer once more from its start. Where answers take longer, give the host a longer `stopTimeout`, more than 5 s below the rack's `hookTimeout`, 30 s by default, which the manifest's [options](racks.md#options-that-tune-the-rack) can raise. In a rack with a `hookTimeout` of 15 s or less, the host needs a shorter one.
 - Only a caller in another device can make a call again: one in the assistant itself, such as an HTTP handler of its own, never reaches the next instance.
 
 The runs survive a swap, but not a crash, a restart, or an unplug, unless the host has a `store`, an object that keeps their states by id. This one keeps them in a device that provides `kv/v1`, for which the assistant's `needs` get `kv: Kv`:

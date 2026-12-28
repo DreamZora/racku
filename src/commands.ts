@@ -530,7 +530,7 @@ export interface RunOptions {
    * Watches the base directory, and reloads the rack after changes: for `rack dev`, with its
    * manifest file, and for an executable with `--watch`, with the changes that count.
    */
-  watch?: Omit<WatchOptions, "baseDir" | "log" | "started">;
+  watch?: Omit<WatchOptions, "baseDir" | "log" | "rackLog" | "started">;
 }
 
 /**
@@ -598,7 +598,13 @@ export async function runRack(options: RunOptions): Promise<void> {
   // The watch begins before the rack reads its files, so that one that changes while the rack
   // starts applies too, once the rack runs.
   const started = Promise.withResolvers<void>();
-  const watching = { baseDir, log: logger, started: started.promise };
+  const watching = {
+    baseDir,
+    log: logger,
+    // @decision .agents/decisions/261227_205737-start-options-in-the-manifest.md#an-edited-manifest
+    rackLog: () => (running === undefined ? undefined : rackLog(running)),
+    started: started.promise,
+  };
   const rack = () => running as RackHandle;
   /** Where the hot-plug directories lie of the manifest that the rack was given last. */
   let scope: HotplugScope | undefined;

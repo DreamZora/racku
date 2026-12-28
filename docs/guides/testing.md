@@ -38,7 +38,7 @@ test("greeter greets and remembers the last name", async () => {
 | `needs` | One `stub()` per need, by need name, `own` and `patched()` needs included. For an [every need](hotplug.md#every-needs), an object of stubs by the names of the devices that it reaches, such as `{ tools: { upper: stub(Tool, { … }) } }`. |
 | `config`, `name` | As `slot()` takes them. |
 | `form` | As `slot()` takes it: `"sled"`, the default, or `"chassis"`, which runs the device in a child process of its own, as [Racks](racks.md#placing-devices-by-hand) describes. The stubs and the probe run `sled`. |
-| Others | Those of `start()`, such as `baseDir`, `callTimeout`, and `watchdog`; the bench records the log itself. |
+| Others | Those of `start()`, such as `baseDir`, `callTimeout`, and `watchdog`; the bench records the log itself. A bench doesn't read the app's manifest: `bench(file, { ...manifest.options })` gives it the [options that tune the rack](racks.md#options-that-tune-the-rack) there. |
 
 A need without a stub, a stub of another connector, and a stub for a need the device doesn't have fail with `RACK_MANIFEST`, and so does a `form` other than `"sled"` and `"chassis"`, before anything loads. Otherwise `bench()` fails as `start()` does.
 
