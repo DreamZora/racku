@@ -43,13 +43,13 @@ import {
   fromUtc8,
   type GenerationModule,
   type InputItem,
-  joinExtensions,
+  ItemFields,
   jsonBody,
   mediaOf,
   moderated,
-  type OutputItem,
-  outputDefault,
+  OUTPUTS,
   own,
+  ownWithout,
   put,
   type RequestField,
   readAspect,
@@ -58,7 +58,6 @@ import {
   segment,
   settleErrorType,
   settleInput,
-  settleOutput,
   settleOutputKind,
   taskExtensions,
   toUtc8,
@@ -355,31 +354,10 @@ function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
   const statusOf = (type: AiErrorType | undefined) =>
     unknown && type === "not_found" ? "UNKNOWN" : value;
   let status = statusOf(task.error?.type);
-  put(output, ["task_status"], status);
   if (task.createdAt !== undefined) output.submit_time = toUtc8(task.createdAt);
   if (task.updatedAt !== undefined) output.end_time = toUtc8(task.updatedAt);
 
-  let video = false;
-  const write = (item: OutputItem, path: string): void => {
-    if (item.type === "vendor" && item.api === API && isRecord(item.value)) {
-      mergeInto(output, item.value);
-      return;
-    }
-    const media = item as GenerationMediaOutput;
-    // A task holds one video, by its URL.
-    const taken = video || given.video_url !== undefined;
-    if (taken || media.type !== "video" || media.media.type !== "url") {
-      settleOutput(out, path, item, outputDefault(item), write, (raw) => mergeInto(given, raw));
-      return;
-    }
-    video = true;
-    output.video_url = media.media.url;
-    if (media.revisedPrompt !== undefined) output.actual_prompt = media.revisedPrompt;
-    dropFields(out, media, path, ["width", "height", "duration", "seed"], given);
-    joinExtensions(out, media.extensions, path, output, given);
-  };
-  for (const [index, item] of (task.outputs ?? []).entries()) write(item, `outputs[${index}]`);
-
+  const fields = new ItemFields(out, OUTPUTS, task.outputs, output, given);
   const error = task.error;
   if (error !== undefined) {
     const codeOf = moderated(error, "DataInspectionFailed");
@@ -395,10 +373,21 @@ function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
     status = said.status;
     if (code !== undefined) output.code = code;
     if (code !== undefined || error.message !== "") output.message = error.message;
-    dropFields(out, error, "error", ["param", "status"], given);
-    joinExtensions(out, error.extensions, "error", output, given);
+    // The error's own fields go beside the outputs', but not in the place of the task's status.
+    const extensions = ownWithout(error.extensions, API, ["task_status"]);
+    fields.rest({ ...error, extensions }, "error", ["param", "status"]);
   }
   put(output, ["task_status"], status);
+
+  fields.write((item, path) => {
+    // A task holds one video, by its URL.
+    const { type, media } = item;
+    if (type !== "video" || media.type !== "url" || !fields.free("video_url")) return false;
+    fields.put(media.url, "video_url");
+    fields.detail(item, path, "revisedPrompt", "actual_prompt");
+    fields.rest(item, path, ["width", "height", "duration", "seed"]);
+    return true;
+  });
   mergeInto(output, given);
   dropFields(out, task, "", ["model", "progress", "usage"], body);
   taskExtensions(out, task.extensions, body, "output", "task_status");

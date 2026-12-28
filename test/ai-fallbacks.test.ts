@@ -31,7 +31,7 @@ const bytes = (mediaType: string) => ({ type: "data", data: new Uint8Array([1, 2
 const PNG = bytes("image/png");
 const input = (type: string, role: string, media: object) => ({ type, role, media });
 /** An item of a vendor's own, here of another API, which no API has an equivalent of. */
-const own = (api: string, value: object = { mine: "OWN" }) => ({ type: "vendor", api, value });
+const own = (api: string, value: unknown = { mine: "OWN" }) => ({ type: "vendor", api, value });
 const other = own("other");
 const note = { other: { note: 1 } };
 const noted = (...items: object[]) => items.map((item) => ({ ...item, extensions: note }));
@@ -52,6 +52,11 @@ const CLIP = url("a.mp4");
 const SOURCE = input("video", "source", CLIP);
 const MASK = { ...input("image", "mask", PNG), maskMode: "white", extensions: note };
 const ALPHA = { ...input("image", "mask", PNG), maskMode: "alpha" };
+const [MOVIE, STILL] = [
+  { type: "video", media: CLIP },
+  { type: "image", media: url("a.png") },
+];
+const SHOT = { type: "image", media: PNG };
 /** Inputs that leave places to each other, or take them. */
 const INPUTS = [
   [other, MASK, ALPHA, FRAME, LAST],
@@ -80,7 +85,7 @@ const TASK = {
 };
 /** Tasks of an API, one that expired, and ones whose error's code says no type, or another one. */
 function tasksOf(api: string): Json[] {
-  const task = { ...TASK, outputs: [...TASK.outputs, own(api)] };
+  const task = { ...TASK, outputs: [...TASK.outputs, own(api), own(api, "OWN")] };
   const codes = [{}, { code: "INTERNAL", param: "prompt", status: 400 }];
   const types = [{}, { type: "too_large" }, { type: "content_filter" }, { type: "not_found" }];
   const errors = types.flatMap((type) => codes.map((code) => ({ ...type, ...code })));
@@ -381,9 +386,9 @@ function fieldsOf(node: unknown, path = ""): string[] {
   });
 }
 
-/** How many images, videos, and sounds a write gave, and how many items it asked about. */
+/** How many images, videos, sounds, and own items a write gave, and how many it asked about. */
 const amountOf = ({ output, asked }: Result): number => {
-  const given = JSON.stringify(output).match(/AQI=|media\.example\.com|"0":1,"1":2/g) ?? [];
+  const given = JSON.stringify(output).match(/AQI=|media\.example\.com|"0":1,"1":2|"OWN"/g) ?? [];
   return given.length + asked.filter((item) => item.kind === "item").length;
 };
 
@@ -523,9 +528,7 @@ describe("every answer applies to all that has no equivalent, and nothing is los
         // No API makes sounds.
         if (form.output === "sound") expect(paths).toContain("output");
         for (const item of before.asked) {
-          // Some answers to starts drop the API's own items, which they can't hold.
-          const mine = (item.value as { api?: string } | undefined)?.api === api;
-          if (!mine) expect(item.otherwise, item.path).toBe(defaultOf(kind, item));
+          expect(item.otherwise, item.path).toBe(defaultOf(kind, item));
           const found = checkReplacements(api, kind, form, item, before);
           checkOthers(api, kind, form, item);
           if (required === undefined || item.kind !== "required") continue;
@@ -576,13 +579,16 @@ const done = (output: object) => ({ id: "t", status: "succeeded", outputs: [outp
 const failed = (error: object, extensions = {}) => {
   return { id: "t", status: "failed", error: { message: "No", ...error }, extensions };
 };
+const BUSY = { ...done(other), status: "running" };
 const FILTERED = failed({ type: "content_filter", code: "INTERNAL" });
 const DETAILED = failed({ extensions: { "google.veo": { details: [1] } } });
 const STALE = failed({}, { "xai.images": { error: "old" } });
-const WAN = done(own("alibaba.videos", { task_status: "odd" }));
-const HAILUO = done(own("minimax.videos", { status: "odd" }));
+const WAN = failed({ extensions: { "alibaba.videos": { task_status: "odd" } } });
 const RAY = failed({ extensions: { "luma.generations": { state: "odd" } } });
 const EXPIRED = failed({ type: "timeout", code: "expired" });
+const BLOCKED = failed({ type: "content_filter" });
+const SENSITIVE = "OutputVideoSensitiveContentDetected";
+const CODED = { ...BLOCKED, outputs: [own("ark.videos", { error: { code: "OWN" } })] };
 const LOST = failed({ type: "server" });
 const UNKNOWN = { task_id: "t", task_status: "UNKNOWN", message: "No" };
 const OTHERS = done(own("stability.images", { seed: 1 }));
@@ -649,18 +655,19 @@ const CASES: Partial<Record<Kind, Case[]>> = {
     ["runway.videos", RUNNING, "status", undefined, "failure", ["AI_UNMAPPED", "status"]],
   ],
   get: [
-    // The fields for an output go beside those that hold one.
+    // The fields for an output go beside those that hold one, or where they would be.
     ["bfl.flux", done(other), "outputs[0]", { raw: { sample: 1 } }, "body.result.sample", 1],
+    ["bfl.flux", BUSY, "outputs[0]", { raw: { sample: 1 } }, "body.result.sample", 1],
     ["alibaba.videos", done(other), "outputs[0]", { raw: { url: 1 } }, "body.output.url", 1],
     ["minimax.videos", done(other), "outputs[0]", { raw: { url: 1 } }, "body.task.url", 1],
-    // A status decides the one of the answer, and wins over what an output or an error holds.
+    // A status decides the one of the answer, and wins over what an error holds.
     ["xai.images", TASK, "status", { raw: { status: "pending" } }, "status", 202],
     ["stability.images", TASK, "status", { raw: { status: "in-progress" } }, "status", 202],
-    ["alibaba.videos", WAN, "", undefined, "body.output.task_status", "SUCCEEDED"],
-    ["minimax.videos", HAILUO, "", undefined, "body.task.status", "succeeded"],
+    ["alibaba.videos", WAN, "", undefined, "body.output.task_status", "FAILED"],
     ["luma.generations", RAY, "", undefined, "body.state", "failed"],
     // An error's type decides its code, or a status, and needs no answer where that says it.
     ["ark.videos", failed({ type: "server" }), "", undefined, "asked", []],
+    ["ark.videos", BLOCKED, "", undefined, "body.error.code", SENSITIVE],
     ["google.veo", FILTERED, "", undefined, "asked", ["error.code"]],
     ["xai.videos", EXPIRED, "", undefined, "body.status", "expired"],
     ["alibaba.videos", LOST, "error.type", { replace: "not_found" }, "body.output", UNKNOWN],
@@ -673,6 +680,10 @@ const CASES: Partial<Record<Kind, Case[]>> = {
       "body",
       ONE,
     ],
+    // An own output replaces what it names of an error, and an own item of a list goes back as it
+    // came, whatever it is.
+    ["ark.videos", CODED, "", undefined, "body.error", { code: "OWN", message: "No" }],
+    ["openai.images", done(own("openai.images", 5)), "", undefined, "body.data", [5]],
     // The API's own fields join what holds them, but not in the place of a new error.
     ["google.veo", DETAILED, "", undefined, "body.error.details", [1]],
     ["bfl.flux", FLUX, "", undefined, "body.result.own", 1],
@@ -693,15 +704,23 @@ describe("an answer decides what depends on it", () => {
 });
 
 /**
- * Writes a request with inputs, by a name of the API, what the request makes, and its model. Own
- * inputs are given by their values.
+ * A request with inputs, by a name of the API, what the request makes, and its model, or a task
+ * with outputs, by a name of the API and "task", beside other fields. Own items are given by their
+ * values.
  */
-function send(name: string, items: object[], path?: string, answer?: FallbackAnswer): Result {
+function formOf(name: string, items: object[], more: Json = {}): [string, Kind, Json] {
   const [api = "", output, model] = name.split(" ");
-  const inputs = items.map((item) => ("role" in item || "api" in item ? item : own(api, item)));
-  return run(api, "request", { output, model, prompt: "A fox", inputs }, path, answer);
+  const list = items.map((item) => ("media" in item || "api" in item ? item : own(api, item)));
+  if (output !== "task")
+    return [api, "request", { prompt: "A fox", ...more, output, model, inputs: list }];
+  // An image of Stability's and a poll of xAI's have no place for an id.
+  const id = /^(stability|xai)/.test(api) ? {} : { id: "t" };
+  return [api, "get", { ...id, ...more, status: "succeeded", outputs: list }];
 }
-/** Inputs of the form, each with values of own ones that hold its field, or that rule it out. */
+/** Writes a form with nothing beside its items. */
+const send = (name: string, items: object[], path?: string, answer?: FallbackAnswer): Result =>
+  run(...formOf(name, items), path, answer);
+/** Items of the form, each with values of own ones that hold its field, or that rule it out. */
 const HELD: Record<string, [item: object, ...values: Json[]][]> = {
   "openai.images image gpt-image-2": [
     [ALPHA, { images: [1], mask: 1 }],
@@ -742,6 +761,18 @@ const HELD: Record<string, [item: object, ...values: Json[]][]> = {
     [SOURCE, { video: 1 }],
     [REFERENCE, { reference_images: 1 }],
   ],
+  "stability.images task": [[SHOT, { image: 1 }]],
+  "bfl.flux task": [
+    [STILL, { sample: 1 }],
+    [MOVIE, { sample: 1 }],
+  ],
+  "minimax.videos task": [[MOVIE, { content: { url: 1 } }, { content: 1 }]],
+  "ark.videos task": [
+    [MOVIE, { content: { video_url: 1 } }, { content: 1 }],
+    [STILL, { content: { last_frame_url: 1 } }],
+  ],
+  "alibaba.videos task": [[MOVIE, { video_url: 1 }]],
+  "xai.videos task": [[MOVIE, { video: { url: 1 } }, { video: 1 }]],
 };
 /** Inputs of the form, each with the field whose list it shares with own ones. */
 const SHARED: Record<string, [item: object, key: string][]> = {
@@ -758,14 +789,24 @@ const SHARED: Record<string, [item: object, key: string][]> = {
   ],
 };
 
+const LONG = { ...MOVIE, duration: 5, revisedPrompt: "A red fox" };
+const NOTED = { ...MOVIE, extensions: { "alibaba.videos": { note: 2 } } };
+const FRAMED_CLIP = { ...MOVIE, extensions: { "ark.videos": { last_frame_url: 2 } } };
 const [GPT, SOUND] = ["openai.images image gpt-image-2", "openai.images sound gpt-image-2"];
 const [FLUX3, VEO] = ["bfl.flux video flux-3-video", "google.veo video veo"];
 const [RAY3, GROK] = ["luma.generations video ray-3.2", "xai.images image grok"];
+const [SEEDANCE, WAN2, XAI] = ["ark.videos task", "alibaba.videos task", "xai.videos task"];
+const HAILUO3 = "minimax.videos task";
+const LASTING = { replace: own("minimax.videos", { duration: 1 }) };
+const FRAMES = { video_url: 1, last_frame_url: STILL.media.url };
+const SAMPLE = { result: 1, own: 2, sample: STILL.media.url };
+const [SHORT, WITHHELD] = [{ video: { duration: 1 } }, { respect_moderation: false }];
+const UNPLACED = ["AI_UNMAPPED", "outputs[1]"];
 const VEOS = own("google.veo", { image: 1, referenceImages: 1 });
 const PAIRS = [other, { image: 1, lastFrame: 1 }, LAST, MASK, { mask: 1 }];
 const VIDEO = { raw: { video: { a: 1 } } };
-type Mix = [string, inputs: object[], key: string, unknown, path?: string, FallbackAnswer?];
-/** What inputs, and an answer for one or for the output, make of a request, by a result's key. */
+type Mix = [string, items: object[], key: string, unknown, path?: string, FallbackAnswer?];
+/** What inputs or outputs, and an answer, make of a request or a task, by a result's key. */
 const MIXES: Mix[] = [
   // Own inputs decide what the request says of its inputs, unless they say that themselves.
   [FLUX3, [{ keyframes: 1 }], "body.mode", "i2v"],
@@ -805,9 +846,34 @@ const MIXES: Mix[] = [
   ["ark.images sound seedream", [REFERENCE], "asked", GIVEN, "output", { raw: { image: 1 } }],
   [SOUND, [{ images: [1] }], "asked", GIVEN, "output", { raw: { images: [2] } }],
   [SOUND, [ALPHA], "asked", ["output"], "output", { raw: { images: [2] } }],
+  // Outputs share the object that holds fields of several. What an own one says there of xAI's
+  // moderation stays, and an own image is the output that Stability's answer requires.
+  [SEEDANCE, [{ content: { video_url: 1 } }, STILL], "body.content", FRAMES],
+  [SEEDANCE, [STILL, { content: { video_url: 1 } }], "body.content", FRAMES],
+  ["bfl.flux task", [{ result: 1 }, { own: 2 }, STILL], "body.result", SAMPLE],
+  [HAILUO3, [{ content: { a: 1 } }, { content: { b: 2 } }], "body.task.content", { a: 1, b: 2 }],
+  [XAI, [{ video: WITHHELD }, MOVIE], "body.video", { ...WITHHELD, url: CLIP.url }],
+  [XAI, [MOVIE, { video: WITHHELD }], "body.video", { ...WITHHELD, url: CLIP.url }],
+  ["stability.images task", [{ image: 1 }], "asked", []],
+  // A detail is asked about whose field an own output holds, and raw fields for it go beside that,
+  // as those for one without a field do. A detail that isn't there leaves its field free.
+  ["stability.images task", [{ seed: 1 }, { ...SHOT, seed: 5 }], "asked", ["outputs[1].seed"]],
+  [WAN2, [{ actual_prompt: 1 }, LONG], "body.output.actual_prompt", 1],
+  [SEEDANCE, [{ duration: 1 }, LONG], "body.duration", 1],
+  [HAILUO3, [{ duration: 1 }, LONG], "body.task.duration", 1],
+  [HAILUO3, [MOVIE, other], "body.task.duration", 1, "outputs[1]", LASTING],
+  [XAI, [SHORT, LONG], "body.video.own", 2, "outputs[1].duration", { raw: { own: 2 } }],
+  [XAI, [LONG], "body.video.own", 2, "outputs[0].revisedPrompt", { raw: { own: 2 } }],
+  // The extension of an output of the form goes in last, but for what a fallback gives, and keeps
+  // its fields from later outputs. No field takes a list of outputs.
+  [WAN2, [{ note: 1 }, NOTED], "body.output.note", 2],
+  [WAN2, [NOTED, { note: 1 }], "failure", UNPLACED, "outputs[1]"],
+  [SEEDANCE, [FRAMED_CLIP, STILL], "failure", UNPLACED, "outputs[1]"],
+  [WAN2, [other, NOTED], "body.output.note", [1], "outputs[0]", { raw: { note: [1] } }],
+  [WAN2, [{ own: [1] }, { own: [2] }], "failure", UNPLACED, "outputs[1]"],
 ];
 
-describe("an own input keeps its fields in any order, and no other one is lost", () => {
+describe("an own item keeps its fields in any order, and no other one is lost", () => {
   for (const [index, [name, inputs, key, value, path, answer]] of MIXES.entries()) {
     test(`${name}, mix ${index}: ${key}`, () => {
       const { output, failure, asked } = send(name, inputs, path, answer);
@@ -815,20 +881,29 @@ describe("an own input keeps its fields in any order, and no other one is lost",
     });
   }
   for (const [name, rows] of Object.entries(HELD)) {
+    const at = (index: number) => `${name.endsWith(" task") ? "outputs" : "inputs"}[${index}]`;
     test.each(rows)(`${name}, %#`, (item, ...values) => {
-      expect(pathsOf(send(name, [item]).asked)).not.toContain("inputs[0]");
+      expect(pathsOf(send(name, [item]).asked)).not.toContain(at(0));
       for (const value of values) {
         const mine = { ...value, mark: "RAW" };
         const alone = send(name, [mine]);
         expect(marked(alone.output)).toMatchObject(value);
-        for (const [path, ...inputs] of [
-          ["inputs[1]", mine, item],
-          ["inputs[0]", item, mine],
-          ["inputs[1]", mine, value],
+        for (const [path, ...items] of [
+          [at(1), mine, item],
+          [at(0), item, mine],
+          [at(1), mine, value],
         ] as [string, object, object][]) {
-          const { output, asked } = send(name, inputs);
+          const { output, asked } = send(name, items);
           expect([output, pathsOf(asked)]).toEqual([alone.output, [path, ...pathsOf(alone.asked)]]);
-          expect(send(name, inputs, path).failure).toEqual(["AI_UNMAPPED", path]);
+          expect(send(name, items, path).failure).toEqual(["AI_UNMAPPED", path]);
+        }
+        // What a fallback gives keeps the field from a later one too.
+        for (const later of [item, mine]) {
+          const { output, asked } = send(name, [other, later], at(0), { raw: mine });
+          expect([output, pathsOf(asked)]).toEqual([
+            alone.output,
+            [at(0), at(1), ...pathsOf(alone.asked)],
+          ]);
         }
       }
     });
@@ -846,6 +921,100 @@ describe("an own input keeps its fields in any order, and no other one is lost",
       expect(listOf([mine, item])).toEqual(["A", "B", added]);
       expect(listOf([item, mine])).toEqual([added, "A", "B"]);
     });
+  }
+});
+
+/**
+ * Fields that a request or a task sets where the API's own items have theirs, by the names of
+ * `formOf()`. The first one is set by a form with nothing else too, such as a task's bare status.
+ */
+const SET: Record<string, string> = {
+  "openai.images image gpt-image-2": "model prompt n size quality background safety_identifier",
+  "stability.images image sd3.5-large": "model prompt negative_prompt seed",
+  "bfl.flux image flux-3.1-image": "prompt width height aspect_ratio resolution user webhook_url",
+  "bfl.flux video flux-3-video": "prompt aspect_ratio resolution duration user generate_audio mode",
+  "xai.images image grok": "model prompt n aspect_ratio resolution quality user",
+  "ark.images image seedream": "model prompt size background watermark safety_identifier",
+  "google.veo video veo": "prompt",
+  "runway.videos video gen4.5":
+    "model promptText negativePrompt ratio resolution duration seed audio",
+  "luma.generations video ray-3.2": "model prompt type user_id video",
+  "xai.videos video grok": "model prompt duration resolution user",
+  "stability.images task": "finish_reason",
+  "minimax.videos task": "status id model created_at updated_at error usage",
+  "ark.videos task": "status id model created_at updated_at error usage",
+  "alibaba.videos task": "task_status task_id submit_time end_time code message",
+  "xai.videos task": "status progress model error usage",
+};
+/** Vendor fields for what a task holds at a path, with an output that takes the same place. */
+type Claim = [name: string, path: string, fields: Json, output: object];
+const OBJECTS = [HAILUO3, SEEDANCE, XAI];
+/** Those that a fallback gives for a detail. */
+const RAWS: Claim[] = [
+  [WAN2, "error.type", { video_url: 1 }, MOVIE],
+  [WAN2, "error.param", { video_url: 1 }, MOVIE],
+  [HAILUO3, "progress", { content: { url: 1 } }, MOVIE],
+  [SEEDANCE, "progress", { content: { video_url: 1 } }, MOVIE],
+  [XAI, "createdAt", { video: { url: 1 } }, MOVIE],
+  [SEEDANCE, "usage.inputTokens", { a: 1 }, { usage: 1 }],
+  ...OBJECTS.map((name): Claim => [name, "error.param", { a: 1 }, { error: 1 }]),
+];
+/** Those among the extensions of an error or a usage. */
+const EXTRAS: Claim[] = [
+  [WAN2, "error", { a: 1 }, { a: 2 }],
+  ...["error", "usage"].flatMap((key) =>
+    OBJECTS.map((name): Claim => [name, key, { a: 1 }, { [key]: 1 }]),
+  ),
+];
+
+describe("an own item's fields replace what the request or the task sets, and nothing else", () => {
+  for (const [name, row] of Object.entries(SET)) {
+    test(name, () => {
+      const keys = row.split(" ");
+      const full = name.endsWith(" task") ? TASK : REQUEST;
+      const forms: [more: Json, set: string[]][] = [
+        [full, keys],
+        [{}, keys.slice(0, 1)],
+      ];
+      for (const [more, set] of forms) {
+        const write = (fields: Json) => {
+          const { output, asked } = run(...formOf(name, [{ mark: "RAW", ...fields }], more));
+          return { fields: marked(output) ?? {}, asked };
+        };
+        const { fields, asked } = write({});
+        expect(Object.keys(fields)).toEqual(expect.arrayContaining(set));
+        for (const key of set) {
+          expect(write({ [key]: "OWN" }), key).toEqual({
+            fields: { ...fields, [key]: "OWN" },
+            asked,
+          });
+        }
+      }
+    });
+  }
+  test.each(RAWS)("%s, %s: %o", (name, path, raw, item) => {
+    const write = (...items: object[]) => run(...formOf(name, items, TASK), path, { raw });
+    const [{ output, asked }, alone] = [write(item), write()];
+    expect(output).toEqual(alone.output);
+    expect(pathsOf(asked)).toEqual(expect.arrayContaining(["outputs[0]", ...pathsOf(alone.asked)]));
+  });
+  test.each(EXTRAS)("%s, the extensions of its %s: %o", (name, key, fields, item) => {
+    const [api = ""] = name.split(" ");
+    const held = { ...((TASK as Json)[key] as Json), extensions: { [api]: fields } };
+    const { failure } = run(...formOf(name, [item], { ...TASK, [key]: held }), "outputs[0]");
+    expect(failure).toEqual(["AI_UNMAPPED", "outputs[0]"]);
+  });
+});
+
+test("an output of another type, or with other media, leaves its place to one that fits", () => {
+  for (const [name, rows] of Object.entries(HELD).filter(([name]) => name.endsWith(" task"))) {
+    for (const [item] of rows as [typeof MOVIE][]) {
+      const misfits = [{ type: "audio" }, { media: item.media.type === "url" ? PNG : CLIP }];
+      for (const misfit of misfits) {
+        const { output, asked } = send(name, [{ ...item, ...misfit }, item]);
+        expect([output, pathsOf(asked)]).toEqual([send(name, [item]).output, ["outputs[0]"]]);
+      }
+    }
   }
 });
 

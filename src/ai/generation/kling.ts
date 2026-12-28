@@ -47,7 +47,6 @@ import {
   jsonBody,
   mediaOf,
   type OutputItem,
-  outputDefault,
   own,
   ownWithout,
   pathPart,
@@ -553,7 +552,7 @@ function writeOutputs(outputs: readonly OutputItem[], out: Output): unknown[] {
     const media = output as GenerationMediaOutput;
     const kind = media.type === "video" || media.type === "image" || media.type === "audio";
     if (!kind || media.media.type !== "url") {
-      settleOutput(out, path, output, outputDefault(output), write, written);
+      settleOutput(out, path, output, write, written);
       return;
     }
     const item: Record<string, unknown> = { type: media.type };
@@ -627,7 +626,7 @@ function writeTask(
   if (!start && task.status === "failed" && task.error?.type === "not_found") {
     body.data = [];
     const given: Record<string, unknown> = {};
-    unheldOutputs(out, task.outputs, given, API);
+    unheldOutputs(out, task.outputs, given);
     const details = ["id", "model", "progress", "createdAt", "updatedAt", "usage"] as const;
     dropFields(out, task, "", details, given);
     dropErrorDetails(out, task.error, { message: NO_TASK }, given);

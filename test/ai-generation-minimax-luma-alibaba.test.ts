@@ -543,9 +543,9 @@ describe("MiniMax's video generation", () => {
       task: { id: "1", status: "running", content: { url: "https://example.com/a.mp4" } },
     });
     expect(seen).toEqual([
+      ["field", "progress", "drop"],
       ["item", "outputs[0]", "drop"],
       ["field", "outputs[1].width", "drop"],
-      ["field", "progress", "drop"],
     ]);
   });
 

@@ -299,26 +299,31 @@ export function segment(value: string): string {
 // --- Writing ----------------------------------------------------------------------------------
 
 /**
- * Sets a value at a path of keys, creating the objects on the way as own properties, or copying
+ * The object at a path of keys, creating the objects on the way as own properties, or copying
  * those that are there, which may be ones of the form, such as a vendor item's.
+ */
+function inner(target: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  let node = target;
+  for (const key of keys) {
+    const held = Object.hasOwn(node, key) ? node[key] : undefined;
+    const next: Record<string, unknown> = isRecord(held) ? { ...held } : {};
+    define(node, key, next);
+    node = next;
+  }
+  return node;
+}
+
+/**
+ * Sets a value at a path of keys, creating or copying the objects on the way.
  *
  * @param target The object being written.
  * @param keys The path.
  * @param value The value; nothing happens for `undefined`.
  */
 export function put(target: Record<string, unknown>, keys: string[], value: unknown): void {
-  if (value === undefined) return;
-  let node = target;
-  for (const [index, key] of keys.entries()) {
-    if (index === keys.length - 1) {
-      define(node, key, value);
-      return;
-    }
-    const held = Object.hasOwn(node, key) ? node[key] : undefined;
-    const next: Record<string, unknown> = isRecord(held) ? { ...held } : {};
-    define(node, key, next);
-    node = next;
-  }
+  const key = keys.at(-1);
+  if (value !== undefined && key !== undefined)
+    define(inner(target, keys.slice(0, -1)), key, value);
 }
 
 /** The fields of a request that a module writes; the others take their default. */
@@ -450,6 +455,52 @@ export function settleInput(
   standIn(out, path, input, "fail", GenerationInputItemSchema, write, raw);
 }
 
+/**
+ * The default of an output that an answer can't hold: text and the vendor items of another API,
+ * which are commentary and details, drop, and media and the items of the API's own, which a client
+ * would miss, fail.
+ */
+function outputDefault(output: OutputItem, api: string): "drop" | "fail" {
+  if (output.type === "text") return "drop";
+  return output.type === "vendor" && output.api !== api ? "drop" : "fail";
+}
+
+/** Settles an output without an equivalent, as {@link settleInput} settles an input. */
+export function settleOutput(
+  out: Output,
+  path: string,
+  output: OutputItem,
+  write: (output: OutputItem, path: string) => void,
+  raw: RawPlace,
+): void {
+  const otherwise = outputDefault(output, out.api);
+  standIn(out, path, output, otherwise, GenerationOutputItemSchema, write, raw);
+}
+
+/** What sets the items of one list of the form apart from those of the other. */
+interface ItemList<T extends object> {
+  /** The list's key in the form, with which the paths of its items begin. */
+  key: string;
+  /** Whether APIs have fields that take a list of them. */
+  listed: boolean;
+  /** Settles an item of it without an equivalent. */
+  settle: (
+    out: Output,
+    path: string,
+    item: T,
+    write: (item: T, path: string) => void,
+    raw: RawPlace,
+  ) => void;
+}
+/** The inputs of a request, for {@link ItemFields}. */
+export const INPUTS: ItemList<InputItem> = { key: "inputs", listed: true, settle: settleInput };
+/** The outputs of a task, for {@link ItemFields}. */
+export const OUTPUTS: ItemList<OutputItem> = {
+  key: "outputs",
+  listed: false,
+  settle: settleOutput,
+};
+
 /** Whether an object holds a value at a path of keys, or on the way there one that has no keys. */
 function holds(object: Record<string, unknown>, keys: readonly string[]): boolean {
   let node: unknown = object;
@@ -482,69 +533,78 @@ function clash(
   });
 }
 
-/** What sets the fields of an API apart from others, for {@link InputFields}. */
+/** What sets the fields of an API apart from others, for {@link ItemFields}. */
 interface FieldsOptions {
   /**
-   * Gives the fields of an input of the API's own as `write` is to take them, for an API with a
-   * field for the only item of a list.
+   * Gives the fields of an item of the API's own as `write` is to take them, for an API with a
+   * field for the only item of a list, or one whose own items hold the fields of an object.
    */
   shape?: (fields: Record<string, unknown>) => Record<string, unknown>;
-  /** The key of an object with fields for several inputs, such as Luma's `video`. */
+  /** The key of an object with fields for several items, such as Luma's `video`. */
   group?: string;
 }
 
 /**
- * Writes the inputs of a request for an API that takes them in fields, of which each holds one
- * input or a list of them, and not as the items of one list.
+ * Writes the inputs of a request, or the outputs of a task, for an API that takes them in fields,
+ * of which each holds one item or a list of them, and not as the items of one list.
  *
- * No input goes without a word. One of the API's own, a vendor item, keeps the fields that it came
- * with, wherever it stands among the others, and so does what a fallback gives for an input. A
+ * No item goes without a word. One of the API's own, a vendor item, keeps the fields that it came
+ * with, wherever it stands among the others, and so does what a fallback gives for an item. A
  * later one of the API's own for such a field, and any of the form, goes elsewhere or is settled.
+ *
+ * The API's own items also replace what the request or the task itself sets, so their fields go in
+ * after it. The details of a task are settled before its outputs, so that the fields that a
+ * fallback gives for one keep their place.
  *
  * @decision .agents/decisions/261128_012949-ai-api-formats.md#equivalents-and-fallbacks
  */
-export class InputFields {
-  /** Whether an input was written, or fields that a fallback gave for one. */
+export class ItemFields<T extends InputItem | OutputItem> {
+  /** Whether an item was written, or fields that a fallback gave for one. */
   used = false;
   /** The fields that hold what was written, with a list where others can join. */
   private readonly written: Record<string, unknown> = {};
   private readonly lists = new Map<string, unknown[]>();
-  /** The fields of the API's own inputs, each at its index, and all of them together. */
+  /** The fields of the API's own items, each at its index, and all of them together. */
   private readonly own: (Record<string, unknown> | undefined)[] = [];
   private claimed: Record<string, unknown> = {};
+  /** The API's own fields among the extensions of the form's items, which replace the others. */
+  private readonly extra: Record<string, unknown> = {};
 
   /**
    * @param out The write.
-   * @param inputs The request's inputs.
+   * @param list Which list of the form the items are, {@link INPUTS} or {@link OUTPUTS}.
+   * @param items The items.
    * @param target The object that holds the fields.
    * @param given What a fallback gives for fields of that object, which goes into it last.
    * @param options What sets the fields of the API apart.
    */
   constructor(
     private readonly out: Output,
-    private readonly inputs: readonly InputItem[] = [],
+    private readonly list: ItemList<T>,
+    private readonly items: readonly T[] = [],
     private readonly target: Record<string, unknown>,
     private readonly given: Record<string, unknown>,
     private readonly options: FieldsOptions = {},
   ) {
-    for (const input of inputs) {
-      const fields = this.ownOf(input);
+    for (const item of items) {
+      const fields = this.ownOf(item);
       this.own.push(fields);
       if (fields !== undefined) mergeInto(this.claimed, fields);
     }
   }
 
-  /** The fields of an input of the API's own, unless something else holds one of them. */
-  private ownOf(input: InputItem): Record<string, unknown> | undefined {
-    if (input.type !== "vendor" || input.api !== this.out.api || !isRecord(input.value)) {
+  /** The fields of an item of the API's own, unless something else holds one of them. */
+  private ownOf(item: InputItem | OutputItem): Record<string, unknown> | undefined {
+    if (item.type !== "vendor" || item.api !== this.out.api || !isRecord(item.value)) {
       return undefined;
     }
-    const fields = this.shape(input.value);
-    const taken = [this.written, this.claimed].some((held) => this.clash(held, fields, true));
-    return taken || this.clash(this.given, fields) ? undefined : fields;
+    const fields = this.shape(item.value);
+    const { listed } = this.list;
+    const taken = [this.written, this.claimed].some((held) => this.clash(held, fields, listed));
+    return taken || this.replaced(fields) ? undefined : fields;
   }
 
-  /** Whether an object holds a field of an input of the API's own, as {@link clash} says. */
+  /** Whether an object holds a field of an item of the API's own, as {@link clash} says. */
   private clash(
     held: Record<string, unknown>,
     fields: Record<string, unknown>,
@@ -553,12 +613,17 @@ export class InputFields {
     return clash(held, fields, this.options.group, join);
   }
 
-  /** The fields of an input of the API's own, as they are to be written. */
+  /** Whether what goes in last, from a fallback or from extensions, holds one of the fields. */
+  private replaced(fields: Record<string, unknown>): boolean {
+    return this.clash(this.given, fields) || this.clash(this.extra, fields);
+  }
+
+  /** The fields of an item of the API's own, as they are to be written. */
   private shape(fields: Record<string, unknown>): Record<string, unknown> {
     return this.options.shape?.(fields) ?? fields;
   }
 
-  /** Adds the API's own fields to an object, but for lists, which join those of the inputs. */
+  /** Adds the API's own fields to an object, but for lists, which join those of the items. */
   private join(fields: Record<string, unknown>, target: Record<string, unknown>): void {
     this.used = true;
     const others: Record<string, unknown> = {};
@@ -571,64 +636,67 @@ export class InputFields {
   }
 
   /**
-   * Writes every input in its turn, and then the lists.
+   * Writes every item in its turn, then the lists, and then what the extensions of items give.
    *
-   * @param place Writes an input of the form with `put` or `add`, and returns `false` for one that
-   *   the API has no place for, which fails by default.
+   * @param place Writes an item of the form that holds media with `put` or `add`, and returns
+   *   `false` for one that the API has no place for, which gets its default.
    */
-  write(place: (input: GenerationInput, path: string) => boolean): void {
-    const write = (input: InputItem, path: string, fields = this.ownOf(input)): void => {
+  write(place: (item: Extract<T, { media: Media }>, path: string) => boolean): void {
+    const write = (item: T, path: string, fields = this.ownOf(item)): void => {
       if (fields !== undefined) {
         this.join(fields, this.target);
         mergeInto(this.written, fields);
         return;
       }
-      // Neither a vendor item nor one of a type that the form doesn't know holds media.
-      const known = input as GenerationInput;
+      // A vendor item, a text, and an item of a type that the form doesn't know hold no media.
+      const known = item as Extract<T, { media: Media }>;
       if (isRecord(known.media) && place(known, path)) return;
       const raw = (value: Record<string, unknown>) => this.join(this.shape(value), this.given);
-      settleInput(this.out, path, input, write, raw);
+      this.list.settle(this.out, path, item, write, raw);
     };
-    for (const [index, input] of this.inputs.entries()) {
+    for (const [index, item] of this.items.entries()) {
       const fields = this.own[index];
-      if (fields !== undefined && this.clash(this.given, fields)) this.release(index);
-      write(input, `inputs[${index}]`, this.own[index]);
+      if (fields !== undefined && this.replaced(fields)) this.release(index);
+      write(item, `${this.list.key}[${index}]`, this.own[index]);
     }
     for (const [key, list] of this.lists) define(this.target, key, list);
+    mergeInto(this.target, this.extra);
   }
 
-  /** Gives back what an input of the API's own holds, once a fallback's fields took one of it. */
+  /** Gives back what an item of the API's own holds, once other fields took the place of one. */
   private release(index: number): void {
     this.own[index] = undefined;
     this.claimed = {};
     for (const fields of this.own) if (fields !== undefined) mergeInto(this.claimed, fields);
   }
 
-  /** Whether the field at a path of keys is free for an input of the form. */
+  /** Whether the field at a path of keys is free for an item of the form. */
   free(...keys: string[]): boolean {
-    return ![this.given, this.written, this.claimed].some((held) => holds(held, keys));
+    const held = [this.given, this.extra, this.written, this.claimed];
+    return !held.some((fields) => holds(fields, keys));
   }
 
-  /** Whether a field takes one more input into its list. */
+  /** Whether a field takes one more item into its list. */
   joins(key: string): boolean {
     const takes = (held: Record<string, unknown>) =>
       !holds(held, [key]) || Array.isArray(held[key]);
-    return !holds(this.given, [key]) && takes(this.written) && takes(this.claimed);
+    const free = this.list.listed && !holds(this.given, [key]);
+    return free && takes(this.written) && takes(this.claimed);
   }
 
-  /** How many inputs the list of a field holds. */
+  /** How many items the list of a field holds. */
   size(key: string): number {
     return this.lists.get(key)?.length ?? 0;
   }
 
-  /** Writes an input of the form into the field at a path of keys, which is free. */
+  /** Writes an item of the form into the field at a path of keys, which is free. */
   put(value: unknown, ...keys: string[]): void {
     this.used = true;
     put(this.written, keys, true);
     put(this.target, keys, value);
   }
 
-  /** Adds inputs to the list of a field, which takes them. */
+  /** Adds items to the list of a field, which takes them. */
   add(key: string, items: readonly unknown[]): void {
     this.used = true;
     const list = this.lists.get(key) ?? [];
@@ -638,45 +706,51 @@ export class InputFields {
     }
     for (const item of items) list.push(item);
   }
-}
 
-/**
- * The default of an output that an answer can't hold: text and vendor items, which are commentary
- * and details, drop, and media, which a client receives, fail.
- *
- * @param api The API being written, where its own vendor items fail too.
- */
-export function outputDefault(output: OutputItem, api?: string): "drop" | "fail" {
-  if (output.type === "text") return "drop";
-  return output.type === "vendor" && output.api !== api ? "drop" : "fail";
-}
+  /**
+   * Writes a detail of an item of the form into the field at a path of keys. Where something else
+   * holds that field, the detail drops by default.
+   */
+  detail<I extends object>(
+    item: I,
+    path: string,
+    detail: keyof I & string,
+    ...keys: string[]
+  ): void {
+    if (item[detail] === undefined) return;
+    if (this.free(...keys)) this.put(item[detail], ...keys);
+    else dropFields(this.out, item, path, [detail], inner(this.given, keys.slice(0, -1)));
+  }
 
-/** Settles an output without an equivalent, as {@link settleInput} settles an input. */
-export function settleOutput(
-  out: Output,
-  path: string,
-  output: OutputItem,
-  otherwise: "drop" | "fail",
-  write: (output: OutputItem, path: string) => void,
-  raw: RawPlace,
-): void {
-  standIn(out, path, output, otherwise, GenerationOutputItemSchema, write, raw);
+  /**
+   * Settles what else an item of the form holds that was written: its details without a field,
+   * which drop by default, and its extensions, whose fields of the API's own go in after all items.
+   *
+   * @param keys The place of the object that stands for the item, where the target doesn't.
+   */
+  rest<I extends { extensions?: Extensions | undefined }>(
+    item: I,
+    path: string,
+    details: readonly (keyof I & string)[],
+    ...keys: string[]
+  ): void {
+    const given = inner(this.given, keys);
+    dropFields(this.out, item, path, details, given);
+    joinExtensions(this.out, item.extensions, path, inner(this.extra, keys), given);
+  }
 }
 
 /**
  * Settles the outputs of a task for an answer that has no place for any, such as the one to a
  * start, so that what a fallback gives for one is an object of the answer's fields.
- *
- * @param api The API being written, where its own vendor items fail by default.
  */
 export function unheldOutputs(
   out: Output,
   outputs: readonly OutputItem[] | undefined,
   target: Record<string, unknown>,
-  api?: string,
 ): void {
   for (const [index, output] of (outputs ?? []).entries()) {
-    settle(out, `outputs[${index}]`, output, outputDefault(output, api), target, "item");
+    settle(out, `outputs[${index}]`, output, outputDefault(output, out.api), target, "item");
   }
 }
 
@@ -753,8 +827,34 @@ export function dropFields<T extends object>(
 }
 
 /**
- * Ends the answer to a start that says nothing of the task's outputs and details, for an API whose
- * own vendor outputs fail by default. The extensions lose the API's `status`, which came from a poll.
+ * Settles what else the error or the usage of a task holds, for an answer with an object for it:
+ * the details that the object has no field for, which drop by default, and the extensions. The
+ * API's own, and what a fallback gives for fields of the object, go into the answer last.
+ *
+ * @param out The write.
+ * @param object The error or the usage.
+ * @param key Its key, in the task and in the answer.
+ * @param details The details that the object has no field for.
+ * @param given What a fallback gives for fields of the answer, which goes into it last.
+ * @param raw What the fallback gave for fields of the object so far, such as for an error's type.
+ */
+export function settleRest<T extends { extensions?: Extensions | undefined }>(
+  out: Output,
+  object: T,
+  key: "error" | "usage",
+  details: readonly (keyof T & string)[],
+  given: Record<string, unknown>,
+  raw: Record<string, unknown> = {},
+): void {
+  dropFields(out, object, key, details, raw);
+  out.extensions(object.extensions, key, raw);
+  // An object without fields would keep the key from the outputs that ItemFields writes.
+  if (Object.keys(raw).length > 0) mergeInto(given, { [key]: raw });
+}
+
+/**
+ * Ends the answer to a start that says nothing of the task's outputs and details. The extensions
+ * lose the API's `status`, which came from a poll.
  *
  * @param body The answer's body, which holds the task's id.
  * @param given What a fallback gave for its fields, which goes into it last.
@@ -765,7 +865,7 @@ export function endStart(
   body: Record<string, unknown>,
   given: Record<string, unknown>,
 ): AiHttpResponse {
-  unheldOutputs(out, task.outputs, given, out.api);
+  unheldOutputs(out, task.outputs, given);
   const details = ["model", "progress", "error", "createdAt", "updatedAt", "usage"] as const;
   dropFields(out, task, "", details, given);
   mergeInto(body, given);

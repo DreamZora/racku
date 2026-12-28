@@ -40,19 +40,17 @@ import {
 } from "./form.ts";
 import {
   answerBody,
-  at,
   checkAnswer,
   dropFields,
   Fields,
   fileOf,
   type GenerationModule,
   type InputItem,
-  joinExtensions,
+  ItemFields,
   jsonBody,
   mediaOf,
   moderated,
-  type OutputItem,
-  outputDefault,
+  OUTPUTS,
   own,
   ownWithout,
   put,
@@ -63,8 +61,8 @@ import {
   segment,
   settleErrorType,
   settleInput,
-  settleOutput,
   settleOutputKind,
+  settleRest,
   startStatus,
   taskExtensions,
   toSeconds,
@@ -419,42 +417,18 @@ function writeTask(
     put(target, ["id"], settled(out, "id", task.id, given, TextSchema));
   }
   if (task.model !== undefined) target.model = task.model;
-  const status = STATUSES.settle(out, task.status, fields.status, given);
-  put(target, ["status"], status);
+  put(target, ["status"], STATUSES.settle(out, task.status, fields.status, given));
   if (task.createdAt !== undefined) target.created_at = toSeconds(task.createdAt);
   if (task.updatedAt !== undefined) target.updated_at = toSeconds(task.updatedAt);
 
-  let video = false;
-  const write = (output: OutputItem, path: string): void => {
-    if (output.type === "vendor" && output.api === API && isRecord(output.value)) {
-      mergeInto(target, output.value);
-      return;
-    }
-    const media = output as GenerationMediaOutput;
-    // A task holds one video, by its URL.
-    const taken = video || at(given, ["content", "url"]) !== undefined;
-    if (taken || media.type !== "video" || media.media.type !== "url") {
-      settleOutput(out, path, output, outputDefault(output), write, (raw) => mergeInto(given, raw));
-      return;
-    }
-    video = true;
-    put(target, ["content", "url"], media.media.url);
-    if (media.duration !== undefined) target.duration = media.duration;
-    dropFields(out, media, path, ["width", "height", "seed", "revisedPrompt"], given);
-    joinExtensions(out, media.extensions, path, target, given);
-  };
-  for (const [index, output] of (task.outputs ?? []).entries()) write(output, `outputs[${index}]`);
-
   if (task.error !== undefined) {
     const error: Record<string, unknown> = {};
-    const details: Record<string, unknown> = {};
+    const raw: Record<string, unknown> = {};
     const codeOf = moderated(task.error, "1026");
-    put(error, ["code"], settleErrorType(out, task.error.type, codeOf, moderation, details));
+    put(error, ["code"], settleErrorType(out, task.error.type, codeOf, moderation, raw));
     error.message = task.error.message;
-    dropFields(out, task.error, "error", ["param", "status"], details);
-    mergeInto(error, details);
-    out.extensions(task.error.extensions, "error", error);
     target.error = error;
+    settleRest(out, task.error, "error", ["param", "status"], given, raw);
   }
 
   if (task.usage !== undefined) {
@@ -462,11 +436,21 @@ function writeTask(
     if (task.usage.inputTokens !== undefined) usage.prompt_tokens = task.usage.inputTokens;
     if (task.usage.outputTokens !== undefined) usage.completion_tokens = task.usage.outputTokens;
     if (task.usage.totalTokens !== undefined) usage.total_tokens = task.usage.totalTokens;
-    out.extensions(task.usage.extensions, "usage", usage);
     target.usage = usage;
+    settleRest(out, task.usage, "usage", [], given);
   }
   dropFields(out, task, "", ["progress"], given);
-  put(target, ["status"], status);
+
+  const outputs = new ItemFields(out, OUTPUTS, task.outputs, target, given, { group: "content" });
+  outputs.write((output, path) => {
+    // A task holds one video, by its URL.
+    const { type, media } = output;
+    if (type !== "video" || media.type !== "url" || !outputs.free("content", "url")) return false;
+    outputs.put(media.url, "content", "url");
+    outputs.detail(output, path, "duration", "duration");
+    outputs.rest(output, path, ["width", "height", "seed", "revisedPrompt"]);
+    return true;
+  });
   mergeInto(target, given);
 
   const body = flat ? target : { task: target };

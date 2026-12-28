@@ -38,11 +38,11 @@ import {
   fileOf,
   formatSize,
   type GenerationModule,
-  InputFields,
+  INPUTS,
+  ItemFields,
   jsonBody,
   mediaOf,
   type OutputItem,
-  outputDefault,
   parseSize,
   put,
   type RequestField,
@@ -258,7 +258,7 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   if (request.background !== undefined) body.background = request.background;
   if (request.userId !== undefined) body.safety_identifier = request.userId;
 
-  const fields = new InputFields(out, request.inputs, body, given);
+  const fields = new ItemFields(out, INPUTS, request.inputs, body, given);
   fields.write((input, path) => {
     const { type, role, maskMode } = input;
     // The request holds one mask; a second one has no field.
@@ -357,10 +357,10 @@ function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
   // OpenAI's Images API reports failures only as errors, which writeError writes.
   settled(out, "status", task.status, given, TextSchema, (status) => status === "succeeded");
   body.created = toSeconds(task.createdAt ?? Date.now() / 1000);
-  const data: Record<string, unknown>[] = [];
+  const data: unknown[] = [];
   let first: GenerationMediaOutput | undefined;
   const write = (output: OutputItem, path: string): void => {
-    if (output.type === "vendor" && output.api === API && isRecord(output.value)) {
+    if (output.type === "vendor" && output.api === API) {
       data.push(output.value);
       return;
     }
@@ -372,7 +372,7 @@ function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
       item = { url: media.media.url };
     }
     if (item === undefined) {
-      settleOutput(out, path, output, outputDefault(output), write, (raw) => data.push(raw));
+      settleOutput(out, path, output, write, (raw) => data.push(raw));
       return;
     }
     first ??= media;

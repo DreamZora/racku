@@ -37,12 +37,12 @@ import {
   dropFields,
   Fields,
   type GenerationModule,
-  InputFields,
+  INPUTS,
+  ItemFields,
   jsonBody,
   listOfOne,
   mergeListOfOne,
   type OutputItem,
-  outputDefault,
   own,
   pathPart,
   put,
@@ -300,7 +300,7 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   body.instances = [instance];
   if (request.prompt !== undefined) instance.prompt = request.prompt;
 
-  const fields = new InputFields(out, request.inputs, instance, held);
+  const fields = new ItemFields(out, INPUTS, request.inputs, instance, held);
   fields.write((input, path) => {
     const { type, role } = input;
     let key: string | undefined;
@@ -508,14 +508,14 @@ function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
     const video = output as GenerationMediaOutput;
     const item = video.type === "video" ? writeMedia(video.media) : undefined;
     if (item === undefined) {
-      settleOutput(out, path, output, outputDefault(output, API), write, videos);
+      settleOutput(out, path, output, write, videos);
       return;
     }
     dropFields(out, video, path, ["width", "height", "duration", "seed", "revisedPrompt"], item);
     out.extensions(video.extensions, path, item);
     videos.push(item);
   };
-  if (!holds) unheldOutputs(out, task.outputs, given, API);
+  if (!holds) unheldOutputs(out, task.outputs, given);
   else {
     for (const [index, item] of (task.outputs ?? []).entries()) write(item, `outputs[${index}]`);
     const response: Record<string, unknown> = { "@type": RESPONSE_TYPE };

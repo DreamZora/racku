@@ -42,13 +42,13 @@ import {
   fromIso,
   fromRawBase64,
   type GenerationModule,
-  InputFields,
+  INPUTS,
   type InputItem,
+  ItemFields,
   joinExtensions,
   jsonBody,
   moderated,
   type OutputItem,
-  outputDefault,
   own,
   put,
   type RequestField,
@@ -328,7 +328,7 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   // An image takes up to 9 references, and 8 beside a source.
   // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#luma
   let limit = inputs.some(isSource) ? REFERENCES - 1 : REFERENCES;
-  const fields = new InputFields(out, inputs, body, given, { group: "video" });
+  const fields = new ItemFields(out, INPUTS, inputs, body, given, { group: "video" });
   fields.write((input, path) => {
     const { type, role } = input;
     const references = fields.size("image_ref");
@@ -466,7 +466,7 @@ function writeTask(
     // Luma holds images and videos by their URLs.
     const media = output as GenerationMediaOutput;
     if ((media.type !== "video" && media.type !== "image") || media.media.type !== "url") {
-      settleOutput(out, path, output, outputDefault(output), write, list);
+      settleOutput(out, path, output, write, list);
       return;
     }
     const item: Record<string, unknown> = { type: media.type, url: media.media.url };

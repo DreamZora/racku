@@ -37,7 +37,6 @@ import type {
 } from "./form.ts";
 import {
   answerBody,
-  at,
   checkAnswer,
   dropFields,
   endStart,
@@ -46,12 +45,13 @@ import {
   formatSize,
   fromRawBase64,
   type GenerationModule,
-  InputFields,
+  INPUTS,
   type InputItem,
+  ItemFields,
   jsonBody,
   mediaOf,
+  OUTPUTS,
   type OutputItem,
-  outputDefault,
   own,
   ownWithout,
   parseSize,
@@ -65,6 +65,7 @@ import {
   settleInput,
   settleOutput,
   settleOutputKind,
+  settleRest,
   startStatus,
   toSeconds,
   unmappedFields,
@@ -137,14 +138,17 @@ function readTaskError(value: Record<string, unknown>, api: string): AiError {
 /**
  * Writes a task's `error`, `{ code, message }`, with a code for an error without one: the
  * moderation code of the output for `content_filter`, and Ark's internal error otherwise.
+ *
+ * @param given What a fallback gives for fields of the answer, which goes into it last.
  */
 function writeTaskError(
   error: AiError,
   status: string | undefined,
   out: Output,
+  given: Record<string, unknown>,
   filtered: string,
 ): Record<string, unknown> {
-  const given: Record<string, unknown> = {};
+  const raw: Record<string, unknown> = {};
   const codeOf = (type: AiErrorType | undefined) =>
     error.code ?? (type === "content_filter" ? filtered : INTERNAL);
   const typeOf = (code = ""): AiErrorType | undefined => {
@@ -152,12 +156,9 @@ function writeTaskError(
     if (MODERATION.test(code)) return "content_filter";
     return code === INTERNAL ? "server" : undefined;
   };
-  const code = settleErrorType(out, error.type, codeOf, typeOf, given);
-  const body: Record<string, unknown> = { code, message: error.message };
-  dropFields(out, error, "error", ["param", "status"], given);
-  mergeInto(body, given);
-  out.extensions(error.extensions, "error", body);
-  return body;
+  const code = settleErrorType(out, error.type, codeOf, typeOf, raw);
+  settleRest(out, error, "error", ["param", "status"], given, raw);
+  return { code, message: error.message };
 }
 
 /** Reads `usage`: `output_tokens` or `completion_tokens`, and `total_tokens`. */
@@ -179,15 +180,15 @@ function writeUsage(
   task: GenerationTask,
   out: Output,
   body: Record<string, unknown>,
+  given: Record<string, unknown>,
   output: string,
 ): void {
   if (task.usage === undefined) return;
   const usage: Record<string, unknown> = {};
   if (task.usage.outputTokens !== undefined) usage[output] = task.usage.outputTokens;
   if (task.usage.totalTokens !== undefined) usage.total_tokens = task.usage.totalTokens;
-  dropFields(out, task.usage, "usage", ["inputTokens"], usage);
-  out.extensions(task.usage.extensions, "usage", usage);
   body.usage = usage;
+  settleRest(out, task.usage, "usage", ["inputTokens"], given);
 }
 
 /** Reads an error body of Ark, after OpenAI's shape; its moderation codes are `content_filter`. */
@@ -321,7 +322,7 @@ function writeImagesRequest(request: GenerationRequest, out: Output): AiHttpRequ
     else if (own.image !== undefined) return { ...own, image: [own.image] };
     return own;
   };
-  const fields = new InputFields(out, request.inputs, body, given, { shape: asList });
+  const fields = new ItemFields(out, INPUTS, request.inputs, body, given, { shape: asList });
   fields.write((input, path) => {
     const fits = input.type === "image" && input.role === "reference" && fields.joins("image");
     const ref = fits ? urlOrDataUrl(input.media) : undefined;
@@ -419,7 +420,7 @@ function writeImagesTask(task: GenerationTask, out: Output): AiHttpResponse {
     if (media?.type === "data") item = { b64_json: media.data.toBase64() };
     else if (media?.type === "url") item = { url: media.url };
     if (item === undefined) {
-      settleOutput(out, path, output, outputDefault(output, IMAGES), write, data);
+      settleOutput(out, path, output, write, data);
       return;
     }
     if (image.width !== undefined && image.height !== undefined) {
@@ -434,7 +435,8 @@ function writeImagesTask(task: GenerationTask, out: Output): AiHttpResponse {
 
   // A failure needs its top-level error, which a stale extension mustn't replace.
   const writeFailure = (error: AiError): void => {
-    body.error = writeTaskError(error, undefined, out, "OutputImageSensitiveContentDetected");
+    const filtered = "OutputImageSensitiveContentDetected";
+    body.error = writeTaskError(error, undefined, out, given, filtered);
   };
   if (!failed) dropFields(out, task, "", ["error"], given);
   else if (task.error !== undefined) writeFailure(task.error);
@@ -445,7 +447,7 @@ function writeImagesTask(task: GenerationTask, out: Output): AiHttpResponse {
     });
   }
   const written = body.error === undefined ? [] : ["error"];
-  writeUsage(task, out, body, "output_tokens");
+  writeUsage(task, out, body, given, "output_tokens");
   dropFields(out, task, "", ["id", "progress", "updatedAt"], given);
   mergeInto(body, given);
   out.extensions(ownWithout(task.extensions, IMAGES, written), "", body);
@@ -792,48 +794,35 @@ function writeVideosTask(
   const status = vendorStatus(task, out, given);
   put(body, ["status"], status);
 
-  const content: Record<string, unknown> = {};
-  const write = (output: OutputItem, path: string): void => {
-    if (output.type === "vendor" && output.api === VIDEOS && isRecord(output.value)) {
-      mergeInto(body, output.value);
-      return;
-    }
-    const known = output as GenerationMediaOutput;
-    // A task holds one video and its last frame, each as a URL.
-    const key =
-      known.type === "video" ? "video_url" : known.type === "image" ? "last_frame_url" : undefined;
-    const taken = (field: string) =>
-      Object.hasOwn(content, field) || at(given, ["content", field]) !== undefined;
-    const media = key === undefined || taken(key) ? undefined : known.media;
-    if (key === undefined || media?.type !== "url") {
-      const otherwise = outputDefault(output, VIDEOS);
-      settleOutput(out, path, output, otherwise, write, (raw) => mergeInto(given, raw));
-      return;
-    }
-    content[key] = media.url;
-    if (key === "video_url" && known.duration !== undefined) body.duration = known.duration;
-    const details =
-      key === "video_url"
-        ? (["width", "height", "seed", "revisedPrompt"] as const)
-        : (["width", "height", "duration", "seed", "revisedPrompt"] as const);
-    dropFields(out, known, path, details, given);
-    // The outputs are fields of `content`, so an output's own fields go there.
-    out.extensions(known.extensions, path, content);
-  };
-  for (const [index, output] of (task.outputs ?? []).entries()) write(output, `outputs[${index}]`);
-  if (Object.keys(content).length > 0) body.content = content;
-
   const now = Date.now() / 1000;
   body.created_at = toSeconds(task.createdAt ?? now);
   body.updated_at = toSeconds(task.updatedAt ?? now);
   // The fields that the writer writes itself, which a stale extension mustn't replace.
   const written = ["status"];
   if (task.error !== undefined && !(status === "expired" && madeExpiry(task.error))) {
-    body.error = writeTaskError(task.error, status, out, "OutputVideoSensitiveContentDetected");
+    const filtered = "OutputVideoSensitiveContentDetected";
+    body.error = writeTaskError(task.error, status, out, given, filtered);
     written.push("error");
   }
-  writeUsage(task, out, body, "completion_tokens");
+  writeUsage(task, out, body, given, "completion_tokens");
   dropFields(out, task, "", ["progress"], given);
+
+  const fields = new ItemFields(out, OUTPUTS, task.outputs, body, given, { group: "content" });
+  fields.write((output, path) => {
+    // A task holds one video and its last frame, each as a URL.
+    const { type, media } = output;
+    const video = type === "video";
+    const key = video ? "video_url" : "last_frame_url";
+    if ((!video && type !== "image") || media.type !== "url") return false;
+    if (!fields.free("content", key)) return false;
+    fields.put(media.url, "content", key);
+    if (video) fields.detail(output, path, "duration", "duration");
+    else dropFields(out, output, path, ["duration"], given);
+    dropFields(out, output, path, ["width", "height", "seed", "revisedPrompt"], given);
+    // The outputs are fields of `content`, so an output's own fields go there.
+    fields.rest(output, path, [], "content");
+    return true;
+  });
   mergeInto(body, given);
   out.extensions(ownWithout(task.extensions, VIDEOS, written), "", body);
   return { status: 200, body };

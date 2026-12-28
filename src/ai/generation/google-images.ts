@@ -44,7 +44,6 @@ import {
   listOfOne,
   mergeListOfOne,
   type OutputItem,
-  outputDefault,
   pathPart,
   put,
   type RequestField,
@@ -532,9 +531,7 @@ function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
     else if (output.type === "image") part = writeMediaPart(output.media);
     if (part === undefined) {
       // Videos, sounds, media it can't hold, and types it doesn't know are outputs it can't hold.
-      settleOutput(out, path, output, outputDefault(output), write, (raw) =>
-        placed.push({ index: undefined, part: raw }),
-      );
+      settleOutput(out, path, output, write, (raw) => placed.push({ index: undefined, part: raw }));
       return;
     }
     if (output.type === "image") {

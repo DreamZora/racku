@@ -43,13 +43,13 @@ import {
   Fields,
   fromRawBase64,
   type GenerationModule,
-  InputFields,
+  INPUTS,
   type InputItem,
+  ItemFields,
   joinExtensions,
   jsonBody,
   mediaOf,
-  type OutputItem,
-  outputDefault,
+  OUTPUTS,
   own,
   ownWithout,
   pathPart,
@@ -60,7 +60,6 @@ import {
   Statuses,
   segment,
   settleErrorType,
-  settleOutput,
   settleOutputKind,
   startStatus,
   statusOf,
@@ -600,7 +599,7 @@ function writeInputs(
   endpoint: Endpoint,
 ): boolean {
   const inputs = request.inputs ?? [];
-  const fields = new InputFields(out, inputs, body, given);
+  const fields = new ItemFields(out, INPUTS, inputs, body, given);
   let references = 0;
   const writable = inputs.filter((input) => textOf(input) !== undefined) as GenerationInput[];
   // flux-3.1-image takes one reference fewer beside a mask.
@@ -812,45 +811,29 @@ function readTask(http: AiHttpResponse): GenerationTask {
 }
 
 /**
- * Writes the outputs of a task into the `result` of a poll's answer, which holds the URL of one
- * image or video as `sample` when `holds`.
+ * Writes the outputs of a task that succeeded into the `result` of a poll's answer, which holds
+ * the URL of one image or video as `sample`.
  *
- * @returns The result, or `undefined` for none.
+ * @param given What the fallback gives for fields of the body.
  */
 function writeResult(
   task: GenerationTask,
   out: Output,
-  holds: boolean,
-): Record<string, unknown> | undefined {
-  let result: Record<string, unknown> | undefined;
-  // What the fallback gives for the outputs goes into the result last, as it does into the body.
-  const given: Record<string, unknown> = {};
-  let sampled = false;
-  const write = (output: OutputItem, at: string): void => {
-    if (holds && output.type === "vendor" && output.api === API && isRecord(output.value)) {
-      result ??= {};
-      mergeInto(result, output.value);
-      return;
-    }
-    const item = output as GenerationMediaOutput;
-    const media = item.type === "image" || item.type === "video" ? item.media : undefined;
-    const taken = sampled || given.sample !== undefined;
-    if (!holds || taken || media?.type !== "url") {
-      settleOutput(out, at, output, outputDefault(output), write, (raw) => mergeInto(given, raw));
-      return;
-    }
-    sampled = true;
-    result ??= {};
-    result.sample = media.url;
+  body: Record<string, unknown>,
+  given: Record<string, unknown>,
+): void {
+  // An output of BFL's own, and what the fallback gives for one, holds fields of the result.
+  const shape = (result: Record<string, unknown>) => ({ result });
+  const options = { shape, group: "result" };
+  const fields = new ItemFields(out, OUTPUTS, task.outputs, body, given, options);
+  fields.write((output, path) => {
+    const media = output.type === "image" || output.type === "video" ? output.media : undefined;
+    if (media?.type !== "url" || !fields.free("result", "sample")) return false;
+    fields.put(media.url, "result", "sample");
     const details = ["seed", "width", "height", "duration", "revisedPrompt"] as const;
-    dropFields(out, item, at, details, given);
-    joinExtensions(out, item.extensions, at, result, given);
-  };
-  for (const [index, output] of (task.outputs ?? []).entries()) write(output, `outputs[${index}]`);
-  if (Object.keys(given).length === 0) return result;
-  result ??= {};
-  mergeInto(result, given);
-  return result;
+    fields.rest(output, path, details, "result");
+    return true;
+  });
 }
 
 /** The status of a failed task, by the type of its error; the vendor's own value if it fits. */
@@ -901,7 +884,14 @@ function writeGet(
     value = settleErrorType(out, task.error?.type, statusOfType, typeOf, given);
   }
   put(body, ["status"], value);
-  body.result = writeResult(task, out, status === "succeeded") ?? null;
+  body.result = null;
+  if (status === "succeeded") writeResult(task, out, body, given);
+  else {
+    // Only a fallback gives the task a result.
+    const result: Record<string, unknown> = {};
+    unheldOutputs(out, task.outputs, result);
+    if (Object.keys(result).length > 0) mergeInto(given, { result });
+  }
   body.progress = task.progress ?? null;
   body.details = null;
   body.preview = null;

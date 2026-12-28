@@ -41,12 +41,12 @@ import {
   formatSize,
   fromIso,
   type GenerationModule,
-  InputFields,
+  INPUTS,
   type InputItem,
+  ItemFields,
   jsonBody,
   mediaOf,
   type OutputItem,
-  outputDefault,
   own,
   ownWithout,
   parseSize,
@@ -366,7 +366,7 @@ function writeInputs(
   // The model's family names the field of the source and the shape of reference videos, which
   // the other families' schemas refuse.
   const family = familyOf(given.model ?? body.model);
-  const fields = new InputFields(out, inputs, body, given);
+  const fields = new ItemFields(out, INPUTS, inputs, body, given);
   fields.write((input, path) => {
     const uri = writeUri(input.media);
     if (uri === undefined) return false;
@@ -507,7 +507,7 @@ function writeOutputs(
     // Runway answers with URLs of videos.
     const video = output as GenerationMediaOutput;
     if (video.type !== "video" || video.media.type !== "url") {
-      settleOutput(out, path, output, outputDefault(output), write, written);
+      settleOutput(out, path, output, write, written);
       return;
     }
     const details = ["width", "height", "duration", "seed", "revisedPrompt"] as const;

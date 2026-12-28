@@ -39,10 +39,10 @@ import {
   Fields,
   fromRawBase64,
   type GenerationModule,
-  InputFields,
+  INPUTS,
+  ItemFields,
   joinExtensions,
-  type OutputItem,
-  outputDefault,
+  OUTPUTS,
   own,
   ownWithout,
   pathPart,
@@ -50,7 +50,6 @@ import {
   type RequestField,
   Statuses,
   segment,
-  settleOutput,
   settleOutputKind,
   sniff,
   statusOf,
@@ -295,7 +294,7 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const files: AiHttpPart[] = [];
   const used = new Set<string>();
   // The inputs of the form are files, and Stability's own ones hold text fields.
-  new InputFields(out, request.inputs, extra, given).write((input, path) => {
+  new ItemFields(out, INPUTS, request.inputs, extra, given).write((input, path) => {
     const media = input.media;
     const held = own(input.extensions, API);
     const usual = PARTS.get(input.role);
@@ -480,35 +479,28 @@ function writeOutputs(
   given: Record<string, unknown>,
   stale: (key: string, value: unknown) => boolean,
 ): void {
-  let written = false;
-  let result: Record<string, unknown> = {};
-  const write = (output: OutputItem, at: string): void => {
-    if (output.type === "vendor" && output.api === API && isRecord(output.value)) {
-      mergeInto(result, output.value);
-      return;
-    }
-    const image = output as GenerationMediaOutput;
-    const taken = written || given.image !== undefined;
-    if (image.type !== "image" || image.media.type !== "data" || taken) {
-      settleOutput(out, at, output, outputDefault(output), write, (raw) => mergeInto(given, raw));
-      return;
-    }
-    written = true;
-    result.image = image.media.data.toBase64();
-    if (image.seed !== undefined) result.seed = image.seed;
-    dropFields(out, image, at, ["width", "height", "duration", "revisedPrompt"], given);
-    joinExtensions(out, fresh(image.extensions, stale), at, result, given);
+  const write = (outputs: GenerationTask["outputs"]): Record<string, unknown> => {
+    const result: Record<string, unknown> = {};
+    const fields = new ItemFields(out, OUTPUTS, outputs, result, given);
+    fields.write((image, path) => {
+      const { type, media, extensions } = image;
+      if (type !== "image" || media.type !== "data" || !fields.free("image")) return false;
+      fields.put(media.data.toBase64(), "image");
+      fields.detail(image, path, "seed", "seed");
+      const kept = { ...image, extensions: fresh(extensions, stale) };
+      fields.rest(kept, path, ["width", "height", "duration", "revisedPrompt"]);
+      return true;
+    });
+    return result;
   };
-  for (const [index, output] of (task.outputs ?? []).entries()) write(output, `outputs[${index}]`);
+  let result = write(task.outputs);
   const images = [result.image, given.image, own(task.extensions, API).image];
   if (images.every((image) => image === undefined)) {
     required(out, "outputs", given, (value) => {
       const what = "the fallback's replacement for outputs";
-      const { outputs = [] } = check(GenerationTaskSchema, { outputs: value }, what);
       // They take the place of the whole list, the vendor's own ones included.
-      result = {};
-      for (const [index, output] of outputs.entries()) write(output, `outputs[${index}]`);
-      return written;
+      result = write(check(GenerationTaskSchema, { outputs: value }, what).outputs);
+      return result.image !== undefined;
     });
   }
   mergeInto(body, result);

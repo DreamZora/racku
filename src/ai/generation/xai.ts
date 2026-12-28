@@ -34,7 +34,6 @@ import type {
 } from "./form.ts";
 import {
   answerBody,
-  at,
   checkAnswer,
   dropFields,
   endStart,
@@ -42,12 +41,13 @@ import {
   fileOf,
   fromRawBase64,
   type GenerationModule,
-  InputFields,
+  INPUTS,
   type InputItem,
+  ItemFields,
   jsonBody,
   mediaOf,
+  OUTPUTS,
   type OutputItem,
-  outputDefault,
   own,
   ownWithout,
   put,
@@ -59,6 +59,7 @@ import {
   settleErrorType,
   settleOutput,
   settleOutputKind,
+  settleRest,
   startStatus,
   statusOf,
   typeOfStatus,
@@ -254,7 +255,7 @@ function writeImagesRequest(request: GenerationRequest, out: Output): AiHttpRequ
     return { ...others, images: [image, ...images] };
   };
   const held: Record<string, unknown> = {};
-  const fields = new InputFields(out, request.inputs, held, given, { shape: asList });
+  const fields = new ItemFields(out, INPUTS, request.inputs, held, given, { shape: asList });
   fields.write((input, path) => {
     const fits = input.type === "image" && input.role === "reference" && fields.joins("images");
     const ref = fits ? writeMedia(input.media) : undefined;
@@ -385,7 +386,7 @@ function writeVideosRequest(request: GenerationRequest, out: Output): AiHttpRequ
   // extension, and decides the inputs and the fields that it takes.
   const inputs = request.inputs ?? [];
   const sourced = request.operation === "extend" ? VIDEO_EXTENSIONS : VIDEO_EDITS;
-  const fields = new InputFields(out, inputs, extra, given);
+  const fields = new ItemFields(out, INPUTS, inputs, extra, given);
   let source = inputs.some(isSource);
   const endpointOf = () => (source || !fields.free("video") ? sourced : VIDEO_GENERATIONS);
   let placed = false;
@@ -502,17 +503,20 @@ function defaultCode(type: AiErrorType | undefined): string {
  * Writes a task's `error`, `{ code, message }`; its parameter and HTTP status have no field.
  *
  * @param status The vendor's status of the task, of which `expired` says the error's type.
+ * @param given What a fallback gives for fields of the answer, which goes into it last.
  */
-function writeTaskError(error: AiError, status: unknown, out: Output): Record<string, unknown> {
-  const given: Record<string, unknown> = {};
+function writeTaskError(
+  error: AiError,
+  status: unknown,
+  out: Output,
+  given: Record<string, unknown>,
+): Record<string, unknown> {
+  const raw: Record<string, unknown> = {};
   const codeOf = (type: AiErrorType | undefined) => error.code ?? defaultCode(type);
   const typeOf = (code = "") => (status === "expired" ? "timeout" : ERROR_TYPES.get(code));
-  const code = settleErrorType(out, error.type, codeOf, typeOf, given);
-  const body: Record<string, unknown> = { code, message: error.message };
-  dropFields(out, error, "error", ["param", "status"], given);
-  mergeInto(body, given);
-  out.extensions(error.extensions, "error", body);
-  return body;
+  const code = settleErrorType(out, error.type, codeOf, typeOf, raw);
+  settleRest(out, error, "error", ["param", "status"], given, raw);
+  return { code, message: error.message };
 }
 
 function readUsage(fields: Fields, task: GenerationTask, api: string): void {
@@ -530,14 +534,19 @@ function readUsage(fields: Fields, task: GenerationTask, api: string): void {
   extend(task.usage, api, inner.rest());
 }
 
-function writeUsage(task: GenerationTask, out: Output, body: Record<string, unknown>): void {
+function writeUsage(
+  task: GenerationTask,
+  out: Output,
+  body: Record<string, unknown>,
+  given: Record<string, unknown>,
+): void {
   if (task.usage === undefined) return;
   const usage: Record<string, unknown> = {};
   if (task.usage.inputTokens !== undefined) usage.input_tokens = task.usage.inputTokens;
   if (task.usage.outputTokens !== undefined) usage.output_tokens = task.usage.outputTokens;
   if (task.usage.totalTokens !== undefined) usage.total_tokens = task.usage.totalTokens;
-  out.extensions(task.usage.extensions, "usage", usage);
   body.usage = usage;
+  settleRest(out, task.usage, "usage", [], given);
 }
 
 /**
@@ -708,7 +717,7 @@ function writeImagesTask(
           : { url: media.url, mime_type: media.mediaType };
     }
     if (item === undefined) {
-      settleOutput(out, path, output, outputDefault(output, IMAGES), write, data);
+      settleOutput(out, path, output, write, data);
       return;
     }
     const details = ["width", "height", "duration", "seed", "revisedPrompt"] as const;
@@ -723,10 +732,10 @@ function writeImagesTask(
   const written = ["status"];
   if (atOnce) dropFields(out, task, "", ["error"], given);
   else if (task.error !== undefined && !impliedError(task.error, body.status)) {
-    body.error = writeTaskError(task.error, body.status, out);
+    body.error = writeTaskError(task.error, body.status, out, given);
     written.push("error");
   }
-  writeUsage(task, out, body);
+  writeUsage(task, out, body, given);
   dropFields(out, task, "", ["model", "progress", "createdAt", "updatedAt"], given);
   mergeInto(body, given);
   // xAI answers a poll of a task that hasn't ended with 202.
@@ -821,39 +830,27 @@ function writeVideosTask(
   if (task.progress !== undefined) body.progress = Math.round(task.progress * 100);
   if (task.model !== undefined) body.model = task.model;
 
-  let video: Record<string, unknown> | undefined;
-  const write = (output: OutputItem, path: string): void => {
-    if (output.type === "vendor" && output.api === VIDEOS && isRecord(output.value)) {
-      mergeInto(body, output.value);
-      return;
-    }
-    const known = output as GenerationMediaOutput;
-    const taken = video !== undefined || at(given, ["video", "url"]) !== undefined;
-    const media = known.type === "video" && !taken ? known.media : undefined;
-    if (media?.type !== "url") {
-      const otherwise = outputDefault(output, VIDEOS);
-      settleOutput(out, path, output, otherwise, write, (raw) => mergeInto(given, raw));
-      return;
-    }
-    // A video that is there passed xAI's moderation; a withheld one keeps its false.
-    const item: Record<string, unknown> = { url: media.url };
-    if (known.duration !== undefined) item.duration = known.duration;
-    item.respect_moderation = true;
-    dropFields(out, known, path, ["width", "height", "seed", "revisedPrompt"], item);
-    out.extensions(known.extensions, path, item);
-    video = item;
-  };
-  for (const [index, output] of (task.outputs ?? []).entries()) write(output, `outputs[${index}]`);
-  if (video !== undefined) body.video = video;
-
   // The fields that the writer writes itself, which a stale extension mustn't replace.
   const written = ["status"];
   if (task.error !== undefined && !impliedError(task.error, body.status)) {
-    body.error = writeTaskError(task.error, body.status, out);
+    body.error = writeTaskError(task.error, body.status, out, given);
     written.push("error");
   }
-  writeUsage(task, out, body);
+  writeUsage(task, out, body, given);
   dropFields(out, task, "", ["createdAt", "updatedAt"], given);
+
+  const fields = new ItemFields(out, OUTPUTS, task.outputs, body, given, { group: "video" });
+  fields.write((output, path) => {
+    const { type, media } = output;
+    if (type !== "video" || media.type !== "url" || !fields.free("video", "url")) return false;
+    fields.put(media.url, "video", "url");
+    fields.detail(output, path, "duration", "video", "duration");
+    // A video that is there passed xAI's moderation; a withheld one keeps its false.
+    const passed = "respect_moderation";
+    if (fields.free("video", passed)) fields.put(true, "video", passed);
+    fields.rest(output, path, ["width", "height", "seed", "revisedPrompt"], "video");
+    return true;
+  });
   mergeInto(body, given);
   out.extensions(ownWithout(task.extensions, VIDEOS, written), "", body);
   return { status: 200, body };

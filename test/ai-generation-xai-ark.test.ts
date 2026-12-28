@@ -1009,11 +1009,11 @@ describe("xAI's videos, xai.videos", () => {
     expect(code).toBe("AI_UNMAPPED");
     expect(items).toEqual([
       "field id drop",
+      "field createdAt drop",
       "item outputs[1] fail",
       "item outputs[2] fail",
       "item outputs[3] fail",
       "item outputs[4] drop",
-      "field createdAt drop",
     ]);
     expect(codeOf(() => asPoll(API, { status: "cancelled" }))).toBe("AI_UNMAPPED");
     expect(codeOf(() => asPoll(API, {}))).toBe("AI_UNMAPPED");
@@ -1770,14 +1770,14 @@ describe("Seedance, ark.videos", () => {
     );
     expect(code).toBe("AI_UNMAPPED");
     expect(items).toEqual([
+      "field usage.inputTokens drop",
+      "field progress drop",
       "field outputs[0].width drop",
       "field outputs[0].height drop",
       "item outputs[1] fail",
       "item outputs[2] fail",
       "item outputs[3] fail",
       "item outputs[4] drop",
-      "field usage.inputTokens drop",
-      "field progress drop",
     ]);
   });
 });
