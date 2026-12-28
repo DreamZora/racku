@@ -996,7 +996,7 @@ describe("a hot swap whose listeners wait for a thread to end", () => {
         void fetch(`http://127.0.0.1:${port}/jam`).catch(() => undefined);
         await waitFor(() => rec.logs.some((entry) => /watchdog/.test(entry.message)));
         if (ends) {
-          // Until the new instance has activated, and waits for the port.
+          // Until the new instance has tested itself, and waits for the port.
           await Bun.sleep(3_000 - (performance.now() - since));
           expect(await pipe.release()).toBe(true);
         }

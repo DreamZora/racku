@@ -10,7 +10,7 @@ A running rack reports what it does in five ways: `status()`, `metrics()`, `hist
 |---|---|
 | `name`, `model` | The device's name and model. |
 | `u`, `height` | Its lowest slot, and how many U it takes. |
-| `state` | `"online"`, `"swapping"`, `"degraded"`, `"resetting"`, or `"faulted"`. |
+| `state` | `"online"`, `"swapping"`, `"degraded"`, `"resetting"`, or `"faulted"`. It is `"swapping"` while an operation replaces the device, also once the old instance is gone, until the new one serves or the operation fails. |
 | `firmware` | The firmware hash of the installed instance, or `null` while none is installed. |
 | `knownGood` | The hash of the firmware the device falls back to, as [Fallback](../guides/updates.md#fallback) describes. |
 | `probationUntil` | While the installed instance is on probation, when probation ends, a millisecond timestamp. |
@@ -110,6 +110,7 @@ The history keeps at most `historyLimit` records, an [option of the rack](../gui
 | `time` | When the rack emitted the event, a millisecond timestamp. A log entry keeps its own `time`. |
 | `cut` | `true` for a record that was cut, as below, or whose error was, or for a device's log entry whose data the rack cut, as [The log](#the-log) describes; absent otherwise. |
 
+- A `fault` event's `reset` is `true` when the device comes back by itself: the rack starts it again, or the operation that is replacing it goes on with the new instance. It is `false` when the device stays `faulted`, and for a thread or a process that is stuck.
 - With `after`, it lists the records whose `seq` is greater; without it, every record the rack keeps. `after` is a whole number, 0 or more, and another value fails with `RACK_INVALID_INPUT`.
 - It answers at once, not with a promise, and still answers after `stop()`.
 - The rack keeps the last 1 000 records, in memory: a new one beyond them drops the oldest. A restart of the rack starts the feed empty, from `seq` 1, as it does the history.
@@ -144,7 +145,7 @@ The errors that the rack builds around a device's text hold at most 16 384 chara
 - the error of a device file that fails to load or boot, `<file>: <message>`, whose `data.cause.message` keeps the whole message too, and the error of one that fails to describe, which keeps no whole copy;
 - a crash's error, `<device>: instance exited with code <n>: <text>`, which holds Bun's report of the uncaught error;
 - a watchdog's bite, whose message holds the watchdog's name cut so, while its `data.watchdog` and `status()` hold the name whole;
-- `<device>: the old instance did not activate again: <message>`, and `did not listen again`, with which the slot faults after a failed hot swap;
+- `<device>: the old instance did not activate again: <message>`, and `did not listen again`, with which the rack ends an old instance after a failed hot swap;
 - a refusal of an address that `ctx.serve` asks for, whose message and `data.listener` hold the host name cut so, with the port.
 
 The log line of a failed operation, `<action> of <device> failed: <message>`, holds up to 16 384 characters of the message, so a build failure of tens of errors shows whole in the log as the rack prints it.
@@ -196,6 +197,8 @@ The rack's entries that a program or an operator may look for:
 | `<device> swapped` | info | A hot swap installed a new instance of the device. | |
 | `<device> crashed: <detail>` | error | A device crashed. | |
 | `<device> resetting` | warn | The rack starts a device again after a crash or a watchdog bite, or since its old firmware didn't start after a cold swap, a restart, or a group replacement that failed. | |
+| `<device>: the old instance <reason>` | error | In a hot swap, the old instance `did not answer deactivate within <n> ms`, `did not confirm within <n> ms that its listeners stopped`, or `stopped answering in the state handover`, or, after a swap that failed, `did not activate again: <message>` or `did not listen again: <message>`. The rack ends it, as [The swap sequence](../guides/updates.md#the-swap-sequence) describes. A `fault` event says the same. | `firmware` |
+| `<device>: the new instance starts without the old one's state` | warn | The old instance hung or crashed before it had given its `snapshot`, and a hot swap, a cold swap, or a group replacement goes on with the new one, whose firmware would have restored it. | |
 | `<device> waits for <devices> before it starts again` | warn | A device that is down couldn't start while these devices, which it uses, were down too, so its next start waits for them, as [Crashes](../guides/faults.md#crashes) describes. During a reload, they can also be devices that run, and that are still to get the port that this one is to use. Once for each wait, and again when one of them is added. | |
 | `<device> waits for its old instance to end before it starts again` | warn | A device whose new instance crashed right after its hot swap stays down until the old one has ended, as [Crashes](../guides/faults.md#crashes) describes: it couldn't start beside that one, or crashed again, declares `swap: "cold"`, or falls back after an update that changed a contract between devices. | |
 | `<device> crashed on probation; falling back to its known-good firmware` | warn | A device crashed, or a watchdog bit, on probation, as [Fallback](../guides/updates.md#fallback) describes. | `from` and `to`, the hashes of its firmware, and `with`, the names of the devices that go back with it, when there are any |

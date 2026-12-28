@@ -14,6 +14,7 @@
  * @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
  * @decision .agents/decisions/261116_024226-backplane-links.md#faults-and-resets
  * @decision .agents/decisions/261117_062959-watchdog.md#feeding-and-checking
+ * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-the-watchdogs-watch
  * @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#observation
  * @decision .agents/decisions/261210_222347-long-timeouts.md#where-the-rack-uses-it
@@ -62,6 +63,7 @@ import {
   type MemberInfo,
   type Reservation,
   type ReserveAsk,
+  SHARED_HOOKS,
   SHARED_LENGTH,
   SHARED_LISTENERS,
   SHARED_LOOP,
@@ -243,8 +245,12 @@ export class Instance {
   #loopTimeout = 0;
   /** Watchdogs by the index of their feed counter, in the order they were armed. */
   readonly #watchdogs = new Map<number, WatchdogState>();
-  /** The watchdogs are checked: the instance is active. */
+  /** The watchdogs are checked: the instance has been active, and hasn't ended. */
   #watching = false;
+  /** How many hooks the rack has asked the instance for, of every kind. */
+  #hooks = 0;
+  /** Which of them the instance still has to answer. */
+  #unanswered: number | undefined;
   /** Settles when the Worker's thread has stopped, which can come later than {@link dead}. */
   readonly #closed = Promise.withResolvers<void>();
   readonly #host: InstanceHost;
@@ -471,8 +477,10 @@ export class Instance {
   }
 
   /**
-   * Runs a lifecycle hook in the Worker. The watchdogs are checked from the end of `activate` to
-   * the start of `deactivate`.
+   * Runs a lifecycle hook in the Worker. The watchdogs are checked from the end of the first
+   * `activate` until the instance ends, but for the time in which a hook runs that the instance has
+   * begun, which `timeout` bounds. So one that hangs is bitten also while it is asked for a hook,
+   * and one whose hook blocks its thread for longer than a watchdog's timeout isn't.
    *
    * @returns The hook's result (the state, for `snapshot`).
    * @throws RackError `RACK_HOOK_FAILED` when the hook fails, times out, or the instance dies.
@@ -482,8 +490,8 @@ export class Instance {
     timeout: number,
     extra: { state?: unknown; from?: string; listeners?: InheritedListener[] } = {},
   ): Promise<unknown> {
-    // @decision .agents/decisions/261117_062959-watchdog.md#two-kinds-of-watchdog
-    if (hook === "deactivate") this.#unwatch();
+    // @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-the-watchdogs-watch
+    this.#unanswered = ++this.#hooks;
     try {
       const value = await this.request({ op: "hook", hook, ...extra }, timeout, hook);
       if (hook === "activate") this.#watch();
@@ -500,6 +508,8 @@ export class Instance {
         hook,
         cause: { code: cause.code, message: cause.message },
       });
+    } finally {
+      this.#unanswered = undefined;
     }
   }
 
@@ -910,10 +920,29 @@ export class Instance {
       watchdog.fedAt = Date.now();
       return;
     }
+    if (this.#runsHook()) {
+      watchdog.missed = 0;
+      return;
+    }
     watchdog.missed++;
     if (watchdog.missed < CHECKS_PER_TIMEOUT) return;
     this.#unwatch();
     this.#host.onBite(this, watchdog.name, watchdog.timeout);
+  }
+
+  /**
+   * Whether a hook runs that the instance has begun, and not only one that waits behind what blocks
+   * its event loop. The instance takes them in the order in which the rack asks for them, and a
+   * `chassis` child's count comes up to 100 ms late, so only the number of the hook tells that that
+   * one has begun, and not that the count has moved. A hook that never reached the host, such as one
+   * whose state a chassis relay refuses, would leave the two numbers apart; the rack ends every
+   * instance with such a one.
+   *
+   * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-the-watchdogs-watch
+   */
+  #runsHook(): boolean {
+    if (this.#unanswered === undefined) return false;
+    return Atomics.load(this.#gauge, SHARED_HOOKS) >= this.#unanswered;
   }
 
   #exit(detail: string): void {

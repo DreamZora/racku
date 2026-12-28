@@ -23,6 +23,7 @@
  * @decision .agents/decisions/261117_185131-ending-instances.md#ending-an-instance
  * @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
  * @decision .agents/decisions/261117_185131-ending-instances.md#failed-hot-swaps
+ * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-the-swap-does-then
  * @decision .agents/decisions/261117_185225-outside-call-metrics.md#decision
  * @decision .agents/decisions/261120_011627-single-executables.md
  * @decision .agents/decisions/261124_055114-rack-dashboard.md#the-rack-keeps-its-recent-events
@@ -1060,12 +1061,12 @@ class Rack implements InstanceHost {
       this.#log("info", "listener closed", { url }, instance.slot);
     }
     const message = `${instance.slot}: instance ${detail}`;
-    this.#backplane.disconnect(
-      instance,
-      deliberate ? "RACK_LINK_DOWN" : "RACK_DEVICE_FAULT",
-      message,
-    );
-    if (deliberate) return;
+    if (deliberate) {
+      this.#backplane.disconnect(instance, "RACK_LINK_DOWN", message);
+      return;
+    }
+    const slot = this.#slotOf(instance);
+    this.#takeOut(slot, instance, message);
     // The rack waits for what ends after the crash, as for the thread of an instance that it ends,
     // before the device starts again: a chassis child's process group, which its bridge reports
     // after the exit. A sled Worker's thread has stopped already.
@@ -1089,10 +1090,7 @@ class Rack implements InstanceHost {
       }
       return;
     }
-    const slot = this.#slots.get(instance.slot);
-    if (this.#phase !== "running" || slot === undefined || slot.installed !== instance) return;
-    fill(slot, null);
-    instance.active = false;
+    if (slot === undefined) return;
     this.#crashed(slot, instance, reportedOf(new RackError("RACK_DEVICE_FAULT", message)));
   }
 
@@ -1113,8 +1111,8 @@ class Rack implements InstanceHost {
     const message = `${instance.slot}: watchdog "${cutMessage(name)}" was not fed for ${timeout} ms`;
     const bite = new RackError("RACK_DEVICE_FAULT", message, { watchdog: name, timeout });
     this.#log("error", message, { firmware: instance.firmware.hash });
-    // Fail the calls in flight with the code of a crash before the exit reports the rest.
-    this.#backplane.disconnect(instance, "RACK_DEVICE_FAULT", message);
+    const slot = this.#slotOf(instance);
+    this.#takeOut(slot, instance, message);
     const stopped = this.#end(instance, instance.slot);
     if (this.#phase === "starting") {
       if (this.#slots.get(instance.slot)?.hotplug) {
@@ -1124,11 +1122,8 @@ class Rack implements InstanceHost {
       this.#startFault ??= bite;
       return;
     }
+    if (slot === undefined) return;
     const error = reportedOf(bite);
-    const slot = this.#slots.get(instance.slot);
-    if (this.#phase !== "running" || slot === undefined || slot.installed !== instance) return;
-    fill(slot, null);
-    instance.active = false;
     if (slot.busy) {
       // A running swap installs its new instance, or resets the slot when it fails.
       this.#crashed(slot, instance, error);
@@ -1166,6 +1161,34 @@ class Rack implements InstanceHost {
         `${slot.name} faulted: its Worker did not stop within ${this.#hookTimeout} ms of the watchdog, so its thread is stuck in native code. A swap or a restart brings the device back once the thread stops; only a restart of the rack reclaims a thread that never stops.`,
       );
     });
+  }
+
+  /** The slot that an instance serves in, while the rack runs. */
+  #slotOf(instance: Instance): Slot | undefined {
+    const slot = this.#slots.get(instance.slot);
+    return this.#phase === "running" && slot?.installed === instance ? slot : undefined;
+  }
+
+  /**
+   * Takes an instance that has crashed, or that the rack ends as after a crash, out of its slot, and
+   * fails its calls in flight with the code of a crash, before its exit reports the rest. While an
+   * operation replaces the device, the calls and the events that come from now on wait for the next
+   * instance, or until the operation has failed.
+   *
+   * That hold goes out before the links go: a device can call again as soon as its call has failed,
+   * and one whose events the instance heard keeps none for it without a link or a hold.
+   *
+   * @param slot The slot that it serves in, if any: it can end before it is installed, or once
+   *   another instance has replaced it.
+   * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#calls-and-events-once-the-old-instance-is-gone
+   */
+  #takeOut(slot: Slot | undefined, instance: Instance, message: string): void {
+    if (slot !== undefined) {
+      fill(slot, null);
+      instance.active = false;
+      if (slot.state === "swapping") void this.#backplane.hold(slot);
+    }
+    this.#backplane.disconnect(instance, "RACK_DEVICE_FAULT", message);
   }
 
   /**
@@ -4422,8 +4445,10 @@ class Rack implements InstanceHost {
       for (const { slot } of ordered) {
         const was = before.get(slot) as SlotRecord;
         if (slot.installed !== null) slot.state = "degraded";
-        else if (!was.running) slot.state = was.state;
+        else slot.state = was.running ? "resetting" : was.state;
       }
+      const held = ordered.filter(({ slot }) => slot.held);
+      await Promise.all(held.map(({ slot }) => this.#backplane.release(slot)));
       throw giveUp(asRackError(error));
     }
     // Requests are break-before-make here: the old instances stop before the new ones start.
@@ -4438,8 +4463,11 @@ class Rack implements InstanceHost {
         if (own !== undefined) crashes.set(name, own);
       }
       this.#keepGoodRun(m.slot);
-      const restores = ((neos.get(m.slot) as Instance).fru as Fru).restore;
-      const saved = await this.#stopForReplacement(m.slot, restores && !fresh.has(m.slot.name));
+      const { restore } = (neos.get(m.slot) as Instance).fru as Fru;
+      // One that was down before had no state left to hand over.
+      const { running } = before.get(m.slot) as SlotRecord;
+      const takes = restore && running && !fresh.has(name);
+      const saved = await this.#stopForReplacement(m.slot, takes);
       if (saved !== undefined) states.set(m.slot, saved);
     }
     const started: Member[] = [];
@@ -4540,6 +4568,8 @@ class Rack implements InstanceHost {
    * slot stays held, without an instance, until the next one is installed. When the instance's
    * thread doesn't stop, the rack records it as stuck.
    *
+   * @param takeSnapshot The next instance takes the state of the one that ran as the replacement
+   *   began, which the log lacks when that one ended before it could give it.
    * @returns The snapshot and the firmware it came from, when one was taken.
    */
   async #stopForReplacement(
@@ -4549,6 +4579,7 @@ class Rack implements InstanceHost {
     const old = slot.installed;
     const markers = await this.#backplane.hold(slot);
     if (old === null) {
+      if (takeSnapshot && slot.fru.snapshot) this.#startsWithoutState(slot.name);
       // A watchdog can have bitten it while the new one booted, and its thread still be ending.
       // @decision .agents/decisions/261117_185131-ending-instances.md#stuck-threads
       await this.#stopping(slot.name);
@@ -4765,9 +4796,16 @@ class Rack implements InstanceHost {
    * Runs the swap sequence: standby instance, compatibility check, `powerOn` and `selfTest`,
    * handover, one-step switch, and retirement of the old instance; rolls back on failure.
    *
+   * An old instance that ends before the switch, or that the rack ends since it doesn't answer,
+   * leaves nothing to go back to, so the swap goes on without it, and the device's calls wait for
+   * the new instance from then on. The thread of the old one ends before the new one activates, but
+   * one that is stuck keeps only a new instance out that hasn't powered on yet, or that has to
+   * listen alone on a port which the thread still has.
+   *
    * The slot takes the form and the configuration of the new instance only when that is
    * installed, so a swap that fails leaves the old instance serving, and its resets, with its own.
    *
+   * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-the-swap-does-then
    * @decision .agents/decisions/261211_025602-chassis-details.md#a-change-of-form
    */
   async #swapSlot({ slot, firmware, source, form, config, staysWired }: Member): Promise<void> {
@@ -4785,14 +4823,11 @@ class Rack implements InstanceHost {
     slot.state = "swapping";
     let neo: Instance | undefined;
     let deactivating = false;
-    let deactivated = false;
-    let held = false;
     let markers: Marker[] = [];
     /** The listeners' switch: what the new instance bound and the old one stopped. */
     let handover: { bound: string[]; stopped: string[] } | undefined;
-    /** The old instance stopped listening, or was asked to and didn't confirm. */
+    /** The old instance stopped listening. */
     let switched = false;
-    let unconfirmed = false;
     /**
      * Waits until an old instance that has died meanwhile, as by a watchdog's bite, holds its ports
      * no more, which it does until its thread has stopped.
@@ -4801,7 +4836,9 @@ class Rack implements InstanceHost {
      */
     const untilGone = async () => {
       if (!old?.dead || (await this.#end(old, slot.name))) return;
-      const stuck = this.#stuckDevice(slot.name) as Stuck;
+      const stuck = this.#stuckDevice(slot.name);
+      // It can have stopped since the rack found it stuck.
+      if (stuck === undefined) return;
       throw new RackError("RACK_SWAP_REJECTED", this.#stuckMessage(slot.name, stuck));
     };
     /**
@@ -4818,13 +4855,10 @@ class Rack implements InstanceHost {
         const confirmed = await this.#unlisten(old, 1012, { again: true });
         switched = true;
         if (confirmed === undefined) {
-          unconfirmed = true;
-          throw new RackError(
-            "RACK_SWAP_REJECTED",
-            `${slot.name}: the old instance did not confirm within ${this.#hookTimeout} ms that its listeners stopped`,
-          );
+          const why = `did not confirm within ${this.#hookTimeout} ms that its listeners stopped`;
+          this.#lose(slot, old, why);
         }
-        stopped = confirmed;
+        stopped = confirmed ?? [];
       }
       if (silent(next)) await untilGone();
       bound.push(...(await this.#listen(next, true)));
@@ -4841,7 +4875,7 @@ class Rack implements InstanceHost {
       this.#checkFit(wired);
       // A standby instance can call its needs from powerOn on; events reach it once installed.
       await this.#backplane.connect(neo);
-      // It checks the ports at which no instance of the device listens.
+      // powerOn checks the ports at which no instance of the device listens.
       await untilGone();
       await this.#powerOnHook(neo);
       neo.poweredOn = true;
@@ -4849,34 +4883,36 @@ class Rack implements InstanceHost {
       // Background tasks are break-before-make: the old ones stop before the new ones start.
       if (old !== null && !old.dead) {
         deactivating = true;
-        await old.hook("deactivate", this.#hookTimeout);
-        old.active = false;
-        deactivated = true;
+        try {
+          await old.hook("deactivate", this.#hookTimeout);
+          old.active = false;
+        } catch (error) {
+          if (timedOut(error)) {
+            this.#lose(slot, old, `did not answer deactivate within ${this.#hookTimeout} ms`);
+          }
+          if (!old.dead) throw error;
+        }
       }
-      if (old !== null && !old.dead && old.fru?.snapshot && fru.restore) {
-        markers = await this.#backplane.hold(slot);
-        held = true;
+      const handsOver = old?.fru?.snapshot === true && fru.restore;
+      if (old !== null && (handsOver || old.dead)) {
         // The old instance stops taking requests before it drains, so every request during the
         // handover waits for the new instance and sees the restored state.
+        markers = await this.#backplane.hold(slot);
         await switchListeners(neo);
-        if (!(await this.#backplane.drain(old, markers, this.#drainTimeout))) {
-          throw new RackError(
-            "RACK_SWAP_REJECTED",
-            `${slot.name}: in-flight calls and waiting events did not finish within ${this.#drainTimeout} ms of the state handover`,
-          );
-        }
-        const state = await old.hook("snapshot", this.#hookTimeout);
-        await neo.hook("restore", this.#hookTimeout, { state, from: old.firmware.hash });
       }
+      if (old !== null && handsOver) {
+        const saved = await this.#takeState(slot, old, markers);
+        if (saved === undefined) this.#startsWithoutState(slot.name);
+        else await neo.hook("restore", this.#hookTimeout, saved);
+      }
+      // What an old instance that is gone still holds, it holds until its thread ends.
+      if (old?.dead) await this.#end(old, slot.name);
       await neo.hook("activate", this.#hookTimeout);
       neo.active = true;
       this.#requireRunning();
       // Every switch is held first, so two instances of the slot never both receive new calls.
       // @decision .agents/decisions/261116_024226-backplane-links.md#wiring-and-routing
-      if (!held) {
-        markers = await this.#backplane.hold(slot);
-        held = true;
-      }
+      markers = await this.#backplane.hold(slot);
       if (handover === undefined) await switchListeners(neo);
       // The new instance may have exited while the hold waited; it must not be installed then.
       if (neo.dead) {
@@ -4891,27 +4927,18 @@ class Rack implements InstanceHost {
       // ports, then the new one answers the requests it held with 503. Those of the old
       // instance's listeners that can't bind beside the new one's wait until these have stopped.
       // @decision .agents/decisions/261226_221627-listener-handover.md#the-way-back
-      let lost: RackError | undefined;
       const listenAgain = async (beside?: Instance) => {
-        if (!switched || lost !== undefined || old === null) return;
+        if (!switched || old === null || old.dead) return;
         try {
           await this.#listen(old, true, beside);
         } catch (relisten) {
           // What can't bind beside the new instance's listeners tries again once those are gone.
           if (beside !== undefined) return;
           // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
-          lost = new RackError(
-            "RACK_DEVICE_FAULT",
-            `${slot.name}: the old instance did not listen again: ${cutMessage(asRackError(relisten).message)}`,
-          );
+          const why = cutMessage(asRackError(relisten).message);
+          this.#lose(slot, old, `did not listen again: ${why}`);
         }
       };
-      if (unconfirmed && old !== null) {
-        lost = new RackError(
-          "RACK_DEVICE_FAULT",
-          `${slot.name}: the old instance did not confirm within ${this.#hookTimeout} ms that its listeners stopped`,
-        );
-      }
       if (neo !== undefined) await listenAgain(neo);
       // One that blocks its thread doesn't answer, and clients wait meanwhile.
       const within = Math.min(LAST_ANSWERS_MS, this.#hookTimeout);
@@ -4928,48 +4955,27 @@ class Rack implements InstanceHost {
         await listenAgain();
       }
       const failure = asRackError(error);
-      // An old instance that began to deactivate activates again, which also has its watchdogs
-      // watch it again. One that didn't answer deactivate, or doesn't activate again, can't keep
-      // serving, and goes the way of a watchdog bite.
+      // An old instance that began to deactivate activates again, which also has it arm its
+      // watchdogs again. One that doesn't can't keep serving.
       // @decision .agents/decisions/261117_185131-ending-instances.md#failed-hot-swaps
-      if (lost === undefined && old !== null && !old.dead && deactivating) {
-        if (!deactivated && timedOut(error)) {
-          lost = new RackError(
-            "RACK_DEVICE_FAULT",
-            `${slot.name}: the old instance did not answer deactivate within ${this.#hookTimeout} ms`,
-          );
-        } else {
-          try {
-            await old.hook("activate", this.#hookTimeout);
-            old.active = true;
-          } catch (reactivation) {
-            // The line, the error with which the slot faults, and the calls in flight share this
-            // text, which holds at most 16,384 characters of the device's message.
-            // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
-            lost = new RackError(
-              "RACK_DEVICE_FAULT",
-              `${slot.name}: the old instance did not activate again: ${cutMessage(asRackError(reactivation).message)}`,
-            );
-          }
+      if (old !== null && !old.dead && deactivating) {
+        try {
+          await old.hook("activate", this.#hookTimeout);
+          old.active = true;
+        } catch (reactivation) {
+          // The line, the error with which the slot faults, and the calls in flight share this
+          // text, which holds at most 16,384 characters of the device's message.
+          // @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+          const why = cutMessage(asRackError(reactivation).message);
+          this.#lose(slot, old, `did not activate again: ${why}`);
         }
       }
-      if (old !== null && lost !== undefined) {
-        fill(slot, null);
-        slot.state = "resetting";
-        old.active = false;
-        this.#log("error", lost.message, { firmware: old.firmware.hash });
-        // Fail the calls in flight with the code of a crash before the end reports the rest.
-        this.#backplane.disconnect(old, "RACK_DEVICE_FAULT", lost.message);
-        await this.#end(old, slot.name);
-      } else if (old !== null && !old.dead) {
-        slot.state = "degraded";
-      }
-      if (held) await this.#backplane.release(slot);
+      if (old !== null) slot.state = old.dead ? "resetting" : "degraded";
+      if (slot.held) await this.#backplane.release(slot);
       await neoStopped;
       slot.busy = false;
       const reported = this.#swapFailed(slot.name, "swap", from, firmware.hash, failure, slot);
-      if (old !== null && lost !== undefined) this.#crashed(slot, old, reportedOf(lost));
-      else if (old === null && !waited) slot.state = "faulted";
+      if (old === null && !waited) slot.state = "faulted";
       else if (old === null || old.dead) this.#recover(slot);
       throw reported;
     }
@@ -5022,6 +5028,74 @@ class Rack implements InstanceHost {
     if (neo.dead && slot.installed === null) this.#recover(slot);
     // What comes next in the queue finds the old one gone.
     await slot.retiring?.ended;
+  }
+
+  /**
+   * Ends the old instance of a hot swap that doesn't answer, or that can't go back into service. It
+   * goes the way of a watchdog's bite, unless it has ended already.
+   *
+   * @param why What the instance did, or didn't do, for the log, and for the error of the fault
+   *   and of the calls in flight.
+   * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#when-the-old-instance-of-a-hot-swap-is-gone
+   */
+  #lose(slot: Slot, old: Instance, why: string): void {
+    if (old.dead) return;
+    const fault = new RackError("RACK_DEVICE_FAULT", `${slot.name}: the old instance ${why}`);
+    this.#log("error", `${slot.name}: the old instance ${why}`, { firmware: old.firmware.hash });
+    this.#takeOut(slot, old, fault.message);
+    void this.#end(old, slot.name);
+    this.#crashed(slot, old, reportedOf(fault));
+  }
+
+  /**
+   * Takes the state of the old instance of a hot swap once it has finished its calls. When it takes
+   * too long for either, whether it still answers the rack tells one that is busy, or that waits
+   * for something, from one that hangs, which the rack ends.
+   *
+   * @param markers The hold markers behind which no more calls come to it.
+   * @returns The state and the firmware it came from, or `undefined` when the instance is gone.
+   * @throws RackError when it takes too long and still answers, or when its `snapshot` fails: it
+   *   can go back into service, with its state.
+   * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#when-the-old-instance-of-a-hot-swap-is-gone
+   */
+  async #takeState(
+    slot: Slot,
+    old: Instance,
+    markers: Marker[],
+  ): Promise<{ state: unknown; from: string } | undefined> {
+    let failure: unknown;
+    if (await this.#backplane.drain(old, markers, this.#drainTimeout)) {
+      try {
+        const state = await old.hook("snapshot", this.#hookTimeout);
+        return { state, from: old.firmware.hash };
+      } catch (error) {
+        if (old.dead) return undefined;
+        if (!timedOut(error)) throw error;
+        failure = error;
+      }
+    } else {
+      failure = new RackError(
+        "RACK_SWAP_REJECTED",
+        `${slot.name}: in-flight calls and waiting events did not finish within ${this.#drainTimeout} ms of the state handover`,
+      );
+    }
+    const answers = await old.metrics(this.#hookTimeout).then(
+      () => true,
+      (error: unknown) => !timedOut(error),
+    );
+    if (old.dead) return undefined;
+    if (answers) throw failure;
+    this.#lose(slot, old, "stopped answering in the state handover");
+    return undefined;
+  }
+
+  /**
+   * Says that the old instance of a device which hands its state over ended before it did.
+   *
+   * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-an-operator-sees
+   */
+  #startsWithoutState(device: string): void {
+    this.#log("warn", `${device}: the new instance starts without the old one's state`);
   }
 
   /**
@@ -5987,6 +6061,8 @@ class Rack implements InstanceHost {
    *
    * @param markers Hold markers of the switch that retired the instance; calls sent before
    *   them still reach it and must finish first.
+   * @param takeSnapshot A new instance takes the snapshot. When this one ends before it is asked
+   *   for one, the log warns that the new one starts without its state.
    * @param streams The drain waits for the instance's open streams too: it retires, or the rack
    *   stops. A drain that holds calls for a replacement waits for results only.
    * @returns The snapshot and the firmware it came from, when one was asked for and taken.
@@ -5999,7 +6075,12 @@ class Rack implements InstanceHost {
     takeSnapshot = false,
     streams = false,
   ): Promise<{ state: unknown; from: string } | undefined> {
-    if (instance.dead) return undefined;
+    const handsOver = takeSnapshot && instance.fru?.snapshot === true;
+    const lost = () => {
+      if (handsOver) this.#startsWithoutState(instance.slot);
+      return undefined;
+    };
+    if (instance.dead) return lost();
     // An unplug and stop() take the listeners out of service as the power-down starts; after a
     // hot swap or for a cold replacement, they are out already.
     // @decision .agents/decisions/261118_070617-panels-as-devices.md#when-listeners-listen
@@ -6014,7 +6095,7 @@ class Rack implements InstanceHost {
     instance.active = false;
     if (!answered) {
       silent();
-      return undefined;
+      return lost();
     }
     if (!(await this.#backplane.drain(instance, markers, this.#drainTimeout, streams))) {
       this.#backplane.fail(
@@ -6023,8 +6104,9 @@ class Rack implements InstanceHost {
         `${instance.slot} was powered off before the call finished`,
       );
     }
+    if (instance.dead) return lost();
     let saved: { state: unknown; from: string } | undefined;
-    if (takeSnapshot && instance.fru?.snapshot && !instance.dead) {
+    if (handsOver) {
       try {
         const state = await instance.hook("snapshot", this.#hookTimeout);
         saved = { state, from: instance.firmware.hash };
@@ -6213,11 +6295,14 @@ class Rack implements InstanceHost {
   // ---- Faults ----
 
   /**
-   * Records a crash; returns whether the slot may reset.
+   * Records a crash; returns whether the slot may reset. While an operation replaces the instance,
+   * the crash limit waits: a new instance that serves clears the count, and {@link Rack.#recover}
+   * applies the limit when the operation fails.
    *
    * @param instance The instance that crashed or failed to start, if there was one.
    * @param error The crash, as the JSON text of its reported form.
    * @param counts Whether it counts towards the crash limit; see {@link Rack.#lacked}.
+   * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-an-operator-sees
    */
   #countCrash(slot: Slot, instance: Instance | undefined, error: string, counts: boolean): boolean {
     const now = Date.now();
@@ -6232,17 +6317,25 @@ class Rack implements InstanceHost {
     // the device starts beside that one again, once the provider runs.
     // @decision .agents/decisions/261227_041229-crash-after-hot-swap.md#starting-again-beside-the-old-instance
     if (slot.retiring !== undefined && this.#lacked(slot, slot.tried)) slot.retiring.beside = false;
-    const reset = slot.crashes.length <= CRASH_LIMIT;
-    if (!reset) slot.state = "faulted";
     const { hash: firmware } = instance?.firmware ?? slot.firmware;
-    this.#emit({ type: "fault", device: slot.name, firmware, error, reset });
-    if (!reset) {
-      this.#log(
-        "error",
-        `${slot.name} faulted after ${slot.crashes.length} crashes within ${window / 1000} s`,
-      );
+    if (slot.crashes.length > CRASH_LIMIT && slot.state !== "swapping") {
+      this.#faultAtLimit(slot, firmware);
+      return false;
     }
-    return reset;
+    this.#emit({ type: "fault", device: slot.name, firmware, error, reset: true });
+    return true;
+  }
+
+  /** Leaves a slot faulted whose last crash has taken it over the crash limit. */
+  #faultAtLimit(slot: Slot, firmware: string): void {
+    slot.state = "faulted";
+    const error = slot.crash as string;
+    this.#emit({ type: "fault", device: slot.name, firmware, error, reset: false });
+    const window = crashWindow(slot.longestWatchdog);
+    this.#log(
+      "error",
+      `${slot.name} faulted after ${slot.crashes.length} crashes within ${window / 1000} s`,
+    );
   }
 
   /**
@@ -6257,8 +6350,11 @@ class Rack implements InstanceHost {
   #recover(slot: Slot, fallback?: string): void {
     const now = Date.now();
     const window = crashWindow(slot.longestWatchdog);
-    if (slot.crashes.filter((time) => now - time < window).length > CRASH_LIMIT) {
-      slot.state = "faulted";
+    slot.crashes = slot.crashes.filter((time) => now - time < window);
+    if (slot.crashes.length > CRASH_LIMIT) {
+      // A crash that came while an operation replaced the instance has said that the device starts
+      // again.
+      if (slot.state !== "faulted") this.#faultAtLimit(slot, slot.firmware.hash);
       return;
     }
     const probation = this.#probationOf(slot);

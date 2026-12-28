@@ -81,7 +81,7 @@ Circuit breakers and adaptive load shedding decide from recent traffic and timin
 
 ### Supervision that ends in a defined state
 
-Every fault has a path that ends in a known state: a reset, a fallback to known-good firmware, or a `faulted` slot that waits for a swap. Watchdogs turn hangs into resets, a thread stuck in native code keeps its device from starting twice, and an update on probation falls back once if it fails.
+Every fault has a path that ends in a known state: a reset, a fallback to known-good firmware, or a `faulted` slot that waits for a swap. Watchdogs turn hangs into resets, a thread stuck in native code keeps its device from starting again beside it, and an update on probation falls back once if it fails. A change that is under way when its device hangs goes on instead, since nothing is left to go back to.
 
 **Cost:** a device can end up `faulted` and stay so until an operator acts, and `status()`, the log, and `history()` say why.
 

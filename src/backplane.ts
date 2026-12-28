@@ -11,6 +11,7 @@
  * @decision .agents/decisions/261116_024226-backplane-links.md#in-flight-calls-holding-and-draining
  * @decision .agents/decisions/261226_001038-events-across-swaps.md#the-protocol
  * @decision .agents/decisions/261116_024226-backplane-links.md#faults-and-resets
+ * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#calls-and-events-once-the-old-instance-is-gone
  * @decision .agents/decisions/261116_213839-transfer-and-shared-buffers.md#transfer
  * @decision .agents/decisions/261117_063228-bounded-backlogs.md#bounded-calls
  * @decision .agents/decisions/261117_185225-outside-call-metrics.md#decision
@@ -156,6 +157,13 @@ interface Link {
   left: boolean;
 }
 
+/** The hold of a slot, until its calls and its events go on. */
+interface Hold {
+  readonly token: number;
+  /** What {@link Backplane.hold} gives, whoever asks for the hold. */
+  readonly markers: Promise<Marker[]>;
+}
+
 /** Errors of requests to instances that are gone or going are expected; their exit cleans up. */
 function ignore(): void {}
 
@@ -214,8 +222,8 @@ export class Backplane {
   readonly #queueLimit: number;
   readonly #everyOf: (instance: Instance) => EveryWiring;
   readonly #links = new Map<number, Link>();
-  /** The token of the running hold of each held slot, by slot name. */
-  readonly #holds = new Map<string, number>();
+  /** The running hold of each held slot, by slot name. */
+  readonly #holds = new Map<string, Hold>();
   /** The providers queueing events for each held slot, by slot name. */
   readonly #eventHolds = new Map<string, Set<Instance>>();
   /** The instances that {@link install} took: as the rack starts, the slots have theirs before. */
@@ -397,12 +405,27 @@ export class Backplane {
    * has confirmed or its request has timed out; a late request still arrives in order, and the
    * drain waits for its marker.
    *
-   * @returns The hold markers a drain of the installed instance must wait for.
+   * Whatever needs the slot held asks for that, at any time: a slot has one hold at a time, which
+   * {@link release} or {@link install} ends for all of them, also while it still goes out.
+   *
+   * @returns The hold markers a drain of the instance must wait for that was installed as the hold
+   *   began.
    */
-  async hold(slot: Slot): Promise<Marker[]> {
+  hold(slot: Slot): Promise<Marker[]> {
+    const running = this.#holds.get(slot.name);
+    if (running !== undefined) return running.markers;
     const token = this.#nextToken++;
-    this.#holds.set(slot.name, token);
+    const markers = this.#sendHold(slot, token);
+    this.#holds.set(slot.name, { token, markers });
     slot.held = true;
+    return markers;
+  }
+
+  /**
+   * Asks every party for the hold. The links to an instance that is gone go with it, so without one,
+   * the consumers are those wired to the slot, as for {@link release}.
+   */
+  async #sendHold(slot: Slot, token: number): Promise<Marker[]> {
     const target = slot.installed !== null && !slot.installed.dead ? slot.installed : null;
     const markers: Marker[] = [];
     const work: Promise<unknown>[] = [];
@@ -415,6 +438,15 @@ export class Backplane {
       if (link.consumer.slot === slot.name) {
         if (link.consumer === target) markers.push([link.id, token]);
         providers.add(link.provider);
+      }
+    }
+    if (target === null) {
+      for (const [consumer, need] of this.#wiredTo(slot)) {
+        // The operation replaces this consumer, too, which finishes its calls before any new instance
+        // starts. A call that waited for one would keep it from that.
+        // @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#calls-and-events-once-the-old-instance-is-gone
+        if (this.#slots.get(consumer.slot)?.state === "swapping") continue;
+        work.push(this.#ask(consumer, { op: "hold", need, token }));
       }
     }
     // Remembered until the hold ends, so every provider that queues events also stops again.
@@ -433,16 +465,23 @@ export class Backplane {
     this.#holds.delete(slot.name);
     slot.held = false;
     const work: Promise<unknown>[] = [];
-    for (const consumer of this.#instances) {
-      if (consumer.dead) continue;
-      for (const [need, wire] of wiresOf(consumer)) {
-        if (wire.provider === slot.name) work.push(this.#ask(consumer, { op: "release", need }));
-      }
+    for (const [consumer, need] of this.#wiredTo(slot)) {
+      work.push(this.#ask(consumer, { op: "release", need }));
     }
     const target = slot.installed !== null && !slot.installed.dead ? slot.installed : null;
     work.push(this.#liven(slot, target));
     this.#resume(slot);
     await Promise.all(work);
+  }
+
+  /** The instances with a need wired to a slot, each with that need, whether it has a link. */
+  *#wiredTo(slot: Slot): Generator<[Instance, string]> {
+    for (const consumer of this.#instances) {
+      if (consumer.dead) continue;
+      for (const [need, wire] of wiresOf(consumer)) {
+        if (wire.provider === slot.name) yield [consumer, need];
+      }
+    }
   }
 
   /**
@@ -551,7 +590,7 @@ export class Backplane {
     if (held) this.#eventHolds.get(consumer.slot)?.add(provider);
     // A link to an instance that is held starts held, behind a marker of that hold.
     const hold =
-      providerSlot?.installed === provider ? this.#holds.get(providerSlot.name) : undefined;
+      providerSlot?.installed === provider ? this.#holds.get(providerSlot.name)?.token : undefined;
     const channel = new MessageChannel();
     return Promise.all([
       this.#ask(

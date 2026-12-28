@@ -180,29 +180,28 @@ function codeOf(call: Promise<unknown>): Promise<string> {
 }
 
 describe("a hung instance", () => {
+  // An old instance that hangs leaves the swap nothing to go back to.
+  // @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-the-swap-does-then
   // @doc docs/guides/updates.md#the-swap-sequence
-  test("a hot swap of a device hung in JavaScript fails, and the rack ends the old instance and resets the device from its old firmware", async () => {
+  test("a hot swap of a device hung in JavaScript goes on with the new instance once the rack has ended the old one, which didn't answer deactivate", async () => {
     const created = await app();
-    const { running } = await startRack(RACK, options(created));
+    const { running, rec } = await startRack(RACK, options(created));
     const spin = codeOf(running.call("jam.jam", "spin", undefined));
     await Bun.sleep(100);
     await created.write("devices/jam.ts", jam(created, { version: "v2" }));
-    const error = await errorOf(running.swap("jam"));
-    expect([error.code, error.message]).toEqual([
-      "RACK_HOOK_FAILED",
-      "jam: deactivate timed out after 1000 ms",
-    ]);
+    await running.swap("jam");
     expect(await spin).toBe("RACK_DEVICE_FAULT");
-    await waitFor(() => jamStatus(running).state === "online", 5_000);
-    expect(await running.call("jam.jam", "version", undefined)).toBe("v1");
-    expect(jamStatus(running)).toMatchObject({
-      crashes: 1,
-      stuck: [],
-      error: {
-        code: "RACK_DEVICE_FAULT",
-        message: "jam: the old instance did not answer deactivate within 1000 ms",
-      },
-    });
+    expect(await running.call("jam.jam", "version", undefined)).toBe("v2");
+    expect(jamStatus(running)).toMatchObject({ state: "online", crashes: 0, stuck: [] });
+    expect(rec.events.filter(({ type }) => type === "fault")).toEqual([
+      expect.objectContaining({
+        reset: true,
+        error: {
+          code: "RACK_DEVICE_FAULT",
+          message: "jam: the old instance did not answer deactivate within 1000 ms",
+        },
+      }),
+    ]);
   }, 15_000);
 
   test("a hot swap whose deactivate fails activates the old instance again, and its watchdogs watch it again", async () => {
@@ -360,19 +359,28 @@ else while (existsSync(holds)) await Bun.sleep(5);`;
     expect(await running.call("jam.jam", "inc", undefined)).toBe(1);
   }, 15_000);
 
+  // The new instance serves beside the thread, but once it crashes, the device stays down until the
+  // thread has stopped.
+  // @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-the-swap-does-then
   // @doc docs/reference/reports.md#status
-  test("a hot swap of a device stuck in native code faults the slot while the thread is stuck, and a swap brings it back after", async () => {
+  test("a hot swap of a device stuck in native code goes on beside the stuck thread, until whose end nothing else of the device starts", async () => {
     const created = await app();
     const pipe = await pipeIn(created);
     const { running } = await startRack(RACK, options(created));
+    const firmware = jamStatus(running).firmware as string;
     const read = codeOf(running.call("jam.jam", "read", pipe));
     await Bun.sleep(100);
     await created.write("devices/jam.ts", jam(created, { version: "v2" }));
-    const error = await errorOf(running.swap("jam"));
-    expect(error.code).toBe("RACK_HOOK_FAILED");
+    await running.swap("jam");
     expect(await read).toBe("RACK_DEVICE_FAULT");
+    expect(await running.call("jam.jam", "version", undefined)).toBe("v2");
+    expect(jamStatus(running)).toMatchObject({ state: "online", crashes: 0 });
+    expect(jamStatus(running).stuck).toEqual([
+      { firmware, since: expect.any(Number), listeners: [] },
+    ]);
+    await codeOf(running.call("jam.jam", "crash", undefined));
     await waitFor(() => jamStatus(running).state === "faulted", 5_000);
-    // One crash, the hang; the reset doesn't count as more, since it never tried to start.
+    // One crash; the reset doesn't count as more, since it never tried to start.
     expect(jamStatus(running)).toMatchObject({
       crashes: 1,
       error: {
@@ -380,7 +388,6 @@ else while (existsSync(holds)) await Bun.sleep(5);`;
         message: expect.stringContaining("stuck in native code"),
       },
     });
-    expect(jamStatus(running).stuck).toHaveLength(1);
     expect(await release(pipe)).toBe(true);
     await waitFor(() => jamStatus(running).stuck.length === 0, 5_000);
     await running.swap("jam");

@@ -122,6 +122,7 @@ import {
   QUEUE_LIMIT,
   type Reservation,
   type ReserveAsk,
+  SHARED_HOOKS,
   SHARED_LISTENERS,
   SHARED_LOOP,
   SHARED_SERVING,
@@ -2375,6 +2376,7 @@ async function runHook(request: HookRequest): Promise<unknown> {
   const state = booted;
   if (state === undefined) throw new RackError("RACK_HOOK_FAILED", "the instance is not booted");
   const { def, ctx } = state;
+  Atomics.add(gauge, SHARED_HOOKS, 1);
   switch (request.hook) {
     case "powerOn": {
       listeners.begin(request.listeners ?? []);

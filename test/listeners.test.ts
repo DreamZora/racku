@@ -426,9 +426,9 @@ describe("listeners", () => {
     await serves();
     await running.restart("listener");
     await serves();
-    // It can't tell that its listeners have stopped, so the rack brings it back with a reset.
-    expect((await errorOf(running.swap("listener"))).code).toBe("RACK_SWAP_REJECTED");
-    await waitFor(() => statusOf(running).state === "online");
+    // It can't tell that its listeners have stopped, so the rack ends it, and the swap goes on.
+    // @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#when-the-old-instance-of-a-hot-swap-is-gone
+    await running.swap("listener");
     await serves();
     await running.unplug("listener");
     await running.plug(1, slot("./devices/listener.ts"));

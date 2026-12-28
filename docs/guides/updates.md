@@ -12,7 +12,16 @@ Every swap follows the same sequence:
 4. The new instance runs `activate`. Calls to the slot are held for a moment and then switch to it in one step; held calls go to the new instance, and none are lost.
 5. The old instance finishes the calls it still holds, takes the events that have come to it, runs `powerOff`, and is terminated. Calls still running after `drainTimeout` fail with `RACK_LINK_DOWN`.
 
-If anything in steps 1–4 fails, the new instance is discarded, the old one is reactivated and keeps serving, and the slot reports `degraded`. Its watchdogs watch it again from there. An old instance that doesn't answer `deactivate` within `hookTimeout`, or doesn't activate again, can't keep serving: the rack ends it and resets the device from its old firmware, as after a watchdog bite.
+If anything in steps 1–4 fails, the new instance is discarded, the old one is reactivated and keeps serving, and the slot reports `degraded`. An old instance that doesn't activate again can't keep serving: the rack ends it and resets the device from its old firmware, as after a watchdog bite.
+
+**When the old instance hangs or crashes** before the calls switch, there is nothing to keep, so the swap goes on with the new one. A fix for a device that hangs applies like every other change:
+
+- **The rack ends an old instance that no longer answers:** when a [watchdog](faults.md#hangs-and-watchdogs) bites it, 10 to 12.5 s after it began to hang by default; when it doesn't answer `deactivate`, or the stop of its listeners, within `hookTimeout`; or when its calls or its `snapshot` take longer than `drainTimeout` or `hookTimeout`, and it doesn't answer the rack then either. One that still answers is only slow: the swap fails, and it serves on with its state.
+- **Its calls in flight** fail with `RACK_DEVICE_FAULT`. From then on, the device's calls and events wait for the new instance, so a caller that calls again reaches that one. When the new one fails too, they fail with `RACK_LINK_DOWN`, and the device resets.
+- **Its state is lost,** unless it had given its `snapshot` already. The log says so: `<device>: the new instance starts without the old one's state`.
+- **A thread that gets stuck** in native code meanwhile holds the swap up for at most `hookTimeout`, as [Stuck threads](faults.md#stuck-threads) describes.
+
+When the device hung before the change was asked for, the watchdog can come first. The device then resets, and a change that comes meanwhile is refused with `<device> is resetting; try again later`: ask for it again once the device serves. A `sled` device whose thread is stuck in native code refuses every change until that has ended, so a library that can hang belongs in a [`chassis` device](faults.md#faults-in-native-code).
 
 ## Hot swaps, cold swaps, and restarts
 
@@ -63,7 +72,7 @@ The devices that subscribe to the events of a replaced one get those of its old 
 - **In a hot swap of the subscriber,** its new instance takes what comes from the switch on, while the old one still takes what had come before. For one order over both, give the device `snapshot` and `restore`, or `swap: "cold"`: the new instance then takes its first event once the old one has taken its last.
 - **What a subscriber misses:**
   - what another device emitted before it was in service with a need for that one, and had subscribed: as the rack starts, for example, when the devices below it start first, before it's plugged in, or before its need turns to that device;
-  - what waits for it as it crashes, what comes while it's down, and what an instance that was replaced before then still emits;
+  - what waits for it as it crashes, what comes while it's down, and what an instance that was replaced before then still emits. When a change is replacing it already, it misses only what had come to it, unless that change fails and leaves it down;
   - what a device below it emits once it has stopped, since the upper one stops first: as the rack stops, and when both are replaced as one group. The lower one still finishes its calls then, for up to `drainTimeout`, and what it emits until it has ended reaches nobody;
   - what a device that crashed hadn't sent yet;
   - what comes while `queueLimit` events wait for it already, as [Overload](faults.md#overload) describes;

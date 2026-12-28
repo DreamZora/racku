@@ -74,8 +74,15 @@ export const LISTENER_LIMIT = 16;
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#observation
  */
 export const SHARED_LISTENERS = SHARED_WATCHDOGS + WATCHDOG_LIMIT;
+/**
+ * How many hooks the instance has begun, of every kind. Its watchdogs don't count while one runs,
+ * which `hookTimeout` bounds, but do while one waits that the instance hasn't begun.
+ *
+ * @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-the-watchdogs-watch
+ */
+export const SHARED_HOOKS = SHARED_LISTENERS + 2 * LISTENER_LIMIT;
 /** Number of `Int32` elements in the shared memory of an instance. */
-export const SHARED_LENGTH = SHARED_LISTENERS + 2 * LISTENER_LIMIT;
+export const SHARED_LENGTH = SHARED_HOOKS + 1;
 
 export type { CertificateInfo } from "./reports.ts";
 
