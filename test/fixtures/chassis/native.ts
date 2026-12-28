@@ -41,7 +41,8 @@ export default device({
       native: {
         echo: (input) => input,
         abort() {
-          setTimeout(abortProcess, 0);
+          // With its core dump, so that where the system writes one, the exit comes late.
+          setTimeout(() => abortProcess({ dump: true }), 0);
         },
         frame(kind) {
           setTimeout(() => writeFrame(kind), 0);

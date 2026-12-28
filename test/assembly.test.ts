@@ -969,8 +969,8 @@ describe("chassis files in scanned racks", () => {
   });
 
   // The fixture refuses to abort the test runner's process, where a file read sled would run; in
-  // a child of its own, it aborts the child. A system that holds the exit back, as GitHub's Ubuntu
-  // runners do, fails the reading at its timeout, the default hookTimeout.
+  // a child of its own, it aborts the child. A system that holds the exit back, as a handler of
+  // crash reports can, fails the reading at its timeout, the default hookTimeout.
   // @doc docs/reference/limits.md#chassis-devices
   test("a covered file that aborts while the rack reads it fails the start with RACK_MANIFEST, naming the file once, and the test runner, and rack plan, run on", async () => {
     const app = await tempApp(ABORTING, join(ROOT, "test", "fixtures"));

@@ -20,10 +20,27 @@ export function inTestRunner(): boolean {
  * Ends the process with `process.abort()`, a crash in native code, as SIGABRT on Linux and macOS
  * and exit code 134 on Windows.
  *
+ * On Linux, the process leaves no core dump, unless `dump` is true. GitHub's Ubuntu runners write
+ * one of a Bun process for 20 to 60 seconds, which holds its exit back, and keeps the disk so busy
+ * that a test of the next file took more than 5 seconds to remove its directory. A test of an exit
+ * that comes late, in which the device's watchdog bites first, has the dump written.
+ *
  * @throws Error in the test runner's own process, which it leaves running.
+ * @decision .agents/decisions/261210_142909-chassis-processes.md#crashes-whose-exit-comes-late
  */
-export function abortProcess(): void {
+export function abortProcess({ dump = false }: { dump?: boolean } = {}): void {
   if (inTestRunner()) throw new Error("a chassis fixture refuses to abort the test runner");
+  if (!dump && process.platform === "linux") {
+    const { symbols } = dlopen("libc.so.6", {
+      prctl: {
+        args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64],
+        returns: FFIType.i32,
+      },
+    });
+    // PR_SET_DUMPABLE is 4: the kernel dumps no process whose value is 0, also where its
+    // core_pattern pipes the dump to a program, which RLIMIT_CORE doesn't stop.
+    symbols.prctl(4, 0n, 0n, 0n, 0n);
+  }
   process.abort();
 }
 

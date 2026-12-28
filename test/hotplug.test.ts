@@ -1665,7 +1665,7 @@ export default device({
 describe("hot-plug directories that a chassis path covers", () => {
   // The guard of the fixtures that abort refuses to abort the test runner's process, where a file
   // read sled would run; in a child of its own, the file aborts the child. A system that holds the
-  // exit back, as GitHub's Ubuntu runners do, fails the reading at the default hookTimeout.
+  // exit back, as a handler of crash reports can, fails the reading at the default hookTimeout.
   // @doc docs/reference/limits.md#chassis-devices
   test("their files run chassis, each read in a child of its own, a reload plugs a new one chassis, reading only it, and one that aborts while the rack reads it is left out", async () => {
     const app = await hotplugApp();

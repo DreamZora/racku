@@ -735,9 +735,9 @@ describe("a chassis device on the bench", () => {
 
   // A device that aborts its process as it loads, as a native extension that crashes would, aborts
   // its child; read sled, it would end the test runner's process, which the fixture's guard
-  // refuses. A system that holds the exit back, as GitHub's Ubuntu runners do, fails the reading
-  // at its timeout, the default hookTimeout, which lets the late exit end the child before the
-  // test ends.
+  // refuses. A system that holds the exit back, as a handler of crash reports can, fails the
+  // reading at its timeout, the default hookTimeout, which lets the late exit end the child before
+  // the test ends.
   // @doc docs/reference/limits.md#chassis-devices
   test("abort() while the bench reads a chassis device's file rejects bench() with RACK_MANIFEST, and the test runner runs on", async () => {
     const error = await errorOf(

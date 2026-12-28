@@ -1115,9 +1115,9 @@ describe("crashes", () => {
     expect(await running.call("nat.native", "echo", "again")).toBe("again");
   }, 60_000);
 
-  // A system that holds the exit back, such as for 14 to 22 s on GitHub's Ubuntu runners, fails
-  // the boot at the exit, within the default hookTimeout, or at its timeout past it. The default
-  // lets the child end before the test does.
+  // A system that holds the exit back, as a handler of crash reports can, fails the boot at the
+  // exit, within the default hookTimeout, or at its timeout past it. The default lets the child
+  // end before the test does.
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261211_025602-chassis-details.md#crash-details
@@ -1291,9 +1291,9 @@ describe("crashes", () => {
     20_000,
   );
 
-  // A system that holds the exit back, as GitHub's Ubuntu runners do, fails the inspection, or
-  // the hook, at its timeout; the default hookTimeout lets the late exit end the child before the
-  // test does.
+  // A system that holds the exit back, as a handler of crash reports can, fails the inspection,
+  // or the hook, at its timeout; the default hookTimeout lets the late exit end the child before
+  // the test does.
   // @doc docs/reference/limits.md#chassis-devices
   // @doc docs/guides/faults.md#faults-in-native-code
   // @decision .agents/decisions/261210_082430-chassis-form.md#tests
@@ -3156,8 +3156,8 @@ export default device({
     expect(running.status()[0]).toMatchObject({ state: "online", stuck: [] });
   }, 15_000);
 
-  // A system that holds a crash's exit back, as GitHub's Ubuntu runners do, gives a bite of the
-  // event-loop watchdog first, which falls back as well; the default hookTimeout lets the late
+  // A system that holds a crash's exit back, as a handler of crash reports can, gives a bite of
+  // the event-loop watchdog first, which falls back as well; the default hookTimeout lets the late
   // exit end the child within the instance's end. Windows gives exit code 134.
   // @doc docs/guides/updates.md#fallback
   // @doc docs/guides/faults.md#faults-in-native-code

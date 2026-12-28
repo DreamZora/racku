@@ -4660,8 +4660,8 @@ describe("changes of form", () => {
   );
 
   // The fixture's guard refuses to abort the test runner's process, where the file would load if
-  // the rack read it sled. A system that holds the exit back, as GitHub's Ubuntu runners do, fails
-  // the reading at the default hookTimeout, which lets the late exit end the child first.
+  // the rack read it sled. A system that holds the exit back, as a handler of crash reports can,
+  // fails the reading at the default hookTimeout, which lets the late exit end the child first.
   // @decision .agents/decisions/261210_082430-chassis-form.md#declaring-the-form
   test("a change of form reads the new firmware in the new form: a file whose loading aborts its process fails the change, naming the signal, and the device serves on in its form", async () => {
     const { running } = await startRack({
