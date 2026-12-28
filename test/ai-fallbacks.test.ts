@@ -709,6 +709,7 @@ const HELD: Record<string, [item: object, ...values: Json[]][]> = {
   ],
   "bfl.flux image flux-3.1-image": [[{ ...ALPHA, maskMode: "white" }, { mask: 1 }]],
   "bfl.flux image flux-pro-1.1": [[REFERENCE, { image_prompt: 1 }]],
+  "bfl.flux image flux-tools/erase-v1": [[REFERENCE, { image: 1 }]],
   "bfl.flux image flux-3-image": [[REFERENCE, { images: 1 }]],
   "bfl.flux video flux-tools/video-edit-v1": [[SOURCE, { video: 1 }]],
   "bfl.flux video flux-3-video": [
@@ -762,6 +763,7 @@ const [FLUX3, VEO] = ["bfl.flux video flux-3-video", "google.veo video veo"];
 const [RAY3, GROK] = ["luma.generations video ray-3.2", "xai.images image grok"];
 const VEOS = own("google.veo", { image: 1, referenceImages: 1 });
 const PAIRS = [other, { image: 1, lastFrame: 1 }, LAST, MASK, { mask: 1 }];
+const VIDEO = { raw: { video: { a: 1 } } };
 type Mix = [string, inputs: object[], key: string, unknown, path?: string, FallbackAnswer?];
 /** What inputs, and an answer for one or for the output, make of a request, by a result's key. */
 const MIXES: Mix[] = [
@@ -771,8 +773,9 @@ const MIXES: Mix[] = [
   [FLUX3, [FRAME, { mode: 1 }], "body.mode", 1],
   [RAY3, [{ source: 1 }], "body.type", "video_edit"],
   [RAY3, [{ type: 1 }], "body.type", 1],
-  // They share the objects that hold their fields, and single images of theirs make a list.
+  // They share the object that holds fields of several, and single images of theirs make a list.
   [RAY3, [{ video: { a: 1 } }, { video: { b: 2 } }], "body.video", { a: 1, b: 2 }],
+  [RAY3, [other, { video: { b: 2 } }], "body.video", { a: 1, b: 2 }, "inputs[0]", VIDEO],
   ["ark.images image seedream", [{ image: 1 }, { image: 2 }], "body.image", [1, 2]],
   [GROK, [{ image: 1, images: [2] }, { image: 3 }], "body.images", [1, 2, 3]],
   [GROK, [{ image: 1, images: 2 }], "body.images", 2],
@@ -783,6 +786,10 @@ const MIXES: Mix[] = [
   // An input for a field of theirs goes elsewhere where the API has a place, or fails.
   ["bfl.flux image flux-2-pro", [REFERENCE, { input_image: 1 }], "body.input_image_2", "AQI="],
   ["stability.images image core", [{ seed: 1 }, { seed: 2 }], "failure", UNHELD, "inputs[1]"],
+  // A reference of another kind doesn't join the one that holds its field, or a fallback's.
+  [RAY3, [{ source: { url: 1 } }, { source: { id: 2 } }], "failure", UNHELD, "inputs[1]"],
+  [GPT, [{ mask: { image_url: 1 } }, { mask: { file_id: 2 } }], "failure", UNHELD, "inputs[1]"],
+  [VEO, [other, { video: { uri: 2 } }], "asked", BOTH, "inputs[0]", VIDEO],
   // A frame goes before a source, and a last one needs a first one, which a fallback can give.
   [FLUX3, [SOURCE, FRAME], "asked", ["inputs[0]"]],
   [FLUX3, [other, LAST], "body.keyframes", ["AQI=", "AQI="], "inputs[0]", { replace: FRAME }],

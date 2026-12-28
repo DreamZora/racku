@@ -461,10 +461,16 @@ function holds(object: Record<string, unknown>, keys: readonly string[]): boolea
   return true;
 }
 
-/** Whether two objects hold the same field, at any depth; with `join`, two lists share theirs. */
+/**
+ * Whether two objects hold the same field.
+ *
+ * @param group The key of an object that both may hold, with fields of their own in it.
+ * @param join Whether two lists share their field.
+ */
 function clash(
   held: Record<string, unknown>,
   fields: Record<string, unknown>,
+  group?: string,
   join = false,
 ): boolean {
   return Object.keys(fields).some((key) => {
@@ -472,8 +478,19 @@ function clash(
     if (value === undefined || !holds(held, [key])) return false;
     const other = held[key];
     if (join && Array.isArray(value) && Array.isArray(other)) return false;
-    return !isRecord(value) || !isRecord(other) || clash(other, value);
+    return key !== group || !isRecord(value) || !isRecord(other) || clash(other, value);
   });
+}
+
+/** What sets the fields of an API apart from others, for {@link InputFields}. */
+interface FieldsOptions {
+  /**
+   * Gives the fields of an input of the API's own as `write` is to take them, for an API with a
+   * field for the only item of a list.
+   */
+  shape?: (fields: Record<string, unknown>) => Record<string, unknown>;
+  /** The key of an object with fields for several inputs, such as Luma's `video`. */
+  group?: string;
 }
 
 /**
@@ -501,15 +518,14 @@ export class InputFields {
    * @param inputs The request's inputs.
    * @param target The object that holds the fields.
    * @param given What a fallback gives for fields of that object, which goes into it last.
-   * @param shape Gives the fields of an input of the API's own as `write` is to take them, for an
-   *   API with a field for the only item of a list.
+   * @param options What sets the fields of the API apart.
    */
   constructor(
     private readonly out: Output,
     private readonly inputs: readonly InputItem[] = [],
     private readonly target: Record<string, unknown>,
     private readonly given: Record<string, unknown>,
-    private readonly shape = (fields: Record<string, unknown>) => fields,
+    private readonly options: FieldsOptions = {},
   ) {
     for (const input of inputs) {
       const fields = this.ownOf(input);
@@ -524,8 +540,22 @@ export class InputFields {
       return undefined;
     }
     const fields = this.shape(input.value);
-    const taken = [this.written, this.claimed].some((held) => clash(held, fields, true));
-    return taken || clash(this.given, fields) ? undefined : fields;
+    const taken = [this.written, this.claimed].some((held) => this.clash(held, fields, true));
+    return taken || this.clash(this.given, fields) ? undefined : fields;
+  }
+
+  /** Whether an object holds a field of an input of the API's own, as {@link clash} says. */
+  private clash(
+    held: Record<string, unknown>,
+    fields: Record<string, unknown>,
+    join = false,
+  ): boolean {
+    return clash(held, fields, this.options.group, join);
+  }
+
+  /** The fields of an input of the API's own, as they are to be written. */
+  private shape(fields: Record<string, unknown>): Record<string, unknown> {
+    return this.options.shape?.(fields) ?? fields;
   }
 
   /** Adds the API's own fields to an object, but for lists, which join those of the inputs. */
@@ -561,7 +591,7 @@ export class InputFields {
     };
     for (const [index, input] of this.inputs.entries()) {
       const fields = this.own[index];
-      if (fields !== undefined && clash(this.given, fields)) this.release(index);
+      if (fields !== undefined && this.clash(this.given, fields)) this.release(index);
       write(input, `inputs[${index}]`, this.own[index]);
     }
     for (const [key, list] of this.lists) define(this.target, key, list);

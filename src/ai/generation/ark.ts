@@ -321,7 +321,7 @@ function writeImagesRequest(request: GenerationRequest, out: Output): AiHttpRequ
     else if (own.image !== undefined) return { ...own, image: [own.image] };
     return own;
   };
-  const fields = new InputFields(out, request.inputs, body, given, asList);
+  const fields = new InputFields(out, request.inputs, body, given, { shape: asList });
   fields.write((input, path) => {
     const fits = input.type === "image" && input.role === "reference" && fields.joins("image");
     const ref = fits ? urlOrDataUrl(input.media) : undefined;

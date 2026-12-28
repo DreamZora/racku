@@ -328,7 +328,7 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   // An image takes up to 9 references, and 8 beside a source.
   // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#luma
   let limit = inputs.some(isSource) ? REFERENCES - 1 : REFERENCES;
-  const fields = new InputFields(out, inputs, body, given);
+  const fields = new InputFields(out, inputs, body, given, { group: "video" });
   fields.write((input, path) => {
     const { type, role } = input;
     const references = fields.size("image_ref");

@@ -254,7 +254,7 @@ function writeImagesRequest(request: GenerationRequest, out: Output): AiHttpRequ
     return { ...others, images: [image, ...images] };
   };
   const held: Record<string, unknown> = {};
-  const fields = new InputFields(out, request.inputs, held, given, asList);
+  const fields = new InputFields(out, request.inputs, held, given, { shape: asList });
   fields.write((input, path) => {
     const fits = input.type === "image" && input.role === "reference" && fields.joins("images");
     const ref = fits ? writeMedia(input.media) : undefined;
