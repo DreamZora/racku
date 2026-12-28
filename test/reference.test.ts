@@ -46,6 +46,32 @@ function spans(cell: string): string[] {
   return [...cell.matchAll(/`([^`]+)`/g)].map((match) => match[1] ?? "");
 }
 
+/**
+ * The members of each object type of a type or an interface in a source, an optional one's name
+ * with its `?`: by the text of its member `type`, such as `start`, or by "" for one without.
+ */
+function membersOf(source: string, declaration: string): Map<string, string[]> {
+  const start = source.indexOf(declaration);
+  if (start < 0) throw new Error(`no ${declaration}`);
+  const text = source.slice(start, source.indexOf("\n\n", start)).replace(/\/\*[\s\S]*?\*\//g, "");
+  const result = new Map<string, string[]>();
+  let depth = 0;
+  let begun = 0;
+  for (const [at, letter] of [...text].entries()) {
+    if (letter === "{" && ++depth === 1) begun = at + 1;
+    if (letter !== "}" || --depth > 0) continue;
+    // What nested types hold isn't a member of this one.
+    const body = text.slice(begun, at).replace(/\{[^{}]*\}/g, "nested");
+    const members = [...body.matchAll(/(?:^|;)\s*(\w+\??): ([^;]*)/g)];
+    const kind = members.find(([, name]) => name === "type")?.[2] ?? "";
+    result.set(
+      kind.replaceAll('"', ""),
+      members.map(([, name = ""]) => name).filter((name) => name !== "type"),
+    );
+  }
+  return result;
+}
+
 /** The names an entry point exports, types included. */
 function exportsOf(text: string): string[] {
   const found: string[] = [];
@@ -363,6 +389,42 @@ test("the error codes reference lists every code that racku/ai raises", async ()
 // @doc docs/reference/cli.md#flags-of-rack-compile
 // @doc docs/reference/cli.md#flags-of-rack-dashboard
 // @doc docs/reference/cli.md#the-command-line-of-an-executable
+// @doc docs/reference/ai.md#streams-of-the-chat-apis
+test("the reference's table of the chat events has every event and field that the form has", async () => {
+  const reference = await read("docs/reference/ai.md");
+  const events = membersOf(await read("src/ai/chat/form.ts"), "export type ChatStreamEvent =");
+  const listed = rows(reference, "| Event | Fields | What it says |").map(
+    ([event = "", fields = ""]) => [names(event)[0], names(fields)],
+  );
+  // The list below the table has what most events have: their choice, and extensions.
+  const shared = ["choice?", "extensions?"];
+  expect(listed).toEqual(
+    [...events].map(([event, fields]) => [event, fields.filter((name) => !shared.includes(name))]),
+  );
+  expect([...events.values()].every((fields) => fields.includes("extensions?"))).toBe(true);
+  const [, chosen = ""] = /^- (.*) have the field `choice` too/m.exec(reference) ?? [];
+  expect(names(chosen)).toEqual(
+    [...events].filter(([, fields]) => fields.includes("choice?")).map(([event]) => event),
+  );
+});
+
+// @doc docs/reference/ai.md#events-of-a-run
+// @doc docs/reference/ai.md#the-state-of-a-run
+test("the reference's tables of an agent's events and pending calls have every field that the code has", async () => {
+  const reference = await read("docs/reference/ai.md");
+  const form = await read("src/ai/agent/form.ts");
+  const listed = rows(reference, "| Event | Fields | When it comes |").map(
+    ([event = "", fields = ""]) => [names(event)[0], names(fields)],
+  );
+  expect(listed).toEqual([...membersOf(form, "export type AgentEvent =")]);
+  const [call = []] = membersOf(form, "export interface AgentPendingCall").values();
+  const fields = rows(reference, "| Field | What it holds |").flatMap(([cell = ""]) => names(cell));
+  expect(fields).toEqual(call.map((name) => name.replace("?", "")));
+  const statuses = /export type AgentStatus = ([^;]*);/.exec(form)?.[1] ?? "";
+  const [, told = ""] = /^- `status` is ([^.]*)\./m.exec(reference) ?? [];
+  expect(names(told)).toEqual([...statuses.matchAll(/"(\w+)"/g)].map(([, name = ""]) => name));
+});
+
 test("the reference of the rack command lists every command, flag, and operation", async () => {
   const cli = await read("docs/reference/cli.md");
   const source = await read("src/cli.ts");

@@ -151,6 +151,7 @@ A vendor's setting, `AiVendor`, names the vendor of a request: its API, where it
 
 - A call's options are `signal`, `timeout`, and `headers` and `body`, which the client puts into the setting that it sends. A client's calls wait 600 000 ms by default for chat and generation, and 30 000 ms for decisions, its `options.timeout`.
 - The client's `timeout`, and a call's, take a number of milliseconds from 1 to 2 147 483 647. One left out, or given as `undefined` or `null`, takes its default, a call's the client's. Another value, `NaN`, `Infinity`, and a string included, fails with `AI_INVALID`, a call's before the port gets the call. A call's timeout is that of its call through the port, which the rack waits whole.
+- For `complete`, and for every call of the other clients, the timeout bounds the whole answer. For `stream`, it bounds how long nothing may come, until the vendor begins to answer and then between two pieces of its answer, as the `streamTimeout` of a [stream in a call](../guides/data.md#streams) does. So an answer that keeps coming takes as long as it needs, and one that stops for longer than the timeout fails the stream with `RACK_TIMEOUT`.
 - `use(vendor)` replaces the setting: a request that has started keeps the one it took, and the next request takes the new one. A client and `use()` check a setting, and fail with `AI_INVALID`.
 - A chat client is a `ChatModel`, which an agent takes as its model.
 
@@ -240,7 +241,22 @@ Responses: `id`, `model`, `created_at`, `output`, `usage`, and `error` map to th
 
 ### Streams of the chat APIs
 
-- `readChatStream(api)` and `writeChatStream(api)` turn each API's events into the form's events, and back: `start`, `part`, `delta`, `citation`, `part_end`, `finish`, `usage`, `end`, and `error`.
+`readChatStream(api)` and `writeChatStream(api)` turn each API's events into the form's events, and back. These are the form's events, a `ChatStreamEvent` each, with their fields beside `type`:
+
+| Event | Fields | What it says |
+|---|---|---|
+| `start` | `id?`, `model?`, `created?`, `usage?` | The answer begins. |
+| `part` | `index`, `part` | A part of the form begins at `index`, the next one of its choice's parts, with its text, its input, and its signature still empty. |
+| `delta` | `index`, `field`, `text`, `summary?` | `text` goes on the end of a field of the part at `index`: `text`, of a text, a refusal, or a reasoning; `input`, of a tool call; `signature`, of a reasoning; or `summary`, of a reasoning, where the event's `summary` is the index of the summary. |
+| `citation` | `index`, `citation` | The text part at `index` has a citation. |
+| `part_end` | `index`, `part?` | The part at `index` is complete; `part` is the whole part, where the API repeats it. |
+| `finish` | `stopReason?`, `stopSequence?` | The choice ends. |
+| `usage` | `usage` | The tokens used so far, whose fields replace those of an earlier one. |
+| `end` | none | The stream is complete. It's the last event. |
+| `error` | `error` | The vendor's error, in the [error form](../guides/ai.md#errors), after which only an `end` can come. |
+
+- `part`, `delta`, `citation`, `part_end`, and `finish` have the field `choice` too, the index of their choice, which is left out for the first one. Every event can have `extensions`, and a vendor item can stand between two events.
+- Text comes in the `delta` events of parts of three types: a reader of an answer's text takes those whose `index` is that of a `part` of the type `text`.
 - Anthropic: `message_start` is `start`; `content_block_start` is `part`; `text_delta`, `thinking_delta`, `input_json_delta`, and `signature_delta` are `delta` events; `citations_delta` is `citation`; `content_block_stop` is `part_end`; `message_delta` is `finish` and `usage`; `message_stop` is `end`; `error` is `error`; `ping` and other events are vendor items.
 - Chat Completions: the first chunk is `start`; a choice's `content`, `refusal`, and each index of `tool_calls` begin a part on their first non-empty value, and add `delta` events after; `finish_reason` is `finish`; the chunk of usage is `usage`; `[DONE]` is `end`.
 - Responses: `response.created` is `start`; `response.output_item.added` and `response.content_part.added` begin parts; the `.delta` events are `delta` events; `response.output_text.annotation.added` is `citation`; `response.output_item.done` is `part_end`; `response.completed` and `response.incomplete` are `finish`, `usage`, and `end`; `error` and `response.failed` are `error`. The writer rebuilds the events that only repeat what came before, with `sequence_number`s of its own, from 0.
@@ -767,13 +783,41 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 ### The state of a run
 
 - `AgentState` is plain data: `version`, `id`, `revision`, which goes up by 1 at each safe point, so that the newer of two states of a run shows, `status`, `messages` without the system prompt, the counts `steps`, `toolCalls`, and `continues`, `pending` calls, `pause`, `held`, `stopReason`, `error`, and summed `usage`. The container holds it as `agent.state`.
+- `status` is `running`, `paused`, `done`, `failed`, or `cancelled`. A run that waits for an approval is `paused`, and `pause.reason` says why a run paused.
+- `pending` holds the calls of the model's last answer, in its order, until each has a result. The results then go into a message, and `pending` is gone. The fields of a pending call:
+
+| Field | What it holds |
+|---|---|
+| `id`, `name`, `input` | the call, as the model made it: `input` is JSON text |
+| `status` | `waiting`, before it runs; `approval`, while it waits for an approval; `running`; or `done`, once it has its result |
+| `approved` | `true` once nothing keeps it from running: neither `beforeTool`, nor its tool's `approval` |
+| `runInput` | the JSON text of the input that it runs with, where `beforeTool` or an approval gave another one with `{ input }` |
+| `reason` | why it waits for an approval |
+| `result` | its result, `{ content, error? }`: parts for the model, and `error: true` for an error result |
+
 - A failed run's `error` is `{ code, message, data? }`, its `data` as racku's rule writes it: what JSON writes, a `bigint`, boxed or not, as a string of its digits followed by `n`, and data that JSON can't write, such as cyclic data, as its text. This takes as long as the data needs, in the thread of the loop: no bound of the reports applies to a state.
 - Safe points: after the input is added, after each model answer, after the calls of an answer are gated, before calls start, with their status `running`, after each call ends, and when the run stops.
 - `run.done` resolves, and never rejects, with `{ status, state, response?, text?, stopReason?, error?, pending?, usage }`.
 
 ### Events of a run
 
-`start`, `model` with a chat event, `message`, `tool_start`, `tool_end` with the result and its milliseconds, `retry`, `pause`, `end`, and `dropped`. They go to `onEvent` and the run's options' `onEvent`, and to `run.events()`, an iterator for one reader that holds at most 4,096 events, dropping `model` events beyond and reporting their count with `dropped`.
+An `AgentEvent` has a `type` and these fields:
+
+| Event | Fields | When it comes |
+|---|---|---|
+| `start` | `run`, `step` | The run starts, or goes on; `run` is its id. |
+| `model` | `step`, `event` | The model's stream gives a [chat event](#streams-of-the-chat-apis). |
+| `message` | `step`, `message` | The run adds a message: an answer of the model, the results of its calls, or what `beforeStop` adds. |
+| `tool_start` | `step`, `call` | A call starts: `{ id, name, input }`, with `input` as JSON text. |
+| `tool_end` | `step`, `call`, `result`, `ms` | A call has its result, `{ content, error? }`, after `ms` milliseconds. |
+| `retry` | `step`, `attempt`, `error` | A model call failed with `error`, `{ code, message }`, and is made again; `attempt` counts these retries from 1. |
+| `pause` | `reason`, `pending` | The run paused; `pending` holds the calls that wait for an approval. |
+| `end` | `status`, `stopReason?`, `error?` | The run stopped, with the status of its state. |
+| `dropped` | `count` | `events()` left out so many `model` events. |
+
+They go to `onEvent` and the run's options' `onEvent`, and to `run.events()`, an iterator for one reader that holds at most 4,096 events, dropping `model` events beyond and reporting their count with `dropped`.
+
+- `step` counts the model's answers so far: it is 0 while the first one comes, and 1 from that answer's `message` on.
 
 - `pause` comes once the run's last state is written, right before `end`, so whoever hears it can resume the run.
 - After a `retry`, and after a `start` by which a run goes on, the model is asked again: a reader of `model` events discards those since the last `message`.
@@ -808,7 +852,7 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 
 | Option | Default | What it does |
 |---|---|---|
-| `store` | none | `{ get, set, delete, list }` of states by id, which keeps the state of each run at its safe points, and which the host reads as it starts; a store belongs to one host |
+| `store` | none | an `AgentStore`, which keeps the state of each run at its safe points, and which the host reads as it starts; a store belongs to one host |
 | `maxRuns` | 64 | runs that haven't ended, those that wait for an approval included, a whole number of at least 1; beyond, `start` and `resume` fail with `RACK_OVERLOADED` |
 | `maxEnded` | 64 | states of ended runs kept, a whole number of at least 0, the oldest giving way |
 | `events` | `"steps"` | `"all"` emits `model` events too |
@@ -817,7 +861,18 @@ Each hook runs within `hookTimeout`. A hook that throws a `RackError` fails the 
 | `stopTimeout` | 10 000 ms | how long `stop()` waits for runs to pause before it interrupts them, from 1 to 2 147 483 647 ms, a fraction of a millisecond rounded up; keep it more than 5 s below the rack's `hookTimeout`, since `stop()` then waits for the store, up to 5 s |
 | `maxSnapshotBytes` | 256 MiB | the bound of `snapshot()`, a whole number of at least 1, beyond which the largest states of ended runs stay out, but for those that the store lacks |
 
-- `agentHost()` checks these numbers when it is called: one left out, or given as `undefined` or `null`, takes its default, and another value, `NaN`, `Infinity`, and a string included, fails with `AI_INVALID`.
+A store has these methods, each of which may answer with a promise:
+
+| Method | What it does |
+|---|---|
+| `get(id)` | gives the state that it keeps for the id, or `undefined` |
+| `set(id, state)` | keeps a state for the id, in place of an earlier one |
+| `delete(id)` | drops the state of the id, if it keeps one |
+| `list()` | gives the ids of the states that it keeps |
+
+- The host calls `list` and `get` as it starts, and not afterwards; `set` at each safe point of a run; and `delete` for each run that gives way beyond `maxEnded`. A run waits for each `set`, and one that fails while the run is under way fails the run.
+- A state can hold bytes, such as those of an image that the user sent, which JSON doesn't keep. `pack("agent.state", state)` writes every state, and `unpack(bytes, "agent.state").value` reads it back, as [the guide's store](../guides/ai.md#an-agent-device) does.
+- `agentHost()` checks the numbers among its options when it is called: one left out, or given as `undefined` or `null`, takes its default, and another value, `NaN`, `Infinity`, and a string included, fails with `AI_INVALID`.
 - The host starts stopped: `host.start()` goes in `activate`, after everything else there, `host.stop()` in `deactivate`, and `host.snapshot()` and `host.restore()` in the hooks of their names. The device declares `swap: "cold"`, so that the rack holds its calls from before `stop()` until the next instance runs.
 - `stop()` lets the model call or the tools' calls under way end, for up to `stopTimeout`, and interrupts those that take longer. A run that ends with them has ended, and so has one that is cancelled meanwhile. One that `pause` pauses, or whose calls that are left all wait for an approval, is paused. The host holds the others: their state is `paused`, with the reason `host stopped` and `held: true`.
 - `start()` goes on with the runs that `stop()` held, and with those that a crash ended, whose states are `running`.

@@ -287,16 +287,18 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 | `chatHttp(api, body)` | function | The HTTP description of a request of a chat API with a body that a writer gave: `POST`, the prefix `/v1`, and the API's path. |
 | `readChatResponse(api, body)`, `writeChatResponse(api, response, options?)` | function | The same for responses that don't stream. |
 | `convertChatRequest(from, to, body, options?)`, `convertChatResponse(from, to, body, options?)` | function | Read with one API and write with another. |
-| `readChatStream(api)`, `writeChatStream(api, options?)` | function | A reader of an API's server-sent events into the form's events, and a writer back. |
+| `readChatStream(api)`, `writeChatStream(api, options?)` | function | A reader of an API's server-sent events into the form's events, a `ChatStreamReader`, and a writer back, a `ChatStreamWriter`. |
 | `convertChatStream(from, to, options?)` | function | A `TransformStream` from the bytes of one API's stream to another's. |
-| `collectChat(options?)`, `chatEvents(response)` | function | Collect a stream's events into its response, and give the events of a response. |
+| `collectChat(options?)` | function | A `ChatCollector`, which collects a stream's events into the response that they describe, of at most `options.maxBytes`, 64 MiB by default. |
+| `chatEvents(response)` | function | The events of a response, a list of `ChatStreamEvent`s. |
 | `ChatRequestSchema`, `ChatResponseSchema`, `ChatStreamEventSchema` | constant | The schemas of the chat form. |
 | `AiChat` | constant | `ai-chat/v1`: `complete` and `stream`, each taking `{ vendor, request }`. |
 | `ChatApi` | type | `"anthropic.messages"`, `"openai.chat"`, or `"openai.responses"`. |
 | `ChatRequest`, `ChatResponse`, `ChatMessage`, `ChatPart`, `ChatCitation`, `ChatTool`, `ChatToolChoice`, `ChatChoice`, `ChatStopReason`, `ChatUsage`, `ChatReasoning`, `ChatOutputFormat` | type | The chat form. |
-| `ChatStreamEvent` | type | An event of a stream of the chat form. |
+| `ChatStreamEvent` | type | An event of a stream of the chat form, with the fields that [Streams of the chat APIs](ai.md#streams-of-the-chat-apis) lists. |
 | `ChatWriteOptions` | type | The options of the chat writers: `fallback`, `anthropicVersion`, `includeUsage`, and `maxBytes`. |
-| `ChatStreamReader`, `ChatStreamWriter`, `ChatCollector` | type | What `readChatStream`, `writeChatStream`, and `collectChat` return. |
+| `ChatStreamReader`, `ChatStreamWriter` | type | `push(event)` takes the next event, and returns those that it gives on the other side; `end()` ends the stream, and returns those that are left. |
+| `ChatCollector` | type | `push(event)` takes the stream's next event; `result()` returns the `ChatResponse`, once the last event has come. |
 
 ### Generation
 
@@ -369,9 +371,9 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 | `Agent`, `AgentDefinition`, `AgentRun`, `AgentRunOptions`, `AgentResumeOptions`, `AgentInput`, `AgentResult` | type | An agent, its definition, a run, and their options and results. |
 | `AgentTool`, `AgentToolContext`, `AgentCall`, `AgentResultParts` | type | A tool, what its `run` gets, a call of the model, and a call's result. |
 | `AgentHooks`, `AgentHookContext`, `AgentToolAnswer`, `AgentApproval` | type | The hooks, what they get, and the answers of `beforeTool` and of approvals. |
-| `AgentLimits`, `AgentState`, `AgentStatus`, `AgentPendingCall`, `AgentError`, `AgentEvent` | type | The limits of a run, its state, and its events. |
+| `AgentLimits`, `AgentState`, `AgentStatus`, `AgentPendingCall`, `AgentError`, `AgentEvent` | type | The [limits of a run](ai.md#limits-of-a-run), its [state](ai.md#the-state-of-a-run), and its [events](ai.md#events-of-a-run). |
 | `ChatModel`, `CommandsPort`, `CommandInfoLike`, `CommandToolOptions` | type | A model, which a chat client is, and the port and options of `commandTools()`. |
-| `AgentHost`, `AgentHostOptions`, `AgentPort`, `AgentStore`, `AgentInfo` | type | The host, its options, its port, its store, and what it tells about a run. |
+| `AgentHost`, `AgentHostOptions`, `AgentPort`, `AgentStore`, `AgentInfo` | type | The host, its options, its port, its store, and what it tells about a run, as [The agent connector](ai.md#the-agent-connector) has them. |
 
 ### Errors and extensions
 

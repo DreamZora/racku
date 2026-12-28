@@ -3,16 +3,20 @@
  * device, which sends requests to a vendor of Anthropic's Messages API, here a fake one; a gateway
  * that answers OpenAI's Chat Completions; an assistant whose agent uses the clock's commands as
  * tools; and a device that asks it for those who come over HTTP. The gateway and the assistant hold
- * the vendor's setting, and pass it with each call.
+ * the vendor's setting, and pass it with each call. The guide's code on streams, on a store of an
+ * agent's runs, and on conversations runs as written too, inside of what each piece needs around it.
  *
  * @decision .agents/decisions/261128_012949-ai-api-formats.md#documentation
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#impact
  * @decision .agents/decisions/261225_232340-agent-host-while-it-stops.md#cold-swaps
  * @decision .agents/decisions/261203_231022-ai-vendors.md#tests
  */
-import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { ROOT, type TempApp, tempApp } from "./fixtures/app.ts";
+import { slot } from "racku";
+import type { AgentState } from "racku/ai";
+import { memkv } from "racku/std";
+import { errorOf, ROOT, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
 import { typecheck } from "./fixtures/typecheck.ts";
 
 const GUIDE = await Bun.file(join(ROOT, "docs", "guides", "ai.md")).text();
@@ -28,6 +32,22 @@ function files(): Map<string, string> {
   }
   return result;
 }
+
+/** The one code block of the guide that holds a text: its imports, and the code below them. */
+function block(text: string): { imports: string; code: string } {
+  const found = [...GUIDE.matchAll(/```ts\n([\s\S]*?)```/g)]
+    .map(([, code = ""]) => code)
+    .filter((code) => code.includes(text));
+  if (found.length !== 1) throw new Error(`${found.length} blocks of the guide hold "${text}"`);
+  const lines = (found[0] as string).split("\n");
+  return {
+    imports: lines.filter((line) => line.startsWith("import ")).join("\n"),
+    code: lines.filter((line) => !line.startsWith("import ")).join("\n"),
+  };
+}
+
+/** The bytes of a small image, of which a store must keep each one. */
+const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 255]);
 
 const apps: TempApp[] = [];
 afterEach(async () => {
@@ -45,6 +65,42 @@ const reply = (content: unknown[], stop: string) => ({
   stop_sequence: null,
   usage: { input_tokens: 12, output_tokens: 6 },
 });
+const SSE = { headers: { "content-type": "text/event-stream" } };
+const sseOf = (events: ({ type: string } & Record<string, unknown>)[]) =>
+  events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+const begins = [
+  { type: "message_start", message: { ...reply([], ""), stop_reason: null } },
+  { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } },
+  {
+    type: "content_block_delta",
+    index: 0,
+    delta: { type: "thinking_delta", thinking: "A greeting, I guess." },
+  },
+];
+/** An answer with reasoning before its text. */
+const THINKS = sseOf([
+  ...begins,
+  { type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "sig" } },
+  { type: "content_block_stop", index: 0 },
+  { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+  ...["Good ", "morning."].map((text) => ({
+    type: "content_block_delta",
+    index: 1,
+    delta: { type: "text_delta", text },
+  })),
+  { type: "content_block_stop", index: 1 },
+  {
+    type: "message_delta",
+    delta: { stop_reason: "end_turn", stop_sequence: null },
+    usage: { output_tokens: 9 },
+  },
+  { type: "message_stop" },
+]);
+/** An answer that a vendor's error ends. */
+const FAILS = sseOf([
+  ...begins,
+  { type: "error", error: { type: "overloaded_error", message: "Overloaded" } },
+]);
 beforeAll(() => {
   // A fake of Anthropic's Messages API: a tool call when the assistant has tools, and an answer.
   upstream = Bun.serve({
@@ -68,7 +124,8 @@ beforeAll(() => {
       const result = Array.isArray(last)
         ? last.find((part) => part.type === "tool_result")
         : undefined;
-      if (result === undefined && JSON.stringify(last).includes("Slowly")) await Bun.sleep(500);
+      const asked = JSON.stringify(last);
+      if (result === undefined && asked.includes("Slowly")) await Bun.sleep(500);
       let message: unknown;
       if (result !== undefined) {
         // Anthropic's writer sends a result of one plain text part as a string.
@@ -84,6 +141,8 @@ beforeAll(() => {
         message = reply([{ type: "text", text: "Hello! How can I help?" }], "end_turn");
       }
       if (body.stream !== true) return Response.json(message);
+      if (asked.includes("Think")) return new Response(THINKS, SSE);
+      if (asked.includes("Fail")) return new Response(FAILS, SSE);
       const events = [
         {
           type: "message_start",
@@ -119,12 +178,7 @@ beforeAll(() => {
         },
         { type: "message_stop" },
       ];
-      return new Response(
-        events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
-        {
-          headers: { "content-type": "text/event-stream" },
-        },
-      );
+      return new Response(sseOf(events), SSE);
     },
   });
 });
@@ -237,3 +291,202 @@ try {
     runs: ["done", "done", "done", "done"],
   });
 }, 60_000);
+
+/** Runs a file of an app, and gives what it writes to its standard output, line by line. */
+async function linesOf(app: TempApp, file: string): Promise<string[]> {
+  const run = Bun.spawn([process.execPath, file], {
+    cwd: app.dir,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [code, stdout, stderr] = await Promise.all([
+    run.exited,
+    new Response(run.stdout).text(),
+    new Response(run.stderr).text(),
+  ]);
+  expect({ code, stderr: code === 0 ? "" : stderr }).toEqual({ code: 0, stderr: "" });
+  return stdout.trimEnd().split("\n");
+}
+
+// @doc docs/guides/ai.md#streams
+test("the guide's reader of a stream prints the text without the reasoning, and its collector answers a client that doesn't stream", async () => {
+  const main = `import {
+  type AiVendor, type ChatRequest, collectChat, streamChat, writeChatResponse, writeError,
+} from "racku/ai";
+
+const vendor: AiVendor = { api: "anthropic.messages", url: "${upstream.url.origin}", key: "k" };
+const ask = (text: string): ChatRequest => ({
+  model: "claude-opus-5-5",
+  maxOutputTokens: 64,
+  messages: [{ role: "user", content: [{ type: "text", text }] }],
+});
+async function print(request: ChatRequest): Promise<void> {
+${block("const texts = new Set").code}}
+async function answer(request: ChatRequest): Promise<Response> {
+${block("collectChat();").code}}
+await print(ask("Think, and greet me"));
+console.log();
+for (const text of ["Think, and greet me", "Fail"]) {
+  const response = await answer(ask(text));
+  console.log(JSON.stringify([response.status, await response.json()]));
+}
+`;
+  expect(await typecheck(new Map([["main.ts", main]]))).toBe("");
+  const app = await tempApp();
+  apps.push(app);
+  await app.write("main.ts", main);
+  const [printed, whole, failed] = await linesOf(app, "main.ts");
+  expect(printed).toBe("Good morning.");
+  expect(JSON.parse(whole ?? "")).toMatchObject([
+    200,
+    { choices: [{ message: { content: "Good morning." }, finish_reason: "stop" }] },
+  ]);
+  expect(JSON.parse(failed ?? "")).toMatchObject([503, { error: { message: "Overloaded" } }]);
+}, 60_000);
+
+/** A device that hosts an agent, whose model repeats all that the user said, with the guide's store. */
+const assistantOf = ({
+  imports,
+  code,
+}: ReturnType<typeof block>) => `import { device } from "racku";
+import { type AgentHost, AiAgent, agent, agentHost, type ChatModel } from "racku/ai";
+import { Kv } from "racku/std";
+${imports}
+
+const model: ChatModel = {
+  complete: async ({ messages }) => {
+    const said = messages.flatMap((message) =>
+      "role" in message && message.role === "user"
+        ? message.content.flatMap((part) => (part.type === "text" ? [part.text] : []))
+        : [],
+    );
+    return { choices: [{ content: [{ type: "text", text: said.join(" ") }], stopReason: "end" }] };
+  },
+};
+let host: AgentHost | undefined;
+export default device({
+  model: "assistant",
+  swap: "cold",
+  needs: { kv: Kv },
+  provides: { agent: AiAgent },
+  powerOn: (ctx) => {
+${code}
+    host = agentHost(agent({ model }), { store, maxEnded: 2, log: ctx.log.warn });
+    return { agent: host.port };
+  },
+  activate: () => host?.start(),
+  deactivate: () => host?.stop(),
+});
+`;
+
+describe("what the guide's agent keeps", () => {
+  const startRack = useRacks();
+
+  /** Starts a rack of the files of an app's devices, from the bottom up, above a store. */
+  const startApp = async (files: Record<string, string>) => {
+    expect(await typecheck(new Map(Object.entries(files)))).toBe("");
+    const app = await tempApp();
+    apps.push(app);
+    for (const [path, code] of Object.entries(files)) await app.write(path, code);
+    const devices = Object.keys(files).map((path, at) => [at + 2, slot(`./${path}`)]);
+    const slots = { 1: memkv(), ...Object.fromEntries(devices) };
+    return (await startRack({ slots }, { baseDir: app.dir })).running;
+  };
+
+  // @doc docs/guides/ai.md#an-agent-device
+  test("the guide's store keeps the runs of an agent across a restart of its device, the bytes of an image too, and lets an ended run go that gives way", async () => {
+    const running = await startApp({
+      "devices/assistant.ts": assistantOf(block("const store: AgentStore")),
+    });
+    const call = (member: string, input: unknown) =>
+      running.call("assistant.agent", member, input) as Promise<AgentState>;
+    const image = { type: "image", source: { type: "data", data: PNG, mediaType: "image/png" } };
+    const input = [image, { type: "text", text: "What is this?" }];
+    await call("start", { id: "look", input });
+    await call("wait", { id: "look" });
+    const before = await call("get", { id: "look" });
+    await running.restart("assistant");
+    const after = await call("get", { id: "look" });
+    expect(after).toEqual(before);
+    expect(after.messages).toEqual([
+      { role: "user", content: input },
+      { role: "assistant", content: [{ type: "text", text: "What is this?" }] },
+    ] as AgentState["messages"]);
+    for (const id of ["second", "third"]) {
+      await call("start", { id, input: id });
+      await call("wait", { id });
+    }
+    const kept = await waitFor(async () => {
+      const keys = (await running.call("memkv.kv", "keys", "run/")) as string[];
+      return keys.length === 2 ? keys.sort() : undefined;
+    });
+    expect(kept).toEqual(["run/second", "run/third"]);
+  }, 30_000);
+
+  // @doc docs/guides/ai.md#conversations
+  test("a conversation goes on in the runs that the guide's app starts with its messages, and in the one run that it resumes", async () => {
+    const turn = block("async function turn(");
+    const resumed = block("await assistant.resume({ id, input:");
+    const running = await startApp({
+      "devices/assistant.ts": assistantOf(block("const store: AgentStore")),
+      "devices/app.ts": `import { connector, device, rpc } from "racku";
+import { AiAgent } from "racku/ai";
+import * as v from "valibot";
+${turn.imports}
+
+const App = connector("demo.app/v1", {
+  turns: rpc(v.array(v.string()), v.any()),
+  resumed: rpc(v.undefined(), v.any()),
+});
+export default device({
+  model: "app",
+  needs: { assistant: AiAgent },
+  provides: { app: App },
+  powerOn: (ctx) => {
+    const { assistant } = ctx.ports;
+${turn.code}
+    return {
+      app: {
+        turns: async (texts) => {
+          let said: ChatMessage[] = [];
+          const answers: unknown[] = [];
+          for (const text of texts) {
+            const result = await turn(said, text);
+            said = result.said;
+            answers.push(result.answer);
+          }
+          return { answers, roles: said.map(({ role }) => role) };
+        },
+        resumed: async () => {
+${resumed.code}
+          return { id, text };
+        },
+      },
+    };
+  },
+});
+`,
+    });
+    const said = ["My name is Ada.", "What is my name?", "And yours?"];
+    expect(await running.call("app.app", "turns", said)).toEqual({
+      answers: [said[0], said.slice(0, 2).join(" "), said.join(" ")],
+      roles: ["user", "assistant", "user", "assistant", "user", "assistant"],
+    });
+    const { id, text } = (await running.call("app.app", "resumed", undefined)) as {
+      id: string;
+      text: string;
+    };
+    expect(text).toBe("My name is Ada. What is my name?");
+    // Its conversation gives way to those whose last turn ended later, as the guide says.
+    for (const next of ["one", "two"]) {
+      const input = { id: next, input: next };
+      await running.call("assistant.agent", "start", input);
+      await running.call("assistant.agent", "wait", { id: next });
+    }
+    const gone = await waitFor(async () => {
+      const error = await errorOf(running.call("assistant.agent", "resume", { id, input: "?" }));
+      return error.code === "AI_AGENT" ? error : undefined;
+    });
+    expect((gone.data as { reason: string }).reason).toBe("unknown_run");
+  }, 30_000);
+});

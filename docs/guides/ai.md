@@ -97,10 +97,35 @@ return new Response(upstream.body?.pipeThrough(convertChatStream("anthropic.mess
 ```
 
 - `convertChatStream(from, to, options?)` is a `TransformStream` from the bytes of one API's server-sent events to another's. When the conversion fails in the middle, such as at an item without an equivalent, it writes the target's error event, with the failure's code, and closes.
-- `readChatStream(api)` reads server-sent events into events of the form, and `writeChatStream(api, options?)` writes them back; `readSse()` and `writeSse()` are the streams between bytes and events. An event of the form is `start`, `part`, `delta`, `citation`, `part_end`, `finish`, `usage`, `end`, `error`, or a vendor item; parts begin empty, and deltas add every piece of content.
+- `readChatStream(api)` reads server-sent events into events of the form, and `writeChatStream(api, options?)` writes them back; `readSse()` and `writeSse()` are the streams between bytes and events. An event of the form is `start`, `part`, `delta`, `citation`, `part_end`, `finish`, `usage`, `end`, `error`, or a vendor item; parts begin empty, and deltas add every piece of content. [Streams of the chat APIs](../reference/ai.md#streams-of-the-chat-apis) has the fields of each event.
 - A reader's `end()` fails with `AI_INVALID` when the stream stopped before its closing event or an error, so a cut stream never passes for a complete one.
-- `collectChat()` collects events into the response they describe, and `chatEvents(response)` gives the events of a response, so a stream can answer a client that doesn't stream, and the other way.
 - Chat Completions sends its closing chunk of usage only when the writer's `includeUsage` is `true`, as `stream_options.include_usage` asks.
+
+[`streamChat()`](#vendors) and a [chat client](#the-chat-connector) give the form's events. The model's text comes in deltas, and so does its reasoning, so a reader of the text looks at the part to which a delta belongs:
+
+```ts
+const texts = new Set<number>();
+for await (const event of await streamChat(vendor, request)) {
+  if (event.type === "part" && event.part.type === "text") texts.add(event.index);
+  if (event.type === "delta" && texts.has(event.index)) process.stdout.write(event.text);
+}
+```
+
+`collectChat()` makes a collector, which takes the events of a stream one by one, and then gives the response that they describe. So a gateway can answer a client that doesn't stream from its vendor's stream:
+
+```ts
+const collector = collectChat();
+for await (const event of await streamChat(vendor, request)) collector.push(event);
+const response = collector.result(); // a ChatResponse, with its stop reason and its usage
+if (response.error !== undefined) {
+  const { status, body } = writeError("openai.chat", response.error);
+  return Response.json(body, { status });
+}
+return Response.json(writeChatResponse("openai.chat", response));
+```
+
+- `result()` fails with `AI_INVALID` until the stream's last event has come. A vendor's error event is a last one too, and becomes the response's `error`.
+- The other way round, `chatEvents(response)` gives the events of a response, which `writeChatStream()` writes for a client that streams.
 
 ## Errors
 
@@ -139,7 +164,7 @@ const reply = await sendChat(claude, {
 // Another vendor, or a gateway that serves OpenAI's format under a prefix of its own, is another setting.
 const gateway = { api: "openai.chat", url: "https://example/api/v3", versionPrefix: false, key, model: "gpt-5" } as const;
 const events = await streamChat(gateway, request, { body: { prompt_cache_key: session } });
-for await (const event of events) if (event.type === "delta") process.stdout.write(event.text);
+for await (const event of events) collector.push(event); // or read the text, as Streams shows
 ```
 
 - `sendChat` and `streamChat`, `sendGeneration`, `sendGenerationPoll`, and `sendGenerationCancel`, and `sendDecision` send the requests of the three forms. Each waits 600 000 ms at most, a stream for each of its chunks, and takes a `signal`.
@@ -183,7 +208,9 @@ const request = toRequest("https://api.openai.com", http, {
 
 ## The chat connector
 
-`AiChat`, `ai-chat/v1`, puts chat models behind a device, such as the AI device. Each call is `{ vendor, request }`, the setting of the vendor that its caller chose, and the request: `complete` answers with a `ChatResponse`, and `stream` with a byte stream of `chat.event` envelopes, whatever the request's `stream` says. `chatClient(port, vendor)` makes those calls for a caller, and its `stream` gives the form's events. A provider whose vendor fails throws `aiError(error)`; once `stream` has answered, a vendor's error is the stream's last event. A call that its caller cancels, or whose timeout passes, aborts `call.signal` at the provider, which passes it on to its request. Models often take longer than the rack's default `callTimeout` of 30 s, so a chat client's calls wait 600 s by default.
+`AiChat`, `ai-chat/v1`, puts chat models behind a device, such as the AI device. Each call is `{ vendor, request }`, the setting of the vendor that its caller chose, and the request: `complete` answers with a `ChatResponse`, and `stream` with a byte stream of `chat.event` envelopes, whatever the request's `stream` says. `chatClient(port, vendor)` makes those calls for a caller, and its `stream` gives the form's events. A provider whose vendor fails throws `aiError(error)`; once `stream` has answered, a vendor's error is the stream's last event. A call that its caller cancels, or whose timeout passes, aborts `call.signal` at the provider, which passes it on to its request.
+
+Models often take longer than the rack's default `callTimeout` of 30 s, so a chat client's calls wait 600 s by default. Another `timeout`, of the client or of a call, bounds the whole answer of `complete`. For `stream`, it bounds how long the vendor may be silent, and not how long the answer takes: with `chat.stream(request, { timeout: 10_000 })`, an answer may come for minutes, and a vendor that sends nothing for 10 s fails the stream with `RACK_TIMEOUT`.
 
 ## A gateway device
 
@@ -395,7 +422,7 @@ if (result.status === "paused") {
 - The model learns what a tool takes from the JSON Schema that the tool's `input` gives, through [Standard JSON Schema](https://standardschema.dev/json-schema). Zod's schemas give one from version 4.2, and Valibot's through `toStandardJsonSchema()` of `@valibot/to-json-schema`, a package of its own, which an app adds with `bun add @valibot/to-json-schema`. Where `input` gives none, a JSON Schema in `parameters` takes its place. Without either, the model is told only that the tool takes an object, and has to guess the rest.
 - A tool's errors, an unknown tool, and input that doesn't fit its schema answer the model with error results, and the run goes on. Only a model that keeps failing, a hook that fails, or a limit fails the run, with `failed` and a code.
 - `beforeModel`, `afterModel`, `beforeTool`, `afterTool`, `beforeStop`, `onEvent`, and `onCheckpoint` are the hooks; `beforeStop` can make the model go on with `{ continue }`, as a check of its work.
-- The state is plain data, which the container holds as `agent.state`: `onCheckpoint` keeps it at each safe point, and `resume(state)` goes on from it in another process. A call that the state finds interrupted runs again only if its tool's `rerun` says it may.
+- The state is plain data, which the container holds as `agent.state`: `onCheckpoint` keeps it at each safe point, and `resume(state)` goes on from it in another process. The reference has the fields of [the state](../reference/ai.md#the-state-of-a-run), its pending calls included, and of [the events](../reference/ai.md#events-of-a-run). A call that the state finds interrupted runs again only if its tool's `rerun` says it may.
 - `toolChoice` `required` in `request` makes the model call a tool every turn, so the run ends only at `maxSteps`.
 - `commandTools(port)` makes tools of another device's commands, from `commands/v1`, and a `tools` function asked before each model call follows the devices that come and go. What such a tool takes, the model learns from the JSON Schema of the command's input, which the command's schema gives in the same way.
 
@@ -556,4 +583,57 @@ A new build of the assistant goes on with the runs of the old one:
 - An answer that takes longer than the host's `stopTimeout`, 10 s by default, is interrupted, which the log says, and the next instance asks the model again, so a reader of the run's `model` events gets the answer once more from its start. Where answers take longer, give the host a longer `stopTimeout`, more than 5 s below the rack's `hookTimeout`, 30 s by default.
 - Only a caller in another device can make a call again: one in the assistant itself, such as an HTTP handler of its own, never reaches the next instance.
 
-The runs survive a swap, but not a crash, a restart, or an unplug, unless the host has a `store`, such as one on `kv/v1`, as [The agent connector](../reference/ai.md#the-agent-connector) says.
+The runs survive a swap, but not a crash, a restart, or an unplug, unless the host has a `store`, an object that keeps their states by id. This one keeps them in a device that provides `kv/v1`, for which the assistant's `needs` get `kv: Kv`:
+
+```ts
+import { type AgentState, type AgentStore, pack, unpack } from "racku/ai";
+
+const { kv } = ctx.ports;
+const store: AgentStore = {
+  get: async (id) => {
+    const text = await kv.get(`run/${id}`);
+    if (text === null) return undefined;
+    return unpack(Uint8Array.fromBase64(text), "agent.state").value as AgentState;
+  },
+  // The container keeps every state, the bytes of a user's images included, which JSON doesn't.
+  set: (id, state) => kv.set({ key: `run/${id}`, value: pack("agent.state", state).toBase64() }),
+  delete: async (id) => void (await kv.delete(`run/${id}`)),
+  list: async () => (await kv.keys("run/")).map((key) => key.slice("run/".length)),
+};
+// agentHost(agent, { store, … }) reads it as the host starts, and writes each run as it goes on.
+```
+
+[The agent connector](../reference/ai.md#the-agent-connector) says when the host calls these methods, and what a crash loses all the same.
+
+## Conversations
+
+A model knows only the messages that a run sends it. So a conversation of several turns needs what was said kept, in one of two ways.
+
+**The app keeps the messages, and each turn is a run of its own.** The input of a run can be the whole conversation, with the user's new message at its end. Once the run is done, the `messages` of its state hold all of it: the input, and what came after it, the calls of tools and their results included. The system prompt isn't among them:
+
+```ts
+import type { ChatMessage } from "racku/ai";
+
+/** Takes the messages so far and the user's next one, and gives the answer and all the messages. */
+async function turn(said: ChatMessage[], text: string) {
+  const next: ChatMessage = { role: "user", content: [{ type: "text", text }] };
+  const { id } = await assistant.start({ input: [...said, next] });
+  // A run can take longer than the rack's callTimeout of 30 s.
+  const { status, text: answer, state } = await assistant.wait({ id }, { timeout: 600_000 });
+  if (status !== "done") throw new Error(`the run ${id} is ${status}`);
+  return { answer, said: state.messages };
+}
+```
+
+An app that keeps its users' conversations takes this way: the messages lie with its other data, as many and as long as it wants them, and the host holds only the runs of the last turns. `pack("chat.request", { messages })` writes messages with images as bytes.
+
+**One run is the conversation.** `resume` gives a run that is done the user's next message, and the run goes on with all that was said in it:
+
+```ts
+const { id } = await assistant.start({ input: "My name is Ada." });
+await assistant.wait({ id }, { timeout: 600_000 });
+await assistant.resume({ id, input: "What is my name?" });
+const { text } = await assistant.wait({ id }, { timeout: 600_000 });
+```
+
+The host then keeps the conversation, in its `store` too. But it holds all of them in memory, and no more than `maxEnded` of those whose last turn has ended, 64 by default: beyond, the one that ended first gives way, and leaves the store as well. So give a host of conversations a `maxEnded` above their number, and a `maxRuns` above that of the turns under way, among which it counts those that wait for an approval.

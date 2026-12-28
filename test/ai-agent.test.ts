@@ -448,6 +448,77 @@ describe("approvals, pauses, cancels, and resuming", () => {
     expect(done.text).toBe("sent");
   });
 
+  test("a paused run's state has the calls of the last answer, in its order, with how each stands", async () => {
+    const a = agent({
+      model: scripted(
+        calls(
+          { id: "runs", name: "add", input: { a: 2, b: 3 } },
+          { id: "waits", name: "send", input: { to: "x" } },
+          { id: "changed", name: "add", input: { a: 2, b: "three" } },
+          { id: "denied", name: "add", input: { a: 0, b: 0 } },
+        ),
+        say("done"),
+      ),
+      tools: [add, guarded],
+      hooks: {
+        beforeTool: ({ id }) => {
+          if (id === "changed") return { input: { a: 2, b: 4 } };
+          return id === "denied" ? { deny: "not this one" } : undefined;
+        },
+      },
+    });
+    const paused = await a.run("go").done;
+    const text = (value: string) => ({ content: [{ type: "text", text: value }] });
+    expect(paused.state.pending).toEqual([
+      {
+        id: "runs",
+        name: "add",
+        input: '{"a":2,"b":3}',
+        status: "done",
+        approved: true,
+        result: text("5"),
+      },
+      {
+        id: "waits",
+        name: "send",
+        input: '{"to":"x"}',
+        status: "approval",
+        reason: "send waits for an approval",
+      },
+      {
+        id: "changed",
+        name: "add",
+        input: '{"a":2,"b":"three"}',
+        status: "done",
+        approved: true,
+        runInput: '{"a":2,"b":4}',
+        result: text("6"),
+      },
+      {
+        id: "denied",
+        name: "add",
+        input: '{"a":0,"b":0}',
+        status: "done",
+        result: { ...text("not this one"), error: true },
+      },
+    ] as typeof paused.state.pending & object);
+    expect(paused.state).toMatchObject({
+      status: "paused",
+      pause: { reason: "send waits for an approval" },
+    });
+    expect(paused.pending?.map(({ id }) => id)).toEqual(["waits"]);
+    const done = await a.resume(paused.state, { answers: { waits: { input: { to: "y" } } } }).done;
+    expect(done.status).toBe("done");
+    expect(done.state.pending).toBeUndefined();
+    const results = resultsOf(done.state) as { id: string; content: { text: string }[] }[];
+    expect(results.map(({ id, content }) => [id, content[0]?.text])).toEqual([
+      ["runs", "5"],
+      ["waits", '{"sent":{"to":"y"}}'],
+      ["changed", "6"],
+      ["denied", "not this one"],
+    ]);
+  });
+
   test("an answer that denies or answers settles the call without running it", async () => {
     let ran = false;
     const tool: AgentTool = { name: "send", approval: () => true, run: () => (ran = true) };
@@ -854,6 +925,56 @@ describe("streams and events", () => {
     expect(seen.some((event) => event.type === "retry")).toBe(true);
     expect(seen.filter((event) => event.type === "model").length).toBeGreaterThan(5);
     expect(seen.at(-1)).toEqual({ type: "end", status: "done", stopReason: "end" });
+  });
+
+  test("the events of a run tell of its retries, its messages, and its calls, each with the count of the model's answers so far", async () => {
+    let checked = false;
+    const a = agent({
+      model: scripted(
+        aiError({ message: "busy", type: "overloaded" }),
+        calls({ id: "c1", name: "add", input: { a: 2, b: 3 } }),
+        say("5"),
+        say("I checked: 5"),
+      ),
+      tools: [add],
+      hooks: {
+        beforeStop: () => {
+          if (checked) return undefined;
+          checked = true;
+          return { continue: "Check it." };
+        },
+      },
+      limits: { retries: [1] },
+    });
+    const seen: AgentEvent[] = [];
+    await a.run("What is 2 + 3?", { id: "sum", onEvent: (event) => void seen.push(event) }).done;
+    const call = { id: "c1", name: "add", input: '{"a":2,"b":3}' };
+    const text = (value: string) => ({ type: "text" as const, text: value });
+    const took = seen.flatMap((event) => (event.type === "tool_end" ? [event.ms] : []))[0] ?? -1;
+    expect(took).toBeGreaterThanOrEqual(0);
+    expect(seen).toEqual([
+      { type: "start", run: "sum", step: 0 },
+      { type: "retry", step: 0, attempt: 1, error: { code: "AI_VENDOR", message: "busy" } },
+      {
+        type: "message",
+        step: 1,
+        message: { role: "assistant", content: [{ type: "tool_call", ...call }] },
+      },
+      { type: "tool_start", step: 1, call },
+      { type: "tool_end", step: 1, call, result: { content: [text("5")] }, ms: took },
+      {
+        type: "message",
+        step: 1,
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", id: "c1", content: [text("5")] }],
+        },
+      },
+      { type: "message", step: 2, message: { role: "assistant", content: [text("5")] } },
+      { type: "message", step: 2, message: { role: "user", content: [text("Check it.")] } },
+      { type: "message", step: 3, message: { role: "assistant", content: [text("I checked: 5")] } },
+      { type: "end", status: "done", stopReason: "end" },
+    ]);
   });
 
   test("events() holds at most 4096 events, dropping model events, and counts them", async () => {

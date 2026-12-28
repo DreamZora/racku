@@ -759,6 +759,60 @@ describe("the agent host while its device is replaced", () => {
 
 // @doc docs/reference/ai.md#the-agent-connector
 describe("the agent host and its store", () => {
+  test("a host asks its store for its runs as it starts, and no more; it writes a run at each safe point, and lets one go that gives way", async () => {
+    const { make, answer } = hosts();
+    const { kept, store } = memory();
+    const asked: string[] = [];
+    const told = <T>(line: string, answer: T): T => {
+      asked.push(line);
+      return answer;
+    };
+    // Each method may answer at once, or with a promise.
+    const host = make({
+      maxEnded: 1,
+      store: {
+        get: (id) => told(`get ${id}`, store.get(id)),
+        set: (id, state) => told(`set ${id} ${state.status}`, store.set(id, state)),
+        delete: (id) => told(`delete ${id}`, store.delete(id)),
+        list: () => told("list", [...kept.keys()]),
+      },
+    });
+    const counts = { steps: 1, toolCalls: 0, continues: 0, usage: {} };
+    kept.set("before", { version: 1, id: "before", status: "done", messages: [], ...counts });
+    await host.start();
+    expect(asked.splice(0)).toEqual(["list", "get before"]);
+    await host.port.start({ id: "looks", input: "looks" });
+    await answer("looks", calls("look"));
+    await answer("looks", say("found it"));
+    expect((await wait(host, "looks")).status).toBe("done");
+    await waitFor(() => asked.includes("delete before"));
+    // Its input, the answer, its call gated, begun, and done, the result, the last answer, its end.
+    expect(asked).toEqual([
+      ...Array(7).fill("set looks running"),
+      "set looks done",
+      "delete before",
+    ]);
+    await host.port.get({ id: "looks" });
+    await wait(host, "looks");
+    expect(asked).toHaveLength(9);
+  });
+
+  test("a store that refuses a state while its run is under way fails the run", async () => {
+    const { make } = hosts();
+    const { store } = memory({
+      set: (_, state) => {
+        if (state.status === "running") throw new Error("the disk is full");
+      },
+    });
+    const host = make({ store });
+    await host.start();
+    await host.port.start({ id: "looks", input: "looks" });
+    const { status, error } = await wait(host, "looks");
+    expect(status).toBe("failed");
+    expect(error).toMatchObject({ code: "AI_AGENT", data: { hook: "onCheckpoint" } });
+    expect(error?.message).toContain("the disk is full");
+  });
+
   test("a host that starts with an old snapshot takes what the store has got since: a tool's call doesn't run again, a run that began meanwhile goes on, and the numbers go on from the snapshot's", async () => {
     for (const again of ["the host of before", "one that gets its snapshot"]) {
       const { make, next, asked, answer, ran, starts } = hosts();
