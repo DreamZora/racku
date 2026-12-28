@@ -809,16 +809,18 @@ describe("a hot swap whose listeners wait for a thread to end", () => {
       const port = await freePort();
       const { running, rec } = await startRack(
         listenerRack({ port }, "./devices/listener-state.ts"),
-        { hookTimeout: 3_000 },
+        { hookTimeout: 6_000 },
       );
       const old = await who(port);
-      steer({ spin: { hook: "restore", ms: 20_000 } });
+      steer({ spin: { hook: "restore", ms: 30_000 } });
       const swapped = errorOf(running.swap("listener-state"));
       await switched(rec);
       const since = performance.now();
       expect((await swapped).message).toContain("restore");
-      // 3 s for `restore`, and one for the new instance to answer the requests that it holds.
-      expect(performance.now() - since).toBeLessThan(5_500);
+      // 6 s for `restore`, one for the new instance to answer the requests that it holds, and what
+      // its busy thread takes to end, which was up to 2 s on macOS. Another `hookTimeout` instead
+      // of that one second would make it 12 s and more.
+      expect(performance.now() - since).toBeLessThan(11_000);
       expect(statusOf(running, "listener-state")).toMatchObject({ state: "degraded", stuck: [] });
       expect(await who(port)).toBe(old);
     }, 30_000);
