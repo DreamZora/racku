@@ -10,6 +10,8 @@ Say what you found, how to reproduce it, and which version or commit it affects.
 
 Fixes go into the newest minor version of racku. A fix for a vulnerability comes as a patch of it, and its release notes say so. Earlier minor versions get none.
 
+Every version before 1.2.0 has a known vulnerability, so an app that has one moves to 1.2.0 or later, also when only its `bun.lock` still names one. In 0.4.0 to 1.1.0, a program of another user of the machine can share the port of a rack's listener and get its connections, on Windows, and on macOS for a listener at `0.0.0.0` or `::`. In 0.2.0 to 1.0.0, `rack ctl` sends the token of a management endpoint over TCP to the proxy that `HTTP_PROXY` names. In 0.6.0 and earlier, the fixes of 0.7.0 are missing, such as the one for a request whose path leads out of its route.
+
 ## What racku protects against
 
 - **It protects against:** the clients of panels and listeners, other users of the same machine, and web pages in a browser of the rack's user.

@@ -552,6 +552,7 @@ Of other decisions:
   - Whether the rack must ask a new instance to stop its listeners also when it knows of none that listens, as [the way back](#the-way-back) has it: a test covers the case, and passes without the question, too, since the instance's answers come in time there.
   - No test of the suite has another account: that the guard keeps one off, that the kernels do, and that the check in `127.0.0.0/8` finds its program, the probes alone hold.
 - **2026-12-27, added by the Agent: the user's answer on a patch.** Once the fix was on `main`, the Agent asked the user whether a patch, 1.1.1, brings it before 1.2.0 does, as [Impact](#impact) leaves it to the user, and advised against one: the code around the fix has changed much since 1.1.0, so a patch would have to be written and checked on three systems anew; the price is that those who run 1.1.0 wait for 1.2.0. The user answered: "2. No new publish". So 1.2.0 brings the fix, and its notes name the vulnerability. The Agent had also proposed an advisory on GitHub as 1.2.0 comes out. The answer doesn't name it, so the Agent asks again before it publishes one.
+- **2026-12-28, added by the Agent: the user's answer on the advisory.** The user wants none, since nobody uses racku yet, and wants the releases with the vulnerability deleted instead: [The releases 1.0.0 and 1.1.0 are withdrawn](261228_045748-withdrawn-releases.md) has the words, and what follows from them. The informal versions 0.4.0 to 0.7.0 have the vulnerability too, and the notes of 1.2.0 name them all.
 
 ## Implementation
 
