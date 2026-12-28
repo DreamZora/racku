@@ -76,6 +76,13 @@ The first argument of every hook, `ctx`, provides:
 | `ctx.signal` | Aborts after `powerOff`. |
 | `ctx.slot`, `ctx.firmware`, `ctx.baseDir` | `{ name, u }`, the firmware hash, and the rack base directory. `u` is the device's slot as this instance started: a change of the rack can move a running device, which `status()` shows. |
 
+A device mounted without a configuration gives its schema `undefined`, which an object schema refuses, even when each of its fields is optional. A device that can do without one gives the whole object a default:
+
+```ts
+// In a device file: ctx.config.retries is 3 unless the configuration gives another number.
+config: v.optional(v.object({ retries: v.optional(v.number(), 3) }), {}),
+```
+
 A helper that takes `ctx` gives it the type `DeviceContext<Needs, Provides, Config>`, from the device's needs, provided ports, and configuration. Declared as constants, they have types to name:
 
 ```ts

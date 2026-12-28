@@ -1,7 +1,8 @@
 /**
  * Tests of what the guides say of `chassis` devices and no other test holds: native code that ends
- * its process, from a device of each form; a query of `sqlite` that never ends; the unplug of a
- * device whose process is stuck; buffers that move to and from a child process, a shared
+ * its process, from a device of each form; the guide's calls one at a time, which find the input
+ * that ended a device; a query of `sqlite` that never ends; the unplug of a device whose process is
+ * stuck; buffers that move to and from a child process, a shared
  * `WebAssembly.Memory`, the shapes in which many values cross, and a call whose input takes longer
  * to cross than the call's timeout; the entries that `memkv` hands over; and the terminal that a
  * device opens.
@@ -22,8 +23,18 @@ import { sqlite } from "racku/std";
 import { resetSeams, setSeams } from "../src/chassis/entries.ts";
 import { COUNT_TOO_HIGH, CROSSING_BOUNDS, crossing } from "../src/chassis/wire.ts";
 import memkvDevice from "../src/std/memkv.ts";
-import { errorOf, FIXTURES, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
+import {
+  errorOf,
+  FIXTURES,
+  ROOT,
+  type TempApp,
+  tempApp,
+  useRacks,
+  WINDOWS,
+  waitFor,
+} from "./fixtures/app.ts";
 import { build } from "./fixtures/chassis/kinds.ts";
+import { typecheck } from "./fixtures/typecheck.ts";
 
 const startRack = useRacks();
 
@@ -125,6 +136,114 @@ await running.stop();
       lines: ["started", "other serves on", "native serves again", "other: 0, native: 1"],
     });
   });
+
+  const SCAN_CONNECTORS = `import { connector, rpc } from "racku";
+import * as v from "valibot";
+
+const scan = rpc(v.instance(Uint8Array), v.string());
+export const Scanner = connector("test.scanner/v1", { scan });
+export const Api = connector("test.scans/v1", { scan });
+`;
+
+  /** A device whose native code crashes at an image that begins with 1, and hangs at 2. */
+  const SCANNER = `import { device } from "racku";
+import { abortProcess, inTestRunner } from "../chassis/guard.ts";
+import { Scanner } from "../connectors.ts";
+
+export default device({
+  model: "scanner",
+  provides: { scanner: Scanner },
+  powerOn: () => ({
+    scanner: {
+      scan(image) {
+        if (image[0] === 1) abortProcess();
+        if (image[0] === 2 && !inTestRunner()) for (;;);
+        return \`scanned \${image[0]}\`;
+      },
+    },
+  }),
+});
+`;
+
+  /** The code of the guide's section on inputs that end a device, in the device that it's for. */
+  const scansDevice = async () => {
+    const guide = await Bun.file(join(ROOT, "docs", "guides", "faults.md")).text();
+    const section = guide.split("\n## Inputs that end a device\n")[1]?.split("\n## ")[0] ?? "";
+    const code = /```ts\n([\s\S]*?)```/.exec(section)?.[1];
+    if (code === undefined) throw new Error("the guide has no code for inputs that end a device");
+    return `import { type DeviceContext, device } from "racku";
+import { Api, Scanner } from "../connectors.ts";
+
+const needs = { scanner: Scanner };
+const provides = { scans: Api };
+type Context = DeviceContext<typeof needs, typeof provides, unknown>;
+
+${code}
+export default device({
+  model: "scans",
+  needs,
+  provides,
+  powerOn: (ctx) => ({ scans: { scan: (image) => scan(ctx, image) } }),
+});
+`;
+  };
+
+  // The process ends without a core dump, so that its exit comes before a watchdog's bite.
+  // @doc docs/guides/faults.md#inputs-that-end-a-device
+  // @doc docs/guides/faults.md#faults-in-native-code
+  test("with one call at a time, as the guide has it, RACK_DEVICE_FAULT names the input that crashed or hung a device, where calls side by side all fail with it", async () => {
+    const files = new Map([
+      ["connectors.ts", SCAN_CONNECTORS],
+      ["devices/scans.ts", await scansDevice()],
+    ]);
+    expect(await typecheck(files)).toBe("");
+    const app = await tempApp(["chassis/guard.ts"], FIXTURES);
+    apps.push(app);
+    for (const [path, code] of files) await app.write(path, code);
+    await app.write("devices/scanner.ts", SCANNER);
+    const { running, rec } = await startRack(
+      {
+        slots: {
+          1: slot("./devices/scanner.ts", { form: "chassis" }),
+          2: slot("./devices/scans.ts", { form: "sled" }),
+        },
+      },
+      { baseDir: app.dir, watchdog: 1_000 },
+    );
+    const outcomes = (address: string, ...images: number[]) =>
+      Promise.all(
+        images.map((image) =>
+          running.call(address, "scan", new Uint8Array([image])).catch((error) => error.code),
+        ),
+      );
+    const online = () => waitFor(() => running.status()[0]?.state === "online", 10_000);
+
+    expect(await outcomes("scanner.scanner", 1, 3)).toEqual([
+      "RACK_DEVICE_FAULT",
+      "RACK_DEVICE_FAULT",
+    ]);
+    const crashes = () =>
+      rec.logs.filter(({ message }) => message.startsWith("scanner crashed: process "));
+    await waitFor(() => crashes().length === 1);
+    await online();
+    for (const image of [1, 2]) {
+      const [blamed, next] = await outcomes("scans.scans", image, 3);
+      expect([blamed, next]).toEqual(["RACK_DEVICE_FAULT", "RACK_LINK_DOWN"]);
+      await online();
+      expect(await outcomes("scans.scans", 3)).toEqual(["scanned 3"]);
+    }
+    expect(running.status()[0]?.crashes).toBe(3);
+    const pid = /process (\d+) /.exec(crashes()[0]?.message ?? "")?.[1];
+    expect(crashes()[0]?.message).toBe(
+      WINDOWS
+        ? `scanner crashed: process ${pid} exited with code 134`
+        : `scanner crashed: process ${pid} ended by SIGABRT`,
+    );
+    if (!WINDOWS)
+      expect(rec.logs.map(({ message }) => message)).toContainEqual(
+        expect.stringMatching(`^process ${pid} ended by SIGABRT`),
+      );
+  }, 60_000);
 
   // The thread of a sled device would be stuck until the query returned, as test/ending.test.ts
   // has it of a read that blocks.

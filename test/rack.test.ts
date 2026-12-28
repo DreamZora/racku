@@ -8,7 +8,16 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { rack, slot, start } from "racku";
 import { httpPanel } from "racku/std";
-import { codeOf, errorOf, FIXTURES, Recorder, useRacks, waitFor } from "./fixtures/app.ts";
+import {
+  codeOf,
+  errorOf,
+  FIXTURES,
+  Recorder,
+  ROOT,
+  tempApp,
+  useRacks,
+  waitFor,
+} from "./fixtures/app.ts";
 
 const startRack = useRacks();
 
@@ -137,6 +146,49 @@ describe("start and stop", () => {
     const error = await errorOf(start(manifest, { baseDir: FIXTURES, logger: () => {} }));
     expect(error.code).toBe("RACK_INVALID_CONFIG");
     expect(error.message).toContain("lifecycle: invalid config");
+  });
+
+  // @doc docs/guides/devices.md#the-context
+  // @doc docs/guides/racks.md#placing-devices-by-hand
+  test("a device mounted without a configuration gives its schema undefined, which an object schema refuses, and one with the guide's default takes", async () => {
+    const guide = await Bun.file(join(ROOT, "docs", "guides", "devices.md")).text();
+    const taking = /^config: (v\.optional\(v\.object\(.*\), \{\}\)),$/m.exec(guide)?.[1];
+    if (taking === undefined) throw new Error("the guide has no schema with a default");
+    const app = await tempApp();
+    try {
+      const device = (config: string) => `import { connector, device, rpc } from "racku";
+import * as v from "valibot";
+
+const Told = connector("test.told/v1", { retries: rpc(v.undefined(), v.number()) });
+
+export default device({
+  model: "told",
+  provides: { told: Told },
+  config: ${config},
+  powerOn: (ctx) => ({ told: { retries: () => ctx.config.retries ?? 0 } }),
+});
+`;
+      await app.write("taking.ts", device(taking));
+      await app.write("refusing.ts", device("v.object({ retries: v.optional(v.number()) })"));
+      const { running } = await startRack(
+        {
+          slots: {
+            1: slot("./taking.ts", { name: "bare" }),
+            2: slot("./taking.ts", { name: "given", config: { retries: 5 } }),
+          },
+        },
+        { baseDir: app.dir },
+      );
+      const retries = (name: string) => running.call(`${name}.told`, "retries", undefined);
+      expect([await retries("bare"), await retries("given")]).toEqual([3, 5]);
+      const error = await errorOf(running.plug(3, slot("./refusing.ts", { name: "refused" })));
+      expect([error.code, error.message]).toEqual([
+        "RACK_INVALID_CONFIG",
+        "refused: invalid config: Invalid type: Expected Object but received undefined",
+      ]);
+    } finally {
+      await app.remove();
+    }
   });
 
   test("configuration that cannot be cloned fails with RACK_INVALID_CONFIG", async () => {
@@ -305,7 +357,6 @@ describe("device context", () => {
 
   // @decision .agents/decisions/261122_011655-security-review-fixes.md#code-loading-and-the-files-the-rack-writes
   test("a device file whose imports include a macro fails the start, and the macro doesn't run", async () => {
-    const { tempApp } = await import("./fixtures/app.ts");
     const created = await tempApp(["connectors.ts", "devices"], FIXTURES);
     try {
       const ran = join(created.dir, "macro-ran");

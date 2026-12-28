@@ -79,10 +79,11 @@ By default, each instance of a device runs in a Worker of the rack's process, th
 
 A device of the form `chassis` keeps both to itself. Each of its instances runs in a child process of its own, which the rack can end at any moment:
 
-- **After a crash,** the rack resets the device, or falls back during probation, as after any [crash](#crashes), and the other devices serve on. A crash that an input causes counts like any other: one during probation takes an update back, and more than 3 within 60 seconds leave the device `faulted`, for every input. So when inputs come from outside, such as uploaded files, have the caller remember which ones ended the device, and not send them again.
+- **After a crash,** the rack resets the device, or falls back during probation, as after any [crash](#crashes), and the other devices serve on. A crash that an input causes counts like any other: one during probation takes an update back, and more than 3 within 60 seconds leave the device `faulted`, for every input. So when inputs come from outside, such as uploaded files, find the ones that end the device, and don't send them again, as [Inputs that end a device](#inputs-that-end-a-device) shows.
 - **After a hang,** the watchdog bites, the rack kills the process, and the device starts again.
 - **While the device's file loads,** a crash in its native code fails only the start, the swap, or the plug that loads it, since the rack reads the file in a child process too.
 - **The programs that the device starts** end with its instance, also after a crash, where those of a `sled` device run on. [The processes of chassis devices](running.md#the-processes-of-chassis-devices) gives the exceptions.
+- **The log names the process and the device:** `process 4711 ended by SIGSEGV`, then `scanner crashed: process 4711 ended by SIGSEGV`, or on Windows an exit code, such as `exited with code 0xC0000005`. Bun may write a report of its own before that, to the standard error that the process shares with the rack: `panic: Segmentation fault at address 0x0`, and `oh no: Bun has crashed. This indicates a bug in Bun, not your code.` It says so of every such crash, also of one in a library that the device calls, and names no device.
 
 The manifest declares the form. The device's file stays the same, and so do its swaps, state handovers, streams, and listeners:
 
@@ -102,6 +103,26 @@ slots: {
 - **What `chassis` doesn't do:** it contains faults, not access. The process runs as the rack's user, with the rack's environment and files, and reaches what every device reaches, so its code must be as trusted. Nor does it limit memory: a device that uses up the machine's memory takes it from the rack too.
 
 [Chassis devices](../reference/limits.md#chassis-devices) lists the form's bounds, what the process gets of the rack's environment, and how to debug such a device.
+
+## Inputs that end a device
+
+An input that comes from outside, such as an uploaded image, can crash or hang a device's native code, and does so again each time it comes. A failed call doesn't say whether the device had begun with it: when the device ends, every call that it has fails with `RACK_DEVICE_FAULT`, those that waited behind the one that did it too. So let a single device call the native one, with one call at a time:
+
+```ts
+// In the device that calls the scanner: each call waits until the one before it has ended.
+let last: Promise<unknown> = Promise.resolve();
+
+function scan(ctx: Context, image: Uint8Array<ArrayBuffer>): Promise<string> {
+  const result = last.then(() => ctx.ports.scanner.scan(image, { timeout: 15_000 }));
+  last = result.catch(() => {});
+  return result;
+}
+```
+
+- **`RACK_DEVICE_FAULT`** then blames the input of its own call. Keep the input's hash, and refuse the input the next time.
+- **The timeout** is longer than the event-loop watchdog takes to bite, at most 1.25 times `watchdog`, which is 12.5 s by default. So a hang fails its call with `RACK_DEVICE_FAULT` too.
+- **Other codes of the rack** don't blame the input, and the caller can send it again: `RACK_LINK_DOWN` comes while the device starts again, and `RACK_TIMEOUT` when a swap held the call up.
+- **An exception in the device's own code** also fails its call with `RACK_DEVICE_FAULT`, though the device runs on, unless it's a `RackError`. So have the device refuse an input with a [code of its own](devices.md#data-and-errors).
 
 ## Overload
 
