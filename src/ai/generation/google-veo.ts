@@ -17,8 +17,8 @@ import {
   mapValue,
   mergeInto,
   type Output,
-  required,
-  settle,
+  settled,
+  TextSchema,
   table,
   type VendorItem,
 } from "../common.ts";
@@ -33,19 +33,28 @@ import { googleErrors, withOwn } from "./google-images.ts";
 import {
   answerBody,
   checkAnswer,
+  dropErrorDetails,
+  dropFields,
   Fields,
   type GenerationModule,
+  InputFields,
   jsonBody,
   listOfOne,
   mergeListOfOne,
+  type OutputItem,
+  outputDefault,
+  own,
   pathPart,
   put,
   type RequestField,
   readTier,
   segment,
+  settleErrorType,
+  settleOutput,
+  settleOutputKind,
   sniff,
+  unheldOutputs,
   unmappedFields,
-  without,
   writeTier,
 } from "./shared.ts";
 
@@ -91,6 +100,9 @@ const TYPE_OF_CODE: Record<string, AiErrorType> = table({
   DEADLINE_EXCEEDED: "timeout",
 });
 
+/** Stands for the code of an error that Veo reports as filtered videos of a response instead. */
+const FILTERED = "FILTERED";
+
 const CODE_OF_TYPE: Record<AiErrorType, string> = {
   invalid_request: "INVALID_ARGUMENT",
   authentication: "UNAUTHENTICATED",
@@ -102,7 +114,7 @@ const CODE_OF_TYPE: Record<AiErrorType, string> = {
   overloaded: "UNAVAILABLE",
   server: "INTERNAL",
   timeout: "DEADLINE_EXCEEDED",
-  content_filter: "INVALID_ARGUMENT",
+  content_filter: FILTERED,
 };
 
 // --- Media ------------------------------------------------------------------------------------
@@ -278,74 +290,58 @@ const MAPPED: readonly RequestField[] = [
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  if (request.output !== "video") settle(out, "output", request.output, "fail", body);
-  if (request.model === undefined) required(out, "model", body);
+  // What the fallback gives for fields goes into the body last, and what it gives for inputs into
+  // the instance, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  const held: Record<string, unknown> = {};
+  settleOutputKind(out, request.output, "video", given);
+  const model = settled(out, "model", request.model, given, TextSchema);
   const instance: Record<string, unknown> = {};
   body.instances = [instance];
   if (request.prompt !== undefined) instance.prompt = request.prompt;
 
-  const references: unknown[] = [];
-  // Vendor items and raw answers hold instance fields; their reference images join the list.
-  const merge = (value: Record<string, unknown>): void => {
-    if (Array.isArray(value.referenceImages)) references.push(...value.referenceImages);
-    mergeInto(instance, without(value, "referenceImages") ?? {});
-  };
-  const write = (input: unknown, path: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor") {
-      if (input.api === API && isRecord(input.value)) merge(input.value);
-      else writeOutcome(out.unmapped("item", path, input, "fail"), path);
-      return;
-    }
-    const known = input as unknown as GenerationInput;
+  const fields = new InputFields(out, request.inputs, instance, held);
+  fields.write((input, path) => {
+    const { type, role } = input;
     let key: string | undefined;
     let referenceType: string | undefined;
-    if (known.role === "first_frame" && known.type === "image") key = "image";
-    else if (known.role === "last_frame" && known.type === "image") key = "lastFrame";
-    else if (known.role === "source" && known.type === "video") key = "video";
-    else if (known.role === "mask" && (known.type === "image" || known.type === "video")) {
-      key = "mask";
-    } else if (known.role === "reference" && known.type === "image") referenceType = "asset";
-    else if (known.role === "style" && known.type === "image") referenceType = "style";
+    if (role === "first_frame" && type === "image") key = "image";
+    else if (role === "last_frame" && type === "image") key = "lastFrame";
+    else if (role === "source" && type === "video") key = "video";
+    else if (role === "mask" && (type === "image" || type === "video")) key = "mask";
+    else if (role === "reference" && type === "image") referenceType = "asset";
+    else if (role === "style" && type === "image") referenceType = "style";
     // Each of the instance's fields holds one input; a second one has no field.
-    if (key !== undefined && Object.hasOwn(instance, key)) key = undefined;
-    const media =
-      key !== undefined || referenceType !== undefined ? writeMedia(known.media) : undefined;
-    if (media === undefined) {
-      writeOutcome(out.unmapped("item", path, input, "fail"), path);
-      return;
-    }
+    const fits =
+      key === undefined
+        ? referenceType !== undefined && fields.joins("referenceImages")
+        : fields.free(key);
+    const media = fits ? writeMedia(input.media) : undefined;
+    if (media === undefined) return false;
     if (key !== undefined) {
-      out.extensions(known.extensions, path, media);
-      instance[key] = media;
-      return;
+      if (key === "mask") dropFields(out, input, path, ["maskMode"], media);
+      out.extensions(input.extensions, path, media);
+      fields.put(media, key);
+      return true;
     }
     const item: Record<string, unknown> = { image: media, referenceType };
-    out.extensions(known.extensions, path, item);
-    references.push(item);
-  };
-  const writeOutcome = (outcome: ReturnType<Output["unmapped"]>, path: string): void => {
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(`the fallback's raw value for ${path} must be an object of fields`, { path });
-      }
-      merge(outcome.raw);
-    }
-  };
-  for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
-  if (references.length > 0) instance.referenceImages = references;
+    out.extensions(input.extensions, path, item);
+    fields.add("referenceImages", [item]);
+    return true;
+  });
+  mergeInto(instance, held);
 
   if (request.count !== undefined) put(body, ["parameters", "sampleCount"], request.count);
   if (request.duration !== undefined) {
     put(body, ["parameters", "durationSeconds"], request.duration);
   }
   if (request.aspectRatio !== undefined) {
-    mapValue(out, "aspectRatio", request.aspectRatio, "fail", body, (ratio) => {
+    const writeRatio = (ratio: string): boolean => {
       if (ratio === "auto") return false;
       put(body, ["parameters", "aspectRatio"], ratio);
       return true;
-    });
+    };
+    mapValue(out, "aspectRatio", request.aspectRatio, "fail", given, writeRatio, TextSchema);
   }
   if (request.resolution !== undefined) {
     put(body, ["parameters", "resolution"], writeTier(request.resolution, "lower"));
@@ -359,15 +355,12 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   }
   if (request.audio !== undefined) put(body, ["parameters", "generateAudio"], request.audio);
   if (request.operation !== undefined) put(body, ["parameters", "task"], request.operation);
-  unmappedFields(out, request, MAPPED, body);
+  unmappedFields(out, request, MAPPED, given);
+  mergeInto(body, given);
 
   const remaining = mergeListOfOne(request.extensions?.[API], "instances", instance);
   out.extensions(withOwn(request.extensions, API, remaining), "", body);
-  return {
-    method: "POST",
-    path: `/models/${segment(request.model ?? "")}:predictLongRunning`,
-    body,
-  };
+  return { method: "POST", path: `/models/${segment(model ?? "")}:predictLongRunning`, body };
 }
 
 // --- Answers ----------------------------------------------------------------------------------
@@ -388,17 +381,39 @@ function readStatus(status: Record<string, unknown>): AiError {
   return error;
 }
 
-/** Writes an error as an operation's `error`, its code from the error's code or its type. */
-function writeStatus(error: AiError | undefined, out: Output): Record<string, unknown> {
-  const name =
-    error?.code !== undefined && CODES.includes(error.code)
-      ? error.code
-      : error?.type === undefined
-        ? "UNKNOWN"
-        : CODE_OF_TYPE[error.type];
-  const status: Record<string, unknown> = { code: CODES.indexOf(name) };
-  if (error !== undefined && error.message !== "") status.message = error.message;
-  out.extensions(error?.extensions, "error", status);
+/**
+ * The code of an operation's `error`, the error's own or the one of its type, or {@link FILTERED}.
+ *
+ * @param given What a fallback gives for fields of the `error`.
+ */
+function statusCode(
+  error: AiError | undefined,
+  out: Output,
+  given: Record<string, unknown>,
+): string | undefined {
+  const { code } = error ?? {};
+  const known = code !== undefined && CODES.includes(code) ? code : undefined;
+  const codeOf = (type: AiErrorType | undefined) => {
+    if (type === "content_filter") return FILTERED;
+    return known ?? (type === undefined ? "UNKNOWN" : CODE_OF_TYPE[type]);
+  };
+  const typeOf = (name = "") => (name === FILTERED ? "content_filter" : TYPE_OF_CODE[name]);
+  return settleErrorType(out, error?.type, codeOf, typeOf, given);
+}
+
+/** Writes an error as an operation's `error`, with its {@link statusCode}. */
+function writeStatus(
+  error: AiError | undefined,
+  code: string,
+  out: Output,
+  given: Record<string, unknown>,
+): Record<string, unknown> {
+  const status: Record<string, unknown> = { code: CODES.indexOf(code) };
+  if (error === undefined) return status;
+  if (error.message !== "") status.message = error.message;
+  dropErrorDetails(out, error, readStatus(status), given);
+  mergeInto(status, given);
+  mergeInto(status, own(error.extensions, API));
   return status;
 }
 
@@ -465,83 +480,62 @@ function readTask(http: AiHttpResponse): GenerationTask {
 
 function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
   const body: Record<string, unknown> = {};
-  if (task.id === undefined) required(out, "id", body);
-  else body.name = task.id;
-  const filtered = task.status === "failed" && task.error?.type === "content_filter";
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  put(body, ["name"], settled(out, "id", task.id, given, TextSchema));
+  // Veo has no cancel, and so no cancelled operations.
+  const reports = (value: string) =>
+    value === "queued" || value === "running" || value === "succeeded" || value === "failed";
+  const status = settled(out, "status", task.status, given, TextSchema, reports);
+  const details: Record<string, unknown> = {};
+  const code = status === "failed" ? statusCode(task.error, out, details) : undefined;
+  const filtered = code === FILTERED;
   // Only a response holds videos: that of a task that succeeded, or whose videos Veo filtered.
-  const holds = task.status === "succeeded" || filtered;
-  switch (task.status) {
-    case undefined:
-      required(out, "status", body);
-      break;
-    case "queued":
-      break;
-    case "running":
-      body.done = false;
-      break;
-    case "succeeded":
-      body.done = true;
-      break;
-    case "failed":
-      body.done = true;
-      if (!filtered) body.error = writeStatus(task.error, out);
-      break;
-    default:
-      // Veo has no cancel, and so no cancelled operations.
-      settle(out, "status", task.status, "fail", body);
-  }
-  for (const field of ["model", "progress", "createdAt", "updatedAt", "usage"] as const) {
-    if (task[field] !== undefined) settle(out, field, task[field], "drop", body);
-  }
+  const holds = status === "succeeded" || filtered;
+  if (status === "running") body.done = false;
+  else if (status === "succeeded" || status === "failed") body.done = true;
+  if (code !== undefined && !filtered) body.error = writeStatus(task.error, code, out, details);
+  dropFields(out, task, "", ["model", "progress"], given);
+  if (status !== "failed") dropFields(out, task, "", ["error"], given);
+  dropFields(out, task, "", ["createdAt", "updatedAt", "usage"], given);
 
   const videos: unknown[] = [];
-  const write = (output: unknown, path: string): void => {
-    if (!isRecord(output)) return;
-    if (output.type === "vendor" && output.api === API && holds) {
+  const write = (output: OutputItem, path: string): void => {
+    if (output.type === "vendor" && output.api === API) {
       videos.push(output.value);
       return;
     }
-    const media = output as unknown as GenerationMediaOutput;
-    const item =
-      holds && media.type === "video" && isRecord(media.media)
-        ? writeMedia(media.media)
-        : undefined;
+    const video = output as GenerationMediaOutput;
+    const item = video.type === "video" ? writeMedia(video.media) : undefined;
     if (item === undefined) {
-      // Text and other vendors' outputs are commentary and details; videos it can't hold fail.
-      const otherwise =
-        output.type === "text" || (output.type === "vendor" && output.api !== API)
-          ? "drop"
-          : "fail";
-      const outcome = out.unmapped("item", path, output, otherwise);
-      if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-      else if ("raw" in outcome) {
-        if (!isRecord(outcome.raw)) {
-          throw invalid(`the fallback's raw value for ${path} must be a video`, { path });
-        }
-        videos.push(outcome.raw);
-      }
+      settleOutput(out, path, output, outputDefault(output, API), write, videos);
       return;
     }
-    for (const field of ["width", "height", "duration", "seed", "revisedPrompt"] as const) {
-      if (media[field] !== undefined) settle(out, `${path}.${field}`, media[field], "drop", item);
-    }
-    out.extensions(media.extensions, path, item);
+    dropFields(out, video, path, ["width", "height", "duration", "seed", "revisedPrompt"], item);
+    out.extensions(video.extensions, path, item);
     videos.push(item);
   };
-  for (const [index, output] of (task.outputs ?? []).entries()) write(output, `outputs[${index}]`);
-
-  if (holds) {
+  if (!holds) unheldOutputs(out, task.outputs, given, API);
+  else {
+    for (const [index, item] of (task.outputs ?? []).entries()) write(item, `outputs[${index}]`);
     const response: Record<string, unknown> = { "@type": RESPONSE_TYPE };
     if (videos.length > 0) response.videos = videos;
-    const own = new Fields(task.extensions?.[API] ?? {}, "");
-    const count = own.get("response", "raiMediaFilteredCount");
+    const reported = new Fields(own(task.extensions, API), "");
+    const count = reported.get("response", "raiMediaFilteredCount");
     if (filtered && !(typeof count === "number" && count > 0)) {
       response.raiMediaFilteredCount = 1;
       if (task.error?.message) response.raiMediaFilteredReasons = [task.error.message];
     }
     body.response = response;
   }
+  mergeInto(body, given);
   out.extensions(task.extensions, "", body);
+  if (filtered && task.error !== undefined) {
+    // The response says of the error what its reasons say.
+    const read: GenerationTask = {};
+    readResponse(new Fields(body, "body"), read);
+    dropErrorDetails(out, task.error, read.error, body);
+  }
   return { status: 200, body };
 }
 

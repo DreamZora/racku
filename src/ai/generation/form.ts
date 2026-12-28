@@ -169,7 +169,15 @@ export interface GenerationWriteOptions extends WriteOptions {
 
 const Count = v.pipe(v.number(), v.integer(), v.minValue(1));
 const Pixels = v.pipe(v.number(), v.integer(), v.minValue(1));
-const Seconds = v.pipe(v.number(), v.finite(), v.minValue(0));
+
+/** The schema of a duration in seconds. */
+export const SecondsSchema = v.pipe(v.number(), v.finite(), v.minValue(0));
+
+/** The schema of the `operation` of a {@link GenerationRequest}. */
+export const OperationSchema = v.picklist(["edit", "extend"]);
+
+/** The schema of the `audio` of a {@link GenerationRequest}. */
+export const AudioSchema = v.boolean();
 
 /** The schema of a {@link GenerationInput}. */
 export const GenerationInputSchema = v.object({
@@ -180,6 +188,13 @@ export const GenerationInputSchema = v.object({
   extensions: v.optional(ExtensionsSchema),
 });
 
+/** The schema of an item of a request's `inputs`, one of a type that a later version adds too. */
+export const GenerationInputItemSchema = v.union([
+  GenerationInputSchema,
+  VendorItemSchema,
+  unknownTyped(["image", "video", "audio", "vendor"]),
+]) as unknown as v.GenericSchema<GenerationInput | VendorItem>;
+
 /** The schema of a {@link GenerationRequest}. */
 export const GenerationRequestSchema = v.pipe(
   v.object({
@@ -187,27 +202,19 @@ export const GenerationRequestSchema = v.pipe(
     model: v.optional(v.string()),
     prompt: v.optional(v.string()),
     negativePrompt: v.optional(v.string()),
-    inputs: v.optional(
-      v.array(
-        v.union([
-          GenerationInputSchema,
-          VendorItemSchema,
-          unknownTyped(["image", "video", "audio", "vendor"]),
-        ]),
-      ),
-    ),
-    operation: v.optional(v.picklist(["edit", "extend"])),
+    inputs: v.optional(v.array(GenerationInputItemSchema)),
+    operation: v.optional(OperationSchema),
     count: v.optional(Count),
     width: v.optional(Pixels),
     height: v.optional(Pixels),
     aspectRatio: v.optional(v.string()),
     resolution: v.optional(v.string()),
-    duration: v.optional(Seconds),
+    duration: v.optional(SecondsSchema),
     seed: v.optional(v.pipe(v.number(), v.integer())),
     quality: v.optional(v.string()),
     format: v.optional(v.string()),
     background: v.optional(v.picklist(["auto", "transparent", "opaque"])),
-    audio: v.optional(v.boolean()),
+    audio: v.optional(AudioSchema),
     watermark: v.optional(v.boolean()),
     enhancePrompt: v.optional(v.boolean()),
     userId: v.optional(v.string()),
@@ -225,7 +232,7 @@ const MediaOutputSchema = v.object({
   media: MediaSchema,
   width: v.optional(Pixels),
   height: v.optional(Pixels),
-  duration: v.optional(Seconds),
+  duration: v.optional(SecondsSchema),
   seed: v.optional(v.pipe(v.number(), v.integer())),
   revisedPrompt: v.optional(v.string()),
   extensions: v.optional(ExtensionsSchema),
@@ -237,22 +244,21 @@ const TextOutputSchema = v.object({
   extensions: v.optional(ExtensionsSchema),
 });
 
+/** The schema of an item of a task's `outputs`, one of a type that a later version adds too. */
+export const GenerationOutputItemSchema = v.union([
+  MediaOutputSchema,
+  TextOutputSchema,
+  VendorItemSchema,
+  unknownTyped(["image", "video", "audio", "text", "vendor"]),
+]) as unknown as v.GenericSchema<GenerationOutput | VendorItem>;
+
 /** The schema of a {@link GenerationTask}. */
 export const GenerationTaskSchema = v.object({
   id: v.optional(v.string()),
   model: v.optional(v.string()),
   status: v.optional(v.string()),
   progress: v.optional(v.pipe(v.number(), v.minValue(0), v.maxValue(1))),
-  outputs: v.optional(
-    v.array(
-      v.union([
-        MediaOutputSchema,
-        TextOutputSchema,
-        VendorItemSchema,
-        unknownTyped(["image", "video", "audio", "text", "vendor"]),
-      ]),
-    ),
-  ),
+  outputs: v.optional(v.array(GenerationOutputItemSchema)),
   error: v.optional(AiErrorSchema),
   createdAt: v.optional(v.pipe(v.number(), v.finite())),
   updatedAt: v.optional(v.pipe(v.number(), v.finite())),

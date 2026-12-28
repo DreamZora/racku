@@ -71,7 +71,7 @@ The fallback gets `{ api, kind, path, value, otherwise }`, synchronously, for ea
 | `{ raw: json }` | Vendor JSON takes its place: the item itself, or for a field, fields merged into the object being written |
 
 - `otherwise` is `"fail"` when leaving the item out changes what a model receives or what a client gets back, such as audio for Anthropic or OpenAI's `previous_response_id`, and `"drop"` for settings, hints, and details, such as `seed` or cache control. [The reference](../reference/ai.md#what-fails-without-a-fallback) lists each, and says where the fields of a `{ raw }` go.
-- A write visits everything, then throws one `AI_UNMAPPED` error that lists every item that failed, by path. A promise, or another answer, fails with `AI_INVALID`, and so does a `{ replace }` that isn't of the form, or a `{ raw }` for a field that isn't an object of fields. An exception of the fallback reaches the caller as it is.
+- A write visits everything, then throws one `AI_UNMAPPED` error that lists every item that failed, by path. A promise, or another answer, fails with `AI_INVALID`, and so does a `{ raw }` for a field that isn't an object of fields, a `{ replace }` that isn't of the form, and any `{ replace }` for an `extension`, which has no value of the form. Where the API has nothing for any value of a `field`, a `{ replace }` fails with `AI_UNMAPPED`, whatever it is. An exception of the fallback reaches the caller as it is.
 - In a stream, a part that a fallback gives comes whole, so it must hold its text or its input: the writer ignores the deltas of the part that it replaces.
 
 ## Trust

@@ -6,19 +6,23 @@
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#the-form
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#answers-and-questions
  */
+import type * as v from "valibot";
 import {
   type AiError,
   type AiErrorType,
+  check,
   type Extensions,
   fromBase64,
   invalid,
   isRecord,
   type Media,
   Output,
+  required,
   toDataUrl,
   type VendorItem,
   type WriteOptions,
 } from "../common.ts";
+import { own } from "../generation/shared.ts";
 import type { AiHttpRequest } from "../http.ts";
 import type {
   DecisionAnswer,
@@ -166,6 +170,18 @@ export interface Slot {
   name: string | undefined;
   /** The question that the answer answers, with `options.questions`. */
   question?: DecisionQuestion | VendorItem;
+}
+
+/**
+ * The slot of an answer that a fallback gives in the place of another one, or of a missing one,
+ * whose name counts unless the question gives one.
+ *
+ * @param slot The slot.
+ * @param answer The fallback's answer.
+ * @returns The slot with it.
+ */
+export function withAnswer(slot: Slot, answer: DecisionAnswer | VendorItem): Slot {
+  return { ...slot, answer, name: slot.question === undefined ? nameOf(answer) : slot.name };
 }
 
 /**
@@ -401,24 +417,58 @@ export function sniffImage(bytes: Uint8Array): string | undefined {
 // --- Writing ----------------------------------------------------------------------------------
 
 /**
- * Writes the extensions of a form object that an API writes as a bare value, such as a text part
- * that System One writes as a string: the fields of other APIs go through the fallback, and an
- * own field, or a fallback's `{ raw }`, has no object to go into.
+ * What a writer writes for a field that an API requires and that it maps, such as content: for the
+ * form's value, or for the one that a fallback gives in the place of a value that is missing or
+ * leaves nothing to write.
+ *
+ * @param out The write.
+ * @param path The field's place in the form.
+ * @param value The form's value.
+ * @param target The object being written, which `{ raw }` merges into.
+ * @param schema The schema of the value that a fallback gives.
+ * @param write Maps a value, or gives `undefined` when it leaves nothing to write.
+ * @returns What `write` gives, or `undefined` when neither value leaves anything.
+ * @throws RackError `AI_INVALID` for a fallback's value that doesn't fit the form.
+ * @decision .agents/decisions/261128_012949-ai-api-formats.md#equivalents-and-fallbacks
+ */
+export function requiredValue<T, R>(
+  out: Output,
+  path: string,
+  value: T | undefined,
+  target: Record<string, unknown>,
+  schema: v.GenericSchema<T>,
+  write: (value: T) => R | undefined,
+): R | undefined {
+  let written = value === undefined ? undefined : write(value);
+  if (written === undefined) {
+    required(out, path, target, (given) => {
+      written = write(check(schema, given, `the fallback's replacement for ${path}`));
+      return written !== undefined;
+    });
+  }
+  return written;
+}
+
+/**
+ * Settles the extensions of a form object that an API writes as a bare value, such as a text part
+ * that System One writes as a string, which can't hold fields: what a fallback gives for those of
+ * other APIs goes into the object that holds the value.
  *
  * @param out The write.
  * @param extensions The object's extensions.
  * @param path The object's place.
- * @throws RackError `AI_INVALID` when there would be fields to write.
+ * @param given What the fallback gives for the fields of the object that holds the value.
+ * @throws RackError `AI_INVALID` for fields of the API's own, which would be lost.
  */
 export function bareExtensions(
   out: Output,
   extensions: Extensions | undefined,
   path: string,
+  given: Record<string, unknown>,
 ): void {
-  if (extensions === undefined) return;
-  const scratch: Record<string, unknown> = {};
-  out.extensions(extensions, path, scratch);
-  const keys = Object.keys(scratch);
+  out.extensions(extensions, path, given, { foreign: true });
+  const fields = own(extensions, out.api);
+  const keys = Object.keys(fields).filter((key) => fields[key] !== undefined);
   if (keys.length > 0) {
     throw invalid(
       `${path} is written as a bare value, which can't hold the fields ${keys.join(", ")}`,

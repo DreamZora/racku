@@ -338,6 +338,25 @@ export const DecisionRequestSchema = v.object({
   ...extensions,
 }) as unknown as v.GenericSchema<DecisionRequest>;
 
+/** The schema of a {@link DecisionChoiceProbability}. */
+export const DecisionChoiceProbabilitySchema = v.object({
+  value: Value,
+  probability: Finite,
+}) as unknown as v.GenericSchema<DecisionChoiceProbability>;
+
+/** The schema of the probabilities of a {@link DecisionChoiceAnswer}. */
+export const DecisionChoiceProbabilitiesSchema = v.array(DecisionChoiceProbabilitySchema);
+
+/** The schema of a {@link DecisionScoreProbability}. */
+export const DecisionScoreProbabilitySchema = v.object({
+  level: v.pipe(v.number(), v.integer(), v.minValue(0)),
+  label: v.optional(v.string()),
+  probability: Finite,
+}) as unknown as v.GenericSchema<DecisionScoreProbability>;
+
+/** The schema of the probabilities of a {@link DecisionScoreAnswer}. */
+export const DecisionScoreProbabilitiesSchema = v.array(DecisionScoreProbabilitySchema);
+
 const named = { name: v.optional(v.string()) };
 
 /** The schema of a {@link DecisionAnswer}, a vendor item, or an answer of a later type. */
@@ -348,22 +367,14 @@ export const DecisionAnswerSchema = v.union([
       type: v.literal("choice"),
       ...named,
       choice: Value,
-      probabilities: v.optional(v.array(v.object({ value: Value, probability: Finite }))),
+      probabilities: v.optional(DecisionChoiceProbabilitiesSchema),
       ...extensions,
     }),
     v.object({
       type: v.literal("score"),
       ...named,
       score: Finite,
-      probabilities: v.optional(
-        v.array(
-          v.object({
-            level: v.pipe(v.number(), v.integer(), v.minValue(0)),
-            label: v.optional(v.string()),
-            probability: Finite,
-          }),
-        ),
-      ),
+      probabilities: v.optional(DecisionScoreProbabilitiesSchema),
       ...extensions,
     }),
     v.object({
@@ -378,12 +389,15 @@ export const DecisionAnswerSchema = v.union([
   unknownTyped(ANSWER_TYPES),
 ]) as unknown as v.GenericSchema<DecisionAnswer | VendorItem>;
 
+/** The schema of a count of tokens. */
+export const TokensSchema = Finite;
+
 /** The schema of a {@link DecisionUsage}. */
 export const DecisionUsageSchema = v.object({
-  inputTokens: v.optional(Finite),
-  outputTokens: v.optional(Finite),
-  totalTokens: v.optional(Finite),
-  cacheReadTokens: v.optional(Finite),
+  inputTokens: v.optional(TokensSchema),
+  outputTokens: v.optional(TokensSchema),
+  totalTokens: v.optional(TokensSchema),
+  cacheReadTokens: v.optional(TokensSchema),
   ...extensions,
 });
 

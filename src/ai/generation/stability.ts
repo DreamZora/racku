@@ -9,6 +9,7 @@
 import {
   type AiError,
   type AiErrorType,
+  check,
   define,
   type Extensions,
   extend,
@@ -17,33 +18,45 @@ import {
   keep,
   mapValue,
   mergeInto,
-  type Outcome,
   type Output,
   required,
-  settle,
+  settled,
+  TextSchema,
 } from "../common.ts";
 import type { AiHttpPart, AiHttpRequest, AiHttpResponse } from "../http.ts";
-import type {
-  GenerationInput,
-  GenerationMediaOutput,
-  GenerationRequest,
-  GenerationTask,
-  GenerationWriteOptions,
+import {
+  type GenerationInput,
+  type GenerationMediaOutput,
+  type GenerationRequest,
+  type GenerationTask,
+  GenerationTaskSchema,
+  type GenerationWriteOptions,
 } from "./form.ts";
 import {
   checkAnswer,
+  dropErrorDetails,
+  dropFields,
   Fields,
   fromRawBase64,
   type GenerationModule,
+  InputFields,
+  joinExtensions,
+  type OutputItem,
+  outputDefault,
+  own,
+  ownWithout,
   pathPart,
+  put,
   type RequestField,
   Statuses,
   segment,
+  settleOutput,
+  settleOutputKind,
   sniff,
   statusOf,
   typeOfStatus,
+  unheldOutputs,
   unmappedFields,
-  without,
 } from "./shared.ts";
 
 const API = "stability.images";
@@ -244,15 +257,6 @@ function endpointOf(model: string, fields: Record<string, unknown>): string {
   );
 }
 
-/** Whether a request's inputs give the file `image`, as the writer places them. */
-function givesImage(inputs: GenerationRequest["inputs"]): boolean {
-  return (inputs ?? []).some((input) => {
-    if (input.type !== "image" || input.media.type !== "data") return false;
-    const part = input.extensions?.[API]?.part;
-    return typeof part === "string" ? part === "image" : input.role === "reference";
-  });
-}
-
 /** A value of a text field as text; `undefined` for `null`, which leaves the field out. */
 function textOf(value: unknown, name: string): string | undefined {
   if (value === undefined || value === null) return undefined;
@@ -280,98 +284,79 @@ function textParts(fields: Record<string, unknown>): AiHttpPart[] {
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const fields: Record<string, unknown> = {};
-  if (request.output !== "image") settle(out, "output", request.output, "fail", fields);
-  let path = PREFIX;
-  if (request.model === undefined) required(out, "model", fields);
-  else path = endpointOf(request.model, fields);
+  // The fields that the inputs hold go after the form's, and what the fallback gives for fields
+  // goes last, so that no field replaces it.
+  const extra: Record<string, unknown> = {};
+  const given: Record<string, unknown> = {};
+  settleOutputKind(out, request.output, "image", given);
+  const model = settled(out, "model", request.model, given, TextSchema);
+  const path = model === undefined ? PREFIX : endpointOf(model, fields);
+
+  const files: AiHttpPart[] = [];
+  const used = new Set<string>();
+  // The inputs of the form are files, and Stability's own ones hold text fields.
+  new InputFields(out, request.inputs, extra, given).write((input, path) => {
+    const media = input.media;
+    const held = own(input.extensions, API);
+    const usual = PARTS.get(input.role);
+    // The first input of a role takes the role's file; another one needs a part of its own.
+    let name: string | undefined;
+    if (typeof held.part === "string") name = held.part;
+    else if (usual !== undefined && !used.has(usual)) name = usual;
+    if (
+      input.type !== "image" ||
+      media.type !== "data" ||
+      usual === undefined ||
+      (input.role === "mask" && input.maskMode === "alpha") ||
+      name === undefined
+    ) {
+      return false;
+    }
+    const file: AiHttpPart = { name, data: media.data, mediaType: media.mediaType };
+    if (typeof held.filename === "string") file.filename = held.filename;
+    files.push(file);
+    used.add(name);
+    // Other fields of an input have no place in a file, so they join the request's fields.
+    const extensions = ownWithout(input.extensions, API, ["part", "filename"]);
+    joinExtensions(out, extensions, path, extra, given);
+    return true;
+  });
+
   // An image makes a request to ultra or sd3 one of image to image, which Stability takes with a
   // strength, and for sd3 with its mode and no aspect ratio.
   // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#stability-ai
   const sd3 = path === `${PREFIX}generate/sd3`;
-  const toImage = (sd3 || path === `${PREFIX}generate/ultra`) && givesImage(request.inputs);
+  const toImage = (sd3 || path === `${PREFIX}generate/ultra`) && used.has("image");
   if (request.prompt !== undefined) fields.prompt = request.prompt;
   if (request.negativePrompt !== undefined) fields.negative_prompt = request.negativePrompt;
   if (request.aspectRatio !== undefined) {
-    if (sd3 && toImage) settle(out, "aspectRatio", request.aspectRatio, "fail", fields);
-    else {
-      // Stability has no ratio for the model's choice: without one, it makes 1:1.
-      mapValue(out, "aspectRatio", request.aspectRatio, "fail", fields, (ratio) => {
-        if (ratio === "auto") return false;
-        fields.aspect_ratio = ratio;
-        return true;
-      });
-    }
+    // Stability has no ratio for the model's choice: without one, it makes 1:1.
+    const writeRatio = (ratio: string): boolean => {
+      if (ratio === "auto" || (sd3 && toImage)) return false;
+      fields.aspect_ratio = ratio;
+      return true;
+    };
+    mapValue(out, "aspectRatio", request.aspectRatio, "fail", given, writeRatio, TextSchema);
   }
   if (request.seed !== undefined) fields.seed = request.seed;
   if (request.format !== undefined) {
-    mapValue(out, "format", request.format, "fail", fields, (type) => {
+    const writeFormat = (type: string): boolean => {
       const name = FORMAT_OF.get(type);
       if (name === undefined) return false;
       fields.output_format = name;
       return true;
-    });
+    };
+    mapValue(out, "format", request.format, "fail", given, writeFormat, TextSchema);
   }
   if (toImage) {
     if (sd3) fields.mode = "image-to-image";
     // The form has no strength, and Stability documents no default for it.
-    if (request.extensions?.[API]?.strength === undefined) required(out, "strength", fields);
+    if (request.extensions?.[API]?.strength === undefined) required(out, "strength", given);
   }
 
-  const files: AiHttpPart[] = [];
-  const used = new Set<string>();
-  const write = (input: unknown, at: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor") {
-      if (input.api === API && isRecord(input.value)) mergeInto(fields, input.value);
-      else settleItem(out.unmapped("item", at, input, "fail"), at);
-      return;
-    }
-    const known = input as unknown as GenerationInput;
-    const media = known.media;
-    const named = known.extensions?.[API]?.part;
-    const usual = PARTS.get(known.role);
-    // The first input of a role takes the role's file; another one needs a part of its own.
-    let name: string | undefined;
-    if (typeof named === "string") name = named;
-    else if (usual !== undefined && !used.has(usual)) name = usual;
-    if (
-      known.type !== "image" ||
-      media?.type !== "data" ||
-      usual === undefined ||
-      (known.role === "mask" && known.maskMode === "alpha") ||
-      name === undefined
-    ) {
-      settleItem(out.unmapped("item", at, input, "fail"), at);
-      return;
-    }
-    const target: Record<string, unknown> = {};
-    out.extensions(known.extensions, at, target);
-    const file: AiHttpPart = {
-      name: typeof target.part === "string" ? target.part : name,
-      data: media.data,
-      mediaType: media.mediaType,
-    };
-    if (typeof target.filename === "string") file.filename = target.filename;
-    used.add(file.name);
-    // Other fields of an input have no place in a file, so they join the request's fields.
-    const others = without(target, "part", "filename");
-    if (others !== undefined) mergeInto(fields, others);
-    files.push(file);
-  };
-  const settleItem = (outcome: Outcome, at: string): void => {
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, at));
-    else if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(`the fallback's raw value for ${at} must be an object of fields`, {
-          path: at,
-        });
-      }
-      mergeInto(fields, outcome.raw);
-    }
-  };
-  for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
-
-  unmappedFields(out, request, MAPPED, fields);
+  unmappedFields(out, request, MAPPED, given);
+  mergeInto(fields, extra);
+  mergeInto(fields, given);
   out.extensions(request.extensions, "", fields);
   return {
     method: "POST",
@@ -487,60 +472,47 @@ function fresh(
   return result;
 }
 
-const OUTPUT_DROPS = ["width", "height", "duration", "revisedPrompt"] as const;
-
-/**
- * Writes the outputs of a task into an answer, which holds one image as base64 when `holds`.
- *
- * @param stale Reports a finish reason of an output that the task's status contradicts.
- */
+/** Writes the outputs of a result, which holds one image as base64, beside its seed. */
 function writeOutputs(
   task: GenerationTask,
   out: Output,
   body: Record<string, unknown>,
-  holds: boolean,
-  stale: (reason: unknown) => boolean,
+  given: Record<string, unknown>,
+  stale: (key: string, value: unknown) => boolean,
 ): void {
   let written = false;
-  const write = (output: unknown, at: string): void => {
-    if (!isRecord(output)) return;
-    if (holds && output.type === "vendor" && output.api === API && isRecord(output.value)) {
-      mergeInto(body, output.value);
+  let result: Record<string, unknown> = {};
+  const write = (output: OutputItem, at: string): void => {
+    if (output.type === "vendor" && output.api === API && isRecord(output.value)) {
+      mergeInto(result, output.value);
       return;
     }
-    const item = output as unknown as GenerationMediaOutput;
-    const media = item.media;
-    if (!holds || written || item.type !== "image" || media?.type !== "data") {
-      // Text and other vendors' outputs are commentary and details; media it can't hold fail.
-      const otherwise = output.type === "text" || output.type === "vendor" ? "drop" : "fail";
-      const outcome = out.unmapped("item", at, output, otherwise);
-      if ("replace" in outcome) out.replacement(() => write(outcome.replace, at));
-      else if ("raw" in outcome) {
-        if (!isRecord(outcome.raw)) {
-          throw invalid(`the fallback's raw value for ${at} must be an object of fields`, {
-            path: at,
-          });
-        }
-        mergeInto(body, outcome.raw);
-      }
+    const image = output as GenerationMediaOutput;
+    const taken = written || given.image !== undefined;
+    if (image.type !== "image" || image.media.type !== "data" || taken) {
+      settleOutput(out, at, output, outputDefault(output), write, (raw) => mergeInto(given, raw));
       return;
     }
     written = true;
-    body.image = media.data.toBase64();
-    if (item.seed !== undefined) body.seed = item.seed;
-    for (const field of OUTPUT_DROPS) {
-      if (item[field] !== undefined) settle(out, `${at}.${field}`, item[field], "drop", body);
-    }
-    const extensions = fresh(
-      item.extensions,
-      (key, value) => key === "finish_reason" && stale(value),
-    );
-    out.extensions(extensions, at, body);
+    result.image = image.media.data.toBase64();
+    if (image.seed !== undefined) result.seed = image.seed;
+    dropFields(out, image, at, ["width", "height", "duration", "revisedPrompt"], given);
+    joinExtensions(out, fresh(image.extensions, stale), at, result, given);
   };
   for (const [index, output] of (task.outputs ?? []).entries()) write(output, `outputs[${index}]`);
+  const images = [result.image, given.image, own(task.extensions, API).image];
+  if (images.every((image) => image === undefined)) {
+    required(out, "outputs", given, (value) => {
+      const what = "the fallback's replacement for outputs";
+      const { outputs = [] } = check(GenerationTaskSchema, { outputs: value }, what);
+      // They take the place of the whole list, the vendor's own ones included.
+      result = {};
+      for (const [index, output] of outputs.entries()) write(output, `outputs[${index}]`);
+      return written;
+    });
+  }
+  mergeInto(body, result);
 }
-
-const TASK_DROPS = ["model", "progress", "createdAt", "updatedAt", "usage"] as const;
 
 function writeTask(
   task: GenerationTask,
@@ -548,41 +520,51 @@ function writeTask(
   options: GenerationWriteOptions,
 ): AiHttpResponse {
   const body: Record<string, unknown> = {};
-  const own = task.extensions?.[API];
-  const filtered = task.status === "failed" && task.error?.type === "content_filter";
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  const error = task.error;
+  // A status that the reader didn't know, which goes back with the extensions.
+  const unknown = task.status === undefined && own(task.extensions, API).status !== undefined;
+  // Stability reports failures as errors, which writeError writes, except for an image that its
+  // moderation blurred, and cancels nothing. A start, whose id alone reads as queued, can't say
+  // that the task runs already, which drops by default.
+  const start = options.answer === "start";
+  const expresses = (value: string) =>
+    value === "succeeded" ||
+    value === "queued" ||
+    (value === "running" && !start) ||
+    (value === "failed" && error?.type === "content_filter");
+  const otherwise = start && task.status === "running" ? "drop" : "fail";
+  const known = unknown
+    ? undefined
+    : settled(out, "status", task.status, given, TextSchema, expresses, otherwise);
+  const filtered = known === "failed";
   // A finish reason that contradicts the task's status is stale: the status wins.
-  const stale = (reason: unknown) => (filtered ? reason !== FILTERED : reason === FILTERED);
+  const stale = (key: string, value: unknown) =>
+    key === "finish_reason" && (value === FILTERED) !== filtered;
   let status = 200;
-  if (task.status === "succeeded" || filtered) {
+  if (known === "succeeded" || filtered) {
     body.finish_reason = filtered ? FILTERED : "SUCCESS";
-    writeOutputs(task, out, body, true, stale);
-    if (body.image === undefined && own?.image === undefined) required(out, "outputs", body);
-    if (task.id !== undefined) settle(out, "id", task.id, "drop", body);
+    writeOutputs(task, out, body, given, stale);
+    dropFields(out, task, "", ["id"], given);
   } else {
-    if (task.status === "queued" || task.status === "running") {
-      // A start answers with the id alone; a poll of a task that hasn't ended, with 202.
-      if (options.answer !== "start") {
-        body.status = "in-progress";
-        status = 202;
-      }
-    } else if (task.status === undefined) {
-      if (own?.status === undefined) required(out, "status", body);
-      else if (options.answer !== "start") status = 202;
-    } else {
-      // Stability reports failures as errors, which writeError writes, and cancels nothing.
-      settle(out, "status", task.status, "fail", body);
+    // A start answers with the id alone; a poll of a task that hasn't ended, with 202.
+    const reported = known !== undefined || unknown || given.status !== undefined;
+    if (!start && reported) {
+      if (known !== undefined) body.status = "in-progress";
+      status = 202;
     }
-    if (task.id === undefined) required(out, "id", body);
-    else body.id = task.id;
-    writeOutputs(task, out, body, false, stale);
+    put(body, ["id"], settled(out, "id", task.id, given, TextSchema));
+    unheldOutputs(out, task.outputs, given);
   }
-  for (const field of TASK_DROPS) {
-    if (task[field] !== undefined) settle(out, field, task[field], "drop", body);
-  }
+  dropFields(out, task, "", ["model", "progress"], given);
+  if (error !== undefined && filtered) dropErrorDetails(out, error, filteredError(), given);
+  else dropFields(out, task, "", ["error"], given);
+  dropFields(out, task, "", ["createdAt", "updatedAt", "usage"], given);
+  mergeInto(body, given);
   const extensions = fresh(
     task.extensions,
-    (key, value) =>
-      (key === "status" && task.status !== undefined) || (key === "finish_reason" && stale(value)),
+    (key, value) => stale(key, value) || (key === "status" && task.status !== undefined),
   );
   out.extensions(extensions, "", body);
   return { status, body };

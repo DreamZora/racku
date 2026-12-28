@@ -19,7 +19,8 @@ import {
   mergeInto,
   type Output,
   required,
-  settle,
+  settled,
+  TextSchema,
   table,
   type VendorItem,
 } from "../common.ts";
@@ -32,14 +33,21 @@ import type {
 } from "./form.ts";
 import {
   checkAnswer,
+  dropFields,
   Fields,
   fileOf,
   formatSize,
   type GenerationModule,
+  InputFields,
   jsonBody,
   mediaOf,
+  type OutputItem,
+  outputDefault,
   parseSize,
+  put,
   type RequestField,
+  settleOutput,
+  settleOutputKind,
   sniff,
   toSeconds,
   unmappedFields,
@@ -228,9 +236,10 @@ const MAPPED: readonly RequestField[] = [
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  if (request.output !== "image") settle(out, "output", request.output, "fail", body);
-  if (request.model === undefined) required(out, "model", body);
-  else body.model = request.model;
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  settleOutputKind(out, request.output, "image", given);
+  put(body, ["model"], settled(out, "model", request.model, given, TextSchema));
   if (request.prompt !== undefined) body.prompt = request.prompt;
   if (request.count !== undefined) body.n = request.count;
   if (request.width !== undefined && request.height !== undefined) {
@@ -238,64 +247,42 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   }
   if (request.quality !== undefined) body.quality = request.quality;
   if (request.format !== undefined) {
-    mapValue(out, "format", request.format, "fail", body, (type) => {
+    const writeFormat = (type: string): boolean => {
       const name = FORMAT_OF[type];
       if (name === undefined) return false;
       body.output_format = name;
       return true;
-    });
+    };
+    mapValue(out, "format", request.format, "fail", given, writeFormat, TextSchema);
   }
   if (request.background !== undefined) body.background = request.background;
   if (request.userId !== undefined) body.safety_identifier = request.userId;
 
-  let edit = false;
-  const images: unknown[] = [];
-  const write = (input: unknown, path: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor") {
-      if (input.api !== API || !isRecord(input.value)) {
-        writeOutcome(out.unmapped("item", path, input, "fail"), path);
-        return;
-      }
-      edit = true;
-      const value = input.value as Record<string, unknown>;
-      if (Array.isArray(value.images)) images.push(...value.images);
-      const others = Object.fromEntries(Object.entries(value).filter(([key]) => key !== "images"));
-      mergeInto(body, others);
-      return;
-    }
-    const known = input as unknown as GenerationInput;
-    const role = known.role;
+  const fields = new InputFields(out, request.inputs, body, given);
+  fields.write((input, path) => {
+    const { type, role, maskMode } = input;
+    // The request holds one mask; a second one has no field.
     const fits =
-      known.type === "image" &&
-      (role === "reference" || (role === "mask" && known.maskMode !== "white"));
-    const ref = fits ? writeRef(known.media) : undefined;
-    if (ref === undefined) {
-      writeOutcome(out.unmapped("item", path, input, "fail"), path);
-      return;
-    }
-    out.extensions(known.extensions, path, ref);
-    edit = true;
-    if (role === "mask") body.mask = ref;
-    else images.push(ref);
-  };
-  const writeOutcome = (outcome: ReturnType<Output["unmapped"]>, path: string): void => {
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(`the fallback's raw value for ${path} must be an object of fields`, { path });
-      }
-      edit = true;
-      mergeInto(body, outcome.raw);
-    }
-  };
-  for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
-  if (images.length > 0) body.images = images;
+      type === "image" &&
+      (role === "reference"
+        ? fields.joins("images")
+        : role === "mask" && maskMode !== "white" && fields.free("mask"));
+    const ref = fits ? writeRef(input.media) : undefined;
+    if (ref === undefined) return false;
+    out.extensions(input.extensions, path, ref);
+    if (role === "mask") fields.put(ref, "mask");
+    else fields.add("images", [ref]);
+    return true;
+  });
   // An edit requires the images that a mask or a markup applies to.
   // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#openai-images
-  else if (edit && !Array.isArray(body.images)) required(out, "images", body);
+  const edit = fields.used;
+  if (edit && fields.size("images") === 0 && !Array.isArray(given.images)) {
+    required(out, "images", given);
+  }
 
-  unmappedFields(out, request, MAPPED, body);
+  unmappedFields(out, request, MAPPED, given);
+  mergeInto(body, given);
   out.extensions(request.extensions, "", body);
   return { method: "POST", path: edit ? EDITS : GENERATIONS, body };
 }
@@ -365,42 +352,37 @@ function readTask(http: AiHttpResponse): GenerationTask {
 
 function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
   const body: Record<string, unknown> = {};
-  if (task.status !== "succeeded") {
-    // OpenAI's Images API reports failures only as errors, which writeError writes.
-    if (task.status === undefined) required(out, "status", body);
-    else settle(out, "status", task.status, "fail", body);
-  }
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  // OpenAI's Images API reports failures only as errors, which writeError writes.
+  settled(out, "status", task.status, given, TextSchema, (status) => status === "succeeded");
   body.created = toSeconds(task.createdAt ?? Date.now() / 1000);
   const data: Record<string, unknown>[] = [];
   let first: GenerationMediaOutput | undefined;
-  const write = (output: unknown, path: string): void => {
-    if (!isRecord(output)) return;
+  const write = (output: OutputItem, path: string): void => {
     if (output.type === "vendor" && output.api === API && isRecord(output.value)) {
-      data.push(output.value as Record<string, unknown>);
+      data.push(output.value);
       return;
     }
-    const media = output as unknown as GenerationMediaOutput;
+    const media = output as GenerationMediaOutput;
     let item: Record<string, unknown> | undefined;
-    if (media.type === "image" && media.media?.type === "data") {
+    if (media.type === "image" && media.media.type === "data") {
       item = { b64_json: media.media.data.toBase64() };
-    } else if (media.type === "image" && media.media?.type === "url") {
+    } else if (media.type === "image" && media.media.type === "url") {
       item = { url: media.media.url };
     }
     if (item === undefined) {
-      // Text and other vendors' outputs are commentary and details; images it can't hold fail.
-      const otherwise = output.type === "text" || output.type === "vendor" ? "drop" : "fail";
-      const outcome = out.unmapped("item", path, output, otherwise);
-      if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-      else if ("raw" in outcome) {
-        if (!isRecord(outcome.raw)) {
-          throw invalid(`the fallback's raw value for ${path} must be an item of data`, { path });
-        }
-        data.push(outcome.raw);
-      }
+      settleOutput(out, path, output, outputDefault(output), write, (raw) => data.push(raw));
       return;
     }
     first ??= media;
     if (media.revisedPrompt !== undefined) item.revised_prompt = media.revisedPrompt;
+    // The answer has one size for all of its images, the first one's.
+    const sized = first.width !== undefined && first.height !== undefined;
+    if (!sized || media.width !== first.width || media.height !== first.height) {
+      dropFields(out, media, path, ["width", "height"], item);
+    }
+    dropFields(out, media, path, ["duration", "seed"], item);
     out.extensions(media.extensions, path, item);
     data.push(item);
   };
@@ -429,7 +411,8 @@ function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
     out.extensions(task.usage.extensions, "usage", usage);
     body.usage = usage;
   }
-  if (task.progress !== undefined) settle(out, "progress", task.progress, "drop", body);
+  dropFields(out, task, "", ["id", "model", "progress", "error", "updatedAt"], given);
+  mergeInto(body, given);
   out.extensions(task.extensions, "", body);
   return { status: 200, body };
 }

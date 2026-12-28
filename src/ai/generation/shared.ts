@@ -1,15 +1,21 @@
 /**
  * What the modules of the generation APIs share: reading vendor objects field by field at any
  * depth, keeping what they don't map in the shape it came in, writing nested fields, the defaults
- * of fields without an equivalent, statuses, times, sizes, tiers, media, and error bodies.
+ * of what has no equivalent and what a fallback gives for it, statuses, times, sizes, tiers,
+ * media, and error bodies.
  *
+ * @decision .agents/decisions/261128_012949-ai-api-formats.md#equivalents-and-fallbacks
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#the-mappings
  * @decision .agents/decisions/261128_063814-ai-generation-formats.md#what-fails-without-a-fallback
  */
+import type * as v from "valibot";
 import {
   type AiError,
+  AiErrorSchema,
   type AiErrorType,
+  check,
   define,
+  type Extensions,
   extend,
   fromBase64,
   fromDataUrl,
@@ -17,17 +23,27 @@ import {
   isRecord,
   keep,
   type Media,
+  mapValue,
   mergeInto,
   type Output,
   settle,
+  settled,
+  settleItem,
+  TextSchema,
   toDataUrl,
+  type VendorItem,
 } from "../common.ts";
 import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
-import type {
-  GenerationRequest,
-  GenerationStatus,
-  GenerationTask,
-  GenerationWriteOptions,
+import {
+  type GenerationInput,
+  GenerationInputItemSchema,
+  type GenerationOutput,
+  GenerationOutputItemSchema,
+  type GenerationRequest,
+  GenerationRequestSchema,
+  type GenerationStatus,
+  type GenerationTask,
+  type GenerationWriteOptions,
 } from "./form.ts";
 
 /** What a module of one generation API implements; `index.ts` validates and finishes around it. */
@@ -76,6 +92,16 @@ export interface GenerationModule {
 
 // --- Reading ----------------------------------------------------------------------------------
 
+/** The value at a path of keys, or `undefined`. */
+export function at(value: unknown, keys: readonly string[]): unknown {
+  let node = value;
+  for (const key of keys) {
+    if (!isRecord(node) || !Object.hasOwn(node, key)) return undefined;
+    node = node[key];
+  }
+  return node;
+}
+
 type Taken = Map<string, Taken | true>;
 
 /**
@@ -97,12 +123,7 @@ export class Fields {
 
   /** The value at a path of keys, without marking it. */
   get(...keys: string[]): unknown {
-    let value: unknown = this.object;
-    for (const key of keys) {
-      if (!isRecord(value) || !Object.hasOwn(value, key)) return undefined;
-      value = value[key];
-    }
-    return value;
+    return at(this.object, keys);
   }
 
   /** Marks the value at a path of keys as mapped. */
@@ -278,7 +299,8 @@ export function segment(value: string): string {
 // --- Writing ----------------------------------------------------------------------------------
 
 /**
- * Sets a value at a path of keys, creating the objects on the way as own properties.
+ * Sets a value at a path of keys, creating the objects on the way as own properties, or copying
+ * those that are there, which may be ones of the form, such as a vendor item's.
  *
  * @param target The object being written.
  * @param keys The path.
@@ -292,12 +314,10 @@ export function put(target: Record<string, unknown>, keys: string[], value: unkn
       define(node, key, value);
       return;
     }
-    let next = Object.hasOwn(node, key) ? node[key] : undefined;
-    if (!isRecord(next)) {
-      next = {};
-      define(node, key, next);
-    }
-    node = next as Record<string, unknown>;
+    const held = Object.hasOwn(node, key) ? node[key] : undefined;
+    const next: Record<string, unknown> = isRecord(held) ? { ...held } : {};
+    define(node, key, next);
+    node = next;
   }
 }
 
@@ -342,19 +362,448 @@ function needsNoField(field: RequestField, value: unknown): boolean {
  * @param out The write.
  * @param request The request.
  * @param mapped The fields that the module writes.
- * @param target The body being written, which a fallback's `{ raw }` merges into.
+ * @param target The object that a fallback's `{ raw }` merges into.
+ * @param fits Whether a value needs no field in this request, such as an edit of a video that
+ *   the request holds, beside those that need none in any.
  */
 export function unmappedFields(
   out: Output,
   request: GenerationRequest,
   mapped: readonly RequestField[],
   target: Record<string, unknown>,
+  fits: (field: RequestField, value: unknown) => boolean = () => false,
 ): void {
   for (const field of Object.keys(REQUEST_DEFAULTS) as RequestField[]) {
     const value = request[field];
-    if (value === undefined || mapped.includes(field) || needsNoField(field, value)) continue;
-    settle(out, field, value, REQUEST_DEFAULTS[field], target);
+    if (value === undefined || mapped.includes(field)) continue;
+    const expressed = (given: unknown) => needsNoField(field, given) || fits(field, given);
+    if (expressed(value)) continue;
+    settle(out, field, value, REQUEST_DEFAULTS[field], target, "field", (given) => {
+      const what = `the fallback's replacement for ${field}`;
+      return expressed(check(GenerationRequestSchema, { ...request, [field]: given }, what)[field]);
+    });
   }
+}
+
+/**
+ * Settles what a request generates, for an API or an endpoint that makes one kind of output, which
+ * fails by default for another kind.
+ */
+export function settleOutputKind(
+  out: Output,
+  output: string,
+  made: string,
+  target: Record<string, unknown>,
+): void {
+  settled(out, "output", output, target, TextSchema, (kind) => kind === made);
+}
+
+/** An item of a request's `inputs`. */
+export type InputItem = GenerationInput | VendorItem;
+/** An item of a task's `outputs`. */
+export type OutputItem = GenerationOutput | VendorItem;
+
+/**
+ * Where a fallback's raw value for an item goes: the vendor's list, which takes it as its item, or
+ * for an API that holds such items as fields, a function that places an object of them.
+ */
+type RawPlace = unknown[] | ((fields: Record<string, unknown>) => void);
+
+/** Settles an item of a list of the form, as {@link settleInput} and {@link settleOutput} say. */
+function standIn<T extends object>(
+  out: Output,
+  path: string,
+  item: T,
+  otherwise: "drop" | "fail",
+  schema: v.GenericSchema<T>,
+  write: (item: T, path: string) => void,
+  raw: RawPlace,
+): void {
+  const place = (value: unknown): void => {
+    if (typeof raw !== "function") raw.push(value);
+    else if (isRecord(value)) raw(value);
+    else {
+      throw invalid(`the fallback's raw value for ${path} must be an object of fields`, { path });
+    }
+  };
+  settleItem(out, path, item, otherwise, schema, (given) => write(given, path), place);
+}
+
+/**
+ * Settles an input without an equivalent, which fails by default.
+ *
+ * @param out The write.
+ * @param path The input's place in the form.
+ * @param input The input.
+ * @param write Writes the input that a fallback gives in its place.
+ * @param raw Where the vendor's own input goes that a fallback gives.
+ * @throws RackError `AI_INVALID` for a replacement that doesn't fit the form, and for a raw value
+ *   that is no object where the API holds inputs as fields.
+ */
+export function settleInput(
+  out: Output,
+  path: string,
+  input: InputItem,
+  write: (input: InputItem, path: string) => void,
+  raw: RawPlace,
+): void {
+  standIn(out, path, input, "fail", GenerationInputItemSchema, write, raw);
+}
+
+/** Whether an object holds a value at a path of keys, or on the way there one that has no keys. */
+function holds(object: Record<string, unknown>, keys: readonly string[]): boolean {
+  let node: unknown = object;
+  for (const key of keys) {
+    if (!isRecord(node)) return true;
+    node = Object.hasOwn(node, key) ? node[key] : undefined;
+    if (node === undefined) return false;
+  }
+  return true;
+}
+
+/** Whether two objects hold the same field, at any depth; with `join`, two lists share theirs. */
+function clash(
+  held: Record<string, unknown>,
+  fields: Record<string, unknown>,
+  join = false,
+): boolean {
+  return Object.keys(fields).some((key) => {
+    const value = fields[key];
+    if (value === undefined || !holds(held, [key])) return false;
+    const other = held[key];
+    if (join && Array.isArray(value) && Array.isArray(other)) return false;
+    return !isRecord(value) || !isRecord(other) || clash(other, value);
+  });
+}
+
+/**
+ * Writes the inputs of a request for an API that takes them in fields, of which each holds one
+ * input or a list of them, and not as the items of one list.
+ *
+ * No input goes without a word. One of the API's own, a vendor item, keeps the fields that it came
+ * with, wherever it stands among the others, and so does what a fallback gives for an input. A
+ * later one of the API's own for such a field, and any of the form, goes elsewhere or is settled.
+ *
+ * @decision .agents/decisions/261128_012949-ai-api-formats.md#equivalents-and-fallbacks
+ */
+export class InputFields {
+  /** Whether an input was written, or fields that a fallback gave for one. */
+  used = false;
+  /** The fields that hold what was written, with a list where others can join. */
+  private readonly written: Record<string, unknown> = {};
+  private readonly lists = new Map<string, unknown[]>();
+  /** The fields of the API's own inputs, each at its index, and all of them together. */
+  private readonly own: (Record<string, unknown> | undefined)[] = [];
+  private claimed: Record<string, unknown> = {};
+
+  /**
+   * @param out The write.
+   * @param inputs The request's inputs.
+   * @param target The object that holds the fields.
+   * @param given What a fallback gives for fields of that object, which goes into it last.
+   * @param shape Gives the fields of an input of the API's own as `write` is to take them, for an
+   *   API with a field for the only item of a list.
+   */
+  constructor(
+    private readonly out: Output,
+    private readonly inputs: readonly InputItem[] = [],
+    private readonly target: Record<string, unknown>,
+    private readonly given: Record<string, unknown>,
+    private readonly shape = (fields: Record<string, unknown>) => fields,
+  ) {
+    for (const input of inputs) {
+      const fields = this.ownOf(input);
+      this.own.push(fields);
+      if (fields !== undefined) mergeInto(this.claimed, fields);
+    }
+  }
+
+  /** The fields of an input of the API's own, unless something else holds one of them. */
+  private ownOf(input: InputItem): Record<string, unknown> | undefined {
+    if (input.type !== "vendor" || input.api !== this.out.api || !isRecord(input.value)) {
+      return undefined;
+    }
+    const fields = this.shape(input.value);
+    const taken = [this.written, this.claimed].some((held) => clash(held, fields, true));
+    return taken || clash(this.given, fields) ? undefined : fields;
+  }
+
+  /** Adds the API's own fields to an object, but for lists, which join those of the inputs. */
+  private join(fields: Record<string, unknown>, target: Record<string, unknown>): void {
+    this.used = true;
+    const others: Record<string, unknown> = {};
+    for (const key of Object.keys(fields)) {
+      const value = fields[key];
+      if (Array.isArray(value) && this.joins(key)) this.add(key, value);
+      else define(others, key, value);
+    }
+    mergeInto(target, others);
+  }
+
+  /**
+   * Writes every input in its turn, and then the lists.
+   *
+   * @param place Writes an input of the form with `put` or `add`, and returns `false` for one that
+   *   the API has no place for, which fails by default.
+   */
+  write(place: (input: GenerationInput, path: string) => boolean): void {
+    const write = (input: InputItem, path: string, fields = this.ownOf(input)): void => {
+      if (fields !== undefined) {
+        this.join(fields, this.target);
+        mergeInto(this.written, fields);
+        return;
+      }
+      // Neither a vendor item nor one of a type that the form doesn't know holds media.
+      const known = input as GenerationInput;
+      if (isRecord(known.media) && place(known, path)) return;
+      const raw = (value: Record<string, unknown>) => this.join(this.shape(value), this.given);
+      settleInput(this.out, path, input, write, raw);
+    };
+    for (const [index, input] of this.inputs.entries()) {
+      const fields = this.own[index];
+      if (fields !== undefined && clash(this.given, fields)) this.release(index);
+      write(input, `inputs[${index}]`, this.own[index]);
+    }
+    for (const [key, list] of this.lists) define(this.target, key, list);
+  }
+
+  /** Gives back what an input of the API's own holds, once a fallback's fields took one of it. */
+  private release(index: number): void {
+    this.own[index] = undefined;
+    this.claimed = {};
+    for (const fields of this.own) if (fields !== undefined) mergeInto(this.claimed, fields);
+  }
+
+  /** Whether the field at a path of keys is free for an input of the form. */
+  free(...keys: string[]): boolean {
+    return ![this.given, this.written, this.claimed].some((held) => holds(held, keys));
+  }
+
+  /** Whether a field takes one more input into its list. */
+  joins(key: string): boolean {
+    const takes = (held: Record<string, unknown>) =>
+      !holds(held, [key]) || Array.isArray(held[key]);
+    return !holds(this.given, [key]) && takes(this.written) && takes(this.claimed);
+  }
+
+  /** How many inputs the list of a field holds. */
+  size(key: string): number {
+    return this.lists.get(key)?.length ?? 0;
+  }
+
+  /** Writes an input of the form into the field at a path of keys, which is free. */
+  put(value: unknown, ...keys: string[]): void {
+    this.used = true;
+    put(this.written, keys, true);
+    put(this.target, keys, value);
+  }
+
+  /** Adds inputs to the list of a field, which takes them. */
+  add(key: string, items: readonly unknown[]): void {
+    this.used = true;
+    const list = this.lists.get(key) ?? [];
+    if (!this.lists.has(key)) {
+      this.lists.set(key, list);
+      define(this.written, key, list);
+    }
+    for (const item of items) list.push(item);
+  }
+}
+
+/**
+ * The default of an output that an answer can't hold: text and vendor items, which are commentary
+ * and details, drop, and media, which a client receives, fail.
+ *
+ * @param api The API being written, where its own vendor items fail too.
+ */
+export function outputDefault(output: OutputItem, api?: string): "drop" | "fail" {
+  if (output.type === "text") return "drop";
+  return output.type === "vendor" && output.api !== api ? "drop" : "fail";
+}
+
+/** Settles an output without an equivalent, as {@link settleInput} settles an input. */
+export function settleOutput(
+  out: Output,
+  path: string,
+  output: OutputItem,
+  otherwise: "drop" | "fail",
+  write: (output: OutputItem, path: string) => void,
+  raw: RawPlace,
+): void {
+  standIn(out, path, output, otherwise, GenerationOutputItemSchema, write, raw);
+}
+
+/**
+ * Settles the outputs of a task for an answer that has no place for any, such as the one to a
+ * start, so that what a fallback gives for one is an object of the answer's fields.
+ *
+ * @param api The API being written, where its own vendor items fail by default.
+ */
+export function unheldOutputs(
+  out: Output,
+  outputs: readonly OutputItem[] | undefined,
+  target: Record<string, unknown>,
+  api?: string,
+): void {
+  for (const [index, output] of (outputs ?? []).entries()) {
+    settle(out, `outputs[${index}]`, output, outputDefault(output, api), target, "item");
+  }
+}
+
+/**
+ * Settles the status of a task in the answer to its start, where that has no field for one and so
+ * says that the task is queued: that it runs already drops by default, and other statuses fail.
+ */
+export function startStatus(
+  out: Output,
+  status: string | undefined,
+  target: Record<string, unknown>,
+): void {
+  const otherwise = status === "running" ? "drop" : "fail";
+  settled(out, "status", status, target, TextSchema, (given) => given === "queued", otherwise);
+}
+
+/**
+ * Writes the extensions of a form object that isn't an object of its own in what the API takes,
+ * such as an image that is a bare URL there: the API's own fields join the object that holds it.
+ *
+ * @param target The object that holds it.
+ * @param given What a fallback gives for fields of that object, which goes into it last.
+ */
+export function joinExtensions(
+  out: Output,
+  extensions: Extensions | undefined,
+  path: string,
+  target: Record<string, unknown>,
+  given: Record<string, unknown>,
+): void {
+  out.extensions(extensions, path, given, { foreign: true });
+  mergeInto(target, own(extensions, out.api));
+}
+
+/**
+ * Writes the extensions of a task into the body of its answer, whose status wins over the API's
+ * own, which came from an earlier answer.
+ *
+ * @param keys The status's place in the body.
+ */
+export function taskExtensions(
+  out: Output,
+  extensions: Extensions | undefined,
+  body: Record<string, unknown>,
+  ...keys: string[]
+): void {
+  out.extensions(extensions, "", body, { foreign: true });
+  const status = at(body, keys);
+  mergeInto(body, own(extensions, out.api));
+  put(body, keys, status);
+}
+
+/**
+ * Settles the details of a report that an answer has no field for, which drop by default.
+ *
+ * @param out The write.
+ * @param object The object of the form that holds them: a task, one of its outputs, its error, or
+ *   its usage.
+ * @param path Its place in the form, which is empty for the task.
+ * @param keys The fields that the answer has none for.
+ * @param target The object that a fallback's `{ raw }` merges into.
+ */
+export function dropFields<T extends object>(
+  out: Output,
+  object: T,
+  path: string,
+  keys: readonly (keyof T & string)[],
+  target: Record<string, unknown>,
+): void {
+  for (const key of keys) {
+    if (object[key] === undefined) continue;
+    settle(out, path === "" ? key : `${path}.${key}`, object[key], "drop", target);
+  }
+}
+
+/**
+ * Ends the answer to a start that says nothing of the task's outputs and details, for an API whose
+ * own vendor outputs fail by default. The extensions lose the API's `status`, which came from a poll.
+ *
+ * @param body The answer's body, which holds the task's id.
+ * @param given What a fallback gave for its fields, which goes into it last.
+ */
+export function endStart(
+  out: Output,
+  task: GenerationTask,
+  body: Record<string, unknown>,
+  given: Record<string, unknown>,
+): AiHttpResponse {
+  unheldOutputs(out, task.outputs, given, out.api);
+  const details = ["model", "progress", "error", "createdAt", "updatedAt", "usage"] as const;
+  dropFields(out, task, "", details, given);
+  mergeInto(body, given);
+  out.extensions(ownWithout(task.extensions, out.api, ["status"]), "", body);
+  return { status: 200, body };
+}
+
+/**
+ * Settles the type of a report's error, which the answer says with a code or a status. A type that
+ * it doesn't say drops by default.
+ *
+ * @param out The write.
+ * @param type The error's type, if it has one.
+ * @param saidOf What the answer says for an error of a type, or without one.
+ * @param typeOf The type that a reader takes from that.
+ * @param target The object that a fallback's `{ raw }` merges into.
+ * @returns What the answer says for the error's type, or for the one that the fallback gives.
+ */
+export function settleErrorType<Said>(
+  out: Output,
+  type: AiErrorType | undefined,
+  saidOf: (type: AiErrorType | undefined) => Said,
+  typeOf: (said: Said) => AiErrorType | undefined,
+  target: Record<string, unknown>,
+): Said {
+  let said = saidOf(type);
+  if (type === undefined) return said;
+  const write = (value: AiErrorType): boolean => {
+    const named = saidOf(value);
+    if (typeOf(named) !== value) return false;
+    said = named;
+    return true;
+  };
+  mapValue(out, "error.type", type, "drop", target, write, AiErrorSchema.entries.type.wrapped);
+  return said;
+}
+
+/**
+ * The code of an error for {@link settleErrorType}, for an API that has one of its own only for
+ * what its moderation refused: the error's code, or else that one.
+ */
+export function moderated(
+  error: AiError,
+  code: string,
+): (type: AiErrorType | undefined) => string | undefined {
+  return (type) => error.code ?? (type === "content_filter" ? code : undefined);
+}
+
+/**
+ * Settles what a report's error holds beside its type, which {@link settleErrorType} settles, and
+ * the answer doesn't say of it, which drops by default.
+ *
+ * @param out The write.
+ * @param error The error.
+ * @param said The error that a reader takes from the answer.
+ * @param target The object that a fallback's `{ raw }` merges into.
+ */
+export function dropErrorDetails(
+  out: Output,
+  error: AiError,
+  said: Partial<AiError> | undefined,
+  target: Record<string, unknown>,
+): void {
+  const keys = (["message", "code", "param", "status"] as const).filter(
+    (key) => error[key] !== said?.[key],
+  );
+  dropFields(out, error, "error", keys, target);
+  out.extensions(error.extensions, "error", target, { foreign: true });
 }
 
 /**
@@ -432,6 +881,35 @@ export class Statuses {
   value(status: string, own?: unknown): string | undefined {
     if (typeof own === "string" && this.read.get(own) === status) return own;
     return this.canonical.get(status as GenerationStatus);
+  }
+
+  /**
+   * The vendor value of a task's status, or of the one that a fallback gives for a status that
+   * the API can't express, or that the task lacks.
+   *
+   * @param out The write.
+   * @param status The task's status.
+   * @param own The vendor's value in the extensions. Beside a task without a status, it is one that
+   *   the reader didn't know, which the extensions write back, so nothing is asked.
+   * @param target The object that a fallback's `{ raw }` merges into.
+   * @returns The value, or `undefined` when there is none to write.
+   */
+  settle(
+    out: Output,
+    status: string | undefined,
+    own: unknown,
+    target: Record<string, unknown>,
+  ): string | undefined {
+    if (status === undefined && own !== undefined) return undefined;
+    const given = settled(
+      out,
+      "status",
+      status,
+      target,
+      TextSchema,
+      (value) => this.value(value) !== undefined,
+    );
+    return given === undefined ? undefined : this.value(given, own);
   }
 }
 
@@ -728,6 +1206,17 @@ export function own(
   api: string,
 ): Record<string, unknown> {
   return extensions?.[api] ?? {};
+}
+
+/** Extensions without some of an API's own fields, which its writer writes itself. */
+export function ownWithout(
+  extensions: Extensions | undefined,
+  api: string,
+  keys: readonly string[],
+): Extensions | undefined {
+  const fields = extensions?.[api];
+  if (fields === undefined) return extensions;
+  return { ...extensions, [api]: without(fields, ...keys) ?? {} };
 }
 
 /** A copy of an object without some keys. */

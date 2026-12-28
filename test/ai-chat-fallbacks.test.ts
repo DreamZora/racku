@@ -540,6 +540,17 @@ describe("a replacement", () => {
     expect(failed(() => write({ type: "odd" }))).toBe("AI_INVALID");
   });
 
+  test.each([
+    [CHAT, "topK", { topK: 1 }],
+    [RESPONSES, "topK", { topK: 1 }],
+    [ANTHROPIC, "output.verbosity", { output: { verbosity: "low" } }],
+  ] as const)("fails as unmapped in %s for %s, which it has no field for", (api, path, fields) => {
+    for (const replace of [5, "high", "odd"]) {
+      const write = () => writeRequest(api, { ...BARE, ...fields }, () => ({ replace }));
+      expect(failed(write)).toEqual([{ kind: "field", path }]);
+    }
+  });
+
   test("of an effort, or of whether the model reasons, has to agree with the other", () => {
     const write = (api: ChatApi, effort: "none" | "high", replace: unknown): Json =>
       writeRequest(api, { ...BARE, reasoning: { enabled: true, effort } }, () => ({ replace }));

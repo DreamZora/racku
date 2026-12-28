@@ -20,35 +20,47 @@ import {
   keep,
   mapValue,
   mergeInto,
-  type Outcome,
   type Output,
-  required,
-  settle,
+  settled,
+  TextSchema,
   table,
   type VendorItem,
 } from "../common.ts";
 import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
-import type {
-  GenerationInput,
-  GenerationMediaOutput,
-  GenerationRequest,
-  GenerationRole,
-  GenerationTask,
+import {
+  type GenerationInput,
+  type GenerationMediaOutput,
+  type GenerationRequest,
+  type GenerationRole,
+  type GenerationTask,
+  SecondsSchema,
 } from "./form.ts";
 import {
   answerBody,
   checkAnswer,
+  dropFields,
   Fields,
   fromUtc8,
   type GenerationModule,
+  type InputItem,
+  joinExtensions,
   jsonBody,
   mediaOf,
+  moderated,
+  type OutputItem,
+  outputDefault,
+  own,
   put,
   type RequestField,
   readAspect,
   readTier,
   Statuses,
   segment,
+  settleErrorType,
+  settleInput,
+  settleOutput,
+  settleOutputKind,
+  taskExtensions,
   toUtc8,
   typeOfStatus,
   unmappedFields,
@@ -98,16 +110,6 @@ const CODE_TYPES = table<AiErrorType>({
 });
 
 // --- Helpers ----------------------------------------------------------------------------------
-
-/** The value at a path of keys, or `undefined`. */
-function at(value: unknown, keys: readonly string[]): unknown {
-  let node = value;
-  for (const key of keys) {
-    if (!isRecord(node) || !Object.hasOwn(node, key)) return undefined;
-    node = node[key];
-  }
-  return node;
-}
 
 /** The id that polls and cancels a task. */
 function idOf(task: GenerationTask): string {
@@ -229,37 +231,32 @@ const EDIT_MAPPED: readonly RequestField[] = MAPPED.filter((field) => field !== 
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  if (request.output !== "video") settle(out, "output", request.output, "fail", body);
-  if (request.model === undefined) required(out, "model", body);
-  else body.model = request.model;
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  settleOutputKind(out, request.output, "video", given);
+  put(body, ["model"], settled(out, "model", request.model, given, TextSchema));
   put(body, ["input", "prompt"], request.prompt);
   put(body, ["input", "negative_prompt"], request.negativePrompt);
 
   const media: unknown[] = [];
-  const write = (input: unknown, path: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor") {
-      if (input.api === API) media.push(input.value);
-      else settleItem(out.unmapped("item", path, input, "fail"), path);
+  const write = (input: InputItem, path: string): void => {
+    if (input.type === "vendor" && input.api === API) {
+      media.push(input.value);
       return;
     }
-    const known = input as unknown as GenerationInput;
+    const known = input as GenerationInput;
     let type: string | undefined;
     for (const [vendor, mapped] of Object.entries(MEDIA)) {
       if (mapped.type === known.type && mapped.role === known.role) type = vendor;
     }
     const url = type === undefined ? undefined : urlOf(known);
     if (type === undefined || url === undefined) {
-      settleItem(out.unmapped("item", path, input, "fail"), path);
+      settleInput(out, path, input, write, media);
       return;
     }
     const item: Record<string, unknown> = { type, url };
     out.extensions(known.extensions, path, item);
     media.push(item);
-  };
-  const settleItem = (outcome: Outcome, path: string): void => {
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) media.push(outcome.raw);
   };
   for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
   if (media.length > 0) put(body, ["input", "media"], media);
@@ -272,11 +269,12 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
     put(body, ["parameters", "ratio"], writeAspect(request.aspectRatio, "adaptive"));
   }
   if (request.duration !== undefined) {
-    mapValue(out, "duration", request.duration, "fail", body, (seconds) => {
+    const writeSeconds = (seconds: number): boolean => {
       if (!isSeconds(seconds)) return false;
       put(body, ["parameters", "duration"], seconds);
       return true;
-    });
+    };
+    mapValue(out, "duration", request.duration, "fail", given, writeSeconds, SecondsSchema);
   }
   put(body, ["parameters", "seed"], request.seed);
   if (!edit) put(body, ["parameters", "audio"], request.audio);
@@ -284,12 +282,10 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   put(body, ["parameters", "watermark"], request.watermark);
   // The video of an edit makes it one, so its operation of edit needs no field.
   // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#wan
-  const mapped: readonly RequestField[] = !edit
-    ? MAPPED
-    : request.operation === "edit"
-      ? [...EDIT_MAPPED, "operation"]
-      : EDIT_MAPPED;
-  unmappedFields(out, request, mapped, body);
+  const fits = (field: RequestField, value: unknown) =>
+    edit && field === "operation" && value === "edit";
+  unmappedFields(out, request, edit ? EDIT_MAPPED : MAPPED, given, fits);
+  mergeInto(body, given);
   out.extensions(request.extensions, "", body);
 
   // Model Studio answers only asynchronously, and resolves its oss:// URLs only when asked to.
@@ -344,75 +340,68 @@ function readTask(http: AiHttpResponse): GenerationTask {
 
 /** Writes a task as the answer to a start or a poll, which have the same shape. */
 function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
-  const own = task.extensions?.[API];
+  const mine = own(task.extensions, API).output;
+  const reported = isRecord(mine) ? mine : {};
   const output: Record<string, unknown> = {};
   const body: Record<string, unknown> = { output };
-  if (task.id !== undefined) output.task_id = task.id;
-  else if (at(own, ["output", "task_id"]) === undefined) required(out, "id", output);
-  const reported = at(own, ["output", "task_status"]);
-  let status: string | undefined;
-  if (task.status !== undefined) {
-    status = STATUSES.value(task.status, reported);
-    // Alibaba reports a task that it doesn't know as UNKNOWN.
-    if (status === "FAILED" && reported === undefined && task.error?.type === "not_found") {
-      status = "UNKNOWN";
-    }
-    if (status === undefined) settle(out, "status", task.status, "fail", output);
-    else output.task_status = status;
-  } else if (reported === undefined) {
-    // A status that the reader didn't know stays in the extensions, which write it back.
-    required(out, "status", output);
+  // What the fallback gives for fields goes into the output last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  if (task.id !== undefined || reported.task_id === undefined) {
+    put(output, ["task_id"], settled(out, "id", task.id, given, TextSchema));
   }
+  const value = STATUSES.settle(out, task.status, reported.task_status, given);
+  // Alibaba reports a task that it doesn't know as UNKNOWN.
+  const unknown = value === "FAILED" && reported.task_status === undefined;
+  const statusOf = (type: AiErrorType | undefined) =>
+    unknown && type === "not_found" ? "UNKNOWN" : value;
+  let status = statusOf(task.error?.type);
+  put(output, ["task_status"], status);
   if (task.createdAt !== undefined) output.submit_time = toUtc8(task.createdAt);
   if (task.updatedAt !== undefined) output.end_time = toUtc8(task.updatedAt);
 
   let video = false;
-  const write = (item: unknown, path: string): void => {
-    if (!isRecord(item)) return;
+  const write = (item: OutputItem, path: string): void => {
     if (item.type === "vendor" && item.api === API && isRecord(item.value)) {
       mergeInto(output, item.value);
       return;
     }
-    const media = item as unknown as GenerationMediaOutput;
-    if (!video && media.type === "video" && media.media?.type === "url") {
-      video = true;
-      output.video_url = media.media.url;
-      if (media.revisedPrompt !== undefined) output.actual_prompt = media.revisedPrompt;
-      for (const key of ["width", "height", "duration", "seed"] as const) {
-        if (media[key] !== undefined) settle(out, `${path}.${key}`, media[key], "drop", output);
-      }
-      out.extensions(media.extensions, path, output);
+    const media = item as GenerationMediaOutput;
+    // A task holds one video, by its URL.
+    const taken = video || given.video_url !== undefined;
+    if (taken || media.type !== "video" || media.media.type !== "url") {
+      settleOutput(out, path, item, outputDefault(item), write, (raw) => mergeInto(given, raw));
       return;
     }
-    // Text and other vendors' outputs are details; a task holds one video, by its URL.
-    const otherwise = item.type === "text" || item.type === "vendor" ? "drop" : "fail";
-    const outcome = out.unmapped("item", path, item, otherwise);
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(`the fallback's raw value for ${path} must be an object of fields`, { path });
-      }
-      mergeInto(output, outcome.raw);
-    }
+    video = true;
+    output.video_url = media.media.url;
+    if (media.revisedPrompt !== undefined) output.actual_prompt = media.revisedPrompt;
+    dropFields(out, media, path, ["width", "height", "duration", "seed"], given);
+    joinExtensions(out, media.extensions, path, output, given);
   };
   for (const [index, item] of (task.outputs ?? []).entries()) write(item, `outputs[${index}]`);
 
   const error = task.error;
   if (error !== undefined) {
-    const code =
-      error.code ?? (error.type === "content_filter" ? "DataInspectionFailed" : undefined);
+    const codeOf = moderated(error, "DataInspectionFailed");
+    // The type that a fallback gives decides the status as the error's does.
+    const said = settleErrorType(
+      out,
+      error.type,
+      (type) => ({ status: statusOf(type), code: codeOf(type) }),
+      (as) => (as.status === "UNKNOWN" ? "not_found" : errorType(as.code, undefined)),
+      given,
+    );
+    const { code } = said;
+    status = said.status;
     if (code !== undefined) output.code = code;
     if (code !== undefined || error.message !== "") output.message = error.message;
-    if (error.param !== undefined) settle(out, "error.param", error.param, "drop", output);
-    if (error.status !== undefined) settle(out, "error.status", error.status, "drop", output);
-    out.extensions(error.extensions, "error", output);
+    dropFields(out, error, "error", ["param", "status"], given);
+    joinExtensions(out, error.extensions, "error", output, given);
   }
-  for (const key of ["model", "progress", "usage"] as const) {
-    if (task[key] !== undefined) settle(out, key, task[key], "drop", body);
-  }
-  out.extensions(task.extensions, "", body);
-  // The status wins over a stale value in the extensions.
-  if (status !== undefined) put(body, ["output", "task_status"], status);
+  put(output, ["task_status"], status);
+  mergeInto(output, given);
+  dropFields(out, task, "", ["model", "progress", "usage"], body);
+  taskExtensions(out, task.extensions, body, "output", "task_status");
   return { status: 200, body };
 }
 

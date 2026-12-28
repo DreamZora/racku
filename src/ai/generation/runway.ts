@@ -8,7 +8,7 @@
  */
 import {
   type AiError,
-  define,
+  type AiErrorType,
   type Extensions,
   extend,
   invalid,
@@ -17,10 +17,9 @@ import {
   type Media,
   mapValue,
   mergeInto,
-  type Outcome,
   type Output,
-  required,
-  settle,
+  settled,
+  TextSchema,
   type VendorItem,
 } from "../common.ts";
 import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
@@ -34,25 +33,36 @@ import type {
 import {
   answerBody,
   checkAnswer,
+  dropErrorDetails,
+  dropFields,
+  endStart,
   Fields,
   fileOf,
   formatSize,
   fromIso,
   type GenerationModule,
+  InputFields,
+  type InputItem,
   jsonBody,
   mediaOf,
+  type OutputItem,
+  outputDefault,
   own,
+  ownWithout,
   parseSize,
+  put,
   type RequestField,
   readTier,
   Statuses,
   segment,
+  settleErrorType,
+  settleOutput,
+  settleOutputKind,
   statusOf,
   toIso,
   typeOfStatus,
   unmappedFields,
   urlOrDataUrl,
-  without,
   writeTier,
 } from "./shared.ts";
 
@@ -320,14 +330,19 @@ function placeOf(
 
 /**
  * Settles the extensions of something that Runway's body holds as a bare URI, which takes no
- * fields: those of other APIs pass the fallback, and nothing may land on the URI.
+ * fields: what the fallback gives for those of other APIs goes into the body.
  *
- * @throws RackError `AI_INVALID` when fields would land on it.
+ * @param given What the fallback gives for the body's fields.
+ * @throws RackError `AI_INVALID` for fields of Runway's own, which would be lost.
  */
-function bareExtensions(out: Output, extensions: Extensions | undefined, path: string): void {
-  const fields: Record<string, unknown> = {};
-  out.extensions(extensions, path, fields);
-  if (Object.keys(fields).length > 0) {
+function bareExtensions(
+  out: Output,
+  extensions: Extensions | undefined,
+  path: string,
+  given: Record<string, unknown>,
+): void {
+  out.extensions(extensions, path, given, { foreign: true });
+  if (Object.values(own(extensions, API)).some((value) => value !== undefined)) {
     throw invalid(`${path} is a bare URI in Runway's answer or request, which takes no fields`, {
       path,
     });
@@ -342,59 +357,35 @@ function bareFirstFrame(item: unknown): string | undefined {
   return Object.keys(item).length === 2 ? item.uri : undefined;
 }
 
-function writeInputs(inputs: readonly unknown[], out: Output, body: Record<string, unknown>): void {
-  const lists = new Map<string, unknown[]>();
+function writeInputs(
+  inputs: readonly InputItem[],
+  out: Output,
+  body: Record<string, unknown>,
+  given: Record<string, unknown>,
+): void {
   // The model's family names the field of the source and the shape of reference videos, which
   // the other families' schemas refuse.
-  const family = familyOf(body.model);
-  let source = false;
-  /** Places Runway's own JSON: lists add to Runway's lists, other fields set its fields. */
-  const place = (value: Record<string, unknown>): void => {
-    for (const key of Object.keys(value)) {
-      const field = value[key];
-      if (Array.isArray(field)) lists.set(key, [...(lists.get(key) ?? []), ...field]);
-      else if (field !== undefined) define(body, key, field);
+  const family = familyOf(given.model ?? body.model);
+  const fields = new InputFields(out, inputs, body, given);
+  fields.write((input, path) => {
+    const uri = writeUri(input.media);
+    if (uri === undefined) return false;
+    if (input.type === "video" && input.role === "source") {
+      if (!fields.free(family.source)) return false;
+      fields.put(uri, family.source);
+      bareExtensions(out, input.extensions, path, given);
+      return true;
     }
-  };
-  const settleInput = (outcome: Outcome, path: string): void => {
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(`the fallback's raw value for ${path} must be an object of Runway's fields`, {
-          path,
-        });
-      }
-      place(outcome.raw);
-    }
-  };
-  const write = (input: unknown, path: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor") {
-      if (input.api === API && isRecord(input.value)) place(input.value);
-      else settleInput(out.unmapped("item", path, input, "fail"), path);
-      return;
-    }
-    const known = input as unknown as GenerationInput;
-    const media = isRecord(known.media) ? known.media : undefined;
-    const uri = media === undefined ? undefined : writeUri(media);
-    if (uri !== undefined && known.type === "video" && known.role === "source" && !source) {
-      source = true;
-      define(body, family.source, uri);
-      bareExtensions(out, known.extensions, path);
-      return;
-    }
-    const placed = uri === undefined ? undefined : placeOf(known, uri, family);
-    if (placed === undefined) {
-      settleInput(out.unmapped("item", path, input, "fail"), path);
-      return;
-    }
-    out.extensions(known.extensions, path, placed.item);
-    lists.set(placed.key, [...(lists.get(placed.key) ?? []), placed.item]);
-  };
-  for (const [index, input] of inputs.entries()) write(input, `inputs[${index}]`);
-  for (const [key, list] of lists) {
-    const alone = key === "promptImage" && list.length === 1 ? bareFirstFrame(list[0]) : undefined;
-    define(body, key, alone ?? list);
+    const placed = placeOf(input, uri, family);
+    // A field that holds a value of its own, such as a bare frame, takes no more.
+    if (placed === undefined || !fields.joins(placed.key)) return false;
+    out.extensions(input.extensions, path, placed.item);
+    fields.add(placed.key, [placed.item]);
+    return true;
+  });
+  const frames = body.promptImage;
+  if (Array.isArray(frames) && frames.length === 1) {
+    body.promptImage = bareFirstFrame(frames[0]) ?? frames;
   }
 }
 
@@ -419,9 +410,10 @@ function endpointOf(body: Record<string, unknown>): string {
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  if (request.output !== "video") settle(out, "output", request.output, "fail", body);
-  if (request.model === undefined) required(out, "model", body);
-  else body.model = request.model;
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  settleOutputKind(out, request.output, "video", given);
+  put(body, ["model"], settled(out, "model", request.model, given, TextSchema));
   if (request.prompt !== undefined) body.promptText = request.prompt;
   if (request.negativePrompt !== undefined) body.negativePrompt = request.negativePrompt;
   if (request.width !== undefined && request.height !== undefined) {
@@ -432,20 +424,27 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   if (request.audio !== undefined) body.audio = request.audio;
   if (request.resolution !== undefined) body.resolution = writeTier(request.resolution, "lower");
   if (request.format !== undefined) {
-    mapValue(out, "format", request.format, "fail", body, (type) => {
+    const writeFormat = (type: string): boolean => {
       const name = FORMAT_OF.get(type);
       if (name === undefined) return false;
       body.outputFormat = name;
       return true;
-    });
+    };
+    mapValue(out, "format", request.format, "fail", given, writeFormat, TextSchema);
   }
-  writeInputs(request.inputs ?? [], out, body);
-  unmappedFields(out, request, MAPPED, body);
+  writeInputs(request.inputs ?? [], out, body, given);
+  unmappedFields(out, request, MAPPED, given);
+  mergeInto(body, given);
   out.extensions(request.extensions, "", body);
   return { method: "POST", path: endpointOf(body), headers: protocol(), body };
 }
 
 // --- Answers ----------------------------------------------------------------------------------
+
+/** The type that a failure's code says, if it is one of Runway's moderation. */
+function moderation(code: string | undefined): AiErrorType | undefined {
+  return code !== undefined && MODERATED.test(code) ? "content_filter" : undefined;
+}
 
 function readTask(http: AiHttpResponse): GenerationTask {
   checkAnswer(http, API);
@@ -485,7 +484,8 @@ function readTask(http: AiHttpResponse): GenerationTask {
     const error: AiError = { message: failure ?? "" };
     if (code !== undefined) {
       error.code = code;
-      if (MODERATED.test(code)) error.type = "content_filter";
+      const type = moderation(code);
+      if (type !== undefined) error.type = type;
     }
     task.error = error;
   }
@@ -493,78 +493,30 @@ function readTask(http: AiHttpResponse): GenerationTask {
   return task;
 }
 
-/** Settles the fields of a task that the answer has no place for, which drop by default. */
-function dropFields(
+function writeOutputs(
+  outputs: readonly OutputItem[],
   out: Output,
-  task: GenerationTask,
-  keys: readonly (keyof GenerationTask)[],
-  target: Record<string, unknown>,
-): void {
-  for (const key of keys) {
-    if (task[key] !== undefined) settle(out, key, task[key], "drop", target);
-  }
-}
-
-/** Settles outputs that the answer can't hold: text and other vendors' items drop, media fail. */
-function unheld(out: Output, outputs: readonly unknown[] | undefined): void {
-  for (const [index, output] of (outputs ?? []).entries()) {
-    if (!isRecord(output)) continue;
-    const path = `outputs[${index}]`;
-    const otherwise =
-      output.type === "text" || (output.type === "vendor" && output.api !== API) ? "drop" : "fail";
-    const outcome = out.unmapped("item", path, output, otherwise);
-    if ("raw" in outcome || "replace" in outcome) {
-      out.replacement(() => out.unmapped("item", path, output, "fail"));
-    }
-  }
-}
-
-function writeOutputs(outputs: readonly unknown[], out: Output): unknown[] {
+  given: Record<string, unknown>,
+): unknown[] {
   const written: unknown[] = [];
-  const write = (output: unknown, path: string): void => {
-    if (!isRecord(output)) return;
+  const write = (output: OutputItem, path: string): void => {
     if (output.type === "vendor" && output.api === API) {
       written.push(output.value);
       return;
     }
-    const media = output as unknown as GenerationMediaOutput;
-    if (media.type !== "video" || media.media?.type !== "url") {
-      // Text and other vendors' outputs are commentary and details; outputs that Runway, which
-      // answers with URLs of videos, can't hold fail.
-      const otherwise = output.type === "text" || output.type === "vendor" ? "drop" : "fail";
-      const outcome = out.unmapped("item", path, output, otherwise);
-      if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-      else if ("raw" in outcome) written.push(outcome.raw);
+    // Runway answers with URLs of videos.
+    const video = output as GenerationMediaOutput;
+    if (video.type !== "video" || video.media.type !== "url") {
+      settleOutput(out, path, output, outputDefault(output), write, written);
       return;
     }
-    const scratch: Record<string, unknown> = {};
-    for (const key of ["width", "height", "duration", "seed", "revisedPrompt"] as const) {
-      if (media[key] !== undefined) settle(out, `${path}.${key}`, media[key], "drop", scratch);
-    }
-    if (Object.keys(scratch).length > 0) {
-      throw invalid(`${path} is a bare URL in Runway's answer, which takes no fields`, { path });
-    }
-    bareExtensions(out, media.extensions, path);
-    written.push(media.media.url);
+    const details = ["width", "height", "duration", "seed", "revisedPrompt"] as const;
+    dropFields(out, video, path, details, given);
+    bareExtensions(out, video.extensions, path, given);
+    written.push(video.media.url);
   };
   for (const [index, output] of outputs.entries()) write(output, `outputs[${index}]`);
   return written;
-}
-
-/** The answer to a start, `{ id }`, which says only that the task is queued. */
-function writeStart(task: GenerationTask, out: Output): AiHttpResponse {
-  const body: Record<string, unknown> = {};
-  if (task.id === undefined) required(out, "id", body);
-  else body.id = task.id;
-  if (task.status !== undefined && task.status !== "queued") {
-    settle(out, "status", task.status, "fail", body);
-  }
-  unheld(out, task.outputs);
-  dropFields(out, task, ["model", "progress", "error", "createdAt", "updatedAt", "usage"], body);
-  // A start has no status, so a vendor's status from a poll doesn't go back in one.
-  const mine = without(own(task.extensions, API), "status") ?? {};
-  out.extensions({ ...task.extensions, [API]: mine }, "", body);
-  return { status: 200, body };
 }
 
 function writeTask(
@@ -572,29 +524,34 @@ function writeTask(
   out: Output,
   options: GenerationWriteOptions,
 ): AiHttpResponse {
-  if (options.answer === "start") return writeStart(task, out);
   const body: Record<string, unknown> = {};
-  let mine: Record<string, unknown> | undefined = own(task.extensions, API);
-  if (task.id === undefined) required(out, "id", body);
-  else body.id = task.id;
-  if (task.status !== undefined) {
-    const value = STATUSES.value(task.status, mine.status);
-    if (value === undefined) settle(out, "status", task.status, "fail", body);
-    else body.status = value;
-    // The status wins over the vendor's value from an earlier answer.
-    mine = without(mine, "status");
-  } else if (mine.status === undefined) {
-    required(out, "status", body);
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  put(body, ["id"], settled(out, "id", task.id, given, TextSchema));
+  if (options.answer === "start") {
+    // The answer to a start, { id }, says only that the task is queued.
+    const { status } = task;
+    if (status !== undefined)
+      settled(out, "status", status, given, TextSchema, (value) => value === "queued");
+    return endStart(out, task, body, given);
   }
+  const reported = own(task.extensions, API).status;
+  put(body, ["status"], STATUSES.settle(out, task.status, reported, given));
   body.createdAt = toIso(task.createdAt ?? Date.now() / 1000);
   if (task.progress !== undefined) body.progress = task.progress;
-  if (task.outputs !== undefined) body.output = writeOutputs(task.outputs, out);
+  if (task.outputs !== undefined) body.output = writeOutputs(task.outputs, out, given);
   if (task.error !== undefined) {
-    body.failure = task.error.message;
-    if (task.error.code !== undefined) body.failureCode = task.error.code;
+    const { message, type, code } = task.error;
+    body.failure = message;
+    const codeOf = () => code;
+    put(body, ["failureCode"], settleErrorType(out, type, codeOf, moderation, given));
+    dropErrorDetails(out, task.error, { message, ...(code === undefined ? {} : { code }) }, given);
   }
-  dropFields(out, task, ["model", "updatedAt", "usage"], body);
-  out.extensions({ ...task.extensions, [API]: mine ?? {} }, "", body);
+  dropFields(out, task, "", ["model", "updatedAt", "usage"], given);
+  mergeInto(body, given);
+  // The status wins over the vendor's value from an earlier answer.
+  const stale = task.status === undefined ? [] : ["status"];
+  out.extensions(ownWithout(task.extensions, API, stale), "", body);
   return { status: 200, body };
 }
 

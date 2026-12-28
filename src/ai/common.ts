@@ -496,6 +496,9 @@ function isJson(value: unknown): boolean {
   }
 }
 
+/** The schema of a text, such as a model, a prompt, a status, or an id. */
+export const TextSchema = v.string();
+
 /** The schema of a JSON value. */
 export const JsonSchema: v.GenericSchema<unknown> = v.custom<unknown>(
   isJson,
@@ -902,6 +905,42 @@ export function required(
   write?: (value: unknown) => boolean,
 ): void {
   settle(out, path, undefined, "fail", target, "required", write);
+}
+
+/**
+ * The value of a field without which a writer can't go on: the form's, where the API takes it, and
+ * otherwise the one that a fallback gives in its place, so that the same code writes either. A
+ * field that the form lacks is a `required` item.
+ *
+ * @param out The write.
+ * @param path The field's place in the form.
+ * @param value The form's value.
+ * @param target The object being written, which `{ raw }` merges into.
+ * @param schema The schema that a replacement must fit.
+ * @param takes Whether the API takes a value; without it, the API takes every one.
+ * @param otherwise The field's default.
+ * @returns The value, or `undefined` when neither gives one.
+ * @throws RackError `AI_INVALID` for a replacement that doesn't fit the schema.
+ */
+export function settled<T>(
+  out: Output,
+  path: string,
+  value: T | undefined,
+  target: Record<string, unknown>,
+  schema: v.GenericSchema<unknown, T>,
+  takes: (value: T) => boolean = () => true,
+  otherwise: "drop" | "fail" = "fail",
+): T | undefined {
+  if (value !== undefined && takes(value)) return value;
+  let given: T | undefined;
+  const kind = value === undefined ? "required" : "field";
+  settle(out, path, value, otherwise, target, kind, (replacement) => {
+    const fitting = check(schema, replacement, `the fallback's replacement for ${path}`);
+    if (!takes(fitting)) return false;
+    given = fitting;
+    return true;
+  });
+  return given;
 }
 
 /**

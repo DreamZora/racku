@@ -13,6 +13,7 @@
  * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
  * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#openrouters-decisions-api
  */
+import type * as v from "valibot";
 import {
   type AiError,
   type AiErrorType,
@@ -24,10 +25,11 @@ import {
   keep,
   type Media,
   mergeInto,
-  type Outcome,
   required,
   settle,
+  settled,
   settleItem,
+  TextSchema,
   toDataUrl,
   type VendorItem,
 } from "../common.ts";
@@ -35,6 +37,7 @@ import {
   Fields,
   jsonBody,
   pathPart,
+  put,
   segment,
   structure,
   typeOfStatus,
@@ -47,8 +50,12 @@ import {
   type DecisionApi,
   type DecisionBooleanQuestion,
   type DecisionChoiceAnswer,
+  DecisionChoiceProbabilitiesSchema,
+  type DecisionChoiceProbability,
+  DecisionChoiceProbabilitySchema,
   type DecisionChoiceQuestion,
   type DecisionContent,
+  DecisionContentSchema,
   type DecisionImagePart,
   type DecisionLevel,
   DecisionLevelSchema,
@@ -62,9 +69,13 @@ import {
   type DecisionRequest,
   type DecisionResponse,
   type DecisionScoreAnswer,
+  DecisionScoreProbabilitiesSchema,
   type DecisionScoreProbability,
+  DecisionScoreProbabilitySchema,
   type DecisionScoreQuestion,
   type DecisionUsage,
+  DecisionUsageSchema,
+  TokensSchema,
 } from "./form.ts";
 import {
   arrange,
@@ -80,11 +91,13 @@ import {
   levelLabel,
   lookup,
   mediaFromUrl,
+  requiredValue,
   type Slot,
   scoreConfidence,
   sniffImage,
   urlOfMedia,
   vendor,
+  withAnswer,
 } from "./shared.ts";
 
 type SystemOneApi = Exclude<DecisionApi, "openai.decisions">;
@@ -96,6 +109,8 @@ const CLEF = "cloudflare.clef";
 
 /** A value of the form that the API being written has no equivalent of. */
 const NONE: unique symbol = Symbol("none");
+/** An item of content that Clef takes in one of its lists, outside the content. */
+const MOVED: unique symbol = Symbol("moved");
 
 // --- The APIs ---------------------------------------------------------------------------------
 
@@ -731,18 +746,17 @@ function randomHex(): string {
   ).join("");
 }
 
-/**
- * Settles a field of the form that the API writes nowhere, such as an image's `detail` for an
- * image that Clef writes as a data URL.
- */
-function dropBare(out: DecisionOutput, path: string, value: unknown): void {
-  const scratch: Record<string, unknown> = {};
-  settle(out, path, value, "drop", scratch);
-  if (Object.keys(scratch).length > 0) {
-    throw invalid(`${path} is written as a bare value, which can't hold fields`, { path });
-  }
+/** A written item of content, and whether it is the whole content when it is the only one. */
+interface Written {
+  value: unknown;
+  whole: boolean;
 }
 
+/**
+ * Writes the content of a request, and its questions. What the fallback gives for the fields of a
+ * value that can't hold any, such as the string of a text, goes into the `given` of the object that
+ * holds the value: a question's, or the body's.
+ */
 class Writer {
   /** The assets of the image parts written for TypeSafe, by their new keys. */
   readonly assets: Record<string, unknown> = {};
@@ -764,39 +778,33 @@ class Writer {
   }
 
   /** Writes content as `state` is written. */
-  content(content: DecisionContent, path: string, input = false): unknown {
+  content(
+    content: DecisionContent,
+    path: string,
+    given: Record<string, unknown>,
+    input = false,
+  ): unknown {
     if (typeof content === "string") return content;
-    const clef = input && this.profile.api === CLEF;
-    const remaining: [number, DecisionPart | VendorItem][] = [];
+    const list: Written[] = [];
+    let moved = 0;
     for (const [index, item] of content.entries()) {
-      if (!(clef && this.moveOut(item, `${path}[${index}]`))) remaining.push([index, item]);
+      const written = this.item(item, `${path}[${index}]`, given, input);
+      if (written === MOVED) moved++;
+      else if (written !== undefined) list.push(written);
     }
     // Clef's lists carry no positions: what remains is the state, "" when nothing does.
-    if (clef && remaining.length === 0) return "";
-    const [only] = remaining;
-    if (remaining.length === 1 && only !== undefined) {
-      const [index, item] = only;
-      const at = `${path}[${index}]`;
-      if (item.type === "json" && !this.looksLikeMedia(item.data)) {
-        bareExtensions(this.out, item.extensions, at);
-        return item.data;
-      }
-      if (item.type === "text") {
-        bareExtensions(this.out, item.extensions, at);
-        return item.text;
-      }
-      if (item.type === "vendor" && item.api === this.profile.api) return item.value;
-    }
-    const list: unknown[] = [];
-    for (const [index, item] of remaining) {
-      const written = this.item(item, `${path}[${index}]`, input);
-      if (written !== undefined) list.push(written);
-    }
-    return list;
+    if (input && this.profile.api === CLEF && moved === content.length) return "";
+    const [only] = list;
+    if (content.length - moved === 1 && only?.whole) return only.value;
+    return list.map((item) => item.value);
   }
 
   /** Moves Clef's images, audio, and videos out of `input` into their lists. */
-  private moveOut(item: DecisionPart | VendorItem, path: string): boolean {
+  private moveOut(
+    item: DecisionPart | VendorItem,
+    path: string,
+    given: Record<string, unknown>,
+  ): boolean {
     if (item.type === "vendor") {
       const value = item.value;
       if (item.api !== CLEF || !isRecord(value)) return false;
@@ -817,32 +825,56 @@ class Writer {
     // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
     if (item.type === "image" && !WEB_IMAGES.has(item.source.mediaType)) return false;
     if (item.type === "image" && item.detail !== undefined) {
-      dropBare(this.out, `${path}.detail`, item.detail);
+      settle(this.out, `${path}.detail`, item.detail, "drop", given);
     }
-    bareExtensions(this.out, item.extensions, path);
+    bareExtensions(this.out, item.extensions, path, given);
     const key = item.type === "image" ? "images" : item.type === "audio" ? "audio" : "videos";
     this.lists[key].push(toDataUrl(item.source.mediaType, item.source.data));
     return true;
   }
 
-  /** An item of a list, of `state` when `input`; `undefined` when it is left out. */
-  private item(item: DecisionPart | VendorItem, path: string, input: boolean): unknown {
-    const written = this.known(item, path, input);
-    if (written !== NONE) return written;
-    return settleItem(this.out, path, item, "fail", DecisionPartSchema, (replacement) =>
-      this.item(replacement, path, input),
+  /** An item of content, of `state` when `input`; `undefined` when it is left out. */
+  private item(
+    item: DecisionPart | VendorItem,
+    path: string,
+    given: Record<string, unknown>,
+    input: boolean,
+  ): Written | typeof MOVED | undefined {
+    const moves = (other: DecisionPart | VendorItem): boolean =>
+      input && this.profile.api === CLEF && this.moveOut(other, path, given);
+    if (moves(item)) return MOVED;
+    const value = this.known(item, path, given, input);
+    if (value !== NONE) {
+      return {
+        value,
+        whole: item.type === "json" || item.type === "text" || item.type === "vendor",
+      };
+    }
+    return settleItem(
+      this.out,
+      path,
+      item,
+      "fail",
+      DecisionPartSchema,
+      (replacement) => this.item(replacement, path, given, input),
+      (raw) => (moves(vendor(this.profile.api, raw)) ? MOVED : { value: raw, whole: false }),
     );
   }
 
-  private known(item: DecisionPart | VendorItem, path: string, input: boolean): unknown {
+  private known(
+    item: DecisionPart | VendorItem,
+    path: string,
+    given: Record<string, unknown>,
+    input: boolean,
+  ): unknown {
     switch (item.type) {
       case "text":
-        bareExtensions(this.out, item.extensions, path);
+        bareExtensions(this.out, item.extensions, path, given);
         return item.text;
       case "json":
         // JSON that this API would read as its media parts would reach the model changed.
         if (this.looksLikeMedia(item.data)) return NONE;
-        bareExtensions(this.out, item.extensions, path);
+        bareExtensions(this.out, item.extensions, path, given);
         return item.data;
       case "vendor":
         return item.api === this.profile.api ? item.value : NONE;
@@ -870,7 +902,12 @@ class Writer {
     const written = codec?.write(part);
     if (codec === undefined || written === undefined) return NONE;
     if (part.type === "image" && part.detail !== undefined && !codec.details?.has(part.detail)) {
-      settle(this.out, `${path}.detail`, part.detail, "drop", written);
+      settle(this.out, `${path}.detail`, part.detail, "drop", written, "field", (detail) => {
+        const given = check(TextSchema, detail, `the fallback's replacement for ${path}.detail`);
+        if (!codec.details?.has(given)) return false;
+        mergeInto(written, codec.write({ ...part, detail: given }) ?? {});
+        return true;
+      });
     }
     this.out.extensions(part.extensions, path, written);
     return written;
@@ -950,28 +987,32 @@ class Writer {
     path: string,
   ): Record<string, unknown> | typeof NONE {
     let written: Record<string, unknown>;
+    // What the fallback gives for fields goes in last, so that no field replaces it.
+    const given: Record<string, unknown> = {};
     if (question.type === "boolean") {
       written = { type: "noul" };
-      this.instructions(question, path, written);
+      this.instructions(question, path, written, given);
       const criteria: Record<string, unknown> = {};
-      if (question.yes !== undefined) criteria.true = this.content(question.yes, `${path}.yes`);
-      if (question.no !== undefined) criteria.false = this.content(question.no, `${path}.no`);
+      const { yes, no } = question;
+      if (yes !== undefined) criteria.true = this.content(yes, `${path}.yes`, given);
+      if (no !== undefined) criteria.false = this.content(no, `${path}.no`, given);
       if (Object.keys(criteria).length > 0) written.criteria = criteria;
     } else if (question.type === "choice") {
       written = { type: "choice" };
-      this.instructions(question, path, written);
-      written.criteria = this.choices(question, path);
+      this.instructions(question, path, written, given);
+      written.criteria = this.choices(question, path, given);
     } else if (question.type === "score") {
       written = { type: "score" };
-      this.instructions(question, path, written);
-      written.criteria = this.levels(question, path);
+      this.instructions(question, path, written, given);
+      written.criteria = this.levels(question, path, given);
     } else if (question.type === "box" && this.profile.box) {
       written = { type: "box" };
-      this.instructions(question, path, written);
+      this.instructions(question, path, written, given);
     } else {
       // Boxes where the API has none, and questions of types that this version lacks.
       return NONE;
     }
+    mergeInto(written, given);
     this.out.extensions(question.extensions, path, written);
     return written;
   }
@@ -980,11 +1021,8 @@ class Writer {
     question: DecisionQuestion,
     path: string,
     written: Record<string, unknown>,
+    given: Record<string, unknown>,
   ): void {
-    if (question.instructions !== undefined) {
-      written.instructions = this.content(question.instructions, `${path}.instructions`);
-      return;
-    }
     const needed =
       this.profile.instructions === "all" ||
       (this.profile.instructions === "box" && question.type === "box") ||
@@ -992,25 +1030,44 @@ class Writer {
         question.type === "boolean" &&
         question.yes === undefined &&
         question.no === undefined);
-    if (needed) required(this.out, `${path}.instructions`, written);
+    if (question.instructions === undefined && !needed) return;
+    const at = `${path}.instructions`;
+    const instructions = requiredValue(
+      this.out,
+      at,
+      question.instructions,
+      given,
+      DecisionContentSchema,
+      (content) => this.content(content, at, given),
+    );
+    put(written, ["instructions"], instructions);
   }
 
-  private choices(question: DecisionChoiceQuestion, path: string): Record<string, unknown> {
+  private choices(
+    question: DecisionChoiceQuestion,
+    path: string,
+    given: Record<string, unknown>,
+  ): Record<string, unknown> {
     const criteria: Record<string, unknown> = {};
     for (const [index, option] of question.options.entries()) {
-      this.option(option, `${path}.options[${index}]`, criteria);
+      this.option(option, `${path}.options[${index}]`, criteria, given);
     }
     return criteria;
   }
 
-  private option(option: DecisionOption, path: string, criteria: Record<string, unknown>): void {
+  private option(
+    option: DecisionOption,
+    path: string,
+    criteria: Record<string, unknown>,
+    given: Record<string, unknown>,
+  ): void {
     // A boolean value is no key of a map, and a value that repeats would share one.
     if (typeof option.value === "string" && !Object.hasOwn(criteria, option.value)) {
       const description =
         option.description === undefined
           ? null
-          : this.content(option.description, `${path}.description`);
-      bareExtensions(this.out, option.extensions, path);
+          : this.content(option.description, `${path}.description`, given);
+      bareExtensions(this.out, option.extensions, path, given);
       define(criteria, option.value, description);
       return;
     }
@@ -1028,32 +1085,36 @@ class Writer {
         outcome.replace,
         `the fallback's replacement for ${path}`,
       );
-      this.out.replacement(() => this.option(replacement, path, criteria));
+      this.out.replacement(() => this.option(replacement, path, criteria, given));
     }
   }
 
-  private levels(question: DecisionScoreQuestion, path: string): unknown[] {
+  private levels(
+    question: DecisionScoreQuestion,
+    path: string,
+    given: Record<string, unknown>,
+  ): unknown[] {
     const criteria: unknown[] = [];
     for (const [index, level] of question.levels.entries()) {
-      const written = this.level(level, `${path}.levels[${index}]`);
+      const written = this.level(level, `${path}.levels[${index}]`, given);
       if (written !== undefined) criteria.push(written);
     }
     return criteria;
   }
 
   /** A level, which System One holds as one value: its label, or its description. */
-  private level(level: DecisionLevel, path: string): unknown {
+  private level(level: DecisionLevel, path: string, given: Record<string, unknown>): unknown {
     if (level.label !== undefined && level.description === undefined) {
-      bareExtensions(this.out, level.extensions, path);
+      bareExtensions(this.out, level.extensions, path, given);
       return level.label;
     }
     if (level.description !== undefined && level.label === undefined) {
-      const written = this.content(level.description, `${path}.description`);
-      bareExtensions(this.out, level.extensions, path);
+      const written = this.content(level.description, `${path}.description`, given);
+      bareExtensions(this.out, level.extensions, path, given);
       return written;
     }
     return settleItem(this.out, path, level, "fail", DecisionLevelSchema, (replacement) =>
-      this.level(replacement, path),
+      this.level(replacement, path, given),
     );
   }
 }
@@ -1075,19 +1136,29 @@ function writeRequest(
   const api = profile.api;
   const writer = new Writer(profile, out);
   const body: Record<string, unknown> = {};
-  if (request.model === undefined) required(out, "model", body);
-  else body.model = request.model;
-  if (request.input === undefined) required(out, "input", body);
-  else body.state = writer.content(request.input, "input", true);
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  const model = settled(out, "model", request.model, given, TextSchema);
+  put(body, ["model"], model);
+  const state = requiredValue(
+    out,
+    "input",
+    request.input,
+    given,
+    DecisionContentSchema,
+    (content) => writer.content(content, "input", given, true),
+  );
+  put(body, ["state"], state);
   body.questions = writer.questions(request.questions);
   if (request.userId !== undefined) {
     if (profile.openrouter) body.user = request.userId;
-    else settle(out, "userId", request.userId, "drop", body);
+    else settle(out, "userId", request.userId, "drop", given);
   }
   if (Object.keys(writer.assets).length > 0) body.assets = writer.assets;
   if (api === CLEF) {
     for (const [key] of CLEF_LISTS) if (writer.lists[key].length > 0) body[key] = writer.lists[key];
   }
+  mergeInto(body, given);
   // TypeSafe's headers go back as headers, not into the body.
   const headers: Record<string, string> = {};
   let extensions = request.extensions;
@@ -1104,8 +1175,8 @@ function writeRequest(
   }
   out.extensions(extensions, "", body, { fail: FOREIGN_FAILS });
   if (api === TYPESAFE && holdsImages(body)) headers["typesafe-danger-zone-images"] ??= "true";
-  const model = request.model ?? (typeof body.model === "string" ? body.model : undefined);
-  const http: AiHttpRequest = { method: "POST", path: profile.path(model), body };
+  const named = model ?? (typeof body.model === "string" ? body.model : undefined);
+  const http: AiHttpRequest = { method: "POST", path: profile.path(named), body };
   if (Object.keys(headers).length > 0) http.headers = headers;
   return http;
 }
@@ -1261,8 +1332,7 @@ class AnswerWriter {
     const answer = slot.answer;
     const key = slot.name ?? generatedName(slot.index);
     if (answer === undefined) {
-      // A question without an answer.
-      this.settled(this.out.unmapped("required", slot.path, undefined, "fail"), slot, key, answers);
+      this.standIn(slot, answers);
       return;
     }
     const own =
@@ -1281,47 +1351,51 @@ class AnswerWriter {
         return;
       }
     }
-    this.settled(this.out.unmapped("item", slot.path, answer, "fail"), slot, key, answers);
+    this.standIn(slot, answers);
   }
 
-  /** Writes an answer to none of the questions, which fails unless the fallback says otherwise. */
-  other(slot: Slot, answers: Record<string, unknown>): void {
-    const key = slot.name ?? generatedName(slot.index);
-    this.settled(this.out.unmapped("item", slot.path, slot.answer, "fail"), slot, key, answers);
-  }
-
-  private settled(
-    outcome: Outcome,
-    slot: Slot,
-    key: string,
-    answers: Record<string, unknown>,
-  ): void {
-    if ("raw" in outcome) define(answers, key, outcome.raw);
-    else if ("replace" in outcome) {
+  /**
+   * Writes what the fallback gives in the place of an answer without an equivalent, of one to none
+   * of the questions, or of the missing answer to a question, each of which fails otherwise.
+   */
+  standIn(slot: Slot, answers: Record<string, unknown>): void {
+    const kind = slot.answer === undefined ? "required" : "item";
+    const outcome = this.out.unmapped(kind, slot.path, slot.answer, "fail");
+    if ("raw" in outcome) {
+      const key = slot.name ?? generatedName(slot.index);
+      // The vendor's answer has no name of its own: under one that repeats, it would replace the
+      // answer that is there.
+      if (Object.hasOwn(answers, key)) this.out.fail(kind, slot.path);
+      else define(answers, key, outcome.raw);
+    } else if ("replace" in outcome) {
       const replacement = check(
         DecisionAnswerSchema,
         outcome.replace,
         `the fallback's replacement for ${slot.path}`,
       );
-      this.out.replacement(() => this.slot({ ...slot, answer: replacement }, answers));
+      this.out.replacement(() => this.slot(withAnswer(slot, replacement), answers));
     }
   }
 
   private known(answer: DecisionAnswer, slot: Slot): Record<string, unknown> | typeof NONE {
     const path = slot.path;
     let written: Record<string, unknown>;
+    // What the fallback gives for fields goes in last, so that no field replaces it.
+    const given: Record<string, unknown> = {};
     if (answer.type === "boolean") {
       written = { type: "noul", noul: answer.probability };
     } else if (answer.type === "choice") {
       // A boolean choice is no key of System One's maps.
       if (typeof answer.choice !== "string") return NONE;
       written = { type: "choice", choice: answer.choice };
-      this.choiceProbabilities(answer, path, written);
-      this.confidence(answer, path, written);
+      const options = this.choiceProbabilities(answer, path, written, given);
+      const probabilities = options?.map((entry) => entry.probability);
+      this.confidence(answer, path, written, given, probabilities);
     } else if (answer.type === "score") {
       written = { type: "score", score: answer.score };
-      this.scoreProbabilities(answer, slot, written);
-      this.confidence(answer, path, written);
+      const levels = this.scoreProbabilities(answer, slot, written, given);
+      // The formula holds for the levels 0 to n − 1, each once.
+      this.confidence(answer, path, written, given, levels && byLevel(levels));
     } else if (answer.type === "box" && this.profile.box) {
       const { top, bottom, left, right } = answer.box;
       written = { type: "box", box: { top, bottom, left, right } };
@@ -1336,67 +1410,95 @@ class AnswerWriter {
       // Refusals and boxes where the API has none, and answers of types that this version lacks.
       return NONE;
     }
+    mergeInto(written, given);
     this.out.extensions(answer.extensions, path, written);
     return written;
   }
 
+  /**
+   * Writes the probability of an option or a level into a map of them, or the one that the
+   * fallback gives in its place, and returns the one that counts for the confidence.
+   */
+  private probability<T>(
+    path: string,
+    entry: T,
+    map: Record<string, unknown>,
+    schema: v.GenericSchema<T>,
+    write: (entry: T) => boolean,
+  ): T {
+    if (write(entry)) return entry;
+    let written = entry;
+    settle(this.out, path, entry, "fail", map, "item", (given) => {
+      written = check(schema, given, `the fallback's replacement for ${path}`);
+      return write(written);
+    });
+    return written;
+  }
+
+  /** Writes the probabilities of a choice, and returns them for its confidence. */
   private choiceProbabilities(
     answer: DecisionChoiceAnswer,
     path: string,
     written: Record<string, unknown>,
-  ): void {
-    const entries = answer.probabilities;
-    if (entries === undefined) {
-      if (this.profile.strict) required(this.out, `${path}.probabilities`, written);
-      return;
-    }
-    const map: Record<string, unknown> = {};
-    written.probabilities = map;
-    for (const [index, entry] of entries.entries()) {
-      // A boolean value is no key of a map, and a value that repeats would share one.
-      if (typeof entry.value === "string" && !Object.hasOwn(map, entry.value)) {
-        define(map, entry.value, entry.probability);
-      } else {
-        settle(this.out, `${path}.probabilities[${index}]`, entry, "fail", map, "item");
-      }
-    }
+    given: Record<string, unknown>,
+  ): DecisionChoiceProbability[] | undefined {
+    if (answer.probabilities === undefined && !this.profile.strict) return undefined;
+    const at = `${path}.probabilities`;
+    const schema = DecisionChoiceProbabilitiesSchema;
+    return requiredValue(this.out, at, answer.probabilities, given, schema, (entries) => {
+      const map: Record<string, unknown> = {};
+      written.probabilities = map;
+      return entries.map((entry, index) =>
+        this.probability(`${at}[${index}]`, entry, map, DecisionChoiceProbabilitySchema, (one) => {
+          // A boolean value is no key of a map, and a value that repeats would share one.
+          if (typeof one.value !== "string" || Object.hasOwn(map, one.value)) return false;
+          define(map, one.value, one.probability);
+          return true;
+        }),
+      );
+    });
   }
 
+  /** Writes the probabilities of a score and their legend, and returns them for its confidence. */
   private scoreProbabilities(
     answer: DecisionScoreAnswer,
     slot: Slot,
     written: Record<string, unknown>,
-  ): void {
-    const path = slot.path;
-    const entries = answer.probabilities;
-    if (entries === undefined) {
-      if (this.profile.strict) required(this.out, `${path}.probabilities`, written);
-      return;
-    }
-    const map: Record<string, unknown> = {};
-    const legend: Record<string, unknown> = {};
-    const ownLegend = answer.extensions?.[this.profile.api]?.legend;
-    const unlabeled: number[] = [];
-    for (const [index, entry] of entries.entries()) {
-      const key = String(entry.level);
-      if (Object.hasOwn(map, key)) {
-        // A level that repeats would share a key.
-        settle(this.out, `${path}.probabilities[${index}]`, entry, "fail", map, "item");
-        continue;
+    given: Record<string, unknown>,
+  ): DecisionScoreProbability[] | undefined {
+    if (answer.probabilities === undefined && !this.profile.strict) return undefined;
+    const at = `${slot.path}.probabilities`;
+    const schema = DecisionScoreProbabilitiesSchema;
+    return requiredValue(this.out, at, answer.probabilities, given, schema, (entries) => {
+      const map: Record<string, unknown> = {};
+      const legend: Record<string, unknown> = {};
+      const ownLegend = answer.extensions?.[this.profile.api]?.legend;
+      const unlabeled: [key: string, path: string][] = [];
+      const levels = entries.map((entry, index) =>
+        this.probability(`${at}[${index}]`, entry, map, DecisionScoreProbabilitySchema, (one) => {
+          const key = String(one.level);
+          // A level that repeats would share a key.
+          if (Object.hasOwn(map, key)) return false;
+          define(map, key, one.probability);
+          const label = one.label ?? levelLabel(slot.question, one.level);
+          if (label !== undefined) define(legend, key, label);
+          // A level whose entry of the legend isn't a string has it in the extensions.
+          else if (this.profile.strict && !(isRecord(ownLegend) && Object.hasOwn(ownLegend, key))) {
+            const path = `${at}[${index}].label`;
+            // The fallback isn't asked about what its own replacement lacks.
+            if (one === entry) unlabeled.push([key, path]);
+            else this.out.fail("required", path);
+          }
+          return true;
+        }),
+      );
+      for (const [key, path] of unlabeled) {
+        put(legend, [key], settled(this.out, path, undefined, given, TextSchema));
       }
-      define(map, key, entry.probability);
-      const label = entry.label ?? levelLabel(slot.question, entry.level);
-      if (label !== undefined) define(legend, key, label);
-      // A level whose entry of the legend isn't a string has it in the extensions.
-      else if (this.profile.strict && !(isRecord(ownLegend) && Object.hasOwn(ownLegend, key))) {
-        unlabeled.push(index);
-      }
-    }
-    if (this.profile.strict || Object.keys(legend).length > 0) written.legend = legend;
-    written.probabilities = map;
-    for (const index of unlabeled) {
-      required(this.out, `${path}.probabilities[${index}].label`, written);
-    }
+      if (this.profile.strict || Object.keys(legend).length > 0) written.legend = legend;
+      written.probabilities = map;
+      return levels;
+    });
   }
 
   /**
@@ -1407,54 +1509,50 @@ class AnswerWriter {
     answer: DecisionChoiceAnswer | DecisionScoreAnswer,
     path: string,
     written: Record<string, unknown>,
+    given: Record<string, unknown>,
+    probabilities: readonly number[] | undefined,
   ): void {
     const formula = this.profile.confidence;
     const own = answer.extensions?.[this.profile.api] ?? {};
     if (formula === "optional" || Object.hasOwn(own, "confidence")) return;
-    let value: number | undefined;
-    if (formula !== "required" && answer.probabilities !== undefined) {
-      if (answer.type === "choice") {
-        value = formula.choice(answer.probabilities.map((entry) => entry.probability));
-      } else {
-        // The formula holds for the levels 0 to n − 1, each once.
-        const levels = byLevel(answer.probabilities);
-        value = levels === undefined ? undefined : formula.score(levels);
-      }
-    }
-    if (value === undefined) required(this.out, `${path}.confidence`, written);
+    const computes = formula !== "required" && probabilities !== undefined;
+    const value = computes ? formula[answer.type](probabilities) : undefined;
+    if (value === undefined) required(this.out, `${path}.confidence`, given);
     else written.confidence = value;
   }
 }
 
 function writeUsage(
   profile: Profile,
-  usage: DecisionUsage | undefined,
+  usage: DecisionUsage,
   out: DecisionOutput,
-  target: Record<string, unknown>,
-): void {
-  if (usage === undefined) {
-    required(out, "usage", target);
-    return;
-  }
+): Record<string, unknown> {
   const written: Record<string, unknown> = {};
+  // What the fallback gives for fields goes in last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
   // TypeSafe's SDK types its counts as numbers or null: a null count stays in TypeSafe's
   // extensions, which write it back, and for another API it is missing.
   // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
   const own = profile.api === TYPESAFE ? usage.extensions?.[TYPESAFE] : undefined;
-  const isNull = (key: string) => own !== undefined && Object.hasOwn(own, key) && own[key] === null;
-  if (usage.inputTokens !== undefined) written.input_tokens = usage.inputTokens;
-  else if (!isNull("input_tokens")) required(out, "usage.inputTokens", written);
-  if (usage.outputTokens !== undefined) written.output_tokens = usage.outputTokens;
-  else if (!isNull("output_tokens")) required(out, "usage.outputTokens", written);
+  const count = (key: string, field: "inputTokens" | "outputTokens"): void => {
+    const value = usage[field];
+    if (value === undefined && own !== undefined && Object.hasOwn(own, key) && own[key] === null) {
+      return;
+    }
+    put(written, [key], settled(out, `usage.${field}`, value, given, TokensSchema));
+  };
+  count("input_tokens", "inputTokens");
+  count("output_tokens", "outputTokens");
   if (usage.totalTokens !== undefined) {
-    settle(out, "usage.totalTokens", usage.totalTokens, "drop", written);
+    settle(out, "usage.totalTokens", usage.totalTokens, "drop", given);
   }
   if (usage.cacheReadTokens !== undefined) {
     if (profile.openrouter) written.input_tokens_details = { cached_tokens: usage.cacheReadTokens };
-    else settle(out, "usage.cacheReadTokens", usage.cacheReadTokens, "drop", written);
+    else settle(out, "usage.cacheReadTokens", usage.cacheReadTokens, "drop", given);
   }
+  mergeInto(written, given);
   out.extensions(usage.extensions, "usage", written);
-  target.usage = written;
+  return written;
 }
 
 function writeResponse(
@@ -1465,14 +1563,19 @@ function writeResponse(
 ): Record<string, unknown> {
   const writer = new AnswerWriter(profile, out);
   const result: Record<string, unknown> = {};
-  if (response.model === undefined) required(out, "model", result);
-  else result.model = response.model;
+  // What the fallback gives for fields goes into the result last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  put(result, ["model"], settled(out, "model", response.model, given, TextSchema));
   const answers: Record<string, unknown> = {};
   const { slots, others } = arrange(response.answers, questions);
   for (const slot of slots) writer.slot(slot, answers);
-  for (const slot of others) writer.other(slot, answers);
+  for (const slot of others) writer.standIn(slot, answers);
   result.answers = answers;
-  writeUsage(profile, response.usage, out, result);
+  const usage = requiredValue(out, "usage", response.usage, given, DecisionUsageSchema, (counts) =>
+    writeUsage(profile, counts, out),
+  );
+  put(result, ["usage"], usage);
+  mergeInto(result, given);
   if (profile.api !== CLEF) {
     out.extensions(response.extensions, "", result);
     return result;

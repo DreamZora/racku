@@ -10,7 +10,9 @@
 import { readOpenAiError, writeOpenAiError } from "../chat/openai-errors.ts";
 import {
   type AiError,
-  type Extensions,
+  AiErrorSchema,
+  type AiErrorType,
+  check,
   extend,
   invalid,
   isRecord,
@@ -21,6 +23,8 @@ import {
   type Output,
   required,
   settle,
+  settled,
+  TextSchema,
   type VendorItem,
 } from "../common.ts";
 import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
@@ -33,24 +37,38 @@ import type {
 } from "./form.ts";
 import {
   answerBody,
+  at,
   checkAnswer,
+  dropFields,
+  endStart,
   Fields,
   fileOf,
   formatSize,
   fromRawBase64,
   type GenerationModule,
+  InputFields,
+  type InputItem,
   jsonBody,
   mediaOf,
+  type OutputItem,
+  outputDefault,
+  own,
+  ownWithout,
   parseSize,
+  put,
   type RequestField,
   readAspect,
   readTier,
   Statuses,
   segment,
+  settleErrorType,
+  settleInput,
+  settleOutput,
+  settleOutputKind,
+  startStatus,
   toSeconds,
   unmappedFields,
   urlOrDataUrl,
-  without,
   writeAspect,
   writeTier,
 } from "./shared.ts";
@@ -78,6 +96,8 @@ const TIER = /^\d+(\.\d+)?k$/i;
 
 /** The codes of Ark's moderation, such as `OutputVideoSensitiveContentDetected`. */
 const MODERATION = /SensitiveContentDetected/;
+/** The code of the error of a task that has none, unless Ark's moderation made it. */
+const INTERNAL = "InternalServiceError";
 
 /** Seedance's statuses; `expired` reads as `failed`, with an error of the type `timeout`. */
 const STATUSES = new Statuses([
@@ -101,80 +121,6 @@ const VIDEO_FORMAT_OF = inverse(VIDEO_FORMATS);
 
 // --- Shared -----------------------------------------------------------------------------------
 
-/**
- * Settles an input or an output without an equivalent: a replacement is written once, and a raw
- * value, which must be an object, is applied as the module applies its vendor items.
- */
-function settleItem(
-  out: Output,
-  path: string,
-  item: unknown,
-  otherwise: "drop" | "fail",
-  write: (replacement: unknown) => void,
-  raw: (value: Record<string, unknown>) => void,
-): void {
-  const outcome = out.unmapped("item", path, item, otherwise);
-  if ("replace" in outcome) out.replacement(() => write(outcome.replace));
-  else if ("raw" in outcome) {
-    if (!isRecord(outcome.raw)) {
-      throw invalid(`the fallback's raw value for ${path} must be an object`, { path });
-    }
-    raw(outcome.raw);
-  }
-}
-
-/** Text outputs and the vendor items of other APIs drop; outputs that a client receives fail. */
-function outputDefault(output: Record<string, unknown>, api: string): "drop" | "fail" {
-  if (output.type === "text") return "drop";
-  return output.type === "vendor" && output.api !== api ? "drop" : "fail";
-}
-
-/** Settles the details of an output that the answer has no field for, which drop by default. */
-function dropDetails(
-  output: GenerationMediaOutput,
-  out: Output,
-  path: string,
-  item: Record<string, unknown>,
-  keys: readonly ("width" | "height" | "duration" | "seed" | "revisedPrompt")[],
-): void {
-  for (const key of keys) {
-    if (output[key] !== undefined) settle(out, `${path}.${key}`, output[key], "drop", item);
-  }
-}
-
-/** Settles the fields of a task that the answer has no field for, which drop by default. */
-function dropFields(
-  task: GenerationTask,
-  out: Output,
-  body: Record<string, unknown>,
-  keys: readonly (keyof GenerationTask)[],
-): void {
-  for (const key of keys) {
-    if (task[key] !== undefined) settle(out, key, task[key], "drop", body);
-  }
-}
-
-/** A task's extensions without some of the API's own fields, which the writer writes itself. */
-function ownWithout(
-  extensions: Extensions | undefined,
-  api: string,
-  keys: readonly string[],
-): Extensions | undefined {
-  const own = extensions?.[api];
-  if (extensions === undefined || own === undefined) return extensions;
-  const copy: Extensions = { ...extensions };
-  const rest = without(own, ...keys);
-  if (rest === undefined) delete copy[api];
-  else copy[api] = rest;
-  return copy;
-}
-
-/** Settles a status that an answer can't express, or its absence. */
-function failStatus(task: GenerationTask, out: Output, body: Record<string, unknown>): void {
-  if (task.status === undefined) required(out, "status", body);
-  else settle(out, "status", task.status, "fail", body);
-}
-
 /** Reads a failed task's `error`, `{ code, message }`; Ark's moderation codes are `content_filter`. */
 function readTaskError(value: Record<string, unknown>, api: string): AiError {
   const fields = new Fields(value, "body.error");
@@ -192,11 +138,24 @@ function readTaskError(value: Record<string, unknown>, api: string): AiError {
  * Writes a task's `error`, `{ code, message }`, with a code for an error without one: the
  * moderation code of the output for `content_filter`, and Ark's internal error otherwise.
  */
-function writeTaskError(error: AiError, out: Output, filtered: string): Record<string, unknown> {
-  const code = error.code ?? (error.type === "content_filter" ? filtered : "InternalServiceError");
+function writeTaskError(
+  error: AiError,
+  status: string | undefined,
+  out: Output,
+  filtered: string,
+): Record<string, unknown> {
+  const given: Record<string, unknown> = {};
+  const codeOf = (type: AiErrorType | undefined) =>
+    error.code ?? (type === "content_filter" ? filtered : INTERNAL);
+  const typeOf = (code = ""): AiErrorType | undefined => {
+    if (status === "expired") return "timeout";
+    if (MODERATION.test(code)) return "content_filter";
+    return code === INTERNAL ? "server" : undefined;
+  };
+  const code = settleErrorType(out, error.type, codeOf, typeOf, given);
   const body: Record<string, unknown> = { code, message: error.message };
-  if (error.param !== undefined) settle(out, "error.param", error.param, "drop", body);
-  if (error.status !== undefined) settle(out, "error.status", error.status, "drop", body);
+  dropFields(out, error, "error", ["param", "status"], given);
+  mergeInto(body, given);
   out.extensions(error.extensions, "error", body);
   return body;
 }
@@ -226,9 +185,7 @@ function writeUsage(
   const usage: Record<string, unknown> = {};
   if (task.usage.outputTokens !== undefined) usage[output] = task.usage.outputTokens;
   if (task.usage.totalTokens !== undefined) usage.total_tokens = task.usage.totalTokens;
-  if (task.usage.inputTokens !== undefined) {
-    settle(out, "usage.inputTokens", task.usage.inputTokens, "drop", usage);
-  }
+  dropFields(out, task.usage, "usage", ["inputTokens"], usage);
   out.extensions(task.usage.extensions, "usage", usage);
   body.usage = usage;
 }
@@ -330,64 +287,55 @@ const IMAGE_FIELDS: readonly RequestField[] = [
 
 function writeImagesRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  if (request.output !== "image") settle(out, "output", request.output, "fail", body);
-  if (request.model === undefined) required(out, "model", body);
-  else body.model = request.model;
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  settleOutputKind(out, request.output, "image", given);
+  put(body, ["model"], settled(out, "model", request.model, given, TextSchema));
   if (request.prompt !== undefined) body.prompt = request.prompt;
   // One field holds the size, so dimensions leave no place for a tier.
   if (request.width !== undefined && request.height !== undefined) {
     body.size = formatSize(request.width, request.height, "x");
     if (request.resolution !== undefined) {
-      settle(out, "resolution", request.resolution, "fail", body);
+      settle(out, "resolution", request.resolution, "fail", given);
     }
   } else if (request.resolution !== undefined) {
     body.size = writeTier(request.resolution, "upper");
   }
   if (request.format !== undefined) {
-    mapValue(out, "format", request.format, "fail", body, (type) => {
+    const writeFormat = (type: string): boolean => {
       const name = IMAGE_FORMAT_OF.get(type);
       if (name === undefined) return false;
       body.output_format = name;
       return true;
-    });
+    };
+    mapValue(out, "format", request.format, "fail", given, writeFormat, TextSchema);
   }
   if (request.background !== undefined) body.background = request.background;
   if (request.watermark !== undefined) body.watermark = request.watermark;
   if (request.userId !== undefined) body.safety_identifier = request.userId;
 
   // One reference is a string, several a list, and a list read as one stays a list.
-  const refs: unknown[] = [];
   let list = false;
-  const vendor = (value: Record<string, unknown>): void => {
-    if (Array.isArray(value.image)) {
-      refs.push(...value.image);
-      list = true;
-    } else if (Object.hasOwn(value, "image")) refs.push(value.image);
-    const others = without(value, "image");
-    if (others !== undefined) mergeInto(body, others);
+  const asList = (own: Record<string, unknown>): Record<string, unknown> => {
+    if (Array.isArray(own.image)) list = true;
+    else if (own.image !== undefined) return { ...own, image: [own.image] };
+    return own;
   };
-  const write = (input: unknown, path: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor" && input.api === IMAGES && isRecord(input.value)) {
-      vendor(input.value);
-      return;
-    }
-    const known = input as unknown as GenerationInput;
-    const ref =
-      known.type === "image" && known.role === "reference" ? urlOrDataUrl(known.media) : undefined;
-    if (ref === undefined) {
-      settleItem(out, path, input, "fail", (replacement) => write(replacement, path), vendor);
-      return;
-    }
+  const fields = new InputFields(out, request.inputs, body, given, asList);
+  fields.write((input, path) => {
+    const fits = input.type === "image" && input.role === "reference" && fields.joins("image");
+    const ref = fits ? urlOrDataUrl(input.media) : undefined;
+    if (ref === undefined) return false;
     // A reference is a string, so it has no fields of its own; other APIs' go to the fallback.
-    out.extensions(known.extensions, path, {});
-    refs.push(ref);
-  };
-  for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
-  if (refs.length === 1 && !list) body.image = refs[0];
-  else if (refs.length > 0) body.image = refs;
+    out.extensions(input.extensions, path, given, { foreign: true });
+    fields.add("image", [ref]);
+    return true;
+  });
+  const { image } = body;
+  if (!list && Array.isArray(image) && image.length === 1) body.image = image[0];
 
-  unmappedFields(out, request, IMAGE_FIELDS, body);
+  unmappedFields(out, request, IMAGE_FIELDS, given);
+  mergeInto(body, given);
   out.extensions(request.extensions, "", body);
   return { method: "POST", path: IMAGE_PATH, body };
 }
@@ -450,40 +398,34 @@ function readImagesTask(http: AiHttpResponse): GenerationTask {
 
 function writeImagesTask(task: GenerationTask, out: Output): AiHttpResponse {
   const body: Record<string, unknown> = {};
-  const failed = task.status === "failed";
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
   // Seedream answers at once: it reports failures as errors, or as a top-level error.
-  if (task.status !== "succeeded" && !failed) failStatus(task, out, body);
+  const ended = (status: string) => status === "succeeded" || status === "failed";
+  const failed = settled(out, "status", task.status, given, TextSchema, ended) === "failed";
   if (task.model !== undefined) body.model = task.model;
   body.created = toSeconds(task.createdAt ?? Date.now() / 1000);
 
   const data: unknown[] = [];
-  const write = (output: unknown, path: string): void => {
-    if (!isRecord(output)) return;
+  const write = (output: OutputItem, path: string): void => {
     if (output.type === "vendor" && output.api === IMAGES) {
       data.push(output.value);
       return;
     }
-    const image = output as unknown as GenerationMediaOutput;
+    const image = output as GenerationMediaOutput;
     // An image in an answer makes it one that succeeded, so a failed one can't hold any.
     const media = image.type === "image" && !failed ? image.media : undefined;
     let item: Record<string, unknown> | undefined;
     if (media?.type === "data") item = { b64_json: media.data.toBase64() };
     else if (media?.type === "url") item = { url: media.url };
     if (item === undefined) {
-      settleItem(
-        out,
-        path,
-        output,
-        outputDefault(output, IMAGES),
-        (replacement) => write(replacement, path),
-        (raw) => data.push(raw),
-      );
+      settleOutput(out, path, output, outputDefault(output, IMAGES), write, data);
       return;
     }
     if (image.width !== undefined && image.height !== undefined) {
       item.size = formatSize(image.width, image.height, "x");
-    }
-    dropDetails(image, out, path, item, ["duration", "seed", "revisedPrompt"]);
+    } else dropFields(out, image, path, ["width", "height"], item);
+    dropFields(out, image, path, ["duration", "seed", "revisedPrompt"], item);
     out.extensions(image.extensions, path, item);
     data.push(item);
   };
@@ -491,18 +433,21 @@ function writeImagesTask(task: GenerationTask, out: Output): AiHttpResponse {
   if (task.outputs !== undefined || !failed) body.data = data;
 
   // A failure needs its top-level error, which a stale extension mustn't replace.
-  const written: string[] = [];
-  if (failed) {
-    if (task.error === undefined) required(out, "error", body);
-    else {
-      body.error = writeTaskError(task.error, out, "OutputImageSensitiveContentDetected");
-      written.push("error");
-    }
-  } else if (task.error !== undefined) {
-    settle(out, "error", task.error, "drop", body);
+  const writeFailure = (error: AiError): void => {
+    body.error = writeTaskError(error, undefined, out, "OutputImageSensitiveContentDetected");
+  };
+  if (!failed) dropFields(out, task, "", ["error"], given);
+  else if (task.error !== undefined) writeFailure(task.error);
+  else {
+    required(out, "error", given, (error) => {
+      writeFailure(check(AiErrorSchema, error, "the fallback's replacement for error"));
+      return true;
+    });
   }
+  const written = body.error === undefined ? [] : ["error"];
   writeUsage(task, out, body, "output_tokens");
-  dropFields(task, out, body, ["id", "progress", "updatedAt"]);
+  dropFields(out, task, "", ["id", "progress", "updatedAt"], given);
+  mergeInto(body, given);
   out.extensions(ownWithout(task.extensions, IMAGES, written), "", body);
   return { status: 200, body };
 }
@@ -666,32 +611,25 @@ const VIDEO_FIELDS: readonly RequestField[] = [
 
 function writeVideosRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  if (request.output !== "video") settle(out, "output", request.output, "fail", body);
-  if (request.model === undefined) required(out, "model", body);
-  else body.model = request.model;
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  settleOutputKind(out, request.output, "video", given);
+  put(body, ["model"], settled(out, "model", request.model, given, TextSchema));
 
   // The prompt is written first, before the media.
   const content: unknown[] = [];
   if (request.prompt !== undefined) content.push({ type: "text", text: request.prompt });
-  const write = (input: unknown, path: string): void => {
-    if (!isRecord(input)) return;
+  const write = (input: InputItem, path: string): void => {
     if (input.type === "vendor" && input.api === VIDEOS) {
       content.push(input.value);
       return;
     }
-    const known = input as unknown as GenerationInput;
+    const known = input as GenerationInput;
     // Another API's vendor item has a type that no content item has.
     const kind = contentOf(known);
     const url = kind === undefined ? undefined : writeContentMedia(known.media, known.type);
     if (kind === undefined || url === undefined) {
-      settleItem(
-        out,
-        path,
-        input,
-        "fail",
-        (replacement) => write(replacement, path),
-        (raw) => content.push(raw),
-      );
+      settleInput(out, path, input, write, content);
       return;
     }
     const item: Record<string, unknown> = {
@@ -714,18 +652,20 @@ function writeVideosRequest(request: GenerationRequest, out: Output): AiHttpRequ
   if (request.audio !== undefined) body.generate_audio = request.audio;
   if (request.watermark !== undefined) body.watermark = request.watermark;
   if (request.format !== undefined) {
-    mapValue(out, "format", request.format, "fail", body, (type) => {
+    const writeFormat = (type: string): boolean => {
       const name = VIDEO_FORMAT_OF.get(type);
       if (name === undefined) return false;
       body.output_format = name;
       return true;
-    });
+    };
+    mapValue(out, "format", request.format, "fail", given, writeFormat, TextSchema);
   }
   if (request.callbackUrl !== undefined) body.callback_url = request.callbackUrl;
   if (request.userId !== undefined) body.safety_identifier = request.userId;
   if (request.operation !== undefined) body.omni_reference_task_type = request.operation;
 
-  unmappedFields(out, request, VIDEO_FIELDS, body);
+  unmappedFields(out, request, VIDEO_FIELDS, given);
+  mergeInto(body, given);
   out.extensions(request.extensions, "", body);
   return { method: "POST", path: TASKS, body };
 }
@@ -814,13 +754,23 @@ function readVideosTask(http: AiHttpResponse): GenerationTask {
   return task;
 }
 
-/** Seedance's status of a task: `expired` for one that expired, and otherwise the table's. */
-function vendorStatus(task: GenerationTask, own: Record<string, unknown>): string | undefined {
-  if (task.status === "failed" && task.error?.type === "timeout" && task.error.code === "expired") {
-    return "expired";
-  }
-  if (task.status === undefined) return typeof own.status === "string" ? own.status : undefined;
-  return STATUSES.value(task.status, own.status);
+/**
+ * Seedance's status of a task: `expired` for one that expired, and otherwise the table's.
+ *
+ * @param given What a fallback gives for fields of the answer.
+ */
+function vendorStatus(
+  task: GenerationTask,
+  out: Output,
+  given: Record<string, unknown>,
+): string | undefined {
+  const { status } = own(task.extensions, VIDEOS);
+  const reported = typeof status === "string" ? status : undefined;
+  // A status that the reader didn't know goes back as it came.
+  if (task.status === undefined && reported !== undefined) return reported;
+  const value = STATUSES.settle(out, task.status, reported, given);
+  const expired = task.error?.type === "timeout" && task.error.code === "expired";
+  return expired && STATUSES.parse(value).status === "failed" ? "expired" : value;
 }
 
 function writeVideosTask(
@@ -829,47 +779,35 @@ function writeVideosTask(
   options: GenerationWriteOptions,
 ): AiHttpResponse {
   const body: Record<string, unknown> = {};
-  if (task.id === undefined) required(out, "id", body);
-  else body.id = task.id;
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  put(body, ["id"], settled(out, "id", task.id, given, TextSchema));
   if (options.answer === "start") {
     // A start answers with the id of a task that hasn't ended, and nothing else.
-    if (task.status !== "queued" && task.status !== "running") failStatus(task, out, body);
-    for (const [index, output] of (task.outputs ?? []).entries()) {
-      const otherwise = isRecord(output) ? outputDefault(output, VIDEOS) : "fail";
-      settle(out, `outputs[${index}]`, output, otherwise, body, "item");
-    }
-    dropFields(task, out, body, ["model", "progress", "error", "createdAt", "updatedAt", "usage"]);
-    out.extensions(ownWithout(task.extensions, VIDEOS, ["status"]), "", body);
-    return { status: 200, body };
+    startStatus(out, task.status, given);
+    return endStart(out, task, body, given);
   }
 
-  const own = task.extensions?.[VIDEOS] ?? {};
   if (task.model !== undefined) body.model = task.model;
-  const status = vendorStatus(task, own);
-  if (status === undefined) failStatus(task, out, body);
-  else body.status = status;
+  const status = vendorStatus(task, out, given);
+  put(body, ["status"], status);
 
   const content: Record<string, unknown> = {};
-  const write = (output: unknown, path: string): void => {
-    if (!isRecord(output)) return;
+  const write = (output: OutputItem, path: string): void => {
     if (output.type === "vendor" && output.api === VIDEOS && isRecord(output.value)) {
       mergeInto(body, output.value);
       return;
     }
-    const known = output as unknown as GenerationMediaOutput;
+    const known = output as GenerationMediaOutput;
     // A task holds one video and its last frame, each as a URL.
     const key =
       known.type === "video" ? "video_url" : known.type === "image" ? "last_frame_url" : undefined;
-    const media = key === undefined || Object.hasOwn(content, key) ? undefined : known.media;
+    const taken = (field: string) =>
+      Object.hasOwn(content, field) || at(given, ["content", field]) !== undefined;
+    const media = key === undefined || taken(key) ? undefined : known.media;
     if (key === undefined || media?.type !== "url") {
-      settleItem(
-        out,
-        path,
-        output,
-        outputDefault(output, VIDEOS),
-        (replacement) => write(replacement, path),
-        (raw) => mergeInto(body, raw),
-      );
+      const otherwise = outputDefault(output, VIDEOS);
+      settleOutput(out, path, output, otherwise, write, (raw) => mergeInto(given, raw));
       return;
     }
     content[key] = media.url;
@@ -878,7 +816,7 @@ function writeVideosTask(
       key === "video_url"
         ? (["width", "height", "seed", "revisedPrompt"] as const)
         : (["width", "height", "duration", "seed", "revisedPrompt"] as const);
-    dropDetails(known, out, path, body, details);
+    dropFields(out, known, path, details, given);
     // The outputs are fields of `content`, so an output's own fields go there.
     out.extensions(known.extensions, path, content);
   };
@@ -891,11 +829,12 @@ function writeVideosTask(
   // The fields that the writer writes itself, which a stale extension mustn't replace.
   const written = ["status"];
   if (task.error !== undefined && !(status === "expired" && madeExpiry(task.error))) {
-    body.error = writeTaskError(task.error, out, "OutputVideoSensitiveContentDetected");
+    body.error = writeTaskError(task.error, status, out, "OutputVideoSensitiveContentDetected");
     written.push("error");
   }
   writeUsage(task, out, body, "completion_tokens");
-  dropFields(task, out, body, ["progress"]);
+  dropFields(out, task, "", ["progress"], given);
+  mergeInto(body, given);
   out.extensions(ownWithout(task.extensions, VIDEOS, written), "", body);
   return { status: 200, body };
 }

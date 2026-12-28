@@ -15,50 +15,63 @@
 import {
   type AiError,
   type AiErrorType,
-  define,
   type Extensions,
   extend,
   invalid,
   isRecord,
   keep,
   type Media,
-  mapValue,
   mergeInto,
-  type Outcome,
   type Output,
-  required,
-  settle,
+  settled,
+  TextSchema,
   table,
   type VendorItem,
 } from "../common.ts";
 import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
-import type {
-  GenerationInput,
-  GenerationMediaOutput,
-  GenerationRequest,
-  GenerationRole,
-  GenerationTask,
-  GenerationWriteOptions,
+import {
+  type GenerationInput,
+  type GenerationMediaOutput,
+  type GenerationRequest,
+  type GenerationRole,
+  type GenerationTask,
+  type GenerationWriteOptions,
+  SecondsSchema,
 } from "./form.ts";
 import {
   answerBody,
+  at,
   checkAnswer,
+  dropFields,
   Fields,
   fileOf,
   type GenerationModule,
+  type InputItem,
+  joinExtensions,
   jsonBody,
   mediaOf,
+  moderated,
+  type OutputItem,
+  outputDefault,
+  own,
+  ownWithout,
   put,
   type RequestField,
   readAspect,
   readTier,
   Statuses,
   segment,
+  settleErrorType,
+  settleInput,
+  settleOutput,
+  settleOutputKind,
+  startStatus,
+  taskExtensions,
   toSeconds,
   typeOfStatus,
+  unheldOutputs,
   unmappedFields,
   urlOrDataUrl,
-  without,
   writeAspect,
   writeTier,
 } from "./shared.ts";
@@ -98,30 +111,6 @@ const ROLES = table<{ type: MediaKind; role: GenerationRole }>({
 const MODERATION_CODES = new Set(["1026", "1027", "1040"]);
 
 // --- Helpers ----------------------------------------------------------------------------------
-
-/** The value at a path of keys, or `undefined`. */
-function at(value: unknown, keys: readonly string[]): unknown {
-  let node = value;
-  for (const key of keys) {
-    if (!isRecord(node) || !Object.hasOwn(node, key)) return undefined;
-    node = node[key];
-  }
-  return node;
-}
-
-/** A copy of extensions whose own fields are `fields`. */
-function withOwn(
-  extensions: Extensions | undefined,
-  fields: Record<string, unknown> | undefined,
-): Extensions | undefined {
-  if (extensions === undefined) return undefined;
-  const copy: Extensions = {};
-  for (const api of Object.keys(extensions)) {
-    if (api !== API) define(copy, api, extensions[api]);
-  }
-  if (fields !== undefined) define(copy, API, fields);
-  return copy;
-}
 
 /** The id that polls and cancels a task. */
 function idOf(task: GenerationTask): string {
@@ -247,21 +236,18 @@ const MAPPED: readonly RequestField[] = [
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  if (request.output !== "video") settle(out, "output", request.output, "fail", body);
-  if (request.model === undefined) required(out, "model", body);
-  else body.model = request.model;
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  settleOutputKind(out, request.output, "video", given);
+  put(body, ["model"], settled(out, "model", request.model, given, TextSchema));
 
-  // The prompt is the text item, which MiniMax's requests put first.
   const content: unknown[] = [];
-  if (request.prompt !== undefined) content.push({ type: "text", text: request.prompt });
-  const write = (input: unknown, path: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor") {
-      if (input.api === API) content.push(input.value);
-      else settleItem(out.unmapped("item", path, input, "fail"), path);
+  const write = (input: InputItem, path: string): void => {
+    if (input.type === "vendor" && input.api === API) {
+      content.push(input.value);
       return;
     }
-    const known = input as unknown as GenerationInput;
+    const known = input as GenerationInput;
     const key = ITEM_OF[known.type];
     let role: string | undefined;
     for (const [vendor, mapped] of Object.entries(ROLES)) {
@@ -269,7 +255,7 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
     }
     const url = key === undefined || role === undefined ? undefined : writeMedia(known.media);
     if (key === undefined || role === undefined || url === undefined) {
-      settleItem(out.unmapped("item", path, input, "fail"), path);
+      settleInput(out, path, input, write, content);
       return;
     }
     const item: Record<string, unknown> = { type: key };
@@ -278,48 +264,49 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
     out.extensions(known.extensions, path, item);
     content.push(item);
   };
-  const settleItem = (outcome: Outcome, path: string): void => {
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) content.push(outcome.raw);
-  };
   for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
-  if (content.length > 0) body.content = content;
-  // Every request of MiniMax's needs a text item, the prompt.
+  // Every request of MiniMax's needs a text item, the prompt, which its requests put first.
   // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#minimax-and-wan
-  if (request.prompt === undefined && !content.some(isText)) required(out, "prompt", body);
-
-  if (request.resolution === undefined) required(out, "resolution", body);
-  else body.resolution = writeTier(request.resolution, "upper");
-  if (request.duration === undefined) required(out, "duration", body);
-  else {
-    mapValue(out, "duration", request.duration, "fail", body, (seconds) => {
-      if (!isSeconds(seconds)) return false;
-      body.duration = seconds;
-      return true;
-    });
+  if (request.prompt !== undefined || !content.some(isText)) {
+    const prompt = settled(out, "prompt", request.prompt, given, TextSchema);
+    if (prompt !== undefined) content.unshift({ type: "text", text: prompt });
   }
+  if (content.length > 0) body.content = content;
+
+  const resolution = settled(out, "resolution", request.resolution, given, TextSchema);
+  if (resolution !== undefined) body.resolution = writeTier(resolution, "upper");
+  put(
+    body,
+    ["duration"],
+    settled(out, "duration", request.duration, given, SecondsSchema, isSeconds),
+  );
   // Text-to-video, whose content is text alone, requires a ratio and has no adaptive one; with
   // frames or references, the ratio may follow the inputs.
   // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#minimax-and-wan
   const textOnly = content.every(isText);
-  if (request.aspectRatio !== undefined) {
-    mapValue(out, "aspectRatio", request.aspectRatio, "fail", body, (ratio) => {
-      if (textOnly && ratio === "auto") return false;
-      body.ratio = writeAspect(ratio, "adaptive");
-      return true;
-    });
-  } else if (textOnly && at(request.extensions?.[API], ["ratio"]) === undefined) {
-    required(out, "aspectRatio", body);
+  if (
+    request.aspectRatio !== undefined ||
+    (textOnly && own(request.extensions, API).ratio === undefined)
+  ) {
+    const fits = (ratio: string) => !(textOnly && ratio === "auto");
+    const ratio = settled(out, "aspectRatio", request.aspectRatio, given, TextSchema, fits);
+    if (ratio !== undefined) body.ratio = writeAspect(ratio, "adaptive");
   }
   if (request.audio !== undefined) body.generate_audio = request.audio;
   if (request.watermark !== undefined) body.aigc_watermark = request.watermark;
   if (request.callbackUrl !== undefined) body.callback_url = request.callbackUrl;
-  unmappedFields(out, request, MAPPED, body);
+  unmappedFields(out, request, MAPPED, given);
+  mergeInto(body, given);
   out.extensions(request.extensions, "", body);
   return { method: "POST", path: GENERATION, body };
 }
 
 // --- Answers ----------------------------------------------------------------------------------
+
+/** The type that a task's error code says, if it is one of MiniMax's moderation. */
+function moderation(code: string | undefined): AiErrorType | undefined {
+  return code !== undefined && MODERATION_CODES.has(code) ? "content_filter" : undefined;
+}
 
 function readTask(http: AiHttpResponse): GenerationTask {
   checkAnswer(http, API);
@@ -367,7 +354,8 @@ function readTask(http: AiHttpResponse): GenerationTask {
       const error: AiError = { message: message ?? "" };
       if (code !== undefined) {
         error.code = code;
-        if (MODERATION_CODES.has(code)) error.type = "content_filter";
+        const type = moderation(code);
+        if (type !== undefined) error.type = type;
       }
       task.error = error;
     }
@@ -392,18 +380,6 @@ function readTask(http: AiHttpResponse): GenerationTask {
   return task;
 }
 
-/** Settles the fields of a task that an answer has no field for, which are details. */
-function dropFields(
-  out: Output,
-  task: GenerationTask,
-  keys: readonly (keyof GenerationTask)[],
-  target: Record<string, unknown>,
-): void {
-  for (const key of keys) {
-    if (task[key] !== undefined) settle(out, key, task[key], "drop", target);
-  }
-}
-
 /** The answer to the request that started a task: `{ task_id }`, which reads as `queued`. */
 function writeStart(
   task: GenerationTask,
@@ -411,31 +387,16 @@ function writeStart(
   extensions: Extensions | undefined,
 ): AiHttpResponse {
   const body: Record<string, unknown> = {};
-  if (task.id !== undefined) body.task_id = task.id;
-  else if (at(extensions?.[API], ["task_id"]) === undefined) required(out, "id", body);
-  // A task that hasn't ended can start; one that has ended can't be told by { task_id }.
-  if (task.status === "running") settle(out, "status", task.status, "drop", body);
-  else if (task.status !== undefined && task.status !== "queued") {
-    settle(out, "status", task.status, "fail", body);
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  if (task.id !== undefined || own(extensions, API).task_id === undefined) {
+    put(body, ["task_id"], settled(out, "id", task.id, given, TextSchema));
   }
-  for (const [index, output] of (task.outputs ?? []).entries()) {
-    const otherwise = output.type === "text" || output.type === "vendor" ? "drop" : "fail";
-    const outcome = out.unmapped("item", `outputs[${index}]`, output, otherwise);
-    if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(
-          `the fallback's raw value for outputs[${index}] must be an object of fields`,
-          {
-            path: `outputs[${index}]`,
-          },
-        );
-      }
-      mergeInto(body, outcome.raw);
-    } else if ("replace" in outcome) {
-      out.replacement(() => out.unmapped("item", `outputs[${index}]`, outcome.replace, "fail"));
-    }
-  }
-  dropFields(out, task, ["model", "progress", "error", "createdAt", "updatedAt", "usage"], body);
+  if (task.status !== undefined) startStatus(out, task.status, given);
+  unheldOutputs(out, task.outputs, given);
+  const details = ["model", "progress", "error", "createdAt", "updatedAt", "usage"] as const;
+  dropFields(out, task, "", details, given);
+  mergeInto(body, given);
   out.extensions(extensions, "", body);
   return { status: 200, body };
 }
@@ -445,72 +406,53 @@ function writeTask(
   out: Output,
   options: GenerationWriteOptions,
 ): AiHttpResponse {
-  const own = task.extensions?.[API];
-  const flat = own?.response_format === "flat";
-  const extensions = flat
-    ? withOwn(task.extensions, without(own, "response_format"))
-    : task.extensions;
+  const mine = own(task.extensions, API);
+  const flat = mine.response_format === "flat";
+  const extensions = flat ? ownWithout(task.extensions, API, ["response_format"]) : task.extensions;
   if (options.answer === "start") return writeStart(task, out, extensions);
 
-  const fields = flat ? own : at(own, ["task"]);
+  const fields = flat ? mine : isRecord(mine.task) ? mine.task : {};
   const target: Record<string, unknown> = {};
-  if (task.id !== undefined) target.id = task.id;
-  else if (at(fields, ["id"]) === undefined) required(out, "id", target);
-  if (task.model !== undefined) target.model = task.model;
-  let status: string | undefined;
-  if (task.status !== undefined) {
-    status = STATUSES.value(task.status, at(fields, ["status"]));
-    if (status === undefined) settle(out, "status", task.status, "fail", target);
-    else target.status = status;
-  } else if (at(fields, ["status"]) === undefined) {
-    // A status that the reader didn't know stays in the extensions, which write it back.
-    required(out, "status", target);
+  // What the fallback gives for fields goes into the target last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  if (task.id !== undefined || fields.id === undefined) {
+    put(target, ["id"], settled(out, "id", task.id, given, TextSchema));
   }
+  if (task.model !== undefined) target.model = task.model;
+  const status = STATUSES.settle(out, task.status, fields.status, given);
+  put(target, ["status"], status);
   if (task.createdAt !== undefined) target.created_at = toSeconds(task.createdAt);
   if (task.updatedAt !== undefined) target.updated_at = toSeconds(task.updatedAt);
 
   let video = false;
-  const write = (output: unknown, path: string): void => {
-    if (!isRecord(output)) return;
+  const write = (output: OutputItem, path: string): void => {
     if (output.type === "vendor" && output.api === API && isRecord(output.value)) {
       mergeInto(target, output.value);
       return;
     }
-    const media = output as unknown as GenerationMediaOutput;
-    if (!video && media.type === "video" && media.media?.type === "url") {
-      video = true;
-      put(target, ["content", "url"], media.media.url);
-      if (media.duration !== undefined) target.duration = media.duration;
-      for (const key of ["width", "height", "seed", "revisedPrompt"] as const) {
-        if (media[key] !== undefined) settle(out, `${path}.${key}`, media[key], "drop", target);
-      }
-      out.extensions(media.extensions, path, target);
+    const media = output as GenerationMediaOutput;
+    // A task holds one video, by its URL.
+    const taken = video || at(given, ["content", "url"]) !== undefined;
+    if (taken || media.type !== "video" || media.media.type !== "url") {
+      settleOutput(out, path, output, outputDefault(output), write, (raw) => mergeInto(given, raw));
       return;
     }
-    // Text and other vendors' outputs are details; a task holds one video, by its URL.
-    const otherwise = output.type === "text" || output.type === "vendor" ? "drop" : "fail";
-    const outcome = out.unmapped("item", path, output, otherwise);
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(`the fallback's raw value for ${path} must be an object of fields`, { path });
-      }
-      mergeInto(target, outcome.raw);
-    }
+    video = true;
+    put(target, ["content", "url"], media.media.url);
+    if (media.duration !== undefined) target.duration = media.duration;
+    dropFields(out, media, path, ["width", "height", "seed", "revisedPrompt"], given);
+    joinExtensions(out, media.extensions, path, target, given);
   };
   for (const [index, output] of (task.outputs ?? []).entries()) write(output, `outputs[${index}]`);
 
   if (task.error !== undefined) {
     const error: Record<string, unknown> = {};
-    const code = task.error.code ?? (task.error.type === "content_filter" ? "1026" : undefined);
-    if (code !== undefined) error.code = code;
+    const details: Record<string, unknown> = {};
+    const codeOf = moderated(task.error, "1026");
+    put(error, ["code"], settleErrorType(out, task.error.type, codeOf, moderation, details));
     error.message = task.error.message;
-    if (task.error.param !== undefined) {
-      settle(out, "error.param", task.error.param, "drop", error);
-    }
-    if (task.error.status !== undefined) {
-      settle(out, "error.status", task.error.status, "drop", error);
-    }
+    dropFields(out, task.error, "error", ["param", "status"], details);
+    mergeInto(error, details);
     out.extensions(task.error.extensions, "error", error);
     target.error = error;
   }
@@ -523,12 +465,12 @@ function writeTask(
     out.extensions(task.usage.extensions, "usage", usage);
     target.usage = usage;
   }
-  if (task.progress !== undefined) settle(out, "progress", task.progress, "drop", target);
+  dropFields(out, task, "", ["progress"], given);
+  put(target, ["status"], status);
+  mergeInto(target, given);
 
   const body = flat ? target : { task: target };
-  out.extensions(extensions, "", body);
-  // The status wins over a stale value in the extensions.
-  if (status !== undefined) put(body, flat ? ["status"] : ["task", "status"], status);
+  taskExtensions(out, extensions, body, ...(flat ? ["status"] : ["task", "status"]));
   return { status: 200, body };
 }
 

@@ -10,8 +10,7 @@
 import { RackError } from "../../errors.ts";
 import {
   type AiError,
-  define,
-  type Extensions,
+  type AiErrorType,
   extend,
   invalid,
   isRecord,
@@ -19,38 +18,54 @@ import {
   type Media,
   mapValue,
   mergeInto,
-  type Outcome,
   type Output,
   required,
-  settle,
+  settled,
+  TextSchema,
   table,
   type Unmapped,
   type VendorItem,
 } from "../common.ts";
 import { type AiHttpRequest, type AiHttpResponse, allowedUrl } from "../http.ts";
-import type {
-  GenerationInput,
-  GenerationMediaOutput,
-  GenerationRequest,
-  GenerationTask,
-  GenerationWriteOptions,
+import {
+  type GenerationInput,
+  type GenerationMediaOutput,
+  type GenerationRequest,
+  type GenerationTask,
+  type GenerationWriteOptions,
+  OperationSchema,
 } from "./form.ts";
 import {
   answerBody,
   checkAnswer,
+  dropErrorDetails,
+  dropFields,
   Fields,
   fromRawBase64,
   type GenerationModule,
+  InputFields,
+  type InputItem,
+  joinExtensions,
   jsonBody,
   mediaOf,
+  type OutputItem,
+  outputDefault,
+  own,
+  ownWithout,
   pathPart,
+  put,
   type RequestField,
   readAspect,
   readTier,
   Statuses,
   segment,
+  settleErrorType,
+  settleOutput,
+  settleOutputKind,
+  startStatus,
   statusOf,
   typeOfStatus,
+  unheldOutputs,
   unmappedFields,
   urlOrBase64,
   writeAspect,
@@ -86,6 +101,8 @@ const MODERATED = ["Content Moderated", "Request Moderated"] as const;
 const NOT_FOUND = ["Task not found"] as const;
 const FAILED = ["Error", "Failed", "No Card Generated"] as const;
 
+/** The roles of the frames in the order of `keyframes`. */
+const FRAMES = ["first_frame", "last_frame"];
 /** The fields of references from `input_image` to `input_image_8`. */
 const INPUT_IMAGES = [
   "input_image",
@@ -557,145 +574,105 @@ function pathOf(model: string): string {
   return `/${model.split("/").map(segment).join("/")}`;
 }
 
-/** Whether an input is a frame of a role that an endpoint can write. */
-function writableFrame(input: unknown, role: string): boolean {
-  if (!isRecord(input)) return false;
-  const known = input as unknown as GenerationInput;
-  return known.type === "image" && known.role === role && urlOrBase64(known.media) !== undefined;
+/** The URL of an image or a video, or its bytes as base64, which are the inputs that BFL takes. */
+function textOf(input: InputItem): string | undefined {
+  const { type, media } = input as GenerationInput;
+  return type === "image" || type === "video" ? urlOrBase64(media) : undefined;
 }
 
-/** Whether an input is a mask that an endpoint takes, of the mode `white`. */
-function writableMask(input: unknown, endpoint: Endpoint): boolean {
-  if (endpoint.mask === undefined || !isRecord(input)) return false;
-  const known = input as unknown as GenerationInput;
-  return (
-    known.type === "image" &&
-    known.role === "mask" &&
-    known.maskMode !== "alpha" &&
-    urlOrBase64(known.media) !== undefined
-  );
+/** Whether an endpoint takes an input as its mask, which is one of the mode `white`. */
+function isMask(input: InputItem, endpoint: Endpoint): boolean {
+  const { type, role, maskMode } = input as GenerationInput;
+  return type === "image" && role === "mask" && maskMode !== "alpha" && endpoint.mask !== undefined;
 }
 
 /**
  * Writes a request's inputs into the fields of the endpoint, and for flux-3-video its `mode`.
  *
- * @returns Whether it wrote a source video.
+ * @param given What the fallback gives for fields of the request.
+ * @returns Whether the request holds a source video.
  */
 function writeInputs(
   request: GenerationRequest,
   out: Output,
   body: Record<string, unknown>,
+  given: Record<string, unknown>,
   endpoint: Endpoint,
 ): boolean {
   const inputs = request.inputs ?? [];
-  const images: unknown[] = [];
-  const used = new Set<string>();
+  const fields = new InputFields(out, inputs, body, given);
   let references = 0;
+  const writable = inputs.filter((input) => textOf(input) !== undefined) as GenerationInput[];
   // flux-3.1-image takes one reference fewer beside a mask.
-  const masked = inputs.some((input) => writableMask(input, endpoint));
-  const most = (masked ? endpoint.mask : endpoint.references?.most) ?? 0;
-  // flux-3-video's keyframes begin with the first frame: a last frame needs one, and its i2v
-  // takes no source.
-  const framed =
-    endpoint.keyframes === true && inputs.some((input) => writableFrame(input, "first_frame"));
+  let masked = writable.some((input) => isMask(input, endpoint));
+  // flux-3-video's keyframes begin with the first frame: a last frame needs one.
+  let framed =
+    endpoint.keyframes === true &&
+    writable.some(({ type, role }) => type === "image" && role === "first_frame");
   const frames: string[] = [];
-  let source: string | undefined;
-  const placeOf = (input: GenerationInput): string | undefined => {
+  /** The field that takes an input, or `undefined` when none does, or another input holds it. */
+  const fieldOf = (input: GenerationInput): string | undefined => {
     const { role, type } = input;
     if (role === "mask") {
-      const fits = type === "image" && endpoint.mask !== undefined && input.maskMode !== "alpha";
-      return fits && !used.has("mask") ? "mask" : undefined;
+      const fits = isMask(input, endpoint) && references <= (endpoint.mask ?? 0);
+      return fits && fields.free("mask") ? "mask" : undefined;
     }
     if (role === "reference") {
       const field = endpoint.references?.field;
+      const most = (masked ? endpoint.mask : endpoint.references?.most) ?? 0;
       if (type !== "image" || field === undefined || references >= most) return undefined;
-      return field === "input_image" ? INPUT_IMAGES[references] : field;
+      if (field === "images") return fields.joins(field) ? field : undefined;
+      const names = field === "input_image" ? INPUT_IMAGES.slice(0, most) : [field];
+      return names.find((name) => fields.free(name));
     }
+    // flux-3-video's i2v takes frames and no source, and its v2v a source and no frames.
     if (role === "first_frame" || role === "last_frame") {
-      return type === "image" && framed && !used.has(role) ? role : undefined;
+      const fits = role === "last_frame" ? framed : endpoint.keyframes === true;
+      if (type !== "image" || !fits || frames[FRAMES.indexOf(role)] !== undefined) return undefined;
+      // The two frames share a field, which the one that is written first takes.
+      const free =
+        frames.length === 0
+          ? fields.free("keyframes") && fields.free("start_video")
+          : !Object.hasOwn(given, "keyframes");
+      return free ? "keyframes" : undefined;
     }
-    if (role === "source") {
-      const fits = type === "video" && endpoint.source !== undefined && !framed;
-      return fits && !used.has("source") ? "source" : undefined;
-    }
-    return undefined;
+    const field = type === "video" && role === "source" ? endpoint.source : undefined;
+    const i2v = framed || (endpoint.keyframes === true && !fields.free("keyframes"));
+    return field !== undefined && !i2v && fields.free(field) ? field : undefined;
   };
-  const write = (input: unknown, at: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor") {
-      if (input.api !== API || !isRecord(input.value)) {
-        settleItem(out.unmapped("item", at, input, "fail"), at);
-        return;
-      }
-      const value = input.value as Record<string, unknown>;
-      const others: Record<string, unknown> = {};
-      for (const key of Object.keys(value)) {
-        if (
-          key === "images" &&
-          endpoint.references?.field === "images" &&
-          Array.isArray(value.images)
-        ) {
-          images.push(...value.images);
-        } else define(others, key, value[key]);
-      }
-      mergeInto(body, others);
-      return;
-    }
-    const known = input as unknown as GenerationInput;
-    const media = known.type === "image" || known.type === "video" ? known.media : undefined;
-    const text = media === undefined ? undefined : urlOrBase64(media);
-    const place = text === undefined ? undefined : placeOf(known);
-    if (text === undefined || place === undefined) {
-      settleItem(out.unmapped("item", at, input, "fail"), at);
-      return;
-    }
-    used.add(place);
-    if (place === "first_frame") frames[0] = text;
-    else if (place === "last_frame") frames[1] = text;
-    else if (place === "source") source = text;
-    else if (place === "images") {
-      images.push(text);
-      references++;
-    } else {
-      body[place] = text;
-      if (place !== "mask") references++;
-    }
+  fields.write((input, path) => {
+    const text = textOf(input);
+    const field = text === undefined ? undefined : fieldOf(input);
+    if (text === undefined || field === undefined) return false;
+    if (field === "keyframes") {
+      // A first frame alone goes as one image, and both frames as a list.
+      frames[FRAMES.indexOf(input.role)] = text;
+      framed = true;
+      fields.put(frames.length === 1 ? text : frames, field);
+    } else if (field === "images") fields.add(field, [text]);
+    else fields.put(text, field);
+    if (input.role === "mask") masked = true;
+    else if (input.role === "reference") references++;
     // A reference is a string in BFL's request, so its fields go into the request.
-    out.extensions(known.extensions, at, body);
-  };
-  const settleItem = (outcome: Outcome, at: string): void => {
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, at));
-    else if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(`the fallback's raw value for ${at} must be an object of fields`, {
-          path: at,
-        });
-      }
-      mergeInto(body, outcome.raw);
-    }
-  };
-  for (const [index, input] of inputs.entries()) write(input, `inputs[${index}]`);
-  if (images.length > 0) body.images = images;
-  if (endpoint.keyframes === true) {
-    const [first, last] = frames;
-    if (first !== undefined) {
-      body.mode = "i2v";
-      body.keyframes = last === undefined ? first : [first, last];
-    } else if (source !== undefined) {
-      body.mode = "v2v";
-      body.start_video = source;
-    } else body.mode = "t2v";
-  } else if (source !== undefined && endpoint.source !== undefined) body[endpoint.source] = source;
-  return source !== undefined;
+    joinExtensions(out, input.extensions, path, body, given);
+    return true;
+  });
+  // The mode follows all inputs, BFL's own included, which may hold one too.
+  if (endpoint.keyframes === true && !Object.hasOwn(body, "mode")) {
+    if (!fields.free("keyframes")) body.mode = "i2v";
+    else body.mode = fields.free("start_video") ? "t2v" : "v2v";
+  }
+  return endpoint.source !== undefined && !fields.free(endpoint.source);
 }
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  const endpoint = endpointOf(request.model);
-  if (request.output !== endpoint.output) settle(out, "output", request.output, "fail", body);
-  let path = "/";
-  if (request.model === undefined) required(out, "model", body);
-  else path = pathOf(request.model);
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  const model = settled(out, "model", request.model, given, TextSchema);
+  const path = model === undefined ? "/" : pathOf(model);
+  const endpoint = endpointOf(model);
+  settleOutputKind(out, request.output, endpoint.output, given);
   // A field of the form that the endpoint's schema lacks is unmapped, as for any API.
   const takes = (field: Field): boolean => endpoint.fields.includes(field);
   const mapped: RequestField[] = [
@@ -718,12 +695,13 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   if (takes("duration") && request.duration !== undefined) body.duration = request.duration;
   if (takes("seed") && request.seed !== undefined) body.seed = request.seed;
   if (takes("output_format") && request.format !== undefined) {
-    mapValue(out, "format", request.format, "fail", body, (type) => {
+    const writeFormat = (type: string): boolean => {
       const name = FORMAT_OF.get(type);
       if (name === undefined || !(endpoint.formats ?? []).includes(name)) return false;
       body.output_format = name;
       return true;
-    });
+    };
+    mapValue(out, "format", request.format, "fail", given, writeFormat, TextSchema);
   }
   if (takes("user") && request.userId !== undefined) body.user = request.userId;
   if (takes("webhook_url") && request.callbackUrl !== undefined) {
@@ -736,16 +714,15 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
       body.prompt_upsampling = request.enhancePrompt;
     }
   }
-  const source = writeInputs(request, out, body, endpoint);
+  const source = writeInputs(request, out, body, given, endpoint);
   if (request.operation !== undefined && mapped.includes("operation")) {
     // flux-3-video's v2v continues its source, and video-edit-v1 edits it.
-    const fits =
-      endpoint.source === "start_video"
-        ? request.operation === "extend" && source
-        : request.operation === "edit";
-    if (!fits) settle(out, "operation", request.operation, "fail", body);
+    const says = (operation: string): boolean =>
+      endpoint.source === "start_video" ? operation === "extend" && source : operation === "edit";
+    mapValue(out, "operation", request.operation, "fail", given, says, OperationSchema);
   }
-  unmappedFields(out, request, mapped, body);
+  unmappedFields(out, request, mapped, given);
+  mergeInto(body, given);
   out.extensions(request.extensions, "", body);
   return { method: "POST", path, body };
 }
@@ -834,64 +811,52 @@ function readTask(http: AiHttpResponse): GenerationTask {
   return task;
 }
 
-const OUTPUT_DROPS = ["seed", "width", "height", "duration", "revisedPrompt"] as const;
-
 /**
- * Writes the outputs of a task into the `result` of an answer, which holds the URL of one image
- * or video as `sample` when `holds`.
+ * Writes the outputs of a task into the `result` of a poll's answer, which holds the URL of one
+ * image or video as `sample` when `holds`.
  *
  * @returns The result, or `undefined` for none.
  */
 function writeResult(
   task: GenerationTask,
   out: Output,
-  body: Record<string, unknown>,
   holds: boolean,
 ): Record<string, unknown> | undefined {
   let result: Record<string, unknown> | undefined;
+  // What the fallback gives for the outputs goes into the result last, as it does into the body.
+  const given: Record<string, unknown> = {};
   let sampled = false;
-  const write = (output: unknown, at: string): void => {
-    if (!isRecord(output)) return;
+  const write = (output: OutputItem, at: string): void => {
     if (holds && output.type === "vendor" && output.api === API && isRecord(output.value)) {
       result ??= {};
       mergeInto(result, output.value);
       return;
     }
-    const item = output as unknown as GenerationMediaOutput;
+    const item = output as GenerationMediaOutput;
     const media = item.type === "image" || item.type === "video" ? item.media : undefined;
-    const url = media?.type === "url" ? media.url : undefined;
-    if (!holds || sampled || url === undefined) {
-      // Text and other vendors' outputs are commentary and details; media it can't hold fail.
-      const otherwise = output.type === "text" || output.type === "vendor" ? "drop" : "fail";
-      const outcome = out.unmapped("item", at, output, otherwise);
-      if ("replace" in outcome) out.replacement(() => write(outcome.replace, at));
-      else if ("raw" in outcome) {
-        if (!isRecord(outcome.raw)) {
-          throw invalid(`the fallback's raw value for ${at} must be an object of fields`, {
-            path: at,
-          });
-        }
-        result ??= {};
-        mergeInto(result, outcome.raw);
-      }
+    const taken = sampled || given.sample !== undefined;
+    if (!holds || taken || media?.type !== "url") {
+      settleOutput(out, at, output, outputDefault(output), write, (raw) => mergeInto(given, raw));
       return;
     }
     sampled = true;
     result ??= {};
-    result.sample = url;
-    for (const field of OUTPUT_DROPS) {
-      if (item[field] !== undefined) settle(out, `${at}.${field}`, item[field], "drop", body);
-    }
-    out.extensions(item.extensions, at, result);
+    result.sample = media.url;
+    const details = ["seed", "width", "height", "duration", "revisedPrompt"] as const;
+    dropFields(out, item, at, details, given);
+    joinExtensions(out, item.extensions, at, result, given);
   };
   for (const [index, output] of (task.outputs ?? []).entries()) write(output, `outputs[${index}]`);
+  if (Object.keys(given).length === 0) return result;
+  result ??= {};
+  mergeInto(result, given);
   return result;
 }
 
 /** The status of a failed task, by the type of its error; the vendor's own value if it fits. */
-function failedStatus(error: AiError | undefined, own: unknown): string {
+function failedStatus(type: AiErrorType | undefined, own: unknown): string {
   const values: readonly string[] =
-    error?.type === "content_filter" ? MODERATED : error?.type === "not_found" ? NOT_FOUND : FAILED;
+    type === "content_filter" ? MODERATED : type === "not_found" ? NOT_FOUND : FAILED;
   return typeof own === "string" && values.includes(own) ? own : (values[0] ?? "Error");
 }
 
@@ -900,22 +865,23 @@ function writeStart(
   task: GenerationTask,
   out: Output,
   body: Record<string, unknown>,
-  own: Record<string, unknown> | undefined,
+  given: Record<string, unknown>,
 ): void {
-  const status = task.status;
-  const open = status === "queued" || status === "running" ? status : undefined;
-  if (status !== undefined && open === undefined) settle(out, "status", status, "fail", body);
-  if (own?.webhook_url !== undefined) {
-    // A request with a webhook_url is answered with its status in place of a polling_url.
-    if (open !== undefined) body.status = STATUSES.value(open, own.status);
-    else if (status === undefined && own.status === undefined) required(out, "status", body);
-  } else if (own?.polling_url === undefined) {
+  const fields = own(task.extensions, API);
+  if (fields.webhook_url === undefined) {
+    if (task.status !== undefined) startStatus(out, task.status, given);
     // Only the vendor, or a gateway's fallback, knows the URL that its clients poll.
-    required(out, `extensions["${API}"].polling_url`, body);
+    if (fields.polling_url === undefined) {
+      required(out, `extensions["${API}"].polling_url`, given);
+    }
+  } else if (task.status !== undefined || fields.status === undefined) {
+    // A request with a webhook_url is answered with its status in place of a polling_url.
+    const open = (status: string) => status === "queued" || status === "running";
+    const status = settled(out, "status", task.status, given, TextSchema, open);
+    if (status !== undefined) body.status = STATUSES.value(status, fields.status);
   }
-  const result = writeResult(task, out, body, false);
-  if (result !== undefined) mergeInto(body, result);
-  if (task.progress !== undefined) settle(out, "progress", task.progress, "drop", body);
+  unheldOutputs(out, task.outputs, given);
+  dropFields(out, task, "", ["progress", "error"], given);
 }
 
 /** The answer to a poll. */
@@ -923,45 +889,25 @@ function writeGet(
   task: GenerationTask,
   out: Output,
   body: Record<string, unknown>,
-  own: Record<string, unknown> | undefined,
+  given: Record<string, unknown>,
 ): void {
-  const status = task.status;
-  if (status === undefined) {
-    if (own?.status === undefined) required(out, "status", body);
-  } else {
-    const value =
-      status === "failed"
-        ? failedStatus(task.error, own?.status)
-        : STATUSES.value(status, own?.status);
-    // BFL's tasks can't be cancelled, so no status says that one was.
-    if (value === undefined) settle(out, "status", status, "fail", body);
-    else body.status = value;
+  const fields = own(task.extensions, API);
+  // BFL's tasks can't be cancelled, so no status says that one was.
+  let value = STATUSES.settle(out, task.status, fields.status, given);
+  const { status } = STATUSES.parse(value);
+  if (status === "failed") {
+    const statusOfType = (type: AiErrorType | undefined) => failedStatus(type, fields.status);
+    const typeOf = (name = "") => errorOf(name, undefined).type;
+    value = settleErrorType(out, task.error?.type, statusOfType, typeOf, given);
   }
-  body.result = writeResult(task, out, body, status === "succeeded") ?? null;
+  put(body, ["status"], value);
+  body.result = writeResult(task, out, status === "succeeded") ?? null;
   body.progress = task.progress ?? null;
   body.details = null;
   body.preview = null;
-}
-
-const TASK_DROPS = ["model", "createdAt", "updatedAt", "usage"] as const;
-
-/** Extensions without the API's own `status` when the task has one, so that the task's wins. */
-function fresh(task: GenerationTask): Extensions | undefined {
-  const extensions = task.extensions;
-  const own = extensions?.[API];
-  if (extensions === undefined || own === undefined || task.status === undefined) return extensions;
-  const result: Extensions = {};
-  for (const api of Object.keys(extensions)) {
-    const fields = extensions[api];
-    if (fields === undefined) continue;
-    if (api !== API) define(result, api, fields);
-    else {
-      const kept: Record<string, unknown> = {};
-      for (const key of Object.keys(fields)) if (key !== "status") define(kept, key, fields[key]);
-      define(result, api, kept);
-    }
-  }
-  return result;
+  if (value !== undefined && status === "failed" && task.error !== undefined) {
+    dropErrorDetails(out, task.error, errorOf(value, fields.details), given);
+  } else dropFields(out, task, "", ["error"], given);
 }
 
 function writeTask(
@@ -970,15 +916,16 @@ function writeTask(
   options: GenerationWriteOptions,
 ): AiHttpResponse {
   const body: Record<string, unknown> = {};
-  const own = task.extensions?.[API];
-  if (task.id === undefined) required(out, "id", body);
-  else body.id = task.id;
-  if (options.answer === "start") writeStart(task, out, body, own);
-  else writeGet(task, out, body, own);
-  for (const field of TASK_DROPS) {
-    if (task[field] !== undefined) settle(out, field, task[field], "drop", body);
-  }
-  out.extensions(fresh(task), "", body);
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  put(body, ["id"], settled(out, "id", task.id, given, TextSchema));
+  if (options.answer === "start") writeStart(task, out, body, given);
+  else writeGet(task, out, body, given);
+  dropFields(out, task, "", ["model", "createdAt", "updatedAt", "usage"], given);
+  mergeInto(body, given);
+  // The task's status wins over a vendor's value from an earlier answer.
+  const stale = task.status === undefined ? [] : ["status"];
+  out.extensions(ownWithout(task.extensions, API, stale), "", body);
   return { status: 200, body };
 }
 

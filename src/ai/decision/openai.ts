@@ -15,19 +15,24 @@ import {
   invalid,
   isRecord,
   keep,
+  mergeInto,
   required,
   settle,
+  settled,
   settleItem,
+  TextSchema,
   type VendorItem,
 } from "../common.ts";
-import { Fields, jsonBody, structure } from "../generation/shared.ts";
+import { Fields, jsonBody, put, structure } from "../generation/shared.ts";
 import type { AiHttpRequest } from "../http.ts";
 import {
   type DecisionAnswer,
   DecisionAnswerSchema,
+  DecisionChoiceProbabilitiesSchema,
   type DecisionChoiceProbability,
   type DecisionChoiceQuestion,
   type DecisionContent,
+  DecisionContentSchema,
   type DecisionImagePart,
   type DecisionLevel,
   type DecisionOption,
@@ -37,9 +42,12 @@ import {
   DecisionQuestionSchema,
   type DecisionRequest,
   type DecisionResponse,
+  DecisionScoreProbabilitiesSchema,
   type DecisionScoreProbability,
   type DecisionScoreQuestion,
   type DecisionUsage,
+  DecisionUsageSchema,
+  TokensSchema,
 } from "./form.ts";
 import {
   arrange,
@@ -49,9 +57,11 @@ import {
   levelLabel,
   mediaFromUrl,
   plainText,
+  requiredValue,
   type Slot,
   urlOfMedia,
   vendor,
+  withAnswer,
 } from "./shared.ts";
 
 const API = "openai.decisions";
@@ -290,19 +300,16 @@ class RequestWriter {
     if (item.type === "vendor" && item.api === API) return { item: item.value };
     const written = this.known(item, path);
     if (written !== undefined) return { part: written };
-    const outcome = this.out.unmapped("item", path, item, "fail");
-    // The vendor's item for a vendor item is an item of input; for a part, a part of a message.
-    if ("raw" in outcome)
-      return item.type === "vendor" ? { item: outcome.raw } : { part: outcome.raw };
-    if ("replace" in outcome) {
-      const replacement = check(
-        DecisionPartSchema,
-        outcome.replace,
-        `the fallback's replacement for ${path}`,
-      );
-      return this.out.replacement(() => this.entry(replacement, path));
-    }
-    return undefined;
+    return settleItem(
+      this.out,
+      path,
+      item,
+      "fail",
+      DecisionPartSchema,
+      (replacement) => this.entry(replacement, path),
+      // The vendor's item for a vendor item is an item of input; for a part, a part of a message.
+      (raw): Entry => (item.type === "vendor" ? { item: raw } : { part: raw }),
+    );
   }
 
   /**
@@ -330,27 +337,40 @@ class RequestWriter {
     return items;
   }
 
-  /** Instructions: a string as it is, and parts as OpenAI's parts. */
-  instructions(content: DecisionContent, path: string): unknown {
+  /**
+   * Instructions: a string as it is, and parts as OpenAI's parts. OpenAI requires a question's
+   * instructions, with one part at least, so a list that is empty, or that the fallback emptied,
+   * is none.
+   *
+   * @decision .agents/decisions/261128_064409-ai-decision-formats.md#fields-that-an-api-requires
+   */
+  private instructions(content: DecisionContent, path: string): unknown {
     if (typeof content === "string") return content;
     const parts: unknown[] = [];
     for (const [index, part] of content.entries()) {
       const written = this.part(part, `${path}[${index}]`);
       if (written !== undefined) parts.push(written);
     }
-    return parts;
+    return parts.length === 0 ? undefined : parts;
   }
 
-  /** A description, which OpenAI takes as plain text only. */
+  /** A description, which OpenAI takes as plain text only; `{ raw }` merges into `given`. */
   private description(
     content: DecisionContent | undefined,
     path: string,
-    target: Record<string, unknown>,
+    written: Record<string, unknown>,
+    given = written,
   ): void {
     if (content === undefined) return;
-    const text = plainText(content);
-    if (text === undefined) settle(this.out, path, content, "fail", target);
-    else target.description = text;
+    const write = (value: DecisionContent): boolean => {
+      const text = plainText(value);
+      if (text !== undefined) written.description = text;
+      return text !== undefined;
+    };
+    if (write(content)) return;
+    settle(this.out, path, content, "fail", given, "field", (replacement) =>
+      write(check(DecisionContentSchema, replacement, `the fallback's replacement for ${path}`)),
+    );
   }
 
   private choices(question: DecisionChoiceQuestion, path: string): unknown[] {
@@ -367,9 +387,10 @@ class RequestWriter {
     return question.levels.map((level, index) => {
       const at = `${path}.levels[${index}]`;
       const written: Record<string, unknown> = {};
-      if (level.label === undefined) required(this.out, `${at}.label`, written);
-      else written.label = level.label;
-      this.description(level.description, `${at}.description`, written);
+      const given: Record<string, unknown> = {};
+      put(written, ["label"], settled(this.out, `${at}.label`, level.label, given, TextSchema));
+      this.description(level.description, `${at}.description`, written, given);
+      mergeInto(written, given);
       this.out.extensions(level.extensions, at, written);
       return written;
     });
@@ -387,26 +408,28 @@ class RequestWriter {
     // Boxes, other vendors' questions, and questions of types that this version lacks.
     else return undefined;
     if (question.name !== undefined) written.name = question.name;
-    const instructions =
-      question.instructions === undefined
-        ? undefined
-        : this.instructions(question.instructions, `${path}.instructions`);
-    // OpenAI requires a question's instructions, with one part at least, so a list that is empty,
-    // or that the fallback emptied, is none.
-    // @decision .agents/decisions/261128_064409-ai-decision-formats.md#fields-that-an-api-requires
-    if (instructions === undefined || (Array.isArray(instructions) && instructions.length === 0)) {
-      required(this.out, `${path}.instructions`, written);
-    } else written.instructions = instructions;
+    // What the fallback gives for fields goes in last, so that no field replaces it.
+    const given: Record<string, unknown> = {};
+    const at = `${path}.instructions`;
+    const instructions = requiredValue(
+      this.out,
+      at,
+      question.instructions,
+      given,
+      DecisionContentSchema,
+      (content) => this.instructions(content, at),
+    );
+    put(written, ["instructions"], instructions);
     if (question.type === "boolean") {
       // A predicate has no description of its outcomes; a fallback may fold them into the instructions.
-      if (question.yes !== undefined)
-        settle(this.out, `${path}.yes`, question.yes, "fail", written);
-      if (question.no !== undefined) settle(this.out, `${path}.no`, question.no, "fail", written);
+      if (question.yes !== undefined) settle(this.out, `${path}.yes`, question.yes, "fail", given);
+      if (question.no !== undefined) settle(this.out, `${path}.no`, question.no, "fail", given);
     } else if (question.type === "choice") {
       written.choices = this.choices(question, path);
     } else {
       written.levels = this.levels(question, path);
     }
+    mergeInto(written, given);
     this.out.extensions(question.extensions, path, written);
     return written;
   }
@@ -425,10 +448,18 @@ class RequestWriter {
 function writeRequest(request: DecisionRequest, out: DecisionOutput): AiHttpRequest {
   const writer = new RequestWriter(out);
   const body: Record<string, unknown> = {};
-  if (request.model === undefined) required(out, "model", body);
-  else body.model = request.model;
-  if (request.input === undefined) required(out, "input", body);
-  else body.input = writer.input(request.input, "input");
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  put(body, ["model"], settled(out, "model", request.model, given, TextSchema));
+  const input = requiredValue(
+    out,
+    "input",
+    request.input,
+    given,
+    DecisionContentSchema,
+    (content) => writer.input(content, "input"),
+  );
+  put(body, ["input"], input);
   const questions: unknown[] = [];
   for (const [index, question] of request.questions.entries()) {
     const written = writer.question(question, `questions[${index}]`);
@@ -436,6 +467,7 @@ function writeRequest(request: DecisionRequest, out: DecisionOutput): AiHttpRequ
   }
   body.questions = questions;
   if (request.userId !== undefined) body.safety_identifier = request.userId;
+  mergeInto(body, given);
   out.extensions(request.extensions, "", body, { fail: FOREIGN_FAILS });
   return { method: "POST", path: PATH, body };
 }
@@ -563,9 +595,17 @@ class ResponseWriter {
   constructor(readonly out: DecisionOutput) {}
 
   /** `confidence`, which OpenAI requires and documents no formula for: its own value, or fails. */
-  private confidence(answer: DecisionAnswer, path: string, written: Record<string, unknown>): void {
+  private confidence(answer: DecisionAnswer, path: string, given: Record<string, unknown>): void {
     if (Object.hasOwn(answer.extensions?.[API] ?? {}, "confidence")) return;
-    required(this.out, `${path}.confidence`, written);
+    required(this.out, `${path}.confidence`, given);
+  }
+
+  /** The probability of a level, with the label that OpenAI requires. */
+  private level(entry: DecisionScoreProbability, path: string, slot: Slot): unknown {
+    const written: Record<string, unknown> = { value: entry.level, probability: entry.probability };
+    const label = entry.label ?? levelLabel(slot.question, entry.level);
+    put(written, ["label"], settled(this.out, `${path}.label`, label, written, TextSchema));
+    return written;
   }
 
   /** An answer of the form as OpenAI's, or `undefined` when it has no equivalent. */
@@ -575,47 +615,43 @@ class ResponseWriter {
   ): Record<string, unknown> | undefined {
     const name = slot.name ?? null;
     const path = slot.path;
+    const at = `${path}.probabilities`;
     let written: Record<string, unknown>;
+    // What the fallback gives for fields goes in last, so that no field replaces it.
+    const given: Record<string, unknown> = {};
     if (answer.type === "boolean") {
       written = { type: "predicate", name, probability: answer.probability };
     } else if (answer.type === "choice") {
       written = { type: "choice", name, choice: answer.choice };
-      if (answer.probabilities === undefined) required(this.out, `${path}.probabilities`, written);
-      else {
-        written.probabilities = answer.probabilities.map((entry) => ({
-          value: entry.value,
-          probability: entry.probability,
-        }));
-      }
-      this.confidence(answer, path, written);
+      const probabilities = requiredValue(
+        this.out,
+        at,
+        answer.probabilities,
+        given,
+        DecisionChoiceProbabilitiesSchema,
+        (entries) => entries.map(({ value, probability }) => ({ value, probability })),
+      );
+      put(written, ["probabilities"], probabilities);
+      this.confidence(answer, path, given);
     } else if (answer.type === "score") {
       written = { type: "score", name, score: answer.score };
-      if (answer.probabilities === undefined) required(this.out, `${path}.probabilities`, written);
-      else {
-        const entries: Record<string, unknown>[] = [];
-        const unlabeled: number[] = [];
-        for (const [index, entry] of answer.probabilities.entries()) {
-          const label = entry.label ?? levelLabel(slot.question, entry.level);
-          const item: Record<string, unknown> = {
-            value: entry.level,
-            probability: entry.probability,
-          };
-          if (label === undefined) unlabeled.push(index);
-          else item.label = label;
-          entries.push(item);
-        }
-        written.probabilities = entries;
-        for (const index of unlabeled) {
-          required(this.out, `${path}.probabilities[${index}].label`, entries[index] ?? {});
-        }
-      }
-      this.confidence(answer, path, written);
+      const probabilities = requiredValue(
+        this.out,
+        at,
+        answer.probabilities,
+        given,
+        DecisionScoreProbabilitiesSchema,
+        (entries) => entries.map((entry, index) => this.level(entry, `${at}[${index}]`, slot)),
+      );
+      put(written, ["probabilities"], probabilities);
+      this.confidence(answer, path, given);
     } else if (answer.type === "refusal") {
       written = { type: "refusal", name };
     } else {
       // Boxes, other vendors' answers, and answers of types that this version lacks.
       return undefined;
     }
+    mergeInto(written, given);
     this.out.extensions(answer.extensions, path, written);
     return written;
   }
@@ -633,7 +669,7 @@ class ResponseWriter {
           outcome.replace,
           `the fallback's replacement for ${slot.path}`,
         );
-        return this.out.replacement(() => this.answer({ ...slot, answer: replacement }));
+        return this.out.replacement(() => this.answer(withAnswer(slot, replacement)));
       }
       return undefined;
     }
@@ -641,31 +677,21 @@ class ResponseWriter {
     const written = this.known(answer, slot);
     if (written !== undefined) return written;
     return settleItem(this.out, slot.path, answer, "fail", DecisionAnswerSchema, (replacement) =>
-      this.answer({ ...slot, answer: replacement }),
+      this.answer(withAnswer(slot, replacement)),
     );
   }
 }
 
-function writeUsage(
-  usage: DecisionUsage | undefined,
-  out: DecisionOutput,
-  body: Record<string, unknown>,
-): void {
-  if (usage === undefined) {
-    required(out, "usage", body);
-    return;
-  }
+function writeUsage(usage: DecisionUsage, out: DecisionOutput): Record<string, unknown> {
   const written: Record<string, unknown> = {};
-  if (usage.inputTokens === undefined) required(out, "usage.inputTokens", written);
-  else written.input_tokens = usage.inputTokens;
-  if (usage.outputTokens === undefined) required(out, "usage.outputTokens", written);
-  else written.output_tokens = usage.outputTokens;
-  const total =
-    usage.totalTokens ??
-    (usage.inputTokens !== undefined && usage.outputTokens !== undefined
-      ? usage.inputTokens + usage.outputTokens
-      : undefined);
-  if (total !== undefined) written.total_tokens = total;
+  // What the fallback gives for fields goes in last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  const input = settled(out, "usage.inputTokens", usage.inputTokens, given, TokensSchema);
+  put(written, ["input_tokens"], input);
+  const output = settled(out, "usage.outputTokens", usage.outputTokens, given, TokensSchema);
+  put(written, ["output_tokens"], output);
+  const sum = input === undefined || output === undefined ? undefined : input + output;
+  put(written, ["total_tokens"], usage.totalTokens ?? sum);
   // OpenAI's reference requires both details. A count that neither the form nor the extensions
   // give is 0, as the writer of OpenAI's Responses API writes it; the extensions' own counts,
   // merged below, take the place of the zeros.
@@ -675,8 +701,9 @@ function writeUsage(
     cache_write_tokens: 0,
   };
   written.output_tokens_details = { reasoning_tokens: 0 };
+  mergeInto(written, given);
   out.extensions(usage.extensions, "usage", written);
-  body.usage = written;
+  return written;
 }
 
 function writeResponse(
@@ -686,8 +713,9 @@ function writeResponse(
 ): Record<string, unknown> {
   const writer = new ResponseWriter(out);
   const body: Record<string, unknown> = {};
-  if (response.model === undefined) required(out, "model", body);
-  else body.model = response.model;
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  put(body, ["model"], settled(out, "model", response.model, given, TextSchema));
   const { slots, others } = arrange(response.answers, questions);
   const answers: unknown[] = [];
   for (const slot of slots) {
@@ -708,12 +736,16 @@ function writeResponse(
       slot.answer,
       "fail",
       DecisionAnswerSchema,
-      (answer) => writer.answer({ ...slot, answer }),
+      (answer) => writer.answer(withAnswer(slot, answer)),
     );
     if (written !== undefined) answers.push(written);
   }
   body.answers = answers;
-  writeUsage(response.usage, out, body);
+  const usage = requiredValue(out, "usage", response.usage, given, DecisionUsageSchema, (counts) =>
+    writeUsage(counts, out),
+  );
+  put(body, ["usage"], usage);
+  mergeInto(body, given);
   out.extensions(response.extensions, "", body);
   return body;
 }

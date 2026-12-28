@@ -19,31 +19,37 @@ import {
   type Media,
   mapValue,
   mergeInto,
-  type Outcome,
   type Output,
-  required,
-  settle,
+  settled,
+  TextSchema,
   table,
   type VendorItem,
 } from "../common.ts";
 import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
-import type {
-  GenerationInput,
-  GenerationMediaOutput,
-  GenerationRequest,
-  GenerationRole,
-  GenerationTask,
-  GenerationWriteOptions,
+import {
+  AudioSchema,
+  type GenerationInput,
+  type GenerationMediaOutput,
+  type GenerationRequest,
+  type GenerationRole,
+  type GenerationTask,
+  type GenerationWriteOptions,
 } from "./form.ts";
 import {
   answerBody,
   checkAnswer,
+  dropErrorDetails,
+  dropFields,
   Fields,
   fromMillis,
   type GenerationModule,
+  type InputItem,
   jsonBody,
   mediaOf,
+  type OutputItem,
+  outputDefault,
   own,
+  ownWithout,
   pathPart,
   put,
   type RequestField,
@@ -51,8 +57,12 @@ import {
   readTier,
   Statuses,
   segment,
+  settleInput,
+  settleOutput,
+  settleOutputKind,
   toMillis,
   typeOfStatus,
+  unheldOutputs,
   unmappedFields,
   urlOrBase64,
   without,
@@ -185,6 +195,9 @@ const CODE_OF: Record<AiErrorType, number> = {
 /** The envelope's message of an answer that isn't an error. */
 const SUCCEED = "SUCCEED";
 
+/** The message of the error of a task that Kling doesn't know, for which it has none. */
+const NO_TASK = "Kling has no task with the id";
+
 // --- Requests ---------------------------------------------------------------------------------
 
 /** The endpoint and the model of a path of Kling's API. */
@@ -315,27 +328,21 @@ function identify(
   }
 }
 
-function writeContents(inputs: readonly unknown[], out: Output): unknown[] {
+function writeContents(inputs: readonly InputItem[], out: Output): unknown[] {
   const contents: unknown[] = [];
   /** The items of the form's image references, which may need ids. */
   const references: Record<string, unknown>[] = [];
-  const settleInput = (outcome: Outcome, path: string): void => {
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) contents.push(outcome.raw);
-  };
-  const write = (input: unknown, path: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor") {
-      if (input.api === API) contents.push(input.value);
-      else settleInput(out.unmapped("item", path, input, "fail"), path);
+  const write = (input: InputItem, path: string): void => {
+    if (input.type === "vendor" && input.api === API) {
+      contents.push(input.value);
       return;
     }
-    const known = input as unknown as GenerationInput;
+    const known = input as GenerationInput;
     const type = contentOf(known);
     const kind = type === undefined ? undefined : CONTENTS.get(type)?.type;
     const url = kind === undefined ? undefined : urlOf(kind, known.media);
     if (type === undefined || url === undefined) {
-      settleInput(out.unmapped("item", path, input, "fail"), path);
+      settleInput(out, path, input, write, contents);
       return;
     }
     const item: Record<string, unknown> = { type, url };
@@ -377,8 +384,10 @@ const MAPPED: readonly RequestField[] = [
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  if (request.output !== "video") settle(out, "output", request.output, "fail", body);
-  if (request.model === undefined) required(out, "model", body);
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  settleOutputKind(out, request.output, "video", given);
+  const model = settled(out, "model", request.model, given, TextSchema) ?? "";
   const contents = writeContents(request.inputs ?? [], out);
   if (contents.length > 0) {
     // Kling's examples give the prompt first, before the items that it cites by their ids.
@@ -400,12 +409,13 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
     // The endpoint that the contents choose, and the model, decide which values Kling takes.
     // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-audio
     const endpoint = endpointOf(body);
-    mapValue(out, "audio", request.audio, "fail", body, (audio) => {
+    const writeSound = (audio: boolean): boolean => {
       const sound = audio ? "native" : "off";
-      if (!takesSound(endpoint, request.model ?? "", sound)) return false;
+      if (!takesSound(endpoint, model, sound)) return false;
       put(body, ["settings", "audio"], sound);
       return true;
-    });
+    };
+    mapValue(out, "audio", request.audio, "fail", given, writeSound, AudioSchema);
   }
   if (request.callbackUrl !== undefined)
     put(body, ["options", "callback_url"], request.callbackUrl);
@@ -414,10 +424,17 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   }
   // An edit of a base_video, which Kling's pages call the video to be edited, needs no field.
   // @decision .agents/decisions/261206_070557-ai-audio-by-model-and-wan-edits.md#klings-edits
-  const edit = request.operation === "edit" && editsBase(body);
-  unmappedFields(out, request, edit ? [...MAPPED, "operation"] : MAPPED, body);
+  const edits = editsBase(body);
+  unmappedFields(
+    out,
+    request,
+    MAPPED,
+    given,
+    (field, value) => field === "operation" && value === "edit" && edits,
+  );
+  mergeInto(body, given);
   out.extensions(request.extensions, "", body);
-  return { method: "POST", path: `/${endpointOf(body)}/${segment(request.model ?? "")}`, body };
+  return { method: "POST", path: `/${endpointOf(body)}/${segment(model)}`, body };
 }
 
 // --- Answers ----------------------------------------------------------------------------------
@@ -506,7 +523,7 @@ function readTask(http: AiHttpResponse): GenerationTask {
     // A poll answers for a task that Kling doesn't know with an empty list.
     task = {
       status: "failed",
-      error: { message: "Kling has no task with the id", type: "not_found" },
+      error: { message: NO_TASK, type: "not_found" },
     };
   } else if (Array.isArray(data) && isRecord(data[0])) {
     // A poll answers with a list, which has more than one task only for a query of several ids.
@@ -525,35 +542,18 @@ function readTask(http: AiHttpResponse): GenerationTask {
   return task;
 }
 
-/** Settles the fields of a task that the answer has no place for, which drop by default. */
-function dropFields(
-  out: Output,
-  task: GenerationTask,
-  keys: readonly (keyof GenerationTask)[],
-  target: Record<string, unknown>,
-): void {
-  for (const key of keys) {
-    if (task[key] !== undefined) settle(out, key, task[key], "drop", target);
-  }
-}
-
-function writeOutputs(outputs: readonly unknown[], out: Output): unknown[] {
+function writeOutputs(outputs: readonly OutputItem[], out: Output): unknown[] {
   const written: unknown[] = [];
-  const write = (output: unknown, path: string): void => {
-    if (!isRecord(output)) return;
+  const write = (output: OutputItem, path: string): void => {
     if (output.type === "vendor" && output.api === API) {
       written.push(output.value);
       return;
     }
-    const media = output as unknown as GenerationMediaOutput;
+    // Kling answers with URLs.
+    const media = output as GenerationMediaOutput;
     const kind = media.type === "video" || media.type === "image" || media.type === "audio";
-    if (!kind || media.media?.type !== "url") {
-      // Text and other vendors' outputs are commentary and details; outputs that Kling, which
-      // answers with URLs, can't hold fail.
-      const otherwise = output.type === "text" || output.type === "vendor" ? "drop" : "fail";
-      const outcome = out.unmapped("item", path, output, otherwise);
-      if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-      else if ("raw" in outcome) written.push(outcome.raw);
+    if (!kind || media.media.type !== "url") {
+      settleOutput(out, path, output, outputDefault(output), write, written);
       return;
     }
     const item: Record<string, unknown> = { type: media.type };
@@ -567,12 +567,10 @@ function writeOutputs(outputs: readonly unknown[], out: Output): unknown[] {
       if (media.type === "image") durationKey = undefined;
     }
     if (media.duration !== undefined) {
-      if (durationKey === undefined) settle(out, `${path}.duration`, media.duration, "drop", item);
+      if (durationKey === undefined) dropFields(out, media, path, ["duration"], item);
       else item[durationKey] = String(media.duration);
     }
-    for (const key of ["width", "height", "seed", "revisedPrompt"] as const) {
-      if (media[key] !== undefined) settle(out, `${path}.${key}`, media[key], "drop", item);
-    }
+    dropFields(out, media, path, ["width", "height", "seed", "revisedPrompt"], item);
     out.extensions(media.extensions, path, item);
     written.push(item);
   };
@@ -593,42 +591,26 @@ function writeItem(
   now: number,
 ): Record<string, unknown> {
   const item: Record<string, unknown> = {};
-  let rest = kept;
-  if (task.id === undefined) required(out, "id", item);
-  else item.id = task.id;
-  if (task.status !== undefined) {
-    const value = STATUSES.value(task.status, rest?.status);
-    if (value === undefined) settle(out, "status", task.status, "fail", item);
-    else item.status = value;
-    // The status wins over the vendor's value from an earlier answer, and the error over its message.
-    rest = without(rest, "status");
-  } else if (rest?.status === undefined) {
-    required(out, "status", item);
-  }
+  // What the fallback gives for fields goes into the item last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  put(item, ["id"], settled(out, "id", task.id, given, TextSchema));
+  put(item, ["status"], STATUSES.settle(out, task.status, kept?.status, given));
   if (task.error !== undefined) {
-    item.message = task.error.message;
-    rest = without(rest, "message");
+    const { message } = task.error;
+    item.message = message;
+    dropFields(out, task.error, "error", ["type"], given);
+    dropErrorDetails(out, task.error, { message }, given);
   }
   item.create_time = toMillis(task.createdAt ?? now);
   item.update_time = toMillis(task.updatedAt ?? now);
   if (task.outputs !== undefined) item.outputs = writeOutputs(task.outputs, out);
-  dropFields(out, task, ["model", "progress", "usage"], item);
-  if (rest !== undefined) mergeInto(item, rest);
+  dropFields(out, task, "", ["model", "progress", "usage"], given);
+  mergeInto(item, given);
+  // The status wins over the vendor's value from an earlier answer, and the error over its message.
+  const stale = task.status === undefined ? [] : ["status"];
+  if (task.error !== undefined) stale.push("message");
+  mergeInto(item, without(kept, ...stale) ?? {});
   return item;
-}
-
-/** Settles outputs that an empty list can't hold: text and other vendors' items drop, media fail. */
-function unheld(out: Output, outputs: readonly unknown[] | undefined): void {
-  for (const [index, output] of (outputs ?? []).entries()) {
-    if (!isRecord(output)) continue;
-    const path = `outputs[${index}]`;
-    const otherwise =
-      output.type === "text" || (output.type === "vendor" && output.api !== API) ? "drop" : "fail";
-    const outcome = out.unmapped("item", path, output, otherwise);
-    if ("raw" in outcome || "replace" in outcome) {
-      out.replacement(() => out.unmapped("item", path, output, "fail"));
-    }
-  }
 }
 
 function writeTask(
@@ -644,14 +626,18 @@ function writeTask(
   if (!Object.hasOwn(mine, "request_id")) body.request_id = crypto.randomUUID();
   if (!start && task.status === "failed" && task.error?.type === "not_found") {
     body.data = [];
-    unheld(out, task.outputs);
-    dropFields(out, task, ["id", "model", "progress", "createdAt", "updatedAt", "usage"], body);
+    const given: Record<string, unknown> = {};
+    unheldOutputs(out, task.outputs, given, API);
+    const details = ["id", "model", "progress", "createdAt", "updatedAt", "usage"] as const;
+    dropFields(out, task, "", details, given);
+    dropErrorDetails(out, task.error, { message: NO_TASK }, given);
+    mergeInto(body, given);
   } else {
     const first = Array.isArray(kept) ? kept[0] : kept;
     const item = writeItem(task, out, isRecord(first) ? first : undefined, Date.now() / 1000);
     body.data = start ? item : [item, ...(Array.isArray(kept) ? kept.slice(1) : [])];
   }
-  out.extensions({ ...task.extensions, [API]: without(mine, "data") ?? {} }, "", body);
+  out.extensions(ownWithout(task.extensions, API, ["data"]), "", body);
   return { status: 200, body };
 }
 

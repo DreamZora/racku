@@ -16,10 +16,11 @@ import {
   isRecord,
   keep,
   type Media,
+  mergeInto,
   type Output,
-  required,
   rest,
-  settle,
+  settled,
+  TextSchema,
   type VendorItem,
 } from "../common.ts";
 import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
@@ -34,17 +35,25 @@ import type {
 import {
   answerBody,
   checkAnswer,
+  dropErrorDetails,
+  dropFields,
   Fields,
   type GenerationModule,
+  type InputItem,
   jsonBody,
   listOfOne,
   mergeListOfOne,
+  type OutputItem,
+  outputDefault,
   pathPart,
   put,
   type RequestField,
   readGoogleError,
   readTier,
   segment,
+  settleInput,
+  settleOutput,
+  settleOutputKind,
   unmappedFields,
   without,
   writeGoogleError,
@@ -334,39 +343,30 @@ const MAPPED: readonly RequestField[] = ["model", "prompt", "count", "aspectRati
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  if (request.output !== "image") settle(out, "output", request.output, "fail", body);
-  if (request.model === undefined) required(out, "model", body);
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  settleOutputKind(out, request.output, "image", given);
+  const model = settled(out, "model", request.model, given, TextSchema);
 
   // The prompt goes before the images, in one user content.
   const parts: unknown[] = [];
   if (request.prompt !== undefined) parts.push({ text: request.prompt });
-  const write = (input: unknown, path: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor") {
-      if (input.api === API) parts.push(input.value);
-      else writeOutcome(out.unmapped("item", path, input, "fail"), path);
+  const write = (input: InputItem, path: string): void => {
+    if (input.type === "vendor" && input.api === API) {
+      parts.push(input.value);
       return;
     }
-    const known = input as unknown as GenerationInput;
+    const known = input as GenerationInput;
     const fits =
       known.role === "reference" &&
       (known.type === "image" || known.type === "video" || known.type === "audio");
     const part = fits ? writeMediaPart(known.media) : undefined;
     if (part === undefined) {
-      writeOutcome(out.unmapped("item", path, input, "fail"), path);
+      settleInput(out, path, input, write, (raw) => parts.push(raw));
       return;
     }
     out.extensions(known.extensions, path, part);
     parts.push(part);
-  };
-  const writeOutcome = (outcome: ReturnType<Output["unmapped"]>, path: string): void => {
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(`the fallback's raw value for ${path} must be a part`, { path });
-      }
-      parts.push(outcome.raw);
-    }
   };
   for (const [index, input] of (request.inputs ?? []).entries()) write(input, `inputs[${index}]`);
 
@@ -383,7 +383,7 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
       writeTier(request.resolution, "upper"),
     );
   }
-  unmappedFields(out, request, MAPPED, body);
+  unmappedFields(out, request, MAPPED, given);
 
   const own = request.extensions?.[API];
   let remaining = own;
@@ -392,12 +392,9 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
     remaining = mergeListOfOne(own, "contents", content);
     body.contents = [content];
   }
+  mergeInto(body, given);
   out.extensions(withOwn(request.extensions, API, remaining), "", body);
-  return {
-    method: "POST",
-    path: `/models/${segment(request.model ?? "")}:generateContent`,
-    body,
-  };
+  return { method: "POST", path: `/models/${segment(model ?? "")}:generateContent`, body };
 }
 
 // --- Answers ----------------------------------------------------------------------------------
@@ -502,45 +499,49 @@ function placeParts(indexes: readonly (number | undefined)[]): number[] {
 
 function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
   const body: Record<string, unknown> = {};
-  const blocked = task.status === "failed" && task.error?.type === "content_filter";
-  if (task.status !== "succeeded" && !blocked) {
-    // Gemini answers at once, and reports other failures only as errors, which writeError writes.
-    if (task.status === undefined) required(out, "status", body);
-    else settle(out, "status", task.status, "fail", body);
-  }
-  for (const field of ["id", "model", "progress", "createdAt", "updatedAt"] as const) {
-    if (task[field] !== undefined) settle(out, field, task[field], "drop", body);
-  }
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  // Gemini answers at once, and reports only blocks in its answers: other failures are errors,
+  // which writeError writes.
+  const status = settled(
+    out,
+    "status",
+    task.status,
+    given,
+    TextSchema,
+    (value) =>
+      value === "succeeded" || (value === "failed" && task.error?.type === "content_filter"),
+  );
+  const block = status === "failed" ? task.error : undefined;
+  dropFields(out, task, "", ["id", "model", "progress"], given);
+  if (block === undefined) dropFields(out, task, "", ["error"], given);
+  dropFields(out, task, "", ["createdAt", "updatedAt"], given);
 
   const own = task.extensions?.[API] ?? {};
   const entries = Array.isArray(own.candidates) ? own.candidates : undefined;
   const outputs = task.outputs ?? [];
   const bound = (entries?.length ?? 0) + outputs.length;
   const placed: { index: number | undefined; part: unknown }[] = [];
-  const write = (output: unknown, path: string): void => {
-    if (!isRecord(output)) return;
-    if (output.type === "vendor") {
-      if (output.api === API) placed.push({ index: undefined, part: output.value });
-      else unmappedOutput(output, path, "drop");
+  const write = (output: OutputItem, path: string): void => {
+    if (output.type === "vendor" && output.api === API) {
+      placed.push({ index: undefined, part: output.value });
       return;
     }
     let part: Record<string, unknown> | undefined;
-    if (output.type === "text" && typeof output.text === "string") part = { text: output.text };
-    else if (output.type === "image" && isRecord(output.media)) {
-      part = writeMediaPart(output.media as Media);
-    }
+    if (output.type === "text") part = { text: output.text };
+    else if (output.type === "image") part = writeMediaPart(output.media);
     if (part === undefined) {
       // Videos, sounds, media it can't hold, and types it doesn't know are outputs it can't hold.
-      unmappedOutput(output, path, "fail");
+      settleOutput(out, path, output, outputDefault(output), write, (raw) =>
+        placed.push({ index: undefined, part: raw }),
+      );
       return;
     }
     if (output.type === "image") {
-      const media = output as unknown as GenerationMediaOutput;
-      for (const field of ["width", "height", "duration", "seed", "revisedPrompt"] as const) {
-        if (media[field] !== undefined) settle(out, `${path}.${field}`, media[field], "drop", part);
-      }
+      const details = ["width", "height", "duration", "seed", "revisedPrompt"] as const;
+      dropFields(out, output, path, details, part);
     }
-    const extensions = output.extensions as Extensions | undefined;
+    const { extensions } = output as GenerationOutput;
     const fields = extensions?.[API];
     const candidate = fields?.candidate;
     const index =
@@ -549,16 +550,6 @@ function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
         : undefined;
     out.extensions(withOwn(extensions, API, without(fields, "candidate")), path, part);
     placed.push({ index, part });
-  };
-  const unmappedOutput = (output: unknown, path: string, otherwise: "drop" | "fail"): void => {
-    const outcome = out.unmapped("item", path, output, otherwise);
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(`the fallback's raw value for ${path} must be a part`, { path });
-      }
-      placed.push({ index: undefined, part: outcome.raw });
-    }
   };
   for (const [index, output] of outputs.entries()) write(output, `outputs[${index}]`);
 
@@ -597,15 +588,19 @@ function writeTask(task: GenerationTask, out: Output): AiHttpResponse {
     out.extensions(task.usage.extensions, "usage", usage);
     body.usageMetadata = usage;
   }
+  mergeInto(body, given);
   out.extensions(
     withOwn(task.extensions, API, entries === undefined ? own : without(own, "candidates")),
     "",
     body,
   );
-  if (blocked && blockOf(body) === undefined) {
-    const code = task.error?.code;
-    const reason = code !== undefined && BLOCK_REASONS.has(code) ? code : "OTHER";
-    put(body, ["promptFeedback", "blockReason"], reason);
+  if (block !== undefined) {
+    if (blockOf(body) === undefined) {
+      const known = block.code !== undefined && BLOCK_REASONS.has(block.code);
+      put(body, ["promptFeedback", "blockReason"], known ? block.code : "OTHER");
+    }
+    // The reason is all that the answer says of the error.
+    dropErrorDetails(out, block, blockOf(body), body);
   }
   return { status: 200, body };
 }

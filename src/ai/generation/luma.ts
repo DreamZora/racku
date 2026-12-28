@@ -17,37 +17,48 @@ import {
   type Media,
   mapValue,
   mergeInto,
-  type Outcome,
   type Output,
-  required,
-  settle,
+  settled,
+  TextSchema,
   table,
   type VendorItem,
 } from "../common.ts";
 import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
-import type {
-  GenerationInput,
-  GenerationMediaOutput,
-  GenerationRequest,
-  GenerationRole,
-  GenerationTask,
-  GenerationWriteOptions,
+import {
+  type GenerationInput,
+  type GenerationMediaOutput,
+  type GenerationRequest,
+  type GenerationRole,
+  type GenerationTask,
+  type GenerationWriteOptions,
+  OperationSchema,
 } from "./form.ts";
 import {
   answerBody,
   checkAnswer,
+  dropFields,
   Fields,
   fileOf,
   fromIso,
   fromRawBase64,
   type GenerationModule,
+  InputFields,
+  type InputItem,
+  joinExtensions,
   jsonBody,
+  moderated,
+  type OutputItem,
+  outputDefault,
+  own,
   put,
   type RequestField,
   readTier,
   Statuses,
   segment,
+  settleErrorType,
+  settleOutput,
   statusOf,
+  taskExtensions,
   toIso,
   typeOfStatus,
   unmappedFields,
@@ -80,16 +91,6 @@ type MediaKind = "image" | "video" | "audio";
 
 // --- Helpers ----------------------------------------------------------------------------------
 
-/** The value at a path of keys, or `undefined`. */
-function at(value: unknown, keys: readonly string[]): unknown {
-  let node = value;
-  for (const key of keys) {
-    if (!isRecord(node) || !Object.hasOwn(node, key)) return undefined;
-    node = node[key];
-  }
-  return node;
-}
-
 /** The kind of media that a media type names, if it names one. */
 function kindOf(mediaType: string | undefined): MediaKind | undefined {
   if (mediaType?.startsWith("image/")) return "image";
@@ -116,8 +117,8 @@ function idOf(task: GenerationTask): string {
 }
 
 /** Whether an input of the form is a source, which an edit changes. */
-function isSource(input: unknown): boolean {
-  return isRecord(input) && input.type !== "vendor" && input.role === "source";
+function isSource(input: InputItem): boolean {
+  return input.type !== "vendor" && (input as GenerationInput).role === "source";
 }
 
 /** The media type of a video that a URL's path names by its extension, if Luma takes it. */
@@ -292,15 +293,17 @@ const VIDEO_MAPPED: readonly RequestField[] = [
 
 function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
   const body: Record<string, unknown> = {};
-  const video = request.output === "video";
-  if (!video && request.output !== "image") settle(out, "output", request.output, "fail", body);
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  const makes = (value: string) => value === "image" || value === "video";
+  const video = settled(out, "output", request.output, given, TextSchema, makes) === "video";
   // Luma generates an image with its default model, uni-1, when the request names none; its
   // guides require a prompt for images and videos.
   // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#luma
-  if (request.model !== undefined) body.model = request.model;
-  else if (video) required(out, "model", body);
-  if (request.prompt === undefined) required(out, "prompt", body);
-  else body.prompt = request.prompt;
+  if (request.model !== undefined || video) {
+    put(body, ["model"], settled(out, "model", request.model, given, TextSchema));
+  }
+  put(body, ["prompt"], settled(out, "prompt", request.prompt, given, TextSchema));
   // Luma leaves the ratio to the model when the request has none.
   if (request.aspectRatio !== undefined && request.aspectRatio !== "auto") {
     body.aspect_ratio = request.aspectRatio;
@@ -311,79 +314,67 @@ function writeRequest(request: GenerationRequest, out: Output): AiHttpRequest {
     }
     if (request.duration !== undefined) put(body, ["video", "duration"], `${request.duration}s`);
   } else if (request.format !== undefined) {
-    mapValue(out, "format", request.format, "fail", body, (type) => {
+    const writeFormat = (type: string): boolean => {
       const name = FORMAT_OF[type];
       if (name === undefined) return false;
       body.output_format = name;
       return true;
-    });
+    };
+    mapValue(out, "format", request.format, "fail", given, writeFormat, TextSchema);
   }
   if (request.userId !== undefined) body.user_id = request.userId;
 
   const inputs = request.inputs ?? [];
   // An image takes up to 9 references, and 8 beside a source.
   // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#luma
-  const limit = inputs.some(isSource) ? REFERENCES - 1 : REFERENCES;
-  const references: Record<string, unknown>[] = [];
-  let source = false;
-  const write = (input: unknown, path: string): void => {
-    if (!isRecord(input)) return;
-    if (input.type === "vendor") {
-      if (input.api === API && isRecord(input.value)) mergeInto(body, input.value);
-      else settleInput(out.unmapped("item", path, input, "fail"), path);
-      return;
-    }
-    const known = input as unknown as GenerationInput;
-    if (known.role === "reference" && !video && known.type === "image") {
-      const ref = references.length < limit ? writeRef(known.media) : undefined;
-      if (ref === undefined) settleInput(out.unmapped("item", path, input, "fail"), path);
-      else {
-        out.extensions(known.extensions, path, ref);
-        references.push(ref);
-      }
-      return;
+  let limit = inputs.some(isSource) ? REFERENCES - 1 : REFERENCES;
+  const fields = new InputFields(out, inputs, body, given);
+  fields.write((input, path) => {
+    const { type, role } = input;
+    const references = fields.size("image_ref");
+    if (role === "reference" && !video && type === "image") {
+      const fits = fields.joins("image_ref") && references < limit;
+      const ref = fits ? writeRef(input.media) : undefined;
+      if (ref === undefined) return false;
+      out.extensions(input.extensions, path, ref);
+      fields.add("image_ref", [ref]);
+      return true;
     }
     let keys: string[] | undefined;
-    if (known.type === "image" && known.role === "first_frame") keys = ["video", "start_frame"];
-    else if (known.type === "image" && known.role === "last_frame") keys = ["video", "end_frame"];
-    else if (known.role === "source" && (known.type === "image" || known.type === "video")) {
-      keys = ["source"];
-    }
+    if (type === "image" && role === "first_frame") keys = ["video", "start_frame"];
+    else if (type === "image" && role === "last_frame") keys = ["video", "end_frame"];
+    else if (role === "source" && (type === "image" || type === "video")) keys = ["source"];
     // Each place holds one input.
-    const ref =
-      keys === undefined || at(body, keys) !== undefined ? undefined : writeRef(known.media);
-    if (keys === undefined || ref === undefined) {
-      settleInput(out.unmapped("item", path, input, "fail"), path);
-      return;
-    }
-    out.extensions(known.extensions, path, ref);
+    const fits = keys !== undefined && fields.free(...keys) && references < REFERENCES;
+    const ref = fits ? writeRef(input.media) : undefined;
+    if (keys === undefined || ref === undefined) return false;
+    out.extensions(input.extensions, path, ref);
     // Luma refuses a video's URL without its media type, which the media holds or the URL's
     // extension names; bytes carry theirs, and a file of Luma's has its own.
     // @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#luma
-    if (known.type === "video" && typeof ref.url === "string" && ref.media_type === undefined) {
-      const mediaType = videoTypeOf(ref.url);
-      if (mediaType === undefined) required(out, `${path}.media.mediaType`, ref);
-      else ref.media_type = mediaType;
+    if (type === "video" && typeof ref.url === "string" && ref.media_type === undefined) {
+      const named = videoTypeOf(ref.url);
+      const mediaType = settled(out, `${path}.media.mediaType`, named, ref, TextSchema);
+      if (mediaType !== undefined) ref.media_type = mediaType;
     }
-    put(body, keys, ref);
-    if (keys[0] === "source") source = true;
-  };
-  const settleInput = (outcome: Outcome, path: string): void => {
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) {
-      if (!isRecord(outcome.raw)) {
-        throw invalid(`the fallback's raw value for ${path} must be an object of fields`, { path });
-      }
-      mergeInto(body, outcome.raw);
-    }
-  };
-  for (const [index, input] of inputs.entries()) write(input, `inputs[${index}]`);
-  if (references.length > 0) body.image_ref = references;
+    fields.put(ref, ...keys);
+    if (role === "source") limit = REFERENCES - 1;
+    return true;
+  });
 
   // Luma extends a video from a generation it keeps, which no input of the form holds.
-  if (request.operation === "extend") settle(out, "operation", request.operation, "fail", body);
-  body.type = typeOf(video, request.operation === "edit" || source);
-  unmappedFields(out, request, video ? VIDEO_MAPPED : IMAGE_MAPPED, body);
+  let edit = !fields.free("source");
+  if (request.operation !== undefined) {
+    const isEdit = (operation: string): boolean => {
+      if (operation === "edit") edit = true;
+      return operation === "edit";
+    };
+    mapValue(out, "operation", request.operation, "fail", given, isEdit, OperationSchema);
+  }
+  // An input of Luma's own may hold the type.
+  if (!Object.hasOwn(body, "type")) body.type = typeOf(video, edit);
+  unmappedFields(out, request, video ? VIDEO_MAPPED : IMAGE_MAPPED, given);
+  mergeInto(body, given);
   out.extensions(request.extensions, "", body);
   return { method: "POST", path: GENERATIONS, body };
 }
@@ -402,6 +393,11 @@ function readOutput(item: unknown, path: string): GenerationMediaOutput | Vendor
     }
   }
   return { type: "vendor", api: API, value: keep(item, path) };
+}
+
+/** The type that a failure's code says, if it is the one of Luma's moderation. */
+function moderation(code: string | undefined): AiErrorType | undefined {
+  return code === MODERATED ? "content_filter" : undefined;
 }
 
 function readTask(http: AiHttpResponse): GenerationTask {
@@ -435,7 +431,8 @@ function readTask(http: AiHttpResponse): GenerationTask {
   if (reason !== undefined || code !== undefined) {
     const error: AiError = { message: reason ?? "" };
     if (code !== undefined) error.code = code;
-    if (code === MODERATED) error.type = "content_filter";
+    const type = moderation(code);
+    if (type !== undefined) error.type = type;
     task.error = error;
   }
   extend(task, API, fields.rest());
@@ -447,45 +444,35 @@ function writeTask(
   out: Output,
   options: GenerationWriteOptions,
 ): AiHttpResponse {
-  const own = task.extensions?.[API];
+  const mine = own(task.extensions, API);
   const body: Record<string, unknown> = {};
-  if (task.id !== undefined) body.id = task.id;
-  else if (at(own, ["id"]) === undefined) required(out, "id", body);
-  if (task.model !== undefined) body.model = task.model;
-  let state: string | undefined;
-  if (task.status !== undefined) {
-    state = STATUSES.value(task.status, at(own, ["state"]));
-    if (state === undefined) settle(out, "status", task.status, "fail", body);
-    else body.state = state;
-  } else if (at(own, ["state"]) === undefined) {
-    // A state that the reader didn't know stays in the extensions, which write it back.
-    required(out, "status", body);
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
+  if (task.id !== undefined || mine.id === undefined) {
+    put(body, ["id"], settled(out, "id", task.id, given, TextSchema));
   }
+  if (task.model !== undefined) body.model = task.model;
+  const state = STATUSES.settle(out, task.status, mine.state, given);
+  put(body, ["state"], state);
   // Every Generation holds the time it was created.
   body.created_at = toIso(task.createdAt ?? Date.now() / 1000);
 
   const list: unknown[] = [];
-  const write = (output: unknown, path: string): void => {
-    if (!isRecord(output)) return;
+  const write = (output: OutputItem, path: string): void => {
     if (output.type === "vendor" && output.api === API) {
       list.push(output.value);
       return;
     }
-    const media = output as unknown as GenerationMediaOutput;
-    if ((media.type === "video" || media.type === "image") && media.media?.type === "url") {
-      const item: Record<string, unknown> = { type: media.type, url: media.media.url };
-      for (const key of ["width", "height", "duration", "seed", "revisedPrompt"] as const) {
-        if (media[key] !== undefined) settle(out, `${path}.${key}`, media[key], "drop", item);
-      }
-      out.extensions(media.extensions, path, item);
-      list.push(item);
+    // Luma holds images and videos by their URLs.
+    const media = output as GenerationMediaOutput;
+    if ((media.type !== "video" && media.type !== "image") || media.media.type !== "url") {
+      settleOutput(out, path, output, outputDefault(output), write, list);
       return;
     }
-    // Text and other vendors' outputs are details; Luma holds images and videos by their URLs.
-    const otherwise = output.type === "text" || output.type === "vendor" ? "drop" : "fail";
-    const outcome = out.unmapped("item", path, output, otherwise);
-    if ("replace" in outcome) out.replacement(() => write(outcome.replace, path));
-    else if ("raw" in outcome) list.push(outcome.raw);
+    const item: Record<string, unknown> = { type: media.type, url: media.media.url };
+    dropFields(out, media, path, ["width", "height", "duration", "seed", "revisedPrompt"], item);
+    out.extensions(media.extensions, path, item);
+    list.push(item);
   };
   for (const [index, output] of (task.outputs ?? []).entries()) write(output, `outputs[${index}]`);
   body.output = list;
@@ -493,18 +480,17 @@ function writeTask(
   // A Generation holds its failure fields, null while it hasn't failed.
   const error = task.error;
   body.failure_reason = error === undefined || error.message === "" ? null : error.message;
-  body.failure_code = error?.code ?? (error?.type === "content_filter" ? MODERATED : null);
+  body.failure_code = null;
   if (error !== undefined) {
-    if (error.param !== undefined) settle(out, "error.param", error.param, "drop", body);
-    if (error.status !== undefined) settle(out, "error.status", error.status, "drop", body);
-    out.extensions(error.extensions, "error", body);
+    const codeOf = moderated(error, MODERATED);
+    put(body, ["failure_code"], settleErrorType(out, error.type, codeOf, moderation, given));
+    dropFields(out, error, "error", ["param", "status"], given);
+    joinExtensions(out, error.extensions, "error", body, given);
   }
-  for (const key of ["progress", "updatedAt", "usage"] as const) {
-    if (task[key] !== undefined) settle(out, key, task[key], "drop", body);
-  }
-  out.extensions(task.extensions, "", body);
-  // The status wins over a stale value in the extensions.
-  if (state !== undefined) body.state = state;
+  dropFields(out, task, "", ["progress", "updatedAt", "usage"], given);
+  put(body, ["state"], state);
+  mergeInto(body, given);
+  taskExtensions(out, task.extensions, body, "state");
   return { status: options.answer === "start" ? 201 : 200, body };
 }
 
