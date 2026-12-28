@@ -1,10 +1,8 @@
 # The checks of main and of manual runs, as
 # .agents/decisions/261118_015210-ci-with-windows.md decides, on the Bun versions that
 # .agents/decisions/261119_054816-versions-and-bun.md decides, in the jobs that
-# .agents/decisions/261222_235446-chassis-passes-in-jobs-of-their-own.md decides: the passes of the
-# parity run, bun run test:chassis, have jobs of their own, but for macOS's. The second step of a
-# job runs when its first failed too, so that one run shows both. Each job ends after 45 minutes, as
-# .agents/decisions/261224_201424-ci-jobs-end-after-45-minutes.md decides.
+# .agents/decisions/261228_064558-one-run-of-tests-per-ci-job.md decides: each runs the suite, or
+# one pass of the parity run, bun run test:chassis, and ends after 45 minutes.
 name: check
 
 on:
@@ -42,6 +40,7 @@ jobs:
       - run: bun run check
       # The tests that the suite leaves out unless Linux has these settings, as
       # .agents/decisions/261226_221627-listener-handover.md decides. Here, they fail without them.
+      # They run when the suite failed too, so that one run shows both.
       - if: ${{ !cancelled() }}
         env:
           RACKU_TEST_LINUX_SETTINGS: "1"
@@ -63,8 +62,21 @@ jobs:
           bun-version: ${{ env.BUN_MINIMUM }}
       - run: bun install --frozen-lockfile
       - run: bun run test:chassis
-      - if: ${{ !cancelled() }}
-        run: bun run test:chassis --alternate
+
+  linux-alternating:
+    name: Linux, alternating
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No step needs to push, so the job's token doesn't stay in .git/config.
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_MINIMUM }}
+      - run: bun install --frozen-lockfile
+      - run: bun run test:chassis --alternate
 
   macos:
     name: macOS
@@ -80,8 +92,21 @@ jobs:
           bun-version: ${{ env.BUN_MINIMUM }}
       - run: bun install --frozen-lockfile
       - run: bun test
-      - if: ${{ !cancelled() }}
-        run: bun run test:chassis
+
+  macos-chassis:
+    name: macOS, chassis
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No step needs to push, so the job's token doesn't stay in .git/config.
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: ${{ env.BUN_MINIMUM }}
+      - run: bun install --frozen-lockfile
+      - run: bun run test:chassis
 
   windows:
     name: Windows

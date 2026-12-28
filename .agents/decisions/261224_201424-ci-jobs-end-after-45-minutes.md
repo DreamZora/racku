@@ -1,6 +1,6 @@
 # Decision: Each CI job ends after 45 minutes, a job whose time passes 35 on main gets a decision, and macOS's chassis pass stays in its job
 
-Status: accepted
+Status: superseded — replaced by [Each CI job runs the suite or one pass, macOS's chassis pass and Linux's alternating pass included, and still ends after 45 minutes](261228_064558-one-run-of-tests-per-ci-job.md)
 
 ## Background
 

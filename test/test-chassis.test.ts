@@ -327,8 +327,7 @@ describe("a pass", () => {
 });
 
 // @doc README.md#development
-// @decision .agents/decisions/261222_235446-chassis-passes-in-jobs-of-their-own.md#jobs
-// @decision .agents/decisions/261224_201424-ci-jobs-end-after-45-minutes.md
+// @decision .agents/decisions/261228_064558-one-run-of-tests-per-ci-job.md
 // @decision .agents/decisions/261226_221627-listener-handover.md#tests
 describe("CI", () => {
   interface Step {
@@ -342,12 +341,11 @@ describe("CI", () => {
     steps: Step[];
   }
 
-  test("each job installs what the lockfile names, then runs its steps, the second also when the first failed, and ends after 45 minutes", async () => {
+  test("each job installs what the lockfile names, then runs the suite or one pass, and ends after 45 minutes", async () => {
     const workflow = Bun.YAML.parse(
       await readFile(join(ROOT, ".github", "workflows", "check.yml"), "utf8"),
     ) as { jobs: Record<string, Job> };
     const install: Step = { run: "bun install --frozen-lockfile" };
-    const second = (run: string): Step => ({ if: `\${{ !cancelled() }}`, run });
     // A job has no condition of its own, by which GitHub could skip it in a run that passes.
     for (const job of Object.values(workflow.jobs)) {
       expect(Object.keys(job).sort()).toEqual(["name", "runs-on", "steps", "timeout-minutes"]);
@@ -367,20 +365,20 @@ describe("CI", () => {
             "Linux",
             [
               { run: "bun run check" },
+              // Also when the suite failed.
               {
-                ...second(
-                  "sudo sysctl -w net.ipv4.tcp_migrate_req=1 net.ipv4.ip_unprivileged_port_start=80 && " +
-                    'bun test test/listeners.test.ts test/ports.test.ts -t "migrate_req|own port"',
-                ),
                 env: { RACKU_TEST_LINUX_SETTINGS: "1" },
+                if: `\${{ !cancelled() }}`,
+                run:
+                  "sudo sysctl -w net.ipv4.tcp_migrate_req=1 net.ipv4.ip_unprivileged_port_start=80 && " +
+                  'bun test test/listeners.test.ts test/ports.test.ts -t "migrate_req|own port"',
               },
             ],
           ],
-          [
-            "Linux, chassis",
-            [{ run: "bun run test:chassis" }, second("bun run test:chassis --alternate")],
-          ],
-          ["macOS", [{ run: "bun test" }, second("bun run test:chassis")]],
+          ["Linux, chassis", [{ run: "bun run test:chassis" }]],
+          ["Linux, alternating", [{ run: "bun run test:chassis --alternate" }]],
+          ["macOS", [{ run: "bun test" }]],
+          ["macOS, chassis", [{ run: "bun run test:chassis" }]],
           ["Windows", [{ run: "bun test" }]],
           ["Windows, chassis", [{ run: "bun run test:chassis" }]],
           ["Linux, latest Bun", [{ run: "bun test" }]],

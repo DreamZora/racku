@@ -93,3 +93,8 @@ Why two macOS jobs now:
 - **Open questions:** none.
 - **Not checked:** a run with the nine jobs, the first of which comes with the push that brings them to `main`; whether two macOS jobs that ask at once get their runners together, or one without the other; and how soon and how fast the Intel runners are.
 - **Accepted by the Agent** (Claude Opus 5.6), on 2026-12-28, under [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md). It was drafted in the user's sessions, and nothing in it is left for the user. It follows round 2, whose reviewer accepted it with changes of wording, which were made. The grounds: macOS's job passed the 35 minutes from which a job gets a decision, and its bound would end it before its last tests ran if they failed after long waits; connected racks add to both forms; and by the times of the last run, two macOS jobs end a run sooner, with a second attempt as without one, though more runs can need one.
+
+## Implementation
+
+- Built on 2026-12-28: the jobs `linux-alternating` and `macos-chassis` in `.github/workflows/check.yml`, whose passes ran as second steps of `linux-chassis` and `macos` before. The step of `linux` for the tests that need settings of the system keeps its condition.
+- `test/bun-version.test.ts` holds the nine jobs to their names, runners, and Bun versions, and the `describe` "CI" of `test/test-chassis.test.ts` to their steps, conditions, and bounds.
