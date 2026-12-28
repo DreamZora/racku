@@ -67,11 +67,12 @@ The fallback gets `{ api, kind, path, value, otherwise }`, synchronously, for ea
 |---|---|
 | `undefined` | The item's default, `otherwise`: `"drop"` or `"fail"` |
 | `"drop"` | It is left out |
-| `{ replace: value }` | A value of the form takes its place; if that has no equivalent either, the write fails, and the fallback isn't asked twice |
+| `{ replace: value }` | A value of the form takes its place, and what it holds gets its defaults; if the value has no equivalent either, the write fails, and the fallback isn't asked twice |
 | `{ raw: json }` | Vendor JSON takes its place: the item itself, or for a field, fields merged into the object being written |
 
-- `otherwise` is `"fail"` when leaving the item out changes what a model receives or what a client gets back, such as audio for Anthropic or OpenAI's `previous_response_id`, and `"drop"` for settings, hints, and details, such as `seed` or cache control. [The reference](../reference/ai.md#what-fails-without-a-fallback) lists each.
-- A write visits everything, then throws one `AI_UNMAPPED` error that lists every item that failed, by path. A promise, or another answer, fails with `AI_INVALID`, and an exception of the fallback reaches the caller as it is.
+- `otherwise` is `"fail"` when leaving the item out changes what a model receives or what a client gets back, such as audio for Anthropic or OpenAI's `previous_response_id`, and `"drop"` for settings, hints, and details, such as `seed` or cache control. [The reference](../reference/ai.md#what-fails-without-a-fallback) lists each, and says where the fields of a `{ raw }` go.
+- A write visits everything, then throws one `AI_UNMAPPED` error that lists every item that failed, by path. A promise, or another answer, fails with `AI_INVALID`, and so does a `{ replace }` that isn't of the form, or a `{ raw }` for a field that isn't an object of fields. An exception of the fallback reaches the caller as it is.
+- In a stream, a part that a fallback gives comes whole, so it must hold its text or its input: the writer ignores the deltas of the part that it replaces.
 
 ## Trust
 
@@ -81,6 +82,15 @@ A writer passes an API's own extension fields to that API unchanged. A gateway t
 import { dropExtensions, readChatRequest } from "racku/ai";
 
 const form = dropExtensions(readChatRequest("anthropic.messages", body), (api, key) => key === "cache_control");
+```
+
+Some vendors of Chat Completions want fields back that they gave with a model's calls and its reasoning. Gemini refuses a call without its signature, which is in the call's `extra_content`, and OpenRouter wants a model's reasoning as the list `reasoning_details`. `dropExtensions()` takes both out of what a client sends back. So a gateway whose clients call tools through such a vendor keeps them, by their names:
+
+```ts
+const form = dropExtensions(
+  readChatRequest("openai.chat", body),
+  (api, key) => api === "openai.chat" && (key === "extra_content" || key === "reasoning_details"),
+);
 ```
 
 Vendor items, such as server tools, aren't extensions: filter them by their `api` and `value` as you filter the rest of a request. Fields of other APIs reach a writer only through its fallback, and merging them can't change a prototype.
@@ -170,6 +180,7 @@ for await (const event of events) collector.push(event); // or read the text, as
 - `sendChat` and `streamChat`, `sendGeneration`, `sendGenerationPoll`, and `sendGenerationCancel`, and `sendDecision` send the requests of the three forms. Each waits 600 000 ms at most, a stream for each of its chunks, and takes a `signal`.
 - A setting's `headers` and `body` go with every request, and a request adds its own over them, in its options: headers such as a gateway's own, and fields that merge into the vendor's body, such as OpenAI's `service_tier` and `prompt_cache_key`. `anthropic-version` in the headers says which version of Anthropic's API to write for.
 - A vendor's error is `AI_VENDOR`, and so is a vendor that can't be reached, of the type `server`, or that doesn't answer in time, of the type `timeout`. Nothing is retried: a retry, or a switch to another vendor, is a bounded loop of the caller's, on the error's type.
+- A vendor can also fail in the middle of an answer of status 200, as [Errors inside answers](../reference/ai.md#errors-inside-answers) says. `sendChat` fails with `AI_VENDOR` then too, also when a part of the answer came, and a stream gives an `error` event.
 - `aiDevice()` mounts the AI device, which makes these requests for other devices: it provides the connectors below and holds no setting, so each call carries its own. A caller keeps its setting in a client, which passes it with every call, and `use()` switches the vendor or the key from the next request on:
 
 ```ts
@@ -178,6 +189,19 @@ import { chatClient } from "racku/ai";
 const chat = chatClient(ctx.ports.ai, claude);
 const answer = await chat.complete(request);
 chat.use({ api: "openai.chat", key: process.env.OPENAI_API_KEY, model: "gpt-5" });
+```
+
+Many vendors serve OpenAI's Chat Completions, and the writer names a request's `maxOutputTokens` as OpenAI does, `max_completion_tokens`. The documentation of some, such as DeepSeek's and Z.ai's, knows only the older `max_tokens`. Give them that one in the setting's `body`, and leave `maxOutputTokens` out of their requests:
+
+```ts
+const deepSeek = {
+  api: "openai.chat",
+  url: "https://api.deepseek.com",
+  versionPrefix: false,
+  key: process.env.DEEPSEEK_API_KEY,
+  model: "deepseek-v4-pro",
+  body: { max_tokens: 1024 },
+} as const;
 ```
 
 ## Endpoints
@@ -208,7 +232,7 @@ const request = toRequest("https://api.openai.com", http, {
 
 ## The chat connector
 
-`AiChat`, `ai-chat/v1`, puts chat models behind a device, such as the AI device. Each call is `{ vendor, request }`, the setting of the vendor that its caller chose, and the request: `complete` answers with a `ChatResponse`, and `stream` with a byte stream of `chat.event` envelopes, whatever the request's `stream` says. `chatClient(port, vendor)` makes those calls for a caller, and its `stream` gives the form's events. A provider whose vendor fails throws `aiError(error)`; once `stream` has answered, a vendor's error is the stream's last event. A call that its caller cancels, or whose timeout passes, aborts `call.signal` at the provider, which passes it on to its request.
+`AiChat`, `ai-chat/v1`, puts chat models behind a device, such as the AI device. Each call is `{ vendor, request }`, the setting of the vendor that its caller chose, and the request: `complete` answers with a `ChatResponse`, and `stream` with a byte stream of `chat.event` envelopes, whatever the request's `stream` says. `chatClient(port, vendor)` makes those calls for a caller, and its `stream` gives the form's events. A provider whose vendor fails, also in the middle of an answer, throws `aiError(error)`; once `stream` has answered, a vendor's error is an `error` event, after which only an `end` can come. A call that its caller cancels, or whose timeout passes, aborts `call.signal` at the provider, which passes it on to its request.
 
 Models often take longer than the rack's default `callTimeout` of 30 s, so a chat client's calls wait 600 s by default. Another `timeout`, of the client or of a call, bounds the whole answer of `complete`. For `stream`, it bounds how long the vendor may be silent, and not how long the answer takes: with `chat.stream(request, { timeout: 10_000 })`, an answer may come for minutes, and a vendor that sends nothing for 10 s fails the stream with `RACK_TIMEOUT`.
 
@@ -418,7 +442,7 @@ if (result.status === "paused") {
 }
 ```
 
-- The model is a `ChatModel`, an object with `complete` and, optionally, `stream`. A chat client is one, with the setting of its vendor, and `model.use(setting)` switches the vendor of the agent's next turn; an app may also write its own, with `sendChat` and `streamChat`.
+- The model is a `ChatModel`, an object with `complete` and, optionally, `stream`. A chat client is one, with the setting of its vendor, and `model.use(setting)` switches the vendor of the agent's next turn, for which a conversation that goes on [needs its messages rewritten](#conversations); an app may also write its own, with `sendChat` and `streamChat`.
 - The model learns what a tool takes from the JSON Schema that the tool's `input` gives, through [Standard JSON Schema](https://standardschema.dev/json-schema). Zod's schemas give one from version 4.2, and Valibot's through `toStandardJsonSchema()` of `@valibot/to-json-schema`, a package of its own, which an app adds with `bun add @valibot/to-json-schema`. Where `input` gives none, a JSON Schema in `parameters` takes its place. Without either, the model is told only that the tool takes an object, and has to guess the rest.
 - A tool's errors, an unknown tool, and input that doesn't fit its schema answer the model with error results, and the run goes on. Only a model that keeps failing, a hook that fails, or a limit fails the run, with `failed` and a code.
 - `beforeModel`, `afterModel`, `beforeTool`, `afterTool`, `beforeStop`, `onEvent`, and `onCheckpoint` are the hooks; `beforeStop` can make the model go on with `{ continue }`, as a check of its work.
@@ -637,3 +661,22 @@ const { text } = await assistant.wait({ id }, { timeout: 600_000 });
 ```
 
 The host then keeps the conversation, in its `store` too. But it holds all of them in memory, and no more than `maxEnded` of those whose last turn has ended, 64 by default: beyond, the one that ended first gives way, and leaves the store as well. So give a host of conversations a `maxEnded` above their number, and a `maxRuns` above that of the turns under way, among which it counts those that wait for an approval.
+
+**Another model goes on with the conversation.** A model's reasoning, and the signatures of its calls, belong to the model that wrote them. An agent sends them back with each request, since many vendors want that. Another vendor of the same API, or another model there, can refuse them. So when the vendor or the model changes, rewrite the messages that you keep, once, between two turns:
+
+```ts
+import { type ChatMessage, type ChatPart, dropExtensions } from "racku/ai";
+
+/** The messages so far, without what only the model that wrote them can read. */
+function forAnotherModel(said: ChatMessage[], deepSeek = false): ChatMessage[] {
+  const empty: ChatPart = { type: "reasoning", api: "openai.chat", text: "" };
+  return dropExtensions({ messages: said }).messages.map((message) => {
+    const content: ChatPart[] = message.content.filter((part) => part.type !== "reasoning");
+    if (deepSeek && message.role === "assistant") content.unshift(empty);
+    return { ...message, content };
+  });
+}
+```
+
+- DeepSeek refuses a request with tools when an assistant message lacks `reasoning_content`, and takes an empty one. So `forAnotherModel(said, true)` puts an empty part first in each, also in a conversation that comes from another API.
+- Don't rewrite the messages in a hook such as `beforeModel`. It runs before every model call, so it would take the new model's reasoning away too.

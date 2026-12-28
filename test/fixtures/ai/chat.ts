@@ -172,7 +172,7 @@ export const anthropicStream = [
   sse("content_block_start", {
     type: "content_block_start",
     index: 0,
-    content_block: { type: "thinking", thinking: "" },
+    content_block: { type: "thinking", thinking: "", signature: "" },
   }),
   sse("content_block_delta", {
     type: "content_block_delta",

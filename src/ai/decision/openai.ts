@@ -9,8 +9,18 @@
  * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
  */
 import { readOpenAiError, writeOpenAiError } from "../chat/openai-errors.ts";
-import { check, extend, invalid, isRecord, keep, type VendorItem } from "../common.ts";
-import { Fields, jsonBody, required, settle, structure } from "../generation/shared.ts";
+import {
+  check,
+  extend,
+  invalid,
+  isRecord,
+  keep,
+  required,
+  settle,
+  settleItem,
+  type VendorItem,
+} from "../common.ts";
+import { Fields, jsonBody, structure } from "../generation/shared.ts";
 import type { AiHttpRequest } from "../http.ts";
 import {
   type DecisionAnswer,
@@ -40,7 +50,6 @@ import {
   mediaFromUrl,
   plainText,
   type Slot,
-  settleItem,
   urlOfMedia,
   vendor,
 } from "./shared.ts";

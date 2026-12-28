@@ -256,6 +256,7 @@ See [Testing a device](../guides/testing.md).
 | Items that `AI_UNMAPPED` lists | 100, and the number of the others | — |
 | Choices and parts of a chat stream | 128 choices, 4 096 parts each | `AI_LIMIT` at the event |
 | What a chat stream writer repeats, and `collectChat()` holds | `maxBytes`, 64 MiB | `AI_LIMIT` |
+| [A model's reasoning](ai.md#a-models-reasoning-in-chat-completions) that a reader holds of a stream of Chat Completions | 64 MiB | `AI_LIMIT` at the event |
 | A body that `fromRequest` and `fromResponse` read | `maxBytes`, 64 MiB | `AI_LIMIT` |
 | A request of the request functions | `timeout` 600 000 ms, to the end of the answer, or between a stream's chunks; `maxBytes` 64 MiB of an answer | `AI_VENDOR` of the type `timeout`; `AI_LIMIT` |
 | A request of the AI device | the timeout of its call; `maxBytes` 64 MiB of an answer | the call fails; `AI_LIMIT` |

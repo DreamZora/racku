@@ -37,6 +37,7 @@ import * as v from "valibot";
 import aiDeviceFile from "../src/ai/device.ts";
 import type { RackError } from "../src/errors.ts";
 import * as F from "./fixtures/ai/chat.ts";
+import { block, load } from "./fixtures/ai/guide.ts";
 import { errorOf, ROOT, useRacks, waitFor } from "./fixtures/app.ts";
 
 interface Received {
@@ -711,6 +712,28 @@ describe("the guide's vendors", () => {
       body: { model: "gpt-5", stream: true, prompt_cache_key: "session-1" },
     });
   });
+
+  // @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#documentation
+  test("a vendor that knows only max_tokens gets it from the body of its setting, for a request without maxOutputTokens", async () => {
+    const source = `import type { AiVendor } from "racku/ai";
+${block("const deepSeek =").code}
+const checked: AiVendor = deepSeek;
+export { checked as deepSeek };
+`;
+    const { deepSeek } = await load<{ deepSeek: AiVendor }>(source);
+    const vendor = { ...deepSeek, url: upstream.url.origin, key: "deepseek-key" };
+    const { maxOutputTokens, ...request } = chat();
+    await sendChat(vendor, request);
+    expect(last()).toMatchObject({
+      path: "/chat/completions",
+      headers: { authorization: "Bearer deepseek-key" },
+      body: { model: "deepseek-v4-pro", max_tokens: 1024 },
+    });
+    expect(last().body).not.toHaveProperty("max_completion_tokens");
+    // With it, the writer names it as OpenAI does.
+    await sendChat(vendor, { ...request, maxOutputTokens });
+    expect(last().body).toMatchObject({ max_tokens: 1024, max_completion_tokens: 64 });
+  }, 60_000);
 });
 
 // @doc docs/reference/limits.md#rackuai

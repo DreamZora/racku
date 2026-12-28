@@ -3,6 +3,7 @@
  * requests adds, and the request functions that send the forms to it and read its answers.
  *
  * @decision .agents/decisions/261203_231022-ai-vendors.md
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#errors-inside-answers
  */
 import * as v from "valibot";
 import { RackError } from "../errors.ts";
@@ -535,8 +536,9 @@ function chatRequestOf(
  * @param request The request, whose `stream` the function sets.
  * @param options The signal, the timeout, the bound of the answer, headers and fields that the
  *   request adds, and the writer's fallback.
- * @returns The response.
- * @throws RackError `AI_VENDOR` for the vendor's error, for a vendor that can't be reached, of the
+ * @returns The response, never one with an `error`.
+ * @throws RackError `AI_VENDOR` for the vendor's error, also for one inside an answer of status 200,
+ *   whether or not a part of the answer came with it, for a vendor that can't be reached, of the
  *   type `server`, and for one that doesn't answer in time, of the type `timeout`; `AI_INVALID`
  *   for a setting, a request, or options that don't fit, or an answer that isn't the API's;
  *   `AI_UNMAPPED` for items without an equivalent that fail; `AI_LIMIT` beyond `maxBytes`. An
@@ -555,7 +557,11 @@ export async function sendChat(
     const { response, host } = await exchange(setting, http, headers, wait);
     return await within(wait, host, async () => {
       if (response.status >= 400) throw await vendorError(api, response, maxBytes);
-      return readChatResponse(api, await jsonOf(response, maxBytes));
+      const answer = readChatResponse(api, await jsonOf(response, maxBytes));
+      // An answer that the vendor cut never passes for a whole one.
+      // @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#errors-inside-answers
+      if (answer.error !== undefined) throw aiError(answer.error);
+      return answer;
     });
   } finally {
     wait.end();
@@ -569,9 +575,10 @@ export async function sendChat(
  * @param request The request, whose `stream` the function sets.
  * @param options As {@link sendChat}'s; `timeout` bounds the wait for the answer's head and then
  *   for each chunk, while the stream's reader asks for more.
- * @returns The events of the chat form, those of the reader's end last. A vendor's error event is
- *   the last event; the stream fails with `AI_INVALID` when the bytes end before the closing
- *   event, and as {@link sendChat} says for the rest.
+ * @returns The events of the chat form, those of the reader's end last. An error inside an answer of
+ *   status 200 is an `error` event, after which only an `end` can come; the stream fails with
+ *   `AI_INVALID` when the bytes end before the closing event, and as {@link sendChat} says for the
+ *   rest.
  * @throws RackError As {@link sendChat}, for what goes wrong before the stream starts.
  * @decision .agents/decisions/261203_231022-ai-vendors.md#request-functions
  */

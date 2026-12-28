@@ -4,6 +4,7 @@
  *
  * @decision .agents/decisions/261128_013446-ai-chat-formats.md#apis-and-functions
  * @decision .agents/decisions/261203_194801-ai-endpoints.md#chat-requests-as-descriptions
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md
  */
 import {
   type AiError,
@@ -12,6 +13,7 @@ import {
   extend,
   invalid,
   isRecord,
+  type Unmapped,
   type VendorItem,
 } from "../common.ts";
 import type { AiHttpRequest } from "../http.ts";
@@ -33,7 +35,7 @@ import {
 } from "./form.ts";
 import * as chat from "./openai-chat.ts";
 import * as responses from "./openai-responses.ts";
-import { Budget, MAX_BYTES } from "./shared.ts";
+import { Budget, fillingEvents, laterUsage, MAX_BYTES } from "./shared.ts";
 
 interface StreamReaderLike {
   push(event: SseEvent): ChatStreamEvent[];
@@ -141,8 +143,10 @@ export function chatHttp(api: ChatApi, body: Record<string, unknown>): AiHttpReq
  *
  * @param api The API.
  * @param body The body, as JSON.
- * @returns The response.
- * @throws RackError `AI_INVALID` when the body isn't the structure of the API's responses.
+ * @returns The response. Where the vendor reports an error in it, it has the `error` beside what
+ *   came, and no choices where nothing did.
+ * @throws RackError `AI_INVALID` when the body has neither the structure of the API's responses nor
+ *   that of its errors.
  */
 export function readChatResponse(api: ChatApi, body: unknown): ChatResponse {
   return moduleOf(api).readResponse(body);
@@ -156,7 +160,8 @@ export function readChatResponse(api: ChatApi, body: unknown): ChatResponse {
  * @param options The fallback.
  * @returns The body, as JSON.
  * @throws RackError `AI_INVALID` when the response doesn't fit the form, `AI_UNMAPPED` for items
- *   without an equivalent that fail.
+ *   without an equivalent that fail. An `error` is one for Anthropic, and for Chat Completions
+ *   unless a vendor of that API reported it in the response.
  */
 export function writeChatResponse(
   api: ChatApi,
@@ -211,6 +216,9 @@ export interface ChatStreamReader {
    *
    * @param event The server-sent event.
    * @returns The events of the form that it yields.
+   * @throws RackError `AI_INVALID` for an event that isn't the API's, or that comes out of order;
+   *   `AI_LIMIT` beyond 128 choices, 4,096 parts of a choice, and, for Chat Completions, 64 MiB of a
+   *   model's reasoning.
    */
   push(event: SseEvent): ChatStreamEvent[];
   /**
@@ -294,9 +302,13 @@ export function convertChatStream(
 ): TransformStream<Uint8Array, Uint8Array> {
   const sse = new SseReader(options);
   const reader = readChatStream(from);
-  const writer = writeChatStream(to, options);
-  const encoder = new TextEncoder();
+  const { fallback } = options;
   let failed = false;
+  // The event of a failure is racku's own, about which the fallback isn't asked, so that no answer
+  // of it takes the event away.
+  const asked = fallback && ((item: Unmapped) => (failed ? undefined : fallback(item)));
+  const writer = writeChatStream(to, { ...options, fallback: asked });
+  const encoder = new TextEncoder();
   const fail = (controller: TransformStreamDefaultController<Uint8Array>, error: unknown) => {
     failed = true;
     const given =
@@ -344,6 +356,12 @@ export function convertChatStream(
       }
     },
   });
+}
+
+/** The size of a part, as the length of its JSON text, in which bytes count as a number. */
+function sizeOf(part: ChatPart): number {
+  return JSON.stringify(part, (_, value) => (value instanceof Uint8Array ? value.length : value))
+    .length;
 }
 
 /** Collects the events of a stream into the response they describe. */
@@ -408,18 +426,14 @@ export function collectChat(options: { maxBytes?: number } = {}): ChatCollector 
           if (event.id !== undefined) response.id = event.id;
           if (event.model !== undefined) response.model = event.model;
           if (event.created !== undefined) response.created = event.created;
-          if (event.usage !== undefined) response.usage = { ...response.usage, ...event.usage };
+          if (event.usage !== undefined) response.usage = laterUsage(response.usage, event.usage);
           merge("start", event.extensions);
           break;
         case "part": {
           const content = choiceAt(choice).content;
           if (event.index !== content.length)
             throw invalid(`the part ${event.index} began out of order`, { index: event.index });
-          budget.add(
-            JSON.stringify(event.part, (_, value) =>
-              value instanceof Uint8Array ? value.length : value,
-            ),
-          );
+          budget.count(sizeOf(event.part));
           content.push(structuredClone(event.part));
           break;
         }
@@ -452,11 +466,14 @@ export function collectChat(options: { maxBytes?: number } = {}): ChatCollector 
           part.citations.push(structuredClone(event.citation));
           break;
         }
-        case "part_end":
-          partAt(choice, event.index);
-          if (event.part !== undefined)
-            choiceAt(choice).content[event.index] = structuredClone(event.part);
+        case "part_end": {
+          const part = partAt(choice, event.index);
+          if (event.part === undefined) break;
+          // The whole part can hold what no event before it brought, such as encrypted reasoning.
+          budget.count(sizeOf(event.part) - sizeOf(part));
+          choiceAt(choice).content[event.index] = structuredClone(event.part);
           break;
+        }
         case "finish": {
           const target = choiceAt(choice);
           if (event.stopReason !== undefined) target.stopReason = event.stopReason;
@@ -465,7 +482,7 @@ export function collectChat(options: { maxBytes?: number } = {}): ChatCollector 
           break;
         }
         case "usage":
-          response.usage = { ...response.usage, ...event.usage };
+          response.usage = laterUsage(response.usage, event.usage);
           break;
         case "end":
           ended = true;
@@ -487,72 +504,92 @@ export function collectChat(options: { maxBytes?: number } = {}): ChatCollector 
   };
 }
 
-/** The empty part with which a part's stream begins, and the deltas that fill it. */
-function partEvents(part: ChatPart, index: number, choice: number): ChatStreamEvent[] {
-  const at = choice === 0 ? { index } : { choice, index };
-  const events: ChatStreamEvent[] = [];
-  const end = (whole?: ChatPart): ChatStreamEvent =>
-    whole === undefined ? { type: "part_end", ...at } : { type: "part_end", ...at, part: whole };
+const CHAT = "openai.chat";
+
+/** Extension fields without one of Chat Completions'. */
+function without(extensions: Extensions | undefined, field: string): { extensions?: Extensions } {
+  const { [CHAT]: { [field]: _, ...rest } = {}, ...others } = extensions ?? {};
+  const kept = Object.keys(rest).length === 0 ? others : { ...others, [CHAT]: rest };
+  return Object.keys(kept).length === 0 ? {} : { extensions: kept };
+}
+
+/** A part as its stream begins: empty, or whole where no delta fills it. */
+function emptied(part: ChatPart): ChatPart {
   switch (part.type) {
     case "text": {
-      const { citations, ...rest } = part;
-      events.push({ type: "part", ...at, part: { ...rest, text: "" } });
-      if (part.text !== "") events.push({ type: "delta", ...at, field: "text", text: part.text });
-      for (const citation of citations ?? []) events.push({ type: "citation", ...at, citation });
-      events.push(end());
-      return events;
+      const { citations: _, ...rest } = part;
+      return { ...rest, text: "" };
     }
     case "refusal":
-      events.push({ type: "part", ...at, part: { ...part, text: "" } });
-      if (part.text !== "") events.push({ type: "delta", ...at, field: "text", text: part.text });
-      events.push(end());
-      return events;
+      return { ...part, text: "" };
     case "tool_call":
-      events.push({ type: "part", ...at, part: { ...part, input: "" } });
-      if (part.input !== "")
-        events.push({ type: "delta", ...at, field: "input", text: part.input });
-      events.push(end());
-      return events;
+      return { ...part, input: "" };
     case "reasoning": {
-      const { text, summary, signature, ...rest } = part;
-      const begun: ChatPart = { ...rest };
-      if (text !== undefined) begun.text = "";
-      if (summary !== undefined) begun.summary = [];
-      events.push({ type: "part", ...at, part: begun });
-      for (const [i, entry] of (summary ?? []).entries()) {
-        events.push({ type: "delta", ...at, field: "summary", summary: i, text: entry });
-      }
-      if (text !== undefined && text !== "")
-        events.push({ type: "delta", ...at, field: "text", text });
-      if (signature !== undefined)
-        events.push({ type: "delta", ...at, field: "signature", text: signature });
-      events.push(end());
-      return events;
+      const { text, summary, signature: _, extensions, ...rest } = part;
+      return {
+        ...rest,
+        ...(text === undefined ? {} : { text: "" }),
+        ...(summary === undefined ? {} : { summary: [] }),
+        ...without(extensions, "reasoning_details"),
+      };
     }
     default:
-      events.push({ type: "part", ...at, part });
-      events.push(end(part));
-      return events;
+      return part;
   }
+}
+
+/**
+ * The events of a part: the empty one that begins it, the deltas that fill it, and its end.
+ *
+ * The list of a reasoning part of Chat Completions repeats its text, so that both go in one chunk,
+ * as in the stream of a vendor, and the end brings the part with the list whole.
+ *
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#reasoning-in-chat-completions
+ */
+function partEvents(part: ChatPart, index: number, choice: number): ChatStreamEvent[] {
+  const at = choice === 0 ? { index } : { choice, index };
+  const begun = emptied(part);
+  const filling = fillingEvents(part, at);
+  const list = part.type === "reasoning" ? part.extensions?.[CHAT]?.reasoning_details : undefined;
+  const pieces: { extensions?: Extensions } = {};
+  if (list !== undefined)
+    extend(pieces, CHAT, { choices: [{ delta: { reasoning_details: list } }] });
+  const text = filling.find((event) => event.type === "delta" && event.field === "text");
+  if (text !== undefined) Object.assign(text, pieces);
+  return [
+    { type: "part", ...at, part: begun, ...(text === undefined ? pieces : {}) },
+    ...filling,
+    { type: "part_end", ...at, ...(begun === part || list !== undefined ? { part } : {}) },
+  ];
 }
 
 /**
  * The events that describe a response, so that a response can answer a request that streams.
  *
+ * What a vendor reported of its failure is in the `error` event only, so that who reads the written
+ * stream finds the parts, and then the vendor's error: a choice that it cut has no `finish`, and a
+ * response that holds only an error, and names no model, has no `start`, which no writer could
+ * write.
+ *
  * @param response The response.
  * @returns Its events, from `start` to `end`, or to `error` for a response that failed.
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#errors-inside-answers
  */
 export function chatEvents(response: ChatResponse): ChatStreamEvent[] {
   const events: ChatStreamEvent[] = [];
+  const failed = response.error !== undefined;
   const start: ChatStreamEvent = { type: "start" };
   if (response.id !== undefined) start.id = response.id;
   if (response.model !== undefined) start.model = response.model;
   if (response.created !== undefined) start.created = response.created;
-  if (response.extensions !== undefined) start.extensions = response.extensions;
-  events.push(start);
+  if (failed && chat.reportsFailure(response.extensions?.[CHAT]))
+    Object.assign(start, without(response.extensions, "error"));
+  else if (response.extensions !== undefined) start.extensions = response.extensions;
+  if (!failed || response.model !== undefined || response.choices.length > 0) events.push(start);
   for (const [choice, value] of response.choices.entries()) {
     for (const [index, part] of value.content.entries())
       events.push(...partEvents(part, index, choice));
+    if (failed && chat.reportsFailure(value.extensions?.[CHAT])) continue;
     const finish: ChatStreamEvent = { type: "finish", ...(choice === 0 ? {} : { choice }) };
     if (value.stopReason !== undefined) finish.stopReason = value.stopReason;
     if (value.stopSequence !== undefined) finish.stopSequence = value.stopSequence;

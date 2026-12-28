@@ -3,6 +3,8 @@
  * errors, both ways.
  *
  * @decision .agents/decisions/261128_013446-ai-chat-formats.md#openai-responses
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#errors-inside-answers
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#closing-marks
  */
 import {
   type AiError,
@@ -13,55 +15,69 @@ import {
   isRecord,
   keep,
   type Media,
+  mapValue,
   mergeInto,
   Output,
+  puts,
+  required,
+  settle,
+  table,
   toDataUrl,
   type VendorItem,
 } from "../common.ts";
 import type { SseEvent } from "../sse.ts";
-import type {
-  ChatCitation,
-  ChatFilePart,
-  ChatImagePart,
-  ChatMessage,
-  ChatPart,
-  ChatReasoningPart,
-  ChatRequest,
-  ChatResponse,
-  ChatStopReason,
-  ChatStreamEvent,
-  ChatTextPart,
-  ChatTool,
-  ChatToolCallPart,
-  ChatToolResultPart,
-  ChatUsage,
-  ChatWriteOptions,
+import {
+  type ChatCitation,
+  ChatCitationSchema,
+  type ChatFilePart,
+  type ChatImagePart,
+  type ChatMessage,
+  ChatMessageItemSchema,
+  type ChatPart,
+  type ChatReasoningPart,
+  type ChatRefusalPart,
+  type ChatRequest,
+  type ChatResponse,
+  type ChatStopReason,
+  ChatStopReasonSchema,
+  type ChatStreamEvent,
+  ChatStreamEventSchema,
+  type ChatTextPart,
+  type ChatTool,
+  type ChatToolCallPart,
+  type ChatToolResultPart,
+  ChatToolSchema,
+  type ChatUsage,
+  type ChatWriteOptions,
 } from "./form.ts";
 import { SIBLING_FIELDS } from "./openai-chat.ts";
 import { readOpenAiError, writeOpenAiError } from "./openai-errors.ts";
 import {
   Budget,
   checkPlace,
+  effortOf,
   eventData,
+  FOREIGN_FAILS,
+  fill,
+  isDone,
   json,
+  laterUsage,
   MAX_BYTES,
   newId,
+  noPlace,
+  type PlacedPart,
+  placed,
   Source,
+  standIn,
+  standInPart,
   structure,
+  unplaced,
+  urlType,
 } from "./shared.ts";
 
 const API = "openai.responses";
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
-const FOREIGN_FAILS: Record<string, (key: string, value: unknown) => boolean> = {
-  "anthropic.messages": (key) => ["mcp_servers", "container", "thread"].includes(key),
-  "openai.chat": (key, value) =>
-    (key === "n" && value !== 1) ||
-    (key === "modalities" &&
-      !(Array.isArray(value) && value.length === 1 && value[0] === "text")) ||
-    key === "audio" ||
-    key === "web_search_options",
-};
 const SIBLINGS = { "openai.chat": SIBLING_FIELDS };
 
 /** The fields of the Response object that repeat its request, with the values of a request that set none. */
@@ -568,15 +584,19 @@ function readOutputItems(items: unknown[]): ChatPart[] {
   return parts;
 }
 
+/** Gives an error that names no type the one of its code, by which a caller knows to try again. */
+function addType(error: AiError): void {
+  if (error.type !== undefined) return;
+  if (error.code === "server_error") error.type = "server";
+  else if (error.code === "rate_limit_exceeded") error.type = "rate_limit";
+}
+
 function readResponseError(value: Record<string, unknown>): AiError {
   const source = new Source(value, "error");
   const error: AiError = { message: source.string("message") ?? "" };
   const code = source.string("code");
-  if (code !== undefined) {
-    error.code = code;
-    if (code === "server_error") error.type = "server";
-    else if (code === "rate_limit_exceeded") error.type = "rate_limit";
-  }
+  if (code !== undefined) error.code = code;
+  addType(error);
   const param = source.string("param");
   if (param !== undefined) error.param = param;
   else source.isNull("param");
@@ -586,7 +606,7 @@ function readResponseError(value: Record<string, unknown>): AiError {
 
 function writeResponseError(error: AiError): Record<string, unknown> {
   const written: Record<string, unknown> = {
-    code: error.code ?? "server_error",
+    code: error.code ?? (error.type === "rate_limit" ? "rate_limit_exceeded" : "server_error"),
     message: error.message,
   };
   if (error.param !== undefined) written.param = error.param;
@@ -631,13 +651,16 @@ function stopOf(
 export function readResponse(body: unknown): ChatResponse {
   const object = structure(body, "body");
   const source = new Source(object, "body");
+  // A gateway's failed response can lack its output.
+  // @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#errors-inside-answers
   const output = source.list("output");
-  if (output === undefined) throw invalid("body.output isn't a list", { path: "output" });
+  if (output === undefined && !isRecord(object.error))
+    throw invalid("body.output isn't a list", { path: "output" });
   source.take("output");
   if (object.object === "response") source.take("object");
-  const content = readOutputItems(output);
+  const content = readOutputItems(output ?? []);
   const choice: ChatResponse["choices"][number] = { content };
-  const response: ChatResponse = { choices: [choice] };
+  const response: ChatResponse = { choices: output === undefined ? [] : [choice] };
   const id = source.string("id");
   if (id !== undefined) response.id = id;
   const model = source.string("model");
@@ -667,65 +690,67 @@ export function readResponse(body: unknown): ChatResponse {
 
 // --- Writing ----------------------------------------------------------------------------------
 
+/** A part of a message item, as the form has it and as the item does. */
+interface MessagePart {
+  part: ChatTextPart | ChatRefusalPart;
+  written: Record<string, unknown>;
+}
+
 class Writer {
   constructor(readonly out: Output) {}
 
+  /** Writes a form object's extension fields; `foreign` as {@link Output.extensions} has it. */
   ext(
     extensions: Extensions | undefined,
     path: string,
     target: Record<string, unknown>,
-    skip: readonly string[] = [],
+    foreign = false,
   ): void {
-    let given = extensions;
-    if (skip.length > 0 && extensions?.[API] !== undefined) {
-      const { ...fields } = extensions[API];
-      for (const key of skip) delete fields[key];
-      given = { ...extensions, [API]: fields };
-    }
-    this.out.extensions(given, path, target, { fail: FOREIGN_FAILS, siblings: SIBLINGS });
+    this.out.extensions(extensions, path, target, {
+      fail: FOREIGN_FAILS,
+      siblings: SIBLINGS,
+      foreign,
+    });
   }
 
-  item(
-    value: unknown,
+  /** Writes the extension fields of a text or a refusal, whose `item` belongs to its message. */
+  contentExt(
+    part: ChatTextPart | ChatRefusalPart,
     path: string,
-    otherwise: "drop" | "fail",
-    rewrite: (replacement: ChatPart) => unknown[],
-  ): unknown[] {
-    const outcome = this.out.unmapped("item", path, value, otherwise);
-    if ("raw" in outcome) return [outcome.raw];
-    if ("replace" in outcome)
-      return this.out.replacement(() => rewrite(outcome.replace as ChatPart));
-    return [];
+    target: Record<string, unknown>,
+  ): void {
+    const { item: _, ...fields } = own(part.extensions);
+    this.ext({ ...part.extensions, [API]: fields }, path, target);
   }
 
-  annotations(citations: readonly ChatCitation[] | undefined, path: string): unknown[] {
-    const result: unknown[] = [];
-    for (const [i, citation] of (citations ?? []).entries()) {
-      const at = `${path}.citations[${i}]`;
-      if (citation.type === "url") {
-        const written: Record<string, unknown> = {
-          type: "url_citation",
-          url: citation.url,
-          title: citation.title ?? "",
-        };
-        written.start_index = citation.start ?? 0;
-        written.end_index = citation.end ?? 0;
-        this.ext(citation.extensions, at, written);
-        result.push(written);
-      } else if (citation.type === "vendor" && citation.api === API) result.push(citation.value);
-      else result.push(...this.item(citation, at, "drop", () => []));
+  /** A citation as an annotation, or `undefined` for one that is left out. */
+  annotation(citation: ChatCitation, path: string): unknown {
+    if (citation.type === "vendor" && citation.api === API) return citation.value;
+    if (citation.type !== "url") {
+      return standIn(this.out, path, citation, "drop", ChatCitationSchema, (given) =>
+        this.annotation(given, path),
+      );
     }
-    return result;
+    const written: Record<string, unknown> = {
+      type: "url_citation",
+      url: citation.url,
+      title: citation.title ?? "",
+      start_index: citation.start ?? 0,
+      end_index: citation.end ?? 0,
+    };
+    if (citation.citedText !== undefined)
+      settle(this.out, `${path}.citedText`, citation.citedText, "drop", written);
+    this.ext(citation.extensions, path, written);
+    return written;
   }
 
   /** An input content part of a user, system, or developer message, or of a call's output. */
   input(part: ChatPart, path: string, role: string): unknown[] {
-    const again = (replacement: ChatPart) => this.input(replacement, path, role);
     switch (part.type) {
       case "text": {
         const written: Record<string, unknown> = { type: "input_text", text: part.text };
         if (part.citations !== undefined)
-          this.out.unmapped("field", `${path}.citations`, part.citations, "drop");
+          settle(this.out, `${path}.citations`, part.citations, "drop", written);
         this.ext(part.extensions, path, written);
         return [written];
       }
@@ -741,6 +766,7 @@ class Writer {
           written.image_url = toDataUrl(source.mediaType, source.data);
         else if (source.type === "file" && source.vendor === "openai") written.file_id = source.id;
         else break;
+        urlType(this.out, source, path, written);
         this.ext(part.extensions, path, written);
         return [written];
       }
@@ -753,114 +779,114 @@ class Writer {
           written.file_data = toDataUrl(source.mediaType, source.data);
         else if (source.type === "file" && source.vendor === "openai") written.file_id = source.id;
         else break;
+        urlType(this.out, source, path, written);
         if (part.filename !== undefined) written.filename = part.filename;
         if (part.title !== undefined)
-          this.out.unmapped("field", `${path}.title`, part.title, "drop");
+          settle(this.out, `${path}.title`, part.title, "drop", written);
         this.ext(part.extensions, path, written);
         return [written];
       }
       case "vendor":
         if (part.api === API) return [part.value];
         break;
-      case "reasoning":
-        return this.item(part, path, "drop", again);
       default:
         break;
     }
-    return this.item(part, path, "fail", again);
+    return standInPart(this.out, path, part, (given) => this.input(given, path, role)) ?? [];
   }
 
-  content(parts: readonly ChatPart[], path: string, role: string): unknown {
-    const only = parts[0];
-    if (parts.length === 1 && only?.type === "text" && only.citations === undefined) {
+  content(parts: readonly PlacedPart[], role: string): unknown {
+    const [only] = parts;
+    if (parts.length === 1 && only?.part.type === "text" && only.part.citations === undefined) {
       // One text part is a string, unless fields of the API remain once the fallback has seen the others.
+      const { text, extensions } = only.part;
       const fields: Record<string, unknown> = {};
-      this.ext(only.extensions, `${path}[0]`, fields);
-      if (Object.keys(fields).length === 0) return only.text;
-      return [{ type: "input_text", text: only.text, ...fields }];
+      this.ext(extensions, only.path, fields);
+      if (Object.keys(fields).length === 0) return text;
+      return [{ type: "input_text", text, ...fields }];
     }
-    return parts.flatMap((part, i) => this.input(part, `${path}[${i}]`, role));
+    return parts.flatMap(({ part, path }) => this.input(part, path, role));
   }
 
   /**
    * The items of an assistant message: message items for its text, and an item per call or
    * reasoning. Items of a response's output take the full form of message items, with an id.
    */
-  assistant(
-    parts: readonly ChatPart[],
-    path: string,
-    messageExtensions?: Extensions,
-    output = false,
-  ): unknown[] {
+  assistant(parts: readonly ChatPart[], path: string, output = false): unknown[] {
     const items: unknown[] = [];
-    let group: { part: ChatTextPart | Extract<ChatPart, { type: "refusal" }>; path: string }[] = [];
+    let group: MessagePart[] = [];
     let groupId: unknown;
     const flush = () => {
       if (group.length === 0) return;
       items.push(this.messageItem(group, output));
       group = [];
     };
-    for (const [i, part] of parts.entries()) {
-      const at = `${path}[${i}]`;
+    /** Adds a part, and says so; what is left out returns `undefined`. */
+    const add = (part: ChatPart, at: string): true | undefined => {
       if (part.type === "text" || part.type === "refusal") {
         const item = own(part.extensions).item;
         const id = isRecord(item) ? item.id : undefined;
         if (group.length > 0 && id !== groupId) flush();
         groupId = id;
-        group.push({ part, path: at });
-        continue;
+        group.push({ part, written: this.messagePart(part, at) });
+        return true;
+      }
+      let item: unknown;
+      if (part.type === "tool_call") item = this.call(part, at);
+      else if (part.type === "reasoning" && part.api === API) item = this.reasoning(part, at);
+      else if (part.type === "vendor" && part.api === API) item = part.value;
+      else {
+        // A text that a fallback gives belongs to the message before it.
+        const added = standInPart(this.out, at, part, (given) => add(given, at));
+        if (added === undefined) flush();
+        return added;
       }
       flush();
-      if (part.type === "tool_call") items.push(this.call(part, at));
-      else if (part.type === "reasoning" && part.api === API) items.push(this.reasoning(part, at));
-      else if (part.type === "vendor" && part.api === API) items.push(part.value);
-      else
-        items.push(
-          ...this.item(part, at, part.type === "reasoning" ? "drop" : "fail", (replacement) =>
-            this.assistant([replacement], at, undefined, output),
-          ),
-        );
-    }
+      items.push(item);
+      return true;
+    };
+    for (const [i, part] of parts.entries()) add(part, `${path}[${i}]`);
     flush();
-    if (messageExtensions !== undefined) this.ext(messageExtensions, path, {});
     return items;
   }
 
-  messageItem(
-    group: { part: ChatTextPart | Extract<ChatPart, { type: "refusal" }>; path: string }[],
-    output: boolean,
-  ): Record<string, unknown> {
-    const first = group[0] as (typeof group)[number];
+  /** A text or a refusal as the content of a message item. */
+  messagePart(part: ChatTextPart | ChatRefusalPart, path: string): Record<string, unknown> {
+    const written: Record<string, unknown> =
+      part.type === "text"
+        ? {
+            type: "output_text",
+            text: part.text,
+            annotations: (part.citations ?? [])
+              .map((citation, i) => this.annotation(citation, `${path}.citations[${i}]`))
+              .filter((annotation) => annotation !== undefined),
+          }
+        : { type: "refusal", refusal: part.text };
+    this.contentExt(part, path, written);
+    return written;
+  }
+
+  messageItem(group: MessagePart[], output: boolean): Record<string, unknown> {
+    const first = group[0] as MessagePart;
     const item = own(first.part.extensions).item;
     const fields = isRecord(item) ? item : {};
-    const plain = group.every(
-      ({ part }) =>
-        part.type === "text" &&
-        part.citations === undefined &&
-        Object.keys(own(part.extensions)).every((key) => key === "item"),
-    );
-    if (fields.id === undefined && plain && !output) {
-      const written: Record<string, unknown> = {
-        role: "assistant",
-        content: group.map(({ part }) => part.text).join(""),
-      };
-      mergeInto(written, fields);
-      for (const { part, path } of group) this.ext(part.extensions, path, {}, ["item"]);
-      return written;
-    }
-    const content = group.map(({ part, path }) => {
-      const written: Record<string, unknown> =
-        part.type === "text"
-          ? {
-              type: "output_text",
-              text: part.text,
-              annotations: this.annotations(part.citations, path),
-            }
-          : { type: "refusal", refusal: part.text };
-      this.ext(part.extensions, path, written, ["item"]);
-      return written;
-    });
-    const written: Record<string, unknown> = { type: "message", role: "assistant", content };
+    // Texts are a string, unless a field of one of them remains.
+    const plain =
+      !output &&
+      fields.id === undefined &&
+      group.every(({ part, written: { type, annotations, ...others } }) => {
+        return (
+          part.type === "text" &&
+          part.citations === undefined &&
+          type === "output_text" &&
+          Array.isArray(annotations) &&
+          annotations.length === 0 &&
+          Object.keys(others).length === 1
+        );
+      });
+    const written: Record<string, unknown> = plain
+      ? { role: "assistant", content: group.map((part) => part.written.text).join("") }
+      : { type: "message", role: "assistant", content: group.map((part) => part.written) };
     mergeInto(written, fields);
     return written;
   }
@@ -881,45 +907,41 @@ class Writer {
     };
     if (part.text !== undefined) written.content = [{ type: "reasoning_text", text: part.text }];
     if (part.encrypted !== undefined) written.encrypted_content = part.encrypted;
-    if (part.signature !== undefined)
-      this.out.unmapped("field", `${path}.signature`, part.signature, "drop");
+    unplaced(this.out, part, path, written, "signature");
     this.ext(part.extensions, path, written);
     return written;
   }
 
-  output(part: ChatToolResultPart, path: string): Record<string, unknown> {
+  /** The output of a call, of a freeform tool or of a function. */
+  output(part: ChatToolResultPart, path: string, freeform: boolean): Record<string, unknown> {
     const written: Record<string, unknown> = {
-      type: "function_call_output",
+      type: freeform ? "custom_tool_call_output" : "function_call_output",
       call_id: part.id,
-      output: this.content(part.content, `${path}.content`, "user"),
+      output: this.content(placed(part.content, `${path}.content`), "user"),
     };
-    if (part.error !== undefined) this.out.unmapped("field", `${path}.error`, part.error, "drop");
+    if (part.error !== undefined) settle(this.out, `${path}.error`, part.error, "drop", written);
     this.ext(part.extensions, path, written);
     return written;
   }
 
-  tool(tool: ChatTool, path: string): unknown[] {
+  tool(tool: ChatTool, path: string): unknown {
     if (tool.type === "function") {
       const written: Record<string, unknown> = { type: "function", name: tool.name };
       if (tool.description !== undefined) written.description = tool.description;
       if (tool.parameters !== undefined) written.parameters = tool.parameters;
       if (tool.strict !== undefined) written.strict = tool.strict;
       this.ext(tool.extensions, path, written);
-      return [written];
+      return written;
     }
     if (tool.type === "freeform") {
       const written: Record<string, unknown> = { type: "custom", name: tool.name };
       if (tool.description !== undefined) written.description = tool.description;
       if (tool.format !== undefined) written.format = tool.format;
       this.ext(tool.extensions, path, written);
-      return [written];
+      return written;
     }
-    if (tool.type === "vendor" && tool.api === API) return [tool.value];
-    const outcome = this.out.unmapped("item", path, tool, "fail");
-    if ("raw" in outcome) return [outcome.raw];
-    if ("replace" in outcome)
-      return this.out.replacement(() => this.tool(outcome.replace as ChatTool, path));
-    return [];
+    if (tool.type === "vendor" && tool.api === API) return tool.value;
+    return standIn(this.out, path, tool, "fail", ChatToolSchema, (given) => this.tool(given, path));
   }
 }
 
@@ -938,62 +960,81 @@ export function writeRequest(
   const out = new Output(API, options);
   const writer = new Writer(out);
   const body: Record<string, unknown> = {};
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
   if (request.model !== undefined) body.model = request.model;
+  // A prompt that the vendor stores names a model of its own.
+  else if (!isRecord(own(request.extensions).prompt))
+    required(out, "model", given, puts(body, "model", "string"));
   if (request.system !== undefined && request.system.length > 0) {
     const texts: string[] = [];
-    for (const [i, part] of request.system.entries()) {
-      const path = `system[${i}]`;
+    const add = (part: ChatPart, path: string): void => {
       if (part.type === "text") {
         texts.push(part.text);
-        if (part.extensions !== undefined) writer.ext(part.extensions, path, {});
-      } else {
-        writer.item(part, path, "fail", (replacement) => {
-          if (replacement.type === "text") texts.push(replacement.text);
-          return [];
-        });
-      }
-    }
+        if (part.citations !== undefined)
+          settle(out, `${path}.citations`, part.citations, "drop", given);
+        writer.ext(part.extensions, path, given, true);
+      } else if (part.type === "vendor" && part.api === API && typeof part.value === "string")
+        texts.push(part.value);
+      else standInPart(out, path, part, (item) => add(item, path));
+    };
+    for (const [i, part] of request.system.entries()) add(part, `system[${i}]`);
     body.instructions = texts.join("\n\n");
   }
   const input: unknown[] = [];
-  for (const [i, message] of request.messages.entries()) {
-    const path = `messages[${i}]`;
+  /** The ids of the calls of freeform tools, whose outputs are items of a type of their own. */
+  const freeform = new Set<unknown>();
+  const add = (...items: unknown[]): void => {
+    for (const item of items) {
+      input.push(item);
+      // The calls as they are written count, since a fallback or a vendor item can have given one.
+      if (!isRecord(item)) continue;
+      if (item.type === "custom_tool_call") freeform.add(item.call_id);
+      else if (item.type === "function_call") freeform.delete(item.call_id);
+    }
+  };
+  const write = (message: ChatMessage | VendorItem, path: string): void => {
     if (!("role" in message)) {
-      if (message.type === "vendor" && message.api === API) input.push(message.value);
-      else input.push(...writer.item(message, path, "fail", () => []));
-      continue;
+      if (message.type === "vendor" && message.api === API) add(message.value);
+      else standIn(out, path, message, "fail", ChatMessageItemSchema, (item) => write(item, path));
+      return;
     }
     if (message.role === "assistant") {
-      input.push(...writer.assistant(message.content, `${path}.content`, message.extensions));
-      continue;
+      add(...writer.assistant(message.content, `${path}.content`));
+      // Its items are the parts', and none is the message.
+      writer.ext(message.extensions, path, given, true);
+      return;
     }
-    let group: { part: ChatPart; index: number }[] = [];
+    let group: PlacedPart[] = [];
+    let written = false;
     const flush = () => {
       if (group.length === 0) return;
-      const parts = group.map(({ part }) => part);
+      written = true;
       const fields = own(message.extensions);
       const full = fields.type === "message" || fields.id !== undefined;
-      const written: Record<string, unknown> = full
+      const item: Record<string, unknown> = full
         ? {
             type: "message",
             role: message.role,
-            content: parts.flatMap((part, j) =>
-              writer.input(part, `${path}.content[${group[j]?.index}]`, message.role),
-            ),
+            content: group.flatMap(({ part, path }) => writer.input(part, path, message.role)),
           }
-        : { role: message.role, content: writer.content(parts, `${path}.content`, message.role) };
-      writer.ext(message.extensions, path, written);
-      input.push(written);
+        : { role: message.role, content: writer.content(group, message.role) };
+      writer.ext(message.extensions, path, item);
+      input.push(item);
       group = [];
     };
-    for (const [j, part] of message.content.entries()) {
+    for (const placedPart of placed(message.content, `${path}.content`)) {
+      const { part, path: at } = placedPart;
       if (part.type === "tool_result" && message.role === "user") {
         flush();
-        input.push(writer.output(part, `${path}.content[${j}]`));
-      } else group.push({ part, index: j });
+        input.push(writer.output(part, at, freeform.has(part.id)));
+      } else group.push(placedPart);
     }
     flush();
-  }
+    // A message of results only is no item of its own, but one for each.
+    if (!written) writer.ext(message.extensions, path, given, true);
+  };
+  for (const [i, message] of request.messages.entries()) write(message, `messages[${i}]`);
   if (
     input.length === 1 &&
     isRecord(input[0]) &&
@@ -1006,22 +1047,19 @@ export function writeRequest(
   if (request.stream !== undefined) body.stream = request.stream;
   if (request.temperature !== undefined) body.temperature = request.temperature;
   if (request.topP !== undefined) body.top_p = request.topP;
-  if (request.topK !== undefined) out.unmapped("field", "topK", request.topK, "drop");
+  if (request.topK !== undefined) settle(out, "topK", request.topK, "drop", given);
   if (request.maxOutputTokens !== undefined) body.max_output_tokens = request.maxOutputTokens;
-  if (request.stop !== undefined) {
-    const outcome = out.unmapped("field", "stop", request.stop, "fail");
-    if ("raw" in outcome && isRecord(outcome.raw)) mergeInto(body, outcome.raw);
-  }
+  if (request.stop !== undefined) settle(out, "stop", request.stop, "fail", given);
   if (request.parallelToolCalls !== undefined) body.parallel_tool_calls = request.parallelToolCalls;
   const reasoning = request.reasoning;
   if (reasoning !== undefined) {
     const written: Record<string, unknown> = {};
-    if (reasoning.effort !== undefined) written.effort = reasoning.effort;
-    else if (reasoning.enabled === false) written.effort = "none";
+    const effort = effortOf(out, reasoning, given);
+    if (effort !== undefined) written.effort = effort;
     if (reasoning.summary !== undefined && reasoning.summary !== "none")
       written.summary = reasoning.summary;
     if (reasoning.budgetTokens !== undefined)
-      out.unmapped("field", "reasoning.budgetTokens", reasoning.budgetTokens, "drop");
+      settle(out, "reasoning.budgetTokens", reasoning.budgetTokens, "drop", given);
     if (Object.keys(written).length > 0) body.reasoning = written;
   }
   const output = request.output;
@@ -1044,23 +1082,23 @@ export function writeRequest(
     body.text = text;
   }
   if (request.userId !== undefined) body.safety_identifier = request.userId;
-  if (request.tools !== undefined)
-    body.tools = request.tools.flatMap((tool, i) => writer.tool(tool, `tools[${i}]`));
+  const tools = request.tools
+    ?.map((tool, i) => writer.tool(tool, `tools[${i}]`))
+    .filter((tool) => tool !== undefined);
+  if (tools !== undefined) body.tools = tools;
   if (request.toolChoice !== undefined) {
     const choice = request.toolChoice;
     if (choice.type === "tool") {
-      const freeform =
-        request.tools?.some((tool) => tool.type === "freeform" && tool.name === choice.name) ===
-        true;
+      // The tools as they are written count, since a fallback can have given the one chosen.
+      const freeform = tools?.some(
+        (tool) => isRecord(tool) && tool.type === "custom" && tool.name === choice.name,
+      );
       body.tool_choice = { type: freeform ? "custom" : "function", name: choice.name };
     } else body.tool_choice = choice.type;
-    if (choice.extensions !== undefined)
-      writer.ext(
-        choice.extensions,
-        "toolChoice",
-        isRecord(body.tool_choice) ? body.tool_choice : {},
-      );
+    if (isRecord(body.tool_choice)) writer.ext(choice.extensions, "toolChoice", body.tool_choice);
+    else writer.ext(choice.extensions, "toolChoice", given, true);
   }
+  mergeInto(body, given);
   writer.ext(request.extensions, "", body);
   out.finish();
   return body;
@@ -1081,6 +1119,51 @@ function writeUsage(usage: ChatUsage, out: Output, path: string): Record<string,
   };
   out.extensions(usage.extensions, path, written, { siblings: { "openai.chat": [] } });
   return written;
+}
+
+/** The prefix of the ids of each type of item that the writer gives one. */
+const ITEM_IDS: Readonly<Record<string, string>> = table({
+  message: "msg_",
+  function_call: "fc_",
+  custom_tool_call: "fc_",
+  reasoning: "rs_",
+});
+
+/** An item of a response's output with an id, which a vendor's item of the form can lack. */
+function identified(item: unknown): unknown {
+  if (!isRecord(item) || item.id !== undefined) return item;
+  const prefix = ITEM_IDS[String(item.type)];
+  if (prefix === undefined) return item;
+  return {
+    ...item,
+    id: newId(prefix),
+    ...(item.type === "reasoning" ? {} : { status: item.status ?? "completed" }),
+  };
+}
+
+/**
+ * The stop reason that a response says with its status, which has no equivalent for a pause.
+ *
+ * @param reason The form's stop reason.
+ * @param out The write.
+ * @param path Its place.
+ * @param target The response being written.
+ * @returns The reason, or what a fallback gives in its place; `undefined` for none.
+ */
+function stopReasonOf(
+  reason: ChatStopReason,
+  out: Output,
+  path: string,
+  target: Record<string, unknown>,
+): ChatStopReason | undefined {
+  let stop: ChatStopReason | undefined;
+  const write = (value: ChatStopReason): boolean => {
+    if (value === "pause") return false;
+    stop = value;
+    return true;
+  };
+  mapValue(out, path, reason, "fail", target, write, ChatStopReasonSchema);
+  return stop;
 }
 
 function responseObject(fields: {
@@ -1123,44 +1206,36 @@ export function writeResponse(
   const out = new Output(API, options);
   const writer = new Writer(out);
   const choice = response.choices[0];
-  if (response.model === undefined) out.unmapped("required", "model", undefined, "fail");
-  if (choice?.stopReason === "pause")
-    out.unmapped("field", "choices[0].stopReason", "pause", "fail");
-  const { status, incomplete } = statusOf(choice?.stopReason, response.error);
+  const given: Record<string, unknown> = {};
+  // An answer that is only its vendor's error names no model.
+  if (response.model === undefined && (choice !== undefined || response.error === undefined))
+    required(out, "model", given, puts(given, "model", "string"));
+  const stop =
+    choice?.stopReason === undefined
+      ? undefined
+      : stopReasonOf(choice.stopReason, out, "choices[0].stopReason", given);
+  const { status, incomplete } = statusOf(stop, response.error);
   const items =
     choice === undefined
       ? []
-      : writer.assistant(choice.content, "choices[0].content", undefined, true);
-  for (const item of items) {
-    if (isRecord(item) && item.type === "message" && item.id === undefined) {
-      item.id = newId("msg_");
-      item.status ??= "completed";
-    }
-    if (
-      isRecord(item) &&
-      (item.type === "function_call" || item.type === "custom_tool_call") &&
-      item.id === undefined
-    ) {
-      item.id = newId("fc_");
-      item.status ??= "completed";
-    }
-    if (isRecord(item) && item.type === "reasoning" && item.id === undefined)
-      item.id = newId("rs_");
-  }
+      : writer.assistant(choice.content, "choices[0].content", true).map(identified);
   for (const [i, extra] of response.choices.slice(1).entries())
-    out.unmapped("item", `choices[${i + 1}]`, extra, "fail");
+    noPlace(out, `choices[${i + 1}]`, extra);
+  const error = response.error === undefined ? null : writeResponseError(response.error);
+  if (error !== null) out.extensions(response.error?.extensions, "error", error, { foreign: true });
   const body = responseObject({
     id: response.id ?? newId("resp_"),
     created: response.created ?? Math.floor(Date.now() / 1000),
     model: response.model,
     status,
-    error: response.error === undefined ? null : writeResponseError(response.error),
+    error,
     incomplete,
     output: items,
     usage: response.usage === undefined ? null : writeUsage(response.usage, out, "usage"),
   });
   if (choice?.stopSequence !== undefined)
-    out.unmapped("field", "choices[0].stopSequence", choice.stopSequence, "drop");
+    settle(out, "choices[0].stopSequence", choice.stopSequence, "drop", given);
+  mergeInto(body, given);
   if (choice !== undefined) writer.ext(choice.extensions, "choices[0]", body);
   writer.ext(response.extensions, "", body);
   out.finish();
@@ -1199,6 +1274,18 @@ interface ReadItem {
   item: Record<string, unknown>;
 }
 
+/** The `start` event of a response, with the fields that every one has. */
+function readStart(response: Source): Extract<ChatStreamEvent, { type: "start" }> {
+  const start: Extract<ChatStreamEvent, { type: "start" }> = { type: "start" };
+  const id = response.string("id");
+  if (id !== undefined) start.id = id;
+  const model = response.string("model");
+  if (model !== undefined) start.model = model;
+  const created = response.number("created_at");
+  if (created !== undefined) start.created = created;
+  return start;
+}
+
 const DROPPED_EVENTS = new Set([
   "response.in_progress",
   "response.output_text.done",
@@ -1211,6 +1298,8 @@ const DROPPED_EVENTS = new Set([
   "response.reasoning_summary_text.done",
   "response.reasoning_text.done",
 ]);
+
+const CLOSING_EVENTS = new Set(["response.completed", "response.incomplete", "response.failed"]);
 
 /** Reads the events of a stream of OpenAI's Responses API. */
 export class StreamReader {
@@ -1227,6 +1316,8 @@ export class StreamReader {
    * @throws RackError `AI_INVALID` for events that aren't JSON, or that come out of order.
    */
   push(event: SseEvent): ChatStreamEvent[] {
+    // @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#closing-marks
+    if (isDone(event)) return [];
     const data = eventData(event, API);
     const type = typeof data.type === "string" ? data.type : (event.event ?? "");
     if (this.state === "ended")
@@ -1235,12 +1326,14 @@ export class StreamReader {
       this.state === "before" &&
       type !== "response.created" &&
       type !== "response.queued" &&
+      type !== "response.failed" &&
       type !== "error"
     ) {
       throw invalid(`a stream of ${API} must begin with response.created, not ${type}`, { type });
     }
     const events: ChatStreamEvent[] = [];
-    if (DROPPED_EVENTS.has(type)) return events;
+    // Only the end follows an error.
+    if (DROPPED_EVENTS.has(type) || (this.failed && !CLOSING_EVENTS.has(type))) return events;
     const source = new Source(data, type);
     source.take("type", "sequence_number");
     switch (type) {
@@ -1248,13 +1341,7 @@ export class StreamReader {
         const response = source.record("response") ?? {};
         source.take("response");
         const inner = new Source(response, "response");
-        const start: ChatStreamEvent = { type: "start" };
-        const id = inner.string("id");
-        if (id !== undefined) start.id = id;
-        const model = inner.string("model");
-        if (model !== undefined) start.model = model;
-        const created = inner.number("created_at");
-        if (created !== undefined) start.created = created;
+        const start = readStart(inner);
         inner.take("object", "output", "status");
         inner.isNull("usage");
         inner.isNull("error");
@@ -1409,8 +1496,14 @@ export class StreamReader {
         const response = source.record("response") ?? {};
         source.take("response");
         const inner = new Source(response, "response");
-        inner.take("id", "object", "created_at", "model", "output");
-        const parts = readOutputItems(Array.isArray(response.output) ? response.output : []);
+        const output = Array.isArray(response.output) ? response.output : [];
+        // No writer begins a stream without a model, and its failure would hide the vendor's error.
+        // What no event before this one gave stays with the end.
+        if (this.state !== "before") inner.take("id", "created_at", "model", "output");
+        else if (typeof response.model === "string") events.push(readStart(inner));
+        if (output.length === 0) inner.take("output");
+        inner.take("object");
+        const parts = readOutputItems(output);
         const usage = inner.record("usage");
         const used: ChatStreamEvent[] = [];
         if (usage === undefined) inner.isNull("usage");
@@ -1464,6 +1557,7 @@ export class StreamReader {
                   param: data.param,
                 },
               });
+        addType(error);
         events.push({ type: "error", error });
         this.failed = true;
         if (this.state === "before") this.state = "open";
@@ -1512,9 +1606,12 @@ interface WrittenPart {
   text: string;
   summaries: string[];
   reasoningText?: string;
+  /** The encrypted reasoning with which the part began, for an end that brings no part. */
+  encrypted?: string;
   annotations: unknown[];
-  part?: ChatPart;
   ended?: true;
+  /** A fallback gave the part: the stream's own events belong to the one that it replaced. */
+  given?: true;
 }
 
 /** Writes events of the form as the events of a stream of OpenAI's Responses API. */
@@ -1528,7 +1625,8 @@ export class StreamWriter {
   private id = "";
   private created = 0;
   private model: string | undefined;
-  private startExtensions: Extensions | undefined;
+  /** The response's other fields, which each snapshot repeats once an event has given them. */
+  private readonly fields: Record<string, unknown> = {};
   private readonly output: Record<string, unknown>[] = [];
   private readonly parts = new Map<number, WrittenPart | null>();
   private message: { outputIndex: number; item: Record<string, unknown>; id: unknown } | undefined;
@@ -1576,8 +1674,13 @@ export class StreamWriter {
       output: extra?.output ?? [],
       usage: extra?.usage ?? null,
     });
-    mergeInto(response, own(this.startExtensions));
+    mergeInto(response, this.fields);
     return response;
+  }
+
+  /** The usage that came, for the last snapshot. */
+  private reported(): Record<string, unknown> | null {
+    return this.usage === undefined ? null : writeUsage(this.usage, this.out, "usage");
   }
 
   private write(event: ChatStreamEvent): SseEvent[] {
@@ -1587,28 +1690,23 @@ export class StreamWriter {
     }
     const result: SseEvent[] = [];
     const choice = "choice" in event ? event.choice : undefined;
-    if (choice !== undefined && choice !== 0) {
-      this.out.unmapped("item", `choices[${choice}]`, event, "fail");
-      return result;
-    }
+    if (choice !== undefined && choice !== 0)
+      return this.unmapped(`choices[${choice}]`, event, "fail");
+    /** Emits the vendor's event for this one, with its fields. */
+    const emit = (path: string, data: Record<string, unknown>): void => {
+      const { extensions } = event as { extensions?: Extensions };
+      this.out.extensions(extensions, path, data, { fail: FOREIGN_FAILS });
+      this.emit(data, result);
+    };
     switch (event.type) {
       case "start": {
         this.started = true;
         this.id = event.id ?? newId("resp_");
         this.created = event.created ?? Math.floor(Date.now() / 1000);
         this.model = event.model;
-        if (event.model === undefined) {
-          const outcome = this.out.unmapped("required", "start.model", undefined, "fail");
-          if ("replace" in outcome && typeof outcome.replace === "string")
-            this.model = outcome.replace;
-        }
-        this.startExtensions = event.extensions;
-        if (event.extensions !== undefined)
-          this.writer.ext(
-            Object.fromEntries(Object.entries(event.extensions).filter(([api]) => api !== API)),
-            "start",
-            {},
-          );
+        if (event.model === undefined)
+          required(this.out, "start.model", this.fields, puts(this.fields, "model", "string"));
+        this.writer.ext(event.extensions, "start", this.fields);
         if (event.usage !== undefined) this.usage = event.usage;
         this.emit({ type: "response.created", response: this.snapshot("in_progress") }, result);
         this.emit({ type: "response.in_progress", response: this.snapshot("in_progress") }, result);
@@ -1616,51 +1714,54 @@ export class StreamWriter {
       }
       case "part": {
         this.mustStart();
-        checkPlace(0, event.index);
-        if (this.parts.has(event.index))
-          throw invalid(`the part ${event.index} began twice`, { index: event.index });
-        this.begin(event.index, event.part, result);
+        const { index } = event;
+        checkPlace(0, index);
+        if (this.parts.has(index)) throw invalid(`the part ${index} began twice`, { index });
+        const path = `part[${index}]`;
+        const begun = this.begin(event.part, path, result);
+        this.parts.set(index, begun?.written ?? null);
+        if (begun === undefined) return result;
+        const { written, added, given } = begun;
+        emit(path, added);
+        if (given !== undefined) {
+          result.push(...fill(this.out, given, { index }, (more) => this.write(more)));
+          written.given = true;
+        }
         return result;
       }
       case "delta": {
         const part = this.place(event.index);
-        if (part === null) return result;
+        if (part === null || part.given) return result;
         this.budget.add(event.text);
+        const path = `delta[${event.index}]`;
         const base = { item_id: part.item.id, output_index: part.outputIndex };
         if (event.field === "text" && part.kind === "text") {
           part.text += event.text;
-          const data: Record<string, unknown> = {
+          emit(path, {
             type: "response.output_text.delta",
             ...base,
             content_index: part.contentIndex,
             delta: event.text,
             logprobs: [],
-          };
-          mergeInto(data, own(event.extensions));
-          this.emit(data, result);
+          });
         } else if (event.field === "text" && part.kind === "refusal") {
           part.text += event.text;
-          this.emit(
-            {
-              type: "response.refusal.delta",
-              ...base,
-              content_index: part.contentIndex,
-              delta: event.text,
-            },
-            result,
-          );
+          emit(path, {
+            type: "response.refusal.delta",
+            ...base,
+            content_index: part.contentIndex,
+            delta: event.text,
+          });
         } else if (event.field === "input" && part.kind === "tool_call") {
           part.text += event.text;
           const freeform = part.item.type === "custom_tool_call";
-          const data: Record<string, unknown> = {
+          emit(path, {
             type: freeform
               ? "response.custom_tool_call_input.delta"
               : "response.function_call_arguments.delta",
             ...base,
             delta: event.text,
-          };
-          mergeInto(data, own(event.extensions));
-          this.emit(data, result);
+          });
         } else if (event.field === "summary" && part.kind === "reasoning") {
           const at = event.summary ?? 0;
           while (part.summaries.length <= at) {
@@ -1676,15 +1777,12 @@ export class StreamWriter {
             part.summaries.push("");
           }
           part.summaries[at] += event.text;
-          this.emit(
-            {
-              type: "response.reasoning_summary_text.delta",
-              ...base,
-              summary_index: at,
-              delta: event.text,
-            },
-            result,
-          );
+          emit(path, {
+            type: "response.reasoning_summary_text.delta",
+            ...base,
+            summary_index: at,
+            delta: event.text,
+          });
         } else if (event.field === "text" && part.kind === "reasoning") {
           if (part.reasoningText === undefined) {
             part.reasoningText = "";
@@ -1699,52 +1797,52 @@ export class StreamWriter {
             );
           }
           part.reasoningText += event.text;
-          this.emit(
-            { type: "response.reasoning_text.delta", ...base, content_index: 0, delta: event.text },
-            result,
-          );
-        } else this.out.unmapped("item", `delta[${event.index}].${event.field}`, event, "drop");
+          emit(path, {
+            type: "response.reasoning_text.delta",
+            ...base,
+            content_index: 0,
+            delta: event.text,
+          });
+        } else return this.unmapped(`${path}.${event.field}`, event);
         return result;
       }
       case "citation": {
         const part = this.place(event.index);
-        if (part === null) return result;
-        if (part.kind !== "text") {
-          this.out.unmapped("item", `citation[${event.index}]`, event.citation, "drop");
-          return result;
-        }
-        const [annotation] = this.writer.annotations([event.citation], `citation[${event.index}]`);
+        if (part === null || part.given) return result;
+        const path = `citation[${event.index}]`;
+        if (part.kind !== "text") return this.unmapped(path, event);
+        const annotation = this.writer.annotation(event.citation, path);
         if (annotation === undefined) return result;
-        this.emit(
-          {
-            type: "response.output_text.annotation.added",
-            item_id: part.item.id,
-            output_index: part.outputIndex,
-            content_index: part.contentIndex,
-            annotation_index: part.annotations.length,
-            annotation,
-          },
-          result,
-        );
+        emit(path, {
+          type: "response.output_text.annotation.added",
+          item_id: part.item.id,
+          output_index: part.outputIndex,
+          content_index: part.contentIndex,
+          annotation_index: part.annotations.length,
+          annotation,
+        });
         part.annotations.push(annotation);
         return result;
       }
       case "part_end": {
         const part = this.place(event.index);
         if (part === null) return result;
-        this.endPart(part, event.part, result);
+        const final = part.given ? undefined : event.part;
+        emit(`part_end[${event.index}]`, this.endPart(part, final, result));
         return result;
       }
-      case "finish":
-        if (event.stopReason === "pause")
-          this.out.unmapped("field", "finish.stopReason", "pause", "fail");
-        else this.stop = event.stopReason;
-        if (event.stopSequence !== undefined)
-          this.out.unmapped("field", "finish.stopSequence", event.stopSequence, "drop");
+      case "finish": {
+        const { stopReason, stopSequence } = event;
+        if (stopReason !== undefined)
+          this.stop = stopReasonOf(stopReason, this.out, "finish.stopReason", this.fields);
+        if (stopSequence !== undefined)
+          settle(this.out, "finish.stopSequence", stopSequence, "drop", this.fields);
+        this.out.extensions(event.extensions, "finish", this.fields, { fail: FOREIGN_FAILS });
         return result;
+      }
       case "usage":
-        // Usage reports the usage so far; a later report may leave out what an earlier one gave.
-        this.usage = { ...this.usage, ...event.usage };
+        this.usage = laterUsage(this.usage, event.usage);
+        this.out.extensions(event.extensions, "usage", this.fields, { fail: FOREIGN_FAILS });
         return result;
       case "end": {
         this.mustStart();
@@ -1754,9 +1852,10 @@ export class StreamWriter {
         const response = this.snapshot(status, {
           incomplete,
           output: this.output,
-          usage: this.usage === undefined ? null : writeUsage(this.usage, this.out, "usage"),
+          usage: this.reported(),
         });
-        mergeInto(response, own(event.extensions));
+        // Over the start's fields, which the snapshot holds: `reasoning` can be null at first.
+        this.out.extensions(event.extensions, "end", response, { fail: FOREIGN_FAILS });
         this.emit(
           {
             type: status === "incomplete" ? "response.incomplete" : "response.completed",
@@ -1777,10 +1876,11 @@ export class StreamWriter {
         }
         if (this.started) this.closeMessage(result, "incomplete");
         const error = writeOpenAiError(API, event.error).body.error as Record<string, unknown>;
-        this.emit(
-          { type: "error", code: error.code, message: error.message, param: error.param },
-          result,
-        );
+        const { code, message, param } = error;
+        const data: Record<string, unknown> = { type: "error", code, message, param };
+        this.out.extensions(event.error.extensions, "error", data, { foreign: true });
+        this.out.extensions(event.extensions, "error", data);
+        this.emit(data, result);
         if (this.started) {
           this.emit(
             {
@@ -1788,6 +1888,7 @@ export class StreamWriter {
               response: this.snapshot("failed", {
                 error: writeResponseError(event.error),
                 output: this.output,
+                usage: this.reported(),
               }),
             },
             result,
@@ -1796,19 +1897,27 @@ export class StreamWriter {
         return result;
       }
       case "vendor": {
-        if (event.api !== API || !isRecord(event.value)) {
-          this.out.unmapped("item", "event", event, "drop");
-          return result;
-        }
-        const { sequence_number, ...value } = event.value;
-        void sequence_number;
+        if (event.api !== API || !isRecord(event.value)) return this.unmapped("event", event);
+        const { sequence_number: _, ...value } = event.value;
         this.emit(value, result);
         return result;
       }
       default:
-        this.out.unmapped("item", "event", event, "drop");
-        return result;
+        return this.unmapped("event", event);
     }
+  }
+
+  /** Settles an event without an equivalent; what the fallback gives for it is another event. */
+  private unmapped(
+    path: string,
+    event: ChatStreamEvent,
+    otherwise: "drop" | "fail" = "drop",
+  ): SseEvent[] {
+    return (
+      standIn(this.out, path, event, otherwise, ChatStreamEventSchema, (given) =>
+        this.write(given),
+      ) ?? []
+    );
   }
 
   private mustStart(): void {
@@ -1823,18 +1932,17 @@ export class StreamWriter {
     return part;
   }
 
-  private addItem(item: Record<string, unknown>, result: SseEvent[]): number {
+  /** Adds an item to the output, and returns the event that says so, for the caller to emit. */
+  private addItem(item: Record<string, unknown>): Record<string, unknown> & {
+    output_index: number;
+  } {
     const outputIndex = this.output.length;
     this.output.push(item);
-    this.emit(
-      {
-        type: "response.output_item.added",
-        output_index: outputIndex,
-        item: structuredClone(item),
-      },
-      result,
-    );
-    return outputIndex;
+    return {
+      type: "response.output_item.added",
+      output_index: outputIndex,
+      item: structuredClone(item),
+    };
   }
 
   private closeMessage(result: SseEvent[], status = "completed"): void {
@@ -1848,7 +1956,15 @@ export class StreamWriter {
     this.message = undefined;
   }
 
-  private begin(index: number, part: ChatPart, result: SseEvent[]): void {
+  /**
+   * Begins a part, and returns its state, the event that begins it, for the caller to emit, and the
+   * whole part where a fallback gave it; `undefined` for a part that is left out.
+   */
+  private begin(
+    part: ChatPart,
+    path: string,
+    result: SseEvent[],
+  ): { written: WrittenPart; added: Record<string, unknown>; given?: ChatPart } | undefined {
     if (part.type === "text" || part.type === "refusal") {
       const fields = own(part.extensions).item;
       const id = isRecord(fields) ? fields.id : undefined;
@@ -1862,8 +1978,9 @@ export class StreamWriter {
           role: "assistant",
         };
         if (isRecord(fields)) mergeInto(item, { ...fields, status: "in_progress" });
-        const outputIndex = this.addItem(item, result);
-        this.message = { outputIndex, item, id };
+        const added = this.addItem(item);
+        this.emit(added, result);
+        this.message = { outputIndex: added.output_index, item, id };
       }
       const { outputIndex, item } = this.message;
       const content = item.content as Record<string, unknown>[];
@@ -1872,86 +1989,58 @@ export class StreamWriter {
         part.type === "text"
           ? { type: "output_text", text: "", annotations: [], logprobs: [] }
           : { type: "refusal", refusal: "" };
-      this.writer.ext(part.extensions, `part[${index}]`, written, ["item"]);
+      this.writer.contentExt(part, path, written);
       content.push(written);
-      this.emit(
-        {
+      return {
+        written: {
+          kind: part.type,
+          outputIndex,
+          contentIndex,
+          item,
+          text: "",
+          summaries: [],
+          annotations: [],
+        },
+        added: {
           type: "response.content_part.added",
           item_id: item.id,
           output_index: outputIndex,
           content_index: contentIndex,
           part: structuredClone(written),
         },
-        result,
-      );
-      this.parts.set(index, {
+      };
+    }
+    let item: Record<string, unknown>;
+    if (part.type === "tool_call") {
+      item = { ...this.writer.call({ ...part, input: "" }, path), status: "in_progress" };
+      if (item.id === undefined) item.id = newId("fc_");
+    } else if (part.type === "reasoning" && part.api === API) {
+      // What fills it comes with the stream's events and at its end.
+      const { text: _text, encrypted: _encrypted, ...begun } = part;
+      item = this.writer.reasoning({ ...begun, summary: [] }, path);
+      if (item.id === undefined) item.id = newId("rs_");
+    } else if (part.type === "vendor" && part.api === API && isRecord(part.value)) {
+      item = { ...part.value };
+    } else {
+      return standInPart(this.out, path, part, (given) => {
+        const begun = this.begin(given, path, result);
+        return begun && { ...begun, given };
+      });
+    }
+    this.closeMessage(result);
+    const added = this.addItem(item);
+    return {
+      written: {
         kind: part.type,
-        outputIndex,
-        contentIndex,
+        outputIndex: added.output_index,
         item,
         text: "",
         summaries: [],
+        ...(part.type === "reasoning" && { encrypted: part.encrypted }),
         annotations: [],
-      });
-      return;
-    }
-    if (
-      part.type === "tool_call" ||
-      (part.type === "reasoning" && part.api === API) ||
-      (part.type === "vendor" && part.api === API)
-    ) {
-      this.closeMessage(result);
-      let item: Record<string, unknown>;
-      if (part.type === "tool_call") {
-        item = {
-          ...this.writer.call({ ...part, input: "" }, `part[${index}]`),
-          status: "in_progress",
-        };
-        if (item.id === undefined) item.id = newId("fc_");
-        item.status = "in_progress";
-      } else if (part.type === "reasoning") {
-        item = this.writer.reasoning({ ...part, summary: [] }, `part[${index}]`);
-        delete item.content;
-        delete item.encrypted_content;
-        if (item.id === undefined) item.id = newId("rs_");
-      } else item = isRecord(part.value) ? { ...part.value } : {};
-      const outputIndex = this.addItem(item, result);
-      const kind =
-        part.type === "tool_call"
-          ? "tool_call"
-          : part.type === "reasoning"
-            ? "reasoning"
-            : "vendor";
-      this.parts.set(index, {
-        kind,
-        outputIndex,
-        item,
-        text: "",
-        summaries: [],
-        annotations: [],
-        part,
-      });
-      return;
-    }
-    this.parts.set(index, null);
-    const outcome = this.out.unmapped(
-      "item",
-      `part[${index}]`,
-      part,
-      part.type === "reasoning" ? "drop" : "fail",
-    );
-    if ("raw" in outcome && isRecord(outcome.raw)) {
-      this.closeMessage(result);
-      const outputIndex = this.addItem(outcome.raw, result);
-      this.parts.set(index, {
-        kind: "vendor",
-        outputIndex,
-        item: outcome.raw,
-        text: "",
-        summaries: [],
-        annotations: [],
-      });
-    }
+      },
+      added,
+    };
   }
 
   /** Gives a part's item what has come of the part, and the part as its item holds it. */
@@ -1976,43 +2065,24 @@ export class StreamWriter {
     return item;
   }
 
-  private endPart(part: WrittenPart, final: ChatPart | undefined, result: SseEvent[]): void {
+  /** Ends a part, and returns the last event that says so, for the caller to emit. */
+  private endPart(
+    part: WrittenPart,
+    final: ChatPart | undefined,
+    result: SseEvent[],
+  ): Record<string, unknown> {
     part.ended = true;
     const base = { item_id: part.item.id, output_index: part.outputIndex };
     const written = this.fill(part);
     if (part.kind === "text" || part.kind === "refusal") {
-      if (part.kind === "text") {
-        this.emit(
-          {
-            type: "response.output_text.done",
-            ...base,
-            content_index: part.contentIndex,
-            text: part.text,
-            logprobs: [],
-          },
-          result,
-        );
-      } else {
-        this.emit(
-          {
-            type: "response.refusal.done",
-            ...base,
-            content_index: part.contentIndex,
-            refusal: part.text,
-          },
-          result,
-        );
-      }
+      const at = { ...base, content_index: part.contentIndex };
       this.emit(
-        {
-          type: "response.content_part.done",
-          ...base,
-          content_index: part.contentIndex,
-          part: structuredClone(written),
-        },
+        part.kind === "text"
+          ? { type: "response.output_text.done", ...at, text: part.text, logprobs: [] }
+          : { type: "response.refusal.done", ...at, refusal: part.text },
         result,
       );
-      return;
+      return { type: "response.content_part.done", ...at, part: structuredClone(written) };
     }
     if (part.kind === "tool_call") {
       const freeform = part.item.type === "custom_tool_call";
@@ -2067,19 +2137,17 @@ export class StreamWriter {
       if (final?.type === "reasoning") {
         if (final.encrypted !== undefined) part.item.encrypted_content = final.encrypted;
         mergeInto(part.item, own(final.extensions));
-      }
+      } else if (part.encrypted !== undefined && part.item.encrypted_content === undefined)
+        part.item.encrypted_content = part.encrypted;
     } else if (final?.type === "vendor" && isRecord(final.value)) {
       for (const key of Object.keys(part.item)) delete part.item[key];
       mergeInto(part.item, final.value);
     }
     this.budget.add(json(part.item));
-    this.emit(
-      {
-        type: "response.output_item.done",
-        output_index: part.outputIndex,
-        item: structuredClone(part.item),
-      },
-      result,
-    );
+    return {
+      type: "response.output_item.done",
+      output_index: part.outputIndex,
+      item: structuredClone(part.item),
+    };
   }
 }

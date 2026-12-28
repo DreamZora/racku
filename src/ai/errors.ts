@@ -42,7 +42,8 @@ function formatOf(api: string): ErrorFormat {
  *
  * @param api The API's id, such as `anthropic.messages`.
  * @param body The body, as JSON, or text.
- * @param status The HTTP status of the answer, which helps when the body doesn't say.
+ * @param status The HTTP status of the answer, which helps when the body doesn't say. Without it, a
+ *   number from 400 to 599 as the `code` of an error in OpenAI's format is the status.
  * @returns The error form.
  * @throws RackError `AI_INVALID` for an id that isn't an API of `racku/ai`.
  */

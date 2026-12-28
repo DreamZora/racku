@@ -613,6 +613,8 @@ export class Output {
   private readonly failures: Failure[] = [];
   private failed = 0;
   private replacing = 0;
+  /** What a fallback gave in place of another item, while it is written, and that one's path. */
+  private replaced: { item: object; path: string } | undefined;
 
   /**
    * @param api The API being written.
@@ -653,11 +655,15 @@ export class Output {
         });
       }
     }
+    if (this.replaced !== undefined && value === this.replaced.item) {
+      // A replacement without an equivalent fails, whatever its default is.
+      this.fail(kind, this.replaced.path);
+      return { drop: true };
+    }
     if (answer === undefined) answer = otherwise;
     if (answer === "drop") return { drop: true };
     if (answer === "fail") {
-      this.failed++;
-      if (this.failures.length < LISTED_FAILURES) this.failures.push({ kind, path });
+      this.fail(kind, path);
       return { drop: true };
     }
     if (isRecord(answer) && Object.keys(answer).length === 1) {
@@ -671,18 +677,34 @@ export class Output {
   }
 
   /**
+   * Records an item that fails, without asking the fallback, which has answered for it already.
+   *
+   * @param kind The item's kind.
+   * @param path Its place in the form.
+   */
+  fail(kind: Unmapped["kind"], path: string): void {
+    this.failed++;
+    if (this.failures.length < LISTED_FAILURES) this.failures.push({ kind, path });
+  }
+
+  /**
    * Writes a replacement: what it holds without an equivalent gets its default, and the fallback
    * isn't asked again, so that it can't loop.
    *
    * @param write The writer of the replacement.
+   * @param replaced The replacement, where it is an item, which fails if it has no equivalent
+   *   itself, and the place of what it replaces, by which the error names it.
    * @returns What it returns.
    */
-  replacement<T>(write: () => T): T {
+  replacement<T>(write: () => T, replaced?: { item: object; path: string }): T {
+    const outer = this.replaced;
     this.replacing++;
+    this.replaced = replaced;
     try {
       return write();
     } finally {
       this.replacing--;
+      this.replaced = outer;
     }
   }
 
@@ -694,7 +716,10 @@ export class Output {
    * @param path The form object's place.
    * @param target The vendor object being written.
    * @param options `fail`, the fields of other APIs that fail by default, by API; `siblings`,
-   *   APIs whose fields of the same name count as the API's own, with the names they share.
+   *   APIs whose fields of the same name count as the API's own, with the names they share;
+   *   `foreign`, whether to leave the API's own fields out, since the form object is no object of
+   *   its own in what the API takes, or since they are written already; then no field of another
+   *   API counts as one of them.
    */
   extensions(
     extensions: Extensions | undefined,
@@ -703,13 +728,14 @@ export class Output {
     options: {
       fail?: Readonly<Record<string, (key: string, value: unknown) => boolean>>;
       siblings?: Readonly<Record<string, readonly string[]>>;
+      foreign?: boolean;
     } = {},
   ): void {
     if (extensions === undefined) return;
     for (const api of Object.keys(extensions)) {
       if (api === this.api) continue;
       const fields = extensions[api] ?? {};
-      const shared = options.siblings?.[api] ?? [];
+      const shared = options.foreign === true ? [] : (options.siblings?.[api] ?? []);
       for (const key of Object.keys(fields)) {
         const value = fields[key];
         if (value === undefined) continue;
@@ -717,7 +743,9 @@ export class Output {
           mergeInto(target, { [key]: value });
           continue;
         }
-        const fails = options.fail?.[api]?.(key, value) ?? false;
+        // A field that is null isn't set, so leaving it out changes nothing.
+        // @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#fields-that-set-nothing
+        const fails = value !== null && (options.fail?.[api]?.(key, value) ?? false);
         const outcome = this.unmapped(
           "extension",
           `${path}${path ? "." : ""}extensions["${api}"].${key}`,
@@ -736,7 +764,7 @@ export class Output {
         }
       }
     }
-    const own = extensions[this.api];
+    const own = options.foreign === true ? undefined : extensions[this.api];
     if (own !== undefined) mergeInto(target, own);
   }
 
@@ -765,6 +793,166 @@ export class Output {
     this.failed = 0;
     throw error;
   }
+}
+
+/**
+ * Settles one unmapped item whose place is a field of the object being written, and applies the
+ * fallback's answer: `{ raw }` is an object of vendor fields, which merges into that object, and
+ * `{ replace }` another value of the field, which `write` writes.
+ *
+ * @param out The write.
+ * @param path The field's place in the form.
+ * @param value Its value; `undefined` for a required field.
+ * @param otherwise Its default.
+ * @param target The object being written.
+ * @param kind The item's kind.
+ * @param write Writes another value of the field, and reports whether the API has an equivalent for
+ *   it. Without it the API has none for any value, so that a replacement fails.
+ * @throws RackError `AI_INVALID` for a raw value that isn't an object.
+ * @decision .agents/decisions/261128_012949-ai-api-formats.md#equivalents-and-fallbacks
+ */
+export function settle(
+  out: Output,
+  path: string,
+  value: unknown,
+  otherwise: "drop" | "fail",
+  target: Record<string, unknown>,
+  kind: "field" | "required" | "item" = "field",
+  write: (value: unknown) => boolean = () => false,
+): void {
+  const outcome = out.unmapped(kind, path, value, otherwise);
+  if ("raw" in outcome) {
+    if (!isRecord(outcome.raw)) {
+      throw invalid(`the fallback's raw value for ${path} must be an object of fields`, { path });
+    }
+    mergeInto(target, outcome.raw);
+  } else if ("replace" in outcome) {
+    out.replacement(() => {
+      if (!write(outcome.replace)) out.fail(kind, path);
+    });
+  }
+}
+
+/**
+ * Writes the value that a fallback gives for a field which the API takes as it is.
+ *
+ * @param target The object being written.
+ * @param key The field's name there.
+ * @param type The type of its value.
+ * @returns Writes a value, as {@link settle} takes it. It throws `AI_INVALID` for one of another
+ *   type, which doesn't fit the form.
+ */
+export function puts(
+  target: Record<string, unknown>,
+  key: string,
+  type: "string" | "number",
+): (value: unknown) => boolean {
+  return (value) => {
+    if (typeof value !== type)
+      throw invalid(`the fallback's replacement for ${key} isn't a ${type}`, { key });
+    target[key] = value;
+    return true;
+  };
+}
+
+/**
+ * Writes a common field through `write`, which returns `false` for a value that the API has no
+ * equivalent of; such a value goes to the fallback, whose replacement `write` tries once.
+ *
+ * @param out The write.
+ * @param path The field's place in the form.
+ * @param value The value.
+ * @param otherwise Its default.
+ * @param target The object being written, which `{ raw }` merges into.
+ * @param write Writes a value, and reports whether it could.
+ * @param schema The schema that a replacement must fit; without it, `write` takes any value.
+ * @throws RackError `AI_INVALID` for a replacement that doesn't fit the schema.
+ */
+export function mapValue<T>(
+  out: Output,
+  path: string,
+  value: T,
+  otherwise: "drop" | "fail",
+  target: Record<string, unknown>,
+  write: (value: T) => boolean,
+  schema?: v.GenericSchema<unknown, T>,
+): void {
+  if (write(value)) return;
+  settle(out, path, value, otherwise, target, "field", (replacement) =>
+    write(
+      schema === undefined
+        ? (replacement as T)
+        : check(schema, replacement, `the fallback's replacement for ${path}`),
+    ),
+  );
+}
+
+/**
+ * A `required` item for a field that the API requires and the form lacks.
+ *
+ * @param out The write.
+ * @param path The field's place in the form.
+ * @param target The object being written, which `{ raw }` merges into.
+ * @param write Writes the value that a fallback gives, as {@link settle} describes.
+ */
+export function required(
+  out: Output,
+  path: string,
+  target: Record<string, unknown>,
+  write?: (value: unknown) => boolean,
+): void {
+  settle(out, path, undefined, "fail", target, "required", write);
+}
+
+/**
+ * Settles an unmapped item of a list, and applies the fallback's answer: `{ raw }` is the vendor's
+ * item, and `{ replace }` an item of the form, which must fit `schema`, and which `rewrite` writes
+ * without asking the fallback again.
+ *
+ * @param out The write.
+ * @param path The item's place in the form.
+ * @param item The item.
+ * @param otherwise Its default.
+ * @param schema The schema of a replacement.
+ * @param rewrite Writes a replacement.
+ * @param raw Writes the vendor's item; without it, the item itself is returned.
+ * @returns What the two writers return, or `undefined` for an item that is left out.
+ * @throws RackError `AI_INVALID` for a replacement that doesn't fit the form.
+ * @decision .agents/decisions/261128_012949-ai-api-formats.md#equivalents-and-fallbacks
+ */
+export function settleItem<T extends object>(
+  out: Output,
+  path: string,
+  item: unknown,
+  otherwise: "drop" | "fail",
+  schema: v.GenericSchema<unknown, T>,
+  rewrite: (replacement: T) => unknown,
+): unknown;
+export function settleItem<T extends object, R>(
+  out: Output,
+  path: string,
+  item: unknown,
+  otherwise: "drop" | "fail",
+  schema: v.GenericSchema<unknown, T>,
+  rewrite: (replacement: T) => R,
+  raw: (value: unknown) => R,
+): R | undefined;
+export function settleItem<T extends object>(
+  out: Output,
+  path: string,
+  item: unknown,
+  otherwise: "drop" | "fail",
+  schema: v.GenericSchema<unknown, T>,
+  rewrite: (replacement: T) => unknown,
+  raw: (value: unknown) => unknown = (value) => value,
+): unknown {
+  const outcome = out.unmapped("item", path, item, otherwise);
+  if ("raw" in outcome) return raw(outcome.raw);
+  if ("replace" in outcome) {
+    const replacement = check(schema, outcome.replace, `the fallback's replacement for ${path}`);
+    return out.replacement(() => rewrite(replacement), { item: replacement, path });
+  }
+  return undefined;
 }
 
 /**

@@ -1,12 +1,35 @@
 /**
  * Helpers that the chat modules share: reading vendor objects field by field, keeping what they
- * can't map, ids, and the bounds of streams.
+ * can't map, settling what an API has no equivalent for, ids, and the bounds of streams.
  *
  * @decision .agents/decisions/261128_012949-ai-api-formats.md#reading-and-writing
  * @decision .agents/decisions/261128_013446-ai-chat-formats.md#bounds
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md
  */
-import { invalid, isRecord, limit, rest } from "../common.ts";
+import * as v from "valibot";
+import {
+  extend,
+  invalid,
+  isRecord,
+  limit,
+  type Media,
+  mapValue,
+  type Output,
+  rest,
+  settle,
+  settleItem,
+  type VendorItem,
+} from "../common.ts";
 import type { SseEvent } from "../sse.ts";
+import {
+  type ChatApi,
+  type ChatPart,
+  ChatPartSchema,
+  type ChatReasoning,
+  type ChatReasoningPart,
+  type ChatStreamEvent,
+  type ChatUsage,
+} from "./form.ts";
 
 /** The most choices that a stream reader or writer holds. */
 export const MAX_CHOICES = 128;
@@ -131,6 +154,16 @@ export function eventData(event: SseEvent, api: string): Record<string, unknown>
   return data;
 }
 
+/**
+ * Reports whether a server-sent event is `[DONE]`, the mark that closes a stream of Chat
+ * Completions, and with which a gateway can close its streams of the other APIs too.
+ *
+ * @param event The event.
+ */
+export function isDone(event: SseEvent): boolean {
+  return event.data.trim() === "[DONE]";
+}
+
 const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
 /**
@@ -182,7 +215,17 @@ export class Budget {
    * @throws RackError `AI_LIMIT` beyond the bound.
    */
   add(text: string): void {
-    this.used += text.length;
+    this.count(text.length);
+  }
+
+  /**
+   * Counts what is held.
+   *
+   * @param length What came, or what went as a negative number.
+   * @throws RackError `AI_LIMIT` beyond the bound.
+   */
+  count(length: number): void {
+    this.used += length;
     if (this.used > this.max) {
       throw limit(`the stream holds more than ${this.max} bytes of what it repeats`, {
         limit: "maxBytes",
@@ -217,4 +260,246 @@ export function checkPlace(choice: number, index: number): void {
 /** A value's JSON text, for events. */
 export function json(value: unknown): string {
   return JSON.stringify(value);
+}
+
+// --- What an API has no equivalent for ---------------------------------------------------------
+
+/**
+ * The extension fields of each chat API that fail by default when another one is written: what a
+ * request or an answer needs of its vendor, unless the field says that it doesn't.
+ *
+ * @decision .agents/decisions/261128_013446-ai-chat-formats.md#what-fails-without-a-fallback
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#fields-that-set-nothing
+ */
+export const FOREIGN_FAILS: Readonly<Record<ChatApi, (key: string, value: unknown) => boolean>> = {
+  "anthropic.messages": (key) => ["mcp_servers", "container", "thread"].includes(key),
+  "openai.chat": (key, value) =>
+    (key === "n" && value !== 1) ||
+    (key === "modalities" &&
+      !(Array.isArray(value) && value.length === 1 && value[0] === "text")) ||
+    key === "audio" ||
+    key === "web_search_options",
+  "openai.responses": (key, value) =>
+    (key === "background" && value !== false) ||
+    ["previous_response_id", "conversation", "prompt", "background_options"].includes(key),
+};
+
+/** A part, and its place in the form, by which the fallback and errors name it. */
+export interface PlacedPart {
+  part: ChatPart;
+  path: string;
+}
+
+/**
+ * The parts of a list with their places.
+ *
+ * @param parts The parts.
+ * @param path The list's place.
+ */
+export function placed(parts: readonly ChatPart[], path: string): PlacedPart[] {
+  return parts.map((part, i) => ({ part, path: `${path}[${i}]` }));
+}
+
+/**
+ * Settles an item of the chat form without an equivalent. What the fallback gives for it takes its
+ * place: another item of the form, or the vendor's, which is a vendor item of the API.
+ *
+ * @param out The write.
+ * @param path The item's place in the form.
+ * @param item The item.
+ * @param otherwise Its default.
+ * @param schema The schema of its list's items.
+ * @param write Writes an item of the list.
+ * @returns What `write` returns, or `undefined` when the item is left out.
+ * @throws RackError `AI_INVALID` for a replacement that doesn't fit the form.
+ * @decision .agents/decisions/261128_012949-ai-api-formats.md#equivalents-and-fallbacks
+ */
+export function standIn<T extends object, R>(
+  out: Output,
+  path: string,
+  item: unknown,
+  otherwise: "drop" | "fail",
+  schema: v.GenericSchema<unknown, T>,
+  write: (item: T | VendorItem) => R,
+): R | undefined {
+  return settleItem(out, path, item, otherwise, schema, write, (value) => {
+    const given: VendorItem = { type: "vendor", api: out.api, value };
+    return out.replacement(() => write(given), { item: given, path });
+  });
+}
+
+/**
+ * Settles a part without an equivalent, as {@link standIn} does. It fails by default, but for a
+ * model's reasoning, since only the API that wrote it reads it.
+ *
+ * @param out The write.
+ * @param path The part's place in the form.
+ * @param part The part.
+ * @param write Writes a part.
+ * @returns What `write` returns, or `undefined` when the part is left out.
+ */
+export function standInPart<R>(
+  out: Output,
+  path: string,
+  part: ChatPart,
+  write: (part: ChatPart) => R,
+): R | undefined {
+  const otherwise = part.type === "reasoning" ? "drop" : "fail";
+  return standIn<ChatPart, R>(out, path, part, otherwise, ChatPartSchema, write);
+}
+
+/**
+ * Settles an item that has no place in what the API takes, such as a second choice, so that nothing
+ * can stand for it either: any answer of the fallback but leaving it out fails.
+ *
+ * @param out The write.
+ * @param path The item's place in the form.
+ * @param item The item.
+ */
+export function noPlace(out: Output, path: string, item: unknown): void {
+  if (!("drop" in out.unmapped("item", path, item, "fail"))) out.fail("item", path);
+}
+
+/**
+ * Settles the fields of a model's reasoning that have no place where its part goes. An empty one,
+ * with which a part begins in a stream, says nothing.
+ *
+ * @param out The write.
+ * @param part The part.
+ * @param path Its place in the form.
+ * @param target The object being written.
+ * @param fields The fields.
+ */
+export function unplaced(
+  out: Output,
+  part: ChatReasoningPart,
+  path: string,
+  target: Record<string, unknown>,
+  ...fields: ("summary" | "signature" | "encrypted")[]
+): void {
+  for (const field of fields) {
+    const value = part[field];
+    if (value !== undefined && value.length > 0)
+      settle(out, `${path}.${field}`, value, "drop", target);
+  }
+}
+
+/**
+ * Settles the media type of a URL, which no chat API takes beside it.
+ *
+ * @param out The write.
+ * @param media The media of a part.
+ * @param path The part's place in the form.
+ * @param target The object being written.
+ */
+export function urlType(
+  out: Output,
+  media: Media,
+  path: string,
+  target: Record<string, unknown>,
+): void {
+  if (media.type === "url" && media.mediaType !== undefined)
+    settle(out, `${path}.source.mediaType`, media.mediaType, "drop", target);
+}
+
+/**
+ * The effort of a request for OpenAI's APIs, which says too whether the model reasons at all, so
+ * that an `enabled` that says the contrary has no equivalent.
+ *
+ * @param out The write.
+ * @param reasoning What the request says about the model's reasoning.
+ * @param target The body, or what goes into it last.
+ * @returns The effort, or `undefined` for the API's default.
+ */
+export function effortOf(
+  out: Output,
+  { effort, enabled }: ChatReasoning,
+  target: Record<string, unknown>,
+): ChatReasoning["effort"] {
+  if (effort === undefined) return enabled === false ? "none" : undefined;
+  const agrees = (value: boolean): boolean => value === (effort !== "none");
+  if (enabled !== undefined)
+    mapValue(out, "reasoning.enabled", enabled, "drop", target, agrees, v.boolean());
+  return effort;
+}
+
+/**
+ * The usage of a stream so far, which a later report adds to: it may leave out what an earlier one
+ * gave.
+ *
+ * @param held The usage before, if any.
+ * @param usage The later report.
+ * @returns The usage.
+ */
+export function laterUsage(held: ChatUsage | undefined, usage: ChatUsage): ChatUsage {
+  const later: ChatUsage = { ...held, ...usage };
+  delete later.extensions;
+  // A count that was null before can have come since, as a field of the form.
+  for (const [api, fields] of Object.entries(held?.extensions ?? {})) {
+    const set = Object.entries(fields).filter(([, value]) => value !== null);
+    extend(later, api, Object.fromEntries(set));
+  }
+  for (const [api, fields] of Object.entries(usage.extensions ?? {})) extend(later, api, fields);
+  return later;
+}
+
+/**
+ * Writes what fills a part that a fallback gave for one of a stream. The stream's own events bring
+ * what the other part held, so a writer ignores them from here to the part's end.
+ *
+ * @param out The write.
+ * @param part The part that the fallback gave.
+ * @param at Its place.
+ * @param write Writes an event.
+ * @returns The server-sent events.
+ */
+export function fill(
+  out: Output,
+  part: ChatPart,
+  at: { choice?: number; index: number },
+  write: (event: ChatStreamEvent) => SseEvent[],
+): SseEvent[] {
+  return out.replacement(() => fillingEvents(part, at).flatMap(write));
+}
+
+/**
+ * The events that fill a part in a stream, once an empty one has begun it.
+ *
+ * @param part The whole part.
+ * @param at Its place.
+ * @returns The events, none for a part that comes whole.
+ */
+export function fillingEvents(
+  part: ChatPart,
+  at: { choice?: number; index: number },
+): ChatStreamEvent[] {
+  const delta = (
+    field: "text" | "input" | "summary" | "signature",
+    text: string | undefined,
+    summary?: number,
+  ): ChatStreamEvent[] =>
+    text === undefined || (text === "" && field !== "summary" && field !== "signature")
+      ? []
+      : [{ type: "delta", ...at, field, ...(summary === undefined ? {} : { summary }), text }];
+  switch (part.type) {
+    case "text":
+      return [
+        ...delta("text", part.text),
+        ...(part.citations ?? []).map(
+          (citation): ChatStreamEvent => ({ type: "citation", ...at, citation }),
+        ),
+      ];
+    case "refusal":
+      return delta("text", part.text);
+    case "tool_call":
+      return delta("input", part.input);
+    case "reasoning":
+      return [
+        ...(part.summary ?? []).flatMap((text, i) => delta("summary", text, i)),
+        ...delta("text", part.text),
+        ...delta("signature", part.signature),
+      ];
+    default:
+      return [];
+  }
 }

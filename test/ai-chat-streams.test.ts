@@ -86,6 +86,19 @@ describe("round trips of streams", () => {
     });
   }
 
+  test("a field that a stream of Responses gives anew at its end is written as it came, also where it was null at the start", () => {
+    const given = sseOf(F.responsesStream).map((event) => {
+      const data = JSON.parse(event.data);
+      if (data.response !== undefined)
+        data.response.reasoning = data.type === "response.completed" ? { effort: "medium" } : null;
+      return { ...event, data: JSON.stringify(data) };
+    });
+    const reader = readChatStream("openai.responses");
+    const writer = writeChatStream("openai.responses");
+    const events = given.flatMap((event) => reader.push(event));
+    expect(json(events.flatMap((event) => writer.push(event)))).toEqual(json(given));
+  });
+
   test("the error of a stream of Responses ends it, and the writer closes with response.failed", () => {
     const events = read("openai.responses", F.responsesFailedStream);
     expect(events.map((event) => event.type)).toEqual(["start", "error", "end"]);
@@ -163,6 +176,37 @@ describe("round trips of streams", () => {
     expect(collected[1]?.extensions?.["openai.responses"]?.usage).toEqual(usage);
   });
 
+  // @doc docs/reference/ai.md#streams-of-the-chat-apis
+  test("the usage that came before an error goes into response.failed, with its own fields", () => {
+    const api = "openai.responses";
+    const usage = {
+      input_tokens: 5,
+      input_tokens_details: { cached_tokens: 3 },
+      output_tokens: 2,
+      output_tokens_details: { reasoning_tokens: 1 },
+      total_tokens: 7,
+      cost: 0.1,
+    };
+    const [created, , failed] = sseOf(F.responsesFailedStream) as [SseEvent, SseEvent, SseEvent];
+    const closing = JSON.parse(failed.data);
+    for (const given of [usage, null]) {
+      const response = { ...closing.response, usage: given };
+      const reader = readChatStream(api);
+      const last = { ...failed, data: JSON.stringify({ ...closing, response }) };
+      for (const events of [
+        [created, last].flatMap((event) => reader.push(event)),
+        chatEvents(readChatResponse(api, response)),
+      ]) {
+        const writer = writeChatStream(api);
+        const written = json(events.flatMap((event) => writer.push(event)));
+        expect(written.at(-1)).toMatchObject({
+          type: "response.failed",
+          response: { usage: given },
+        });
+      }
+    }
+  });
+
   test("the parts that an error breaks off keep what came of them in a stream of Responses", () => {
     const writer = writeChatStream("openai.responses");
     const events: ChatStreamEvent[] = [
@@ -197,6 +241,26 @@ describe("round trips of streams", () => {
       ["message", "completed"],
       ["message", "incomplete"],
     ]);
+  });
+
+  // @doc docs/reference/ai.md#streams-of-the-chat-apis
+  test("a stream of Responses keeps the encrypted reasoning with which a part began, unless its end brings the part", () => {
+    const api = "openai.responses";
+    const reasoning: ChatPart = { type: "reasoning", api, summary: ["s"], encrypted: "begun" };
+    const events = chatEvents({ model: "m", choices: [{ content: [reasoning] }] });
+    const items = (end: ChatStreamEvent) => {
+      const writer = writeChatStream(api);
+      const given = events.map((event) => (event.type === "part_end" ? end : event));
+      const written = json(given.flatMap((event) => writer.push(event)));
+      const done = written.find((event) => event.type === "response.output_item.done");
+      return [done.item, ...written.at(-1).response.output];
+    };
+    const item = { type: "reasoning", summary: [{ type: "summary_text", text: "s" }] };
+    const kept = { ...item, id: expect.any(String), encrypted_content: "begun" };
+    expect(items({ type: "part_end", index: 0 })).toEqual([kept, kept]);
+    const ended = { ...kept, encrypted_content: "ended" };
+    const part: ChatPart = { ...reasoning, encrypted: "ended" };
+    expect(items({ type: "part_end", index: 0, part })).toEqual([ended, ended]);
   });
 
   test("an Anthropic error event ends its stream, and end() then succeeds", () => {
@@ -329,6 +393,17 @@ describe("streams that don't fit", () => {
     );
     expect(converted.at(-2)).toMatchObject({ type: "error", code: "AI_INVALID" });
     expect(converted.at(-1)).toMatchObject({ type: "response.failed" });
+  });
+
+  test("the error event of a failed conversion comes whatever the fallback does", async () => {
+    const fallback = ({ path }: { path: string }) => {
+      if (path.startsWith("error")) throw new Error(`asked about ${path}`);
+      return "drop";
+    };
+    const half = F.chatTextStream.slice(0, F.chatTextStream.length / 2);
+    const converted = await convert("openai.chat", "anthropic.messages", [half], { fallback });
+    const error = { type: "api_error", message: expect.stringContaining("before") };
+    expect(json(sseOf(converted)).at(-1)).toEqual({ type: "error", error });
   });
 
   test("malformed events, and events out of order, fail with AI_INVALID", () => {

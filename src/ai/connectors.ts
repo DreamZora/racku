@@ -37,8 +37,9 @@ const DecisionCallSchema = v.strictObject(
  * `stream` answers with a byte stream of `chat.event` envelopes of the container, which the
  * provider writes with `packStream("chat.event")` and the caller reads with
  * `unpackStream("chat.event")`, as `chatClient()` does. The member decides whether the answer
- * streams, whatever the request's `stream` says. A provider whose vendor answers with an error
- * throws `aiError(error)`; once `stream` has answered, such an error is the stream's last event.
+ * streams, whatever the request's `stream` says. A provider whose vendor answers with an error, or
+ * with an answer that holds one, throws `aiError(error)`; once `stream` has answered, such an error
+ * is an `error` event, after which only an `end` can come.
  */
 export const AiChat = connector("ai-chat/v1", {
   complete: rpc(ChatCallSchema, ChatResponseSchema),

@@ -503,7 +503,7 @@ export const openaiError = {
 // --- OpenRouter's Decisions API ---------------------------------------------------------------
 
 /** The OpenAPI document's example. */
-export const openrouterRequest = post("/alpha", "/decisions", {
+export const openrouterRequest = post("/v1", "/decisions", {
   model: "typesafe/jev-1.13",
   questions: {
     is_bug: {
@@ -567,7 +567,7 @@ export const openrouterAnswer = {
 };
 
 /** The multimodal guide's quickstart, with TypeSafe's PNG for its `$IMAGE`. */
-export const openrouterImage = post("/alpha", "/decisions", {
+export const openrouterImage = post("/v1", "/decisions", {
   model: "cloudflare/clef-flash",
   state: [
     "Listing title: Red square sticker",
@@ -603,7 +603,7 @@ export const openrouterImageAnswer = {
  * The multimodal guide's parts of audio, video, documents, and images, in one state, with the
  * fields of a request that route it.
  */
-export const openrouterMedia = post("/alpha", "/decisions", {
+export const openrouterMedia = post("/v1", "/decisions", {
   model: "google/gemini-decision-1",
   state: [
     "A support call, its screen recording, and the invoice.",
@@ -626,7 +626,7 @@ export const openrouterMedia = post("/alpha", "/decisions", {
 });
 
 /** The multimodal guide's assets, as TypeSafe's SDK writes them, with distinct bytes. */
-export const openrouterAssets = post("/alpha", "/decisions", {
+export const openrouterAssets = post("/v1", "/decisions", {
   model: "typesafe/jev-1.14",
   state: { photo: "a3f1c2e8-found" },
   assets: {
@@ -642,7 +642,7 @@ export const openrouterAssets = post("/alpha", "/decisions", {
 });
 
 /** The guide's box question, with TypeSafe's PNG for its cut base64. */
-export const openrouterBox = post("/alpha", "/decisions", {
+export const openrouterBox = post("/v1", "/decisions", {
   model: "typesafe/jev-1.14",
   state: [
     "Photo from vehicle inspection:",

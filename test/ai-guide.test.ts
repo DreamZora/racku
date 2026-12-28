@@ -5,6 +5,7 @@
  * tools; and a device that asks it for those who come over HTTP. The gateway and the assistant hold
  * the vendor's setting, and pass it with each call. The guide's code on streams, on a store of an
  * agent's runs, and on conversations runs as written too, inside of what each piece needs around it.
+ * That for single vendors runs in ai-vendors.test.ts and ai-chat-vendors.test.ts.
  *
  * @decision .agents/decisions/261128_012949-ai-api-formats.md#documentation
  * @decision .agents/decisions/261128_071210-ai-agent-loop.md#impact
@@ -12,14 +13,12 @@
  * @decision .agents/decisions/261203_231022-ai-vendors.md#tests
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { join } from "node:path";
 import { slot } from "racku";
 import type { AgentState } from "racku/ai";
 import { memkv } from "racku/std";
-import { errorOf, ROOT, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
+import { block, GUIDE } from "./fixtures/ai/guide.ts";
+import { errorOf, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
 import { typecheck } from "./fixtures/typecheck.ts";
-
-const GUIDE = await Bun.file(join(ROOT, "docs", "guides", "ai.md")).text();
 
 /** The guide's files of the app under gateway/, by path. */
 function files(): Map<string, string> {
@@ -31,19 +30,6 @@ function files(): Map<string, string> {
     result.set(path, code);
   }
   return result;
-}
-
-/** The one code block of the guide that holds a text: its imports, and the code below them. */
-function block(text: string): { imports: string; code: string } {
-  const found = [...GUIDE.matchAll(/```ts\n([\s\S]*?)```/g)]
-    .map(([, code = ""]) => code)
-    .filter((code) => code.includes(text));
-  if (found.length !== 1) throw new Error(`${found.length} blocks of the guide hold "${text}"`);
-  const lines = (found[0] as string).split("\n");
-  return {
-    imports: lines.filter((line) => line.startsWith("import ")).join("\n"),
-    code: lines.filter((line) => !line.startsWith("import ")).join("\n"),
-  };
 }
 
 /** The bytes of a small image, of which a store must keep each one. */

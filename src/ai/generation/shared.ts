@@ -19,6 +19,7 @@ import {
   type Media,
   mergeInto,
   type Output,
+  settle,
   toDataUrl,
 } from "../common.ts";
 import type { AiHttpRequest, AiHttpResponse } from "../http.ts";
@@ -354,68 +355,6 @@ export function unmappedFields(
     if (value === undefined || mapped.includes(field) || needsNoField(field, value)) continue;
     settle(out, field, value, REQUEST_DEFAULTS[field], target);
   }
-}
-
-/**
- * Settles one unmapped item whose place is a field of the object being written: `{ raw }` merges
- * vendor fields into it, and `{ replace }` isn't possible, since the API has no field for it.
- */
-export function settle(
-  out: Output,
-  path: string,
-  value: unknown,
-  otherwise: "drop" | "fail",
-  target: Record<string, unknown>,
-  kind: "field" | "required" | "item" = "field",
-): void {
-  const outcome = out.unmapped(kind, path, value, otherwise);
-  if ("raw" in outcome) {
-    if (!isRecord(outcome.raw)) {
-      throw invalid(`the fallback's raw value for ${path} must be an object of fields`, { path });
-    }
-    mergeInto(target, outcome.raw);
-  } else if ("replace" in outcome) {
-    out.replacement(() => out.unmapped(kind, path, outcome.replace, "fail"));
-  }
-}
-
-/**
- * Writes a common field through `write`, which returns `false` for a value that the API has no
- * equivalent of; such a value goes to the fallback, whose replacement `write` tries once.
- *
- * @param out The write.
- * @param path The field's place in the form.
- * @param value The value.
- * @param otherwise Its default.
- * @param target The object being written, which `{ raw }` merges into.
- * @param write Writes a value, and reports whether it could.
- */
-export function mapValue<T>(
-  out: Output,
-  path: string,
-  value: T,
-  otherwise: "drop" | "fail",
-  target: Record<string, unknown>,
-  write: (value: T) => boolean,
-): void {
-  if (write(value)) return;
-  const outcome = out.unmapped("field", path, value, otherwise);
-  if ("raw" in outcome) {
-    if (!isRecord(outcome.raw)) {
-      throw invalid(`the fallback's raw value for ${path} must be an object of fields`, { path });
-    }
-    mergeInto(target, outcome.raw);
-  } else if ("replace" in outcome) {
-    const replaced = outcome.replace as T;
-    out.replacement(() => {
-      if (!write(replaced)) out.unmapped("field", path, replaced, "fail");
-    });
-  }
-}
-
-/** A `required` item for a field that the API requires and the form lacks. */
-export function required(out: Output, path: string, target: Record<string, unknown>): void {
-  settle(out, path, undefined, "fail", target, "required");
 }
 
 /**

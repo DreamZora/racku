@@ -42,6 +42,20 @@ const messageStart = {
   },
 };
 
+/** An answer of Chat Completions, of status 200, that its vendor's error cuts. */
+function failingChat(stream: boolean): Response {
+  const error = { code: 503, message: "Overloaded" };
+  const said = { role: "assistant", content: "Hel" };
+  const answer = (choice: Record<string, unknown>, more = {}) =>
+    JSON.stringify({ id: "gen-1", model: "m", choices: [{ index: 0, ...choice }], ...more });
+  const cut = { finish_reason: "error" };
+  if (!stream) return new Response(answer({ message: said, ...cut }, { error }));
+  const chunks = [answer({ delta: said }), answer({ delta: {}, ...cut }, { error }), "[DONE]"];
+  return new Response(chunks.map((data) => `data: ${data}\n\n`).join(""), {
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
 beforeAll(() => {
   upstream = Bun.serve({
     hostname: "127.0.0.1",
@@ -52,6 +66,8 @@ beforeAll(() => {
       request.signal.addEventListener("abort", () => aborted++);
       if (body.model === "busy") return Response.json(F.anthropicError.body, { status: 529 });
       if (body.model === "hang") return new Promise<Response>(() => {});
+      if (body.model === "fail-chat") return failingChat(body.stream === true);
+      if (body.model === "fail-mid" && !body.stream) return Response.json(F.anthropicError.body);
       if (!body.stream) return Response.json(F.anthropicResponse);
       const events =
         body.model === "fail-mid"
@@ -159,19 +175,25 @@ describe("the chat connector", () => {
     }
   });
 
-  test("a vendor's error after the stream answered is the stream's last event", async () => {
+  // @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#errors-inside-answers
+  // @doc docs/reference/ai.md#errors-inside-answers
+  test("a vendor's error inside an answer fails complete with AI_VENDOR, and comes in a stream after what came, with only an end after it", async () => {
     const { running } = await provider();
-    const stream = (await running.call(
-      "ai.chat",
-      "stream",
-      { vendor: vendor(), request: request("fail-mid") },
-      {
+    for (const [api, model, types] of [
+      ["anthropic.messages", "fail-mid", "start part delta error"],
+      ["openai.chat", "fail-chat", "start part delta error end"],
+    ] as const) {
+      const input = { vendor: { ...vendor(), api }, request: request(model) };
+      const error = await errorOf(running.call("ai.chat", "complete", input, { timeout: 10_000 }));
+      expect(error.code).toBe("AI_VENDOR");
+      expect((error.data as { error: unknown }).error).toMatchObject({ type: "overloaded" });
+      const stream = (await running.call("ai.chat", "stream", input, {
         timeout: 10_000,
-      },
-    )) as ReadableStream<Uint8Array>;
-    const received = await events(stream);
-    expect(received.at(-1)).toMatchObject({ type: "error", error: { type: "overloaded" } });
-    expect(received.map((event) => event.type)).toEqual(["start", "part", "delta", "error"]);
+      })) as ReadableStream<Uint8Array>;
+      const received = await events(stream);
+      expect(received.map((event) => event.type).join(" ")).toBe(types);
+      expect(received[3]).toMatchObject({ type: "error", error: { type: "overloaded" } });
+    }
   });
 
   test("a call whose timeout passes stops the provider's request to its vendor", async () => {

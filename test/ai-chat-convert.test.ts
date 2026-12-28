@@ -10,13 +10,17 @@
 import { describe, expect, test } from "bun:test";
 import {
   type ChatApi,
+  type ChatMessage,
+  type ChatPart,
   type ChatRequest,
   type ChatResponse,
   convertChatRequest,
   convertChatResponse,
   dropExtensions,
+  type Fallback,
   readChatRequest,
   type Unmapped,
+  type VendorItem,
   writeChatRequest,
   writeChatResponse,
 } from "racku/ai";
@@ -296,6 +300,58 @@ describe("conversions between the chat APIs", () => {
       metadata: { a: "b" },
       prompt_cache_key: "k",
     });
+  });
+
+  test("the results of a freeform call and of a function's go to Responses as the outputs of each", () => {
+    const { input } = convertChatRequest("openai.chat", "openai.responses", {
+      model: "m",
+      messages: [
+        {
+          role: "assistant",
+          tool_calls: [
+            { id: "a", type: "custom", custom: { name: "patch", input: "+ x" } },
+            { id: "b", type: "function", function: { name: "look", arguments: "{}" } },
+          ],
+        },
+        { role: "tool", tool_call_id: "a", content: "patched" },
+        { role: "tool", tool_call_id: "b", content: "seen" },
+      ],
+    });
+    expect(input).toEqual([
+      { type: "custom_tool_call", call_id: "a", name: "patch", input: "+ x" },
+      { type: "function_call", call_id: "b", name: "look", arguments: "{}" },
+      { type: "custom_tool_call_output", call_id: "a", output: "patched" },
+      { type: "function_call_output", call_id: "b", output: "seen" },
+    ]);
+  });
+
+  test("the last call with a result's id, as it is written, gives the result its type at Responses", () => {
+    const value = { type: "custom_tool_call", call_id: "a", name: "patch", input: "+ x" };
+    const own: VendorItem = { type: "vendor", api: "openai.responses", value };
+    const unknown: VendorItem = { type: "vendor", api: "test.api", value };
+    const fn: ChatPart = { type: "tool_call", id: "a", name: "patch", input: "{}" };
+    const freeform: ChatPart = { ...fn, freeform: true };
+    const said = (...content: ChatPart[]): ChatMessage => ({ role: "assistant", content });
+    const typeOf = (before: ChatMessage | VendorItem, fallback?: Fallback, type?: string) => {
+      const extensions = { "openai.responses": { ...(type && { type }) } };
+      const result: ChatPart = { type: "tool_result", id: "a", content: [], extensions };
+      const messages = [before, { role: "user" as const, content: [result] }];
+      const body = writeChatRequest("openai.responses", { model: "m", messages }, { fallback });
+      return (body.input as { type: string }[]).at(-1)?.type;
+    };
+    const [custom, plain] = ["custom_tool_call_output", "function_call_output"];
+    expect(typeOf(said())).toBe(plain);
+    expect(typeOf(said({ ...freeform, id: "b" }))).toBe(plain);
+    expect(typeOf(said(freeform, fn))).toBe(plain);
+    expect(typeOf(said(fn, freeform))).toBe(custom);
+    // Calls that a vendor item or a fallback gives count too.
+    expect(typeOf(own)).toBe(custom);
+    expect(typeOf(said(own))).toBe(custom);
+    expect(typeOf(unknown, () => ({ raw: value }))).toBe(custom);
+    expect(typeOf(said(unknown), () => ({ replace: freeform }))).toBe(custom);
+    // The type that the result kept of Responses comes first.
+    expect(typeOf(said(freeform), undefined, plain)).toBe(plain);
+    expect(typeOf(said(), undefined, custom)).toBe(custom);
   });
 
   // @doc docs/reference/ai.md#stop-reasons

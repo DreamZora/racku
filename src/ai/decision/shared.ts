@@ -1,16 +1,14 @@
 /**
  * What the modules of the decision APIs share: the interface of a module, the names of questions
  * and answers, the order of answers by the questions they answer, the confidence that vendors
- * document, plain text, media, items that a fallback settles, and the statuses of errors.
+ * document, plain text, media, and the statuses of errors.
  *
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#the-form
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#answers-and-questions
  */
-import type * as v from "valibot";
 import {
   type AiError,
   type AiErrorType,
-  check,
   type Extensions,
   fromBase64,
   invalid,
@@ -401,49 +399,6 @@ export function sniffImage(bytes: Uint8Array): string | undefined {
 }
 
 // --- Writing ----------------------------------------------------------------------------------
-
-/**
- * Settles an unmapped item of a list: the fallback's `{ raw }` is the vendor's item, and its
- * `{ replace }` an item of the form, which must fit `schema` and which `rewrite` writes once more,
- * without asking the fallback again.
- *
- * @param out The write.
- * @param path The item's place in the form.
- * @param item The item.
- * @param otherwise The item's default.
- * @param schema The schema of a replacement.
- * @param rewrite Writes a replacement.
- * @returns The vendor's item to write in its place, or `undefined` when it is left out.
- * @throws RackError `AI_INVALID` for a replacement that doesn't fit the form.
- */
-export function settleItem<T>(
-  out: Output,
-  path: string,
-  item: unknown,
-  otherwise: "drop" | "fail",
-  schema: v.GenericSchema<unknown, T>,
-  rewrite: (replacement: T) => unknown,
-): unknown {
-  const outcome = out.unmapped("item", path, item, otherwise);
-  if ("raw" in outcome) return outcome.raw;
-  if ("replace" in outcome) {
-    const replacement = check(schema, outcome.replace, `the fallback's replacement for ${path}`);
-    return out.replacement(() => rewrite(replacement));
-  }
-  return undefined;
-}
-
-/**
- * Records a failure without asking the fallback, for an item that it has already answered, such
- * as an answer that it left out of a list whose places carry meaning.
- *
- * @param out The write.
- * @param path The item's place.
- * @param value The item.
- */
-export function fail(out: Output, path: string, value: unknown): void {
-  out.replacement(() => out.unmapped("item", path, value, "fail"));
-}
 
 /**
  * Writes the extensions of a form object that an API writes as a bare value, such as a text part

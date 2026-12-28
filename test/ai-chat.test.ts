@@ -10,6 +10,8 @@
 import { describe, expect, test } from "bun:test";
 import {
   type ChatApi,
+  type ChatPart,
+  type ChatResponse,
   readChatRequest,
   readChatResponse,
   readError,
@@ -284,6 +286,28 @@ describe("OpenAI's Chat Completions API", () => {
       cacheWriteTokens: 0,
       reasoningTokens: 12,
     });
+  });
+
+  test("citations are written beside the empty list that an answer without annotations keeps", () => {
+    const write = (form: ChatResponse) => writeChatResponse("openai.chat", form).choices;
+    const message = { role: "assistant", content: "Sunny.", annotations: [] };
+    const form = readChatResponse("openai.chat", { model: "m", choices: [{ message }] });
+    expect(write(form)).toMatchObject([{ message }]);
+    const text: ChatPart = {
+      type: "text",
+      text: "Sunny.",
+      citations: [{ type: "url", url: "https://a" }],
+    };
+    const choice = { ...form.choices[0], content: [text] };
+    const annotation = { type: "url_citation", url_citation: { url: "https://a" } };
+    expect(write({ ...form, choices: [choice] })).toMatchObject([
+      { message: { annotations: [annotation] } },
+    ]);
+    // Annotations of the answer's own win.
+    const own = { message: { annotations: [{ type: "own" }] } };
+    expect(
+      write({ ...form, choices: [{ ...choice, extensions: { "openai.chat": own } }] }),
+    ).toMatchObject([own]);
   });
 });
 

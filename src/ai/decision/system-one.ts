@@ -11,6 +11,7 @@
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#what-fails-without-a-fallback
  * @decision .agents/decisions/261128_064409-ai-decision-formats.md#normalizations
  * @decision .agents/decisions/261205_223626-ai-mappings-after-the-vendor-check.md#decision-apis
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#openrouters-decisions-api
  */
 import {
   type AiError,
@@ -24,6 +25,9 @@ import {
   type Media,
   mergeInto,
   type Outcome,
+  required,
+  settle,
+  settleItem,
   toDataUrl,
   type VendorItem,
 } from "../common.ts";
@@ -31,9 +35,7 @@ import {
   Fields,
   jsonBody,
   pathPart,
-  required,
   segment,
-  settle,
   structure,
   typeOfStatus,
   without,
@@ -80,7 +82,6 @@ import {
   mediaFromUrl,
   type Slot,
   scoreConfidence,
-  settleItem,
   sniffImage,
   urlOfMedia,
   vendor,
@@ -1725,7 +1726,8 @@ function writeCloudflareError(error: AiError): { status: number; body: Record<st
  */
 const PREFIXES: Readonly<Record<SystemOneApi, string | undefined>> = {
   [TYPESAFE]: "/v1",
-  [OPENROUTER]: "/alpha",
+  // @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#openrouters-decisions-api
+  [OPENROUTER]: "/v1",
   [PERPLEXITY]: "/v1",
   [CLEF]: undefined,
 };

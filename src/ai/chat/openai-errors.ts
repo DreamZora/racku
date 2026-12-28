@@ -3,6 +3,7 @@
  * and the error form.
  *
  * @decision .agents/decisions/261128_012949-ai-api-formats.md#errors
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#errors-inside-answers
  */
 import { type AiError, type AiErrorType, extend, isRecord, mergeInto, table } from "../common.ts";
 import { Source } from "./shared.ts";
@@ -29,9 +30,11 @@ const BY_STATUS: Record<number, AiErrorType> = {
   413: "too_large",
   429: "rate_limit",
   500: "server",
-  502: "server",
   503: "overloaded",
   504: "timeout",
+  // OpenRouter's, for a timeout of its infrastructure, and for an overloaded vendor.
+  524: "timeout",
+  529: "overloaded",
 };
 const WRITE: Record<AiErrorType, [string, number]> = {
   invalid_request: ["invalid_request_error", 400],
@@ -48,30 +51,43 @@ const WRITE: Record<AiErrorType, [string, number]> = {
   content_filter: ["invalid_request_error", 400],
 };
 
+/** The type of an error that has no other sign of it than its status. */
+function typeOf(status: number | undefined): AiErrorType | undefined {
+  if (status === undefined) return undefined;
+  return BY_STATUS[status] ?? (status >= 500 && status <= 599 ? "server" : undefined);
+}
+
+/** A status that a gateway gives as an error's `code`, which stays a field of its own. */
+function statusIn(code: unknown): number | undefined {
+  return typeof code === "number" && Number.isInteger(code) && code >= 400 && code <= 599
+    ? code
+    : undefined;
+}
+
 /**
  * Reads an error body of an OpenAI API.
  *
  * @param api The API's id, under which fields that don't map are kept.
  * @param body The body.
- * @param status The HTTP status, if known.
+ * @param given The HTTP status, if known; without it, a `code` that is one counts.
  * @returns The error form.
  */
-export function readOpenAiError(api: string, body: unknown, status?: number): AiError {
+export function readOpenAiError(api: string, body: unknown, given?: number): AiError {
   const object = isRecord(body) ? body : {};
   const source = new Source(object, "body");
   const inner = source.record("error");
+  const status = given ?? statusIn(inner?.code);
+  const type = typeOf(status);
   const error: AiError = { message: typeof body === "string" ? body : "" };
   if (inner !== undefined) {
     source.take("error");
     const fields = new Source(inner, "error");
     error.message = fields.string("message") ?? "";
-    const type = fields.string("type");
-    if (type !== undefined && READ[type] !== undefined) error.type = READ[type];
-    else if (type !== undefined) extend(error, api, { error: { type } });
+    const named = fields.string("type");
+    if (named !== undefined && READ[named] !== undefined) error.type = READ[named];
+    else if (named !== undefined) extend(error, api, { error: { type: named } });
     else fields.isNull("type");
-    if (error.type === undefined && status !== undefined && BY_STATUS[status] !== undefined) {
-      error.type = BY_STATUS[status];
-    }
+    if (error.type === undefined && type !== undefined) error.type = type;
     const code = fields.string("code");
     if (code !== undefined) error.code = code;
     else fields.isNull("code");
@@ -80,9 +96,7 @@ export function readOpenAiError(api: string, body: unknown, status?: number): Ai
     else fields.isNull("param");
     const extra = fields.rest();
     if (extra !== undefined) extend(error, api, { error: extra });
-  } else if (status !== undefined && BY_STATUS[status] !== undefined) {
-    error.type = BY_STATUS[status];
-  }
+  } else if (type !== undefined) error.type = type;
   if (status !== undefined) error.status = status;
   extend(error, api, source.rest());
   return error;

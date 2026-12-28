@@ -38,7 +38,7 @@ Every request of `racku/ai` goes to its vendor, or to a gateway that serves the 
 | `xai.videos` | `https://api.x.ai` | `/v1` |
 | `typesafe.systemone` | `https://api.typesafe.ai` | `/v1` |
 | `openai.decisions` | `https://api.openai.com` | `/v1` |
-| `openrouter.decisions` | `https://openrouter.ai/api` | `/alpha` |
+| `openrouter.decisions` | `https://openrouter.ai/api` | `/v1` |
 | `perplexity.decisions` | `https://api.perplexity.ai` | `/v1` |
 | `cloudflare.clef` | `https://api.cloudflare.com/client/v4/accounts/{account}/ai` | none |
 
@@ -112,6 +112,7 @@ A vendor's setting, `AiVendor`, names the vendor of a request: its API, where it
 
 - A `timeout` left out, or given as `undefined` or `null`, takes its default; one out of its range, `NaN`, `Infinity`, and a string included, fails with `AI_INVALID` before anything is sent.
 - `sendChat` and `streamChat` set the request's `stream`. A stream's events end with those of the reader's end. After a vendor's error event only an `end` can come, and bytes that end before the closing event fail with `AI_INVALID`.
+- `sendChat` also fails for [an error inside an answer](#errors-inside-answers) of status 200, which `streamChat` gives as the `error` event.
 - `sendGeneration` fails with `AI_UNMAPPED`, before it sends anything, on a request whose answer wouldn't read as a task: Seedream's with `stream: true`, its one item at the path `stream`.
 - A poll's task keeps what its next poll needs where the vendor's answer lacks it: the task's id, which xAI's video polls don't repeat, and BFL's `polling_url`. So a task that `sendGenerationPoll` answered with can be polled again.
 - `sendGenerationPoll` reads BFL's `503` whose body is a task as that task, which failed; every other answer of 400 or above fails, as [Failures](#failures) says.
@@ -124,6 +125,7 @@ A vendor's setting, `AiVendor`, names the vendor of a request: its API, where it
 | What happens | Error |
 |---|---|
 | The vendor answers with 400 or above, other than BFL's `503` with a task to a poll | `AI_VENDOR`, from `readError`, with the body read as JSON or as text |
+| The vendor answers `sendChat` with status 200, and with [an error inside the answer](#errors-inside-answers) | `AI_VENDOR`, with that error, also when a part of the answer came |
 | The vendor can't be reached, or redirects | `AI_VENDOR` of the type `server`, whose message names the host, never the URL's path or query |
 | The timeout passes | `AI_VENDOR` of the type `timeout` |
 | The caller's signal aborts | the signal's reason |
@@ -201,6 +203,8 @@ Requests, `POST /v1/chat/completions`:
 | messages of the roles `system`, `developer`, `user`, `assistant` | messages of those roles |
 | a run of messages of the role `tool`, with `tool_call_id` | a user message with their tool results |
 | content as a string, or parts `text`, `image_url` with `detail`, `input_audio`, `file`, `refusal` | text, image with `detail`, audio, file, and refusal parts |
+| a list as the content of an assistant message, of `text`, `refusal`, and `thinking` chunks | text, refusal, and reasoning parts |
+| `reasoning_content`, `reasoning`, and `reasoning_details` of an assistant message | a reasoning part, as [A model's reasoning](#a-models-reasoning-in-chat-completions) says |
 | `refusal` and `tool_calls` of an assistant message, of the types `function` and `custom` | a refusal part and tool calls, `custom` ones with `freeform: true` |
 | `tools[]` of the types `function` and `custom` | function and freeform tools |
 | `tool_choice` `none`, `auto`, `required`, or a named tool | `toolChoice` |
@@ -209,10 +213,53 @@ Requests, `POST /v1/chat/completions`:
 | `safety_identifier` | `userId` |
 
 - Other fields, such as `n`, `seed`, `logprobs`, `logit_bias`, `modalities`, `audio`, `web_search_options`, `store`, `metadata`, `service_tier`, and `prompt_cache_key`, are extension fields. Messages of the deprecated role `function` are vendor items.
+- In an assistant message, every other chunk of a list is a vendor item, an image included. So is a call of another type, or one that lacks its `id`, its name, or a string as its input. The writer puts a vendor item whose value has a string as its `id`, or an object as its `function` or `custom`, into `tool_calls`, and any other one into the list of `content`.
+- The other fields of a call, such as `extra_content`, in which Gemini has its signature, are extension fields of the call's part, so they go back with it.
 - The writer puts `system` into a leading message of the role `system`, and the tool results of a user message into `tool` messages, before a user message with the rest of its parts.
 - `store`, `metadata`, `service_tier`, `moderation`, `prompt_cache_key`, `prompt_cache_options`, `prompt_cache_retention`, `top_logprobs`, `user`, and a part's `prompt_cache_breakpoint` carry over between the extensions of Chat Completions and Responses.
 
-Responses: `id`, `model`, `created`, `choices[].message`, `finish_reason`, and `usage` map to the form, and `url_citation` annotations become `url` citations of the text part whose range they give. The writer joins a choice's text parts into its `content`, and writes its refusal parts as its `refusal`.
+Responses: `id`, `model`, `created`, `choices[].message`, `finish_reason`, and `usage` map to the form, and `url_citation` annotations become `url` citations of the text part whose range they give. The message reads as an assistant message of a request does. The writer joins a choice's text parts into its `content`, and writes its refusal parts as its `refusal`. Where the choice holds a `thinking` chunk, or one that the form lacks, `content` is a list of all its chunks.
+
+### A model's reasoning in Chat Completions
+
+Vendors and gateways that serve Chat Completions give a model's reasoning in one of four places, and many of them want it back with the next request. The form has it as a reasoning part with `api: "openai.chat"`, whose `field` names the place:
+
+| `field` | What the message holds | Such as |
+|---|---|---|
+| `reasoning_content`, the default | the text, in this field | DeepSeek, Kimi |
+| `reasoning` | the text, in this field | Groq, Cerebras, vLLM |
+| `reasoning_details` | a list, in this field, which a text in `reasoning` can repeat | OpenRouter |
+| `content` | a `thinking` chunk in the list of `content` | Mistral |
+
+The part's `text` is the text. A list stays as it came among the part's extension fields, as `extensions["openai.chat"].reasoning_details`. The signature of a `thinking` chunk is the part's `signature`.
+
+- The part comes first in its message, and that of a `thinking` chunk at the chunk's place.
+- An empty string, or an empty list, gives a part too, since a vendor can want it back. `null` gives none.
+- Where a message has both texts, `reasoning_content` is the reasoning, or `reasoning` where only that one isn't empty. The other one stays an extension field of the message.
+- A `thinking` chunk that holds anything but plain texts is a vendor item.
+
+The part goes back in a request that holds it, so [an agent](#the-agent-loop) sends the reasoning of its model back by itself:
+
+| `field` | What a request holds of it |
+|---|---|
+| `reasoning_content`, `reasoning` | the text, in the same field |
+| `reasoning_details` | the list alone, without the text |
+| `content` | the `thinking` chunk, with its signature, at its place |
+
+These drop from a request by default:
+
+- The unsigned texts of a list: its items of the type `reasoning.text` that have no `signature`, or an empty one, and whose `format` is `anthropic-claude-v1`, `google-gemini-v1`, `null`, or missing. The vendors behind OpenRouter refuse them. A fallback gets each as an item, at a path such as `messages[1].content[0].reasoning_details[0]`, and keeps it with `{ raw: item.value }`.
+- A part whose list is gone, as `dropExtensions()` leaves it.
+- `summary`, `encrypted`, and, but for a `thinking` chunk, `signature`, which have no place in Chat Completions.
+
+A written answer, or a written stream, holds the part as it came, with the text of a list in `reasoning`. Several parts of one `field` become one text, or one list, and each `thinking` chunk stays one of its own. The other two APIs leave the part out, as each API does with the reasoning of another one.
+
+In a stream:
+
+- The text comes in `delta` events, as all reasoning does.
+- The pieces of a list come with the text of their chunk, among the extension fields of its `delta`, as `extensions["openai.chat"].choices[0].delta.reasoning_details`. The `part_end` brings the whole part, its list joined: a piece of a text joins the text before it until that has a signature, a piece of a summary joins the summary before it, and every other item stays as it came.
+- A `thinking` chunk goes on with the part of the `thinking` chunk before it, until a signature, another chunk, or a string comes.
+- A reader holds at most 64 MiB of a stream's reasoning, for the `part_end`, and fails with `AI_LIMIT` beyond.
 
 ### OpenAI Responses
 
@@ -236,6 +283,7 @@ Requests, `POST /v1/responses`:
 - Items of other types, such as hosted tool calls and `item_reference`, are vendor items; tools of other types, such as `web_search` and `mcp`, are vendor tools; other fields, such as `include`, `store`, `background`, `previous_response_id`, and `conversation`, are extension fields.
 - The `type`, `id`, and `status` of items are extensions of their parts. The writer writes consecutive text and refusal parts of an assistant message as one message item while they carry the same item id, or none.
 - The writer writes `system` as `instructions`, joining several text parts with blank lines, and an image without `detail` with `detail: "auto"`.
+- The writer writes a tool result as a `custom_tool_call_output` when the last call with its id before it is a `custom_tool_call`, and as a `function_call_output` otherwise, unless the part kept a `type` of its own.
 
 Responses: `id`, `model`, `created_at`, `output`, `usage`, and `error` map to the form, with the stop reason from `status`, `incomplete_details.reason`, and the calls in `output`.
 
@@ -249,7 +297,7 @@ Responses: `id`, `model`, `created_at`, `output`, `usage`, and `error` map to th
 | `part` | `index`, `part` | A part of the form begins at `index`, the next one of its choice's parts, with its text, its input, and its signature still empty. |
 | `delta` | `index`, `field`, `text`, `summary?` | `text` goes on the end of a field of the part at `index`: `text`, of a text, a refusal, or a reasoning; `input`, of a tool call; `signature`, of a reasoning; or `summary`, of a reasoning, where the event's `summary` is the index of the summary. |
 | `citation` | `index`, `citation` | The text part at `index` has a citation. |
-| `part_end` | `index`, `part?` | The part at `index` is complete; `part` is the whole part, where the API repeats it. |
+| `part_end` | `index`, `part?` | The part at `index` is complete; `part` is the whole part, where the API repeats it, or where the reader joined its pieces. |
 | `finish` | `stopReason?`, `stopSequence?` | The choice ends. |
 | `usage` | `usage` | The tokens used so far, whose fields replace those of an earlier one. |
 | `end` | none | The stream is complete. It's the last event. |
@@ -257,11 +305,12 @@ Responses: `id`, `model`, `created_at`, `output`, `usage`, and `error` map to th
 
 - `part`, `delta`, `citation`, `part_end`, and `finish` have the field `choice` too, the index of their choice, which is left out for the first one. Every event can have `extensions`, and a vendor item can stand between two events.
 - Text comes in the `delta` events of parts of three types: a reader of an answer's text takes those whose `index` is that of a `part` of the type `text`.
-- Anthropic: `message_start` is `start`; `content_block_start` is `part`; `text_delta`, `thinking_delta`, `input_json_delta`, and `signature_delta` are `delta` events; `citations_delta` is `citation`; `content_block_stop` is `part_end`; `message_delta` is `finish` and `usage`; `message_stop` is `end`; `error` is `error`; `ping` and other events are vendor items.
-- Chat Completions: the first chunk is `start`; a choice's `content`, `refusal`, and each index of `tool_calls` begin a part on their first non-empty value, and add `delta` events after; `finish_reason` is `finish`; the chunk of usage is `usage`; `[DONE]` is `end`.
-- Responses: `response.created` is `start`; `response.output_item.added` and `response.content_part.added` begin parts; the `.delta` events are `delta` events; `response.output_text.annotation.added` is `citation`; `response.output_item.done` is `part_end`; `response.completed` and `response.incomplete` are `finish`, `usage`, and `end`; `error` and `response.failed` are `error`. The writer rebuilds the events that only repeat what came before, with `sequence_number`s of its own, from 0.
+- Anthropic: `message_start` is `start`; `content_block_start` is `part`; `text_delta`, `thinking_delta`, `input_json_delta`, and `signature_delta` are `delta` events; `citations_delta` is `citation`; `content_block_stop` is `part_end`; `message_delta` is `finish` and `usage`; `message_stop` is `end`; `error` is `error`; `ping` and other events are vendor items. A `[DONE]`, with which gateways close a stream, gives no event.
+- Chat Completions: the first chunk is `start`; a choice's `content`, `refusal`, and each index of `tool_calls` begin a part on their first non-empty value, and add `delta` events after; `finish_reason` is `finish`; the chunk of usage is `usage`; `[DONE]` is `end`. [A model's reasoning](#a-models-reasoning-in-chat-completions) gives a part as well, and [an error](#errors-inside-answers) in a chunk is `error`.
+- The calls of Chat Completions: where a delta has no `index`, one that names a function begins a call, and one that names none goes on with the last call. The first delta of a call needs its `id` and its name, or the stream fails with `AI_INVALID`. Its other fields, such as `extra_content`, are extension fields of the call's part, and those of a later delta stay with that `delta` event.
+- Responses: `response.created` is `start`; `response.output_item.added` and `response.content_part.added` begin parts; the `.delta` events are `delta` events; `response.output_text.annotation.added` is `citation`; `response.output_item.done` is `part_end`; `response.completed` and `response.incomplete` are `finish`, `usage`, and `end`; `error` and `response.failed` are `error`, after the `usage` of a response that failed. A `[DONE]` gives no event. The writer rebuilds the events that only repeat what came before, with `sequence_number`s of its own, from 0.
 - `collectChat()` puts what an API's events hold beside the form where a response of that API holds it. For Chat Completions, that is what the first and the closing chunk hold, such as `system_fingerprint`, and what the closing chunk's choice holds. The fields that other chunks add, such as the `logprobs` of a delta, aren't in the response.
-- `end()` of a reader fails with `AI_INVALID` when the stream stopped before its last event. `convertChatStream(from, to)` writes the target's error event and closes when an event fails to convert.
+- `end()` of a reader fails with `AI_INVALID` when the stream stopped before its last event. `convertChatStream(from, to)` writes the target's error event and closes when an event fails to convert, without asking the fallback about that event.
 
 ### Stop reasons
 
@@ -275,7 +324,19 @@ Responses: `id`, `model`, `created_at`, `output`, `usage`, and `error` map to th
 | `pause_turn` | `pause` | none | none |
 | `model_context_window_exceeded` | `context_limit` | `length` | `incomplete`, `max_output_tokens` |
 
-A reader takes the first row that holds the API's value, so Chat Completions' `stop` reads as `end`.
+A reader takes the first row that holds the API's value, so Chat Completions' `stop` reads as `end`. In a choice that holds a `tool_call` part, it reads as `tool_calls`, since some vendors end an answer that calls tools with `stop`.
+
+Other vendors of Chat Completions have values of their own for `finish_reason`:
+
+| `finish_reason` | Form | Such as |
+|---|---|---|
+| `eos` | `end` | Together |
+| `model_length`, `model_context_window_exceeded` | `context_limit` | Mistral, Z.ai |
+| `sensitive` | `content_filter` | Z.ai |
+| `error`, `network_error`, `insufficient_system_resource`, `aborted`, `abort`, `server_interrupted` | no stop reason, but [an error](#errors-inside-answers) of the answer, which its vendor cut | Mistral, Z.ai, DeepSeek, vLLM, SGLang |
+| any other | no stop reason | vLLM's `repetition` |
+
+A value that the writer would write in another way stays the extension field `finish_reason`, beside the stop reason where there is one, and goes back to Chat Completions as it came.
 
 ### Usage
 
@@ -285,9 +346,21 @@ A reader takes the first row that holds the API's value, so Chat Completions' `s
 
 ### What fails without a fallback
 
-- Fail: the stop reason `pause` for Chat Completions and Responses; `stop` for Responses; content that a role can't hold; audio for Anthropic and Responses; files of another vendor, and documents given as text, for Chat Completions and Responses; tool results with images or files for Chat Completions; freeform tools, and tool calls whose input isn't an object, for Anthropic; refusal parts for Anthropic; vendor items of another API; `output.format` of type `json` for Anthropic; more than one choice for Anthropic and Responses; a response's `error` for Anthropic and Chat Completions; with `anthropicVersion: "2026-10-21"`, a file part in an assistant message; the extension fields `previous_response_id`, `conversation`, `prompt`, `background`, and `background_options` of Responses, `mcp_servers`, `container`, and `thread` of Anthropic, and `n` above 1, `modalities` other than text, `audio`, and `web_search_options` of Chat Completions; and fields that an API requires.
-- Drop: every other unmapped field and extension field, such as `topK`, `seed`, cache control, `detail` of images for Anthropic, citations the target can't carry, reasoning parts of another API, usage details, and vendor events of another API in streams.
-- Required: `model` for every API, and `max_tokens` for Anthropic. Ids and times that a response lacks, the writer fills.
+- Fail: the stop reason `pause` for Chat Completions and Responses; `stop` for Responses; content that a role can't hold; audio for Anthropic and Responses; files of another vendor, and documents given as text, for Chat Completions and Responses; tool results with images or files for Chat Completions; freeform tools, and tool calls whose input isn't an object, for Anthropic; refusal parts for Anthropic; vendor items of another API; `output.format` of type `json` for Anthropic; more than one choice for Anthropic and Responses; a response's `error` for Anthropic, and for Chat Completions one that [a vendor of that API didn't report](#errors-inside-answers) in the response; with `anthropicVersion: "2026-10-21"`, a file part in an assistant message; the extension fields `previous_response_id`, `conversation`, `prompt`, `background`, and `background_options` of Responses, `mcp_servers`, `container`, and `thread` of Anthropic, and `n` above 1, `modalities` other than text, `audio`, and `web_search_options` of Chat Completions; and fields that an API requires.
+- Drop: every other unmapped field and extension field, such as `topK`, `seed`, cache control, `detail` of images for Anthropic, citations the target can't carry, reasoning parts of another API, what a request leaves out of [a model's reasoning](#a-models-reasoning-in-chat-completions), usage details, and vendor events of another API in streams.
+- An extension field of another API that sets nothing drops too, also one that fails with a value: a field that is `null`, such as Anthropic's `container`, or `assets` and `mode` of the decision APIs, and `background: false` of Responses. An empty list, such as `mcp_servers: []`, fails.
+- Required: `model` for every API, and `max_tokens` for Anthropic. A request to Responses goes without `model` when its own extension fields name a stored `prompt`, and so does an answer of Chat Completions or Responses that holds only its vendor's error. Ids and times that a response lacks, the writer fills.
+
+The fields that a fallback gives as `{ raw }` go into the vendor's object for what holds them, and those for a setting of a request, such as `topK` or `reasoning.budgetTokens`, into the body. Where an API takes what holds them as a bare value, they go into the object around it:
+
+- Anthropic: the fields of a leading message of the role `system` or `developer`, whose parts join `system`, go into the body.
+- Chat Completions: the fields of a refusal, and of an answer's text where `content` is a string, go into the message, or into the delta of a stream.
+- Responses: the fields of a `system` text and of an assistant message go into the body. A raw part of `system` is a string, as `instructions` is.
+- Both APIs of OpenAI: the fields of a message that holds only tool results, and of a `toolChoice` that names no tool, go into the body.
+
+In a stream, the path of an item begins with its event, such as `start`, `part[0]`, or `finish`, and `{ raw }` for an event is an event of the API. An event's fields go into the vendor's event that it becomes, with these exceptions: for Responses, those of `start`, `finish`, `usage`, and `end` go into the `response`; for Anthropic, those of `start` go into the `message`, and those of `finish` into the `delta`; and for Chat Completions, those for a `stopReason` or a `stopSequence` go into the chunk's choice. A part that a fallback gives comes whole, and the writer ignores what the stream brings for the part that it replaces.
+
+A second choice has no place in a whole answer of Anthropic or Responses, so a fallback can only leave it out.
 
 ### Normalizations
 
@@ -295,12 +368,15 @@ A round trip through a chat API gives its input back, except:
 
 - A list that holds one plain text part is written as a string where the API takes a string.
 - Responses' `instructions` hold several text parts joined with blank lines.
-- A Chat Completions response joins a choice's text parts into one `content`, and an assistant message without text has `content: null`; one whose content holds only refusal parts is written with `content: null` and their text as `refusal`.
-- Chat Completions' `max_tokens` is written as `max_completion_tokens`, a `stop` string as a list of one, and a chunk's `usage: null` is left out; in streams, each event is a chunk of its own.
+- A Chat Completions response joins a choice's text parts into one `content`, unless that holds a chunk that isn't text, and an assistant message without text has `content: null`; one whose content holds only refusal parts is written with `content: null` and their text as `refusal`.
+- Chat Completions' `max_tokens` is written as `max_completion_tokens`, a `stop` string as a list of one, and a chunk's `usage: null` is left out; in streams, each event is a chunk of its own, and each call has an `index`.
+- A Chat Completions request loses the text beside `reasoning_details`, the unsigned texts of that list, and a part without its list, as [A model's reasoning](#a-models-reasoning-in-chat-completions) says. A response has the text beside a list in `reasoning`, also one that came in `reasoning_content`. Several texts of a `thinking` chunk are written as one.
+- In a stream of Chat Completions, a `finish_reason` that says that the vendor cut the answer is written as [an error](#errors-inside-answers).
 - Fields that a response always has are written with `null` or the defaults the API gives them.
 - A Responses image without `detail` is written with `detail: "auto"`, and an assistant message without an id, of plain text, in the short form `{ role: "assistant", content }`.
-- Anthropic's thinking blocks start without `signature`, which a `signature_delta` carries.
+- Anthropic's thinking blocks have a `signature`, an empty one where they came without it. In a stream, each begins with an empty one, and a `signature_delta` carries it.
 - Responses' streams have their repeated events rebuilt, with `sequence_number`s of the writer's own.
+- A `[DONE]` in a stream of Anthropic or Responses is left out.
 
 ### Errors of the chat APIs
 
@@ -319,9 +395,46 @@ A round trip through a chat API gives its input back, except:
 | `timeout` | `timeout_error`, 504 | `timeout_error`, 504 |
 | `overloaded` | `overloaded_error`, 529 | `service_unavailable_error`, 503 |
 
+An error of OpenAI's format that names no type which racku knows gets one from its status: `timeout` for 524, `overloaded` for 529, and `server` for any other from 500 on that the table lacks. Gateways such as OpenRouter give the status as the error's `code`: where no other status is known, a whole number from 400 to 599 there is the `status`. It stays an extension field too, since the form's `code` is a string.
+
+### Errors inside answers
+
+A vendor that fails once its answer has begun can't take back the status 200, so it reports the error inside the answer. Readers give these as the answer's error, in the [error form](../guides/ai.md#errors):
+
+| API | In a whole answer | In a stream |
+|---|---|---|
+| `openai.chat` | an `error` object, at the top or in a choice, or a `finish_reason` that says that the vendor [cut the answer](#stop-reasons) | the same in a chunk |
+| `openai.responses` | an `error` object | the events `error` and `response.failed` |
+| `anthropic.messages` | the error envelope, `{ type: "error", error }` | the event `error` |
+
+| Through | The error is |
+|---|---|
+| `sendChat()`, and `complete` of `ai-chat/v1` | `AI_VENDOR`, also when a part of the answer came |
+| `streamChat()`, `stream` of `ai-chat/v1`, and `readChatStream()` | the `error` event, after the events of what came before it |
+| `readChatResponse()`, and the result of `collectChat()` | the response's `error`, beside what came; `choices` is empty where nothing did |
+| `chatEvents()` | the last event, after those of what came |
+| [an agent](#limits-of-a-run) | a failed model call, which it makes again when the error's type is one that may pass |
+
+- An error of a `finish_reason` has the type `server`, and the reason as its `code`.
+- An error of Responses that names no type gets that of its `code`: `server` for `server_error`, and `rate_limit` for `rate_limit_exceeded`.
+- Of several errors, the one at the top counts, or else the first one in a choice, or else that of a `finish_reason`. An answer with several choices fails as a whole when one of them does.
+- A stream that ends with an error has no `part_end` for the parts that were open, and no `finish` for their choice. Nothing of the answer comes after the error. A stream that begins with one can lack its `start`.
+
+`writeChatResponse()` writes a response with an error like this:
+
+| API | What it writes |
+|---|---|
+| `openai.chat` | the answer as its vendor sent it, as long as the response holds the vendor's own fields; an error of another API fails, and so does one after `dropExtensions()` |
+| `openai.responses` | the `error`, with the status `failed`; one without a `code` gets `rate_limit_exceeded` where that is its type, and `server_error` otherwise |
+| `anthropic.messages` | nothing: every error fails |
+
+A gateway tells its client of an error with [`writeError()`](#errors-of-the-chat-apis) instead, as the guide's code in [Streams](../guides/ai.md#streams) does.
+
+Two vendors report errors in fields of their own, which readers leave alone: Groq in `x_groq.error` of a stream, and MiniMax in `base_resp`, whose `status_code` isn't 0 then. Such an answer can pass for a whole one, so check these fields yourself. They are extension fields of a whole answer, such as `response.extensions["openai.chat"].base_resp`, and in a stream of the event that their chunk gives. A chunk that holds nothing else is a vendor event, which `collectChat()` leaves out.
+
 ### The chat connector
 
-`ai-chat/v1` has two members, each taking `{ vendor, request }`, the vendor's setting and the request: `complete`, which answers with a `ChatResponse`, and `stream`, which answers with a byte stream of `chat.event` frames of the container. The member decides whether the answer streams. [The AI device](#the-ai-device) provides it, and [a chat client](#clients) makes its calls. A provider throws `aiError(error)` for a vendor's error, which reaches the caller as `AI_VENDOR` with the error in `data.error`; once `stream` has answered, a vendor's error is the stream's last event.
+`ai-chat/v1` has two members, each taking `{ vendor, request }`, the vendor's setting and the request: `complete`, which answers with a `ChatResponse`, and `stream`, which answers with a byte stream of `chat.event` frames of the container. The member decides whether the answer streams. [The AI device](#the-ai-device) provides it, and [a chat client](#clients) makes its calls. A provider throws `aiError(error)` for a vendor's error, one inside an answer of status 200 included, which reaches the caller as `AI_VENDOR` with the error in `data.error`; once `stream` has answered, a vendor's error is an `error` event, after which only an `end` can come.
 
 ## Generation
 
@@ -679,7 +792,7 @@ A response's `usage` always has `input_tokens_details`, with `cached_tokens` and
 
 ### OpenRouter decisions
 
-`openrouter.decisions`, URL `https://openrouter.ai/api`, prefix `/alpha`: `POST /decisions`. Its mapping is System One's, plus: the media parts `image_url`, `input_audio`, `video_url`, and `file`; `user` as `userId`; `refusal` answers; and `input_tokens_details.cached_tokens`. Audio, video, and file parts go in `state` only, since OpenRouter refuses them in instructions and criteria on every model; image parts are written there too, since some of its models read them. An image's `detail` is written when it is `auto`, `low`, or `high`, the values that OpenRouter lists. OpenRouter's API is in alpha, so its mapping may change in a patch version.
+`openrouter.decisions`, URL `https://openrouter.ai/api`, prefix `/v1`: `POST /decisions`. Its mapping is System One's, plus: the media parts `image_url`, `input_audio`, `video_url`, and `file`; `user` as `userId`; `refusal` answers; and `input_tokens_details.cached_tokens`. Audio, video, and file parts go in `state` only, since OpenRouter refuses them in instructions and criteria on every model; image parts are written there too, since some of its models read them. An image's `detail` is written when it is `auto`, `low`, or `high`, the values that OpenRouter lists.
 
 ### Perplexity decisions
 

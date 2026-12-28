@@ -4,6 +4,7 @@
  *
  * @decision .agents/decisions/261128_013446-ai-chat-formats.md#the-form
  * @decision .agents/decisions/261128_013446-ai-chat-formats.md#stream-events
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#reasoning-in-chat-completions
  */
 import * as v from "valibot";
 import {
@@ -66,8 +67,14 @@ export interface ChatFilePart {
 /** A model's reasoning, which only the API that wrote it reads back. */
 export interface ChatReasoningPart {
   type: "reasoning";
-  /** The API whose signature or encrypted content it carries. */
+  /** The API that wrote it, whose signature or encrypted content it can carry. */
   api: string;
+  /**
+   * Where a message of Chat Completions holds it: `reasoning_content`, the default, or
+   * `reasoning`, as text; `content`, as a chunk of its list; or `reasoning_details`, as a list
+   * among the part's extension fields, which the text only repeats.
+   */
+  field?: "reasoning_content" | "reasoning" | "reasoning_details" | "content";
   text?: string;
   summary?: string[];
   signature?: string;
@@ -243,7 +250,7 @@ export interface ChatResponse {
   created?: number;
   choices: ChatChoice[];
   usage?: ChatUsage;
-  /** A response that failed, as Responses reports one. */
+  /** The vendor's error, for an answer that failed, beside what came before it. */
   error?: AiError;
   extensions?: Extensions;
 }
@@ -327,7 +334,7 @@ export const ChatCitationSchema = v.union([
   }),
   VendorItemSchema,
   unknownTyped(["url", "vendor"]),
-]);
+]) as unknown as v.GenericSchema<ChatCitation>;
 
 /** The schema of a {@link ChatPart}. */
 export const ChatPartSchema: v.GenericSchema<ChatPart> = v.lazy(() =>
@@ -356,6 +363,9 @@ export const ChatPartSchema: v.GenericSchema<ChatPart> = v.lazy(() =>
       v.object({
         type: v.literal("reasoning"),
         api: v.string(),
+        field: v.optional(
+          v.picklist(["reasoning_content", "reasoning", "reasoning_details", "content"]),
+        ),
         text: v.optional(v.string()),
         summary: v.optional(v.array(v.string())),
         signature: v.optional(v.string()),
@@ -405,7 +415,7 @@ export const ChatToolSchema = v.union([
     VendorItemSchema,
   ]),
   unknownTyped(["function", "freeform", "vendor"]),
-]);
+]) as unknown as v.GenericSchema<ChatTool>;
 
 const ChatToolChoiceSchema = v.variant("type", [
   v.object({ type: v.picklist(["auto", "none", "required"]), ...extensions }),
@@ -419,17 +429,40 @@ export const ChatMessageSchema = v.object({
   ...extensions,
 });
 
+/** The schema of an item of a request's messages. */
+export const ChatMessageItemSchema = v.union([
+  ChatMessageSchema,
+  VendorItemSchema,
+  unknownTyped(["vendor", "system", "developer", "user", "assistant"]),
+]) as unknown as v.GenericSchema<ChatMessage | VendorItem>;
+
+/** The schema of the `effort` of a {@link ChatReasoning}. */
+export const ChatEffortSchema: v.GenericSchema<
+  unknown,
+  NonNullable<ChatReasoning["effort"]>
+> = v.picklist(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+/** The schema of a {@link ChatOutputFormat}. */
+export const ChatOutputFormatSchema: v.GenericSchema<unknown, ChatOutputFormat> = v.variant(
+  "type",
+  [
+    v.object({ type: v.literal("text") }),
+    v.object({ type: v.literal("json") }),
+    v.object({
+      type: v.literal("json_schema"),
+      name: v.optional(v.string()),
+      description: v.optional(v.string()),
+      schema: JsonObjectSchema,
+      strict: v.optional(v.boolean()),
+    }),
+  ],
+);
+
 /** The schema of a {@link ChatRequest}. */
 export const ChatRequestSchema = v.object({
   model: v.optional(v.string()),
   system: v.optional(v.array(ChatPartSchema)),
-  messages: v.array(
-    v.union([
-      ChatMessageSchema,
-      VendorItemSchema,
-      unknownTyped(["vendor", "system", "developer", "user", "assistant"]),
-    ]),
-  ),
+  messages: v.array(ChatMessageItemSchema),
   tools: v.optional(v.array(ChatToolSchema)),
   toolChoice: v.optional(ChatToolChoiceSchema),
   parallelToolCalls: v.optional(v.boolean()),
@@ -440,7 +473,7 @@ export const ChatRequestSchema = v.object({
   stop: v.optional(v.array(v.string())),
   reasoning: v.optional(
     v.object({
-      effort: v.optional(v.picklist(["none", "minimal", "low", "medium", "high", "xhigh", "max"])),
+      effort: v.optional(ChatEffortSchema),
       enabled: v.optional(v.boolean()),
       budgetTokens: v.optional(v.number()),
       summary: v.optional(v.picklist(["none", "auto", "concise", "detailed"])),
@@ -448,19 +481,7 @@ export const ChatRequestSchema = v.object({
   ),
   output: v.optional(
     v.object({
-      format: v.optional(
-        v.variant("type", [
-          v.object({ type: v.literal("text") }),
-          v.object({ type: v.literal("json") }),
-          v.object({
-            type: v.literal("json_schema"),
-            name: v.optional(v.string()),
-            description: v.optional(v.string()),
-            schema: JsonObjectSchema,
-            strict: v.optional(v.boolean()),
-          }),
-        ]),
-      ),
+      format: v.optional(ChatOutputFormatSchema),
       verbosity: v.optional(v.picklist(["low", "medium", "high"])),
     }),
   ),
@@ -469,7 +490,8 @@ export const ChatRequestSchema = v.object({
   ...extensions,
 }) as unknown as v.GenericSchema<ChatRequest>;
 
-const STOP_REASONS = [
+/** The schema of a {@link ChatStopReason}. */
+export const ChatStopReasonSchema: v.GenericSchema<unknown, ChatStopReason> = v.picklist([
   "end",
   "max_tokens",
   "stop_sequence",
@@ -477,7 +499,7 @@ const STOP_REASONS = [
   "content_filter",
   "pause",
   "context_limit",
-] as const;
+]);
 
 /** The schema of a {@link ChatUsage}. */
 export const ChatUsageSchema = v.object({
@@ -498,7 +520,7 @@ export const ChatResponseSchema = v.object({
   choices: v.array(
     v.object({
       content: v.array(ChatPartSchema),
-      stopReason: v.optional(v.picklist(STOP_REASONS)),
+      stopReason: v.optional(ChatStopReasonSchema),
       stopSequence: v.optional(v.string()),
       ...extensions,
     }),
@@ -540,7 +562,7 @@ export const ChatStreamEventSchema = v.union([
     v.object({
       type: v.literal("finish"),
       choice: v.optional(v.number()),
-      stopReason: v.optional(v.picklist(STOP_REASONS)),
+      stopReason: v.optional(ChatStopReasonSchema),
       stopSequence: v.optional(v.string()),
       ...extensions,
     }),

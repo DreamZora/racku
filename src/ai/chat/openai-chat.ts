@@ -3,9 +3,11 @@
  * and errors, both ways.
  *
  * @decision .agents/decisions/261128_013446-ai-chat-formats.md#openai-chat-completions
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md
  */
 import {
   type AiError,
+  define,
   type Extensions,
   extend,
   fromDataUrl,
@@ -13,34 +15,65 @@ import {
   isRecord,
   keep,
   type Media,
+  mapValue,
   mergeInto,
   Output,
+  puts,
+  required,
+  settle,
   table,
   toBase64,
   toDataUrl,
   type VendorItem,
 } from "../common.ts";
 import type { SseEvent } from "../sse.ts";
-import type {
-  ChatAudioPart,
-  ChatCitation,
-  ChatFilePart,
-  ChatImagePart,
-  ChatMessage,
-  ChatPart,
-  ChatRequest,
-  ChatResponse,
-  ChatStopReason,
-  ChatStreamEvent,
-  ChatTextPart,
-  ChatTool,
-  ChatToolCallPart,
-  ChatToolResultPart,
-  ChatUsage,
-  ChatWriteOptions,
+import {
+  type ChatAudioPart,
+  type ChatCitation,
+  ChatCitationSchema,
+  type ChatFilePart,
+  type ChatImagePart,
+  type ChatMessage,
+  ChatMessageItemSchema,
+  type ChatPart,
+  type ChatReasoningPart,
+  type ChatRefusalPart,
+  type ChatRequest,
+  type ChatResponse,
+  type ChatStopReason,
+  ChatStopReasonSchema,
+  type ChatStreamEvent,
+  ChatStreamEventSchema,
+  type ChatTextPart,
+  type ChatTool,
+  type ChatToolCallPart,
+  type ChatToolResultPart,
+  ChatToolSchema,
+  type ChatUsage,
+  type ChatWriteOptions,
 } from "./form.ts";
 import { readOpenAiError, writeOpenAiError } from "./openai-errors.ts";
-import { checkPlace, eventData, json, newId, Source, structure } from "./shared.ts";
+import {
+  Budget,
+  checkPlace,
+  effortOf,
+  eventData,
+  FOREIGN_FAILS,
+  fill,
+  isDone,
+  json,
+  laterUsage,
+  MAX_BYTES,
+  newId,
+  type PlacedPart,
+  placed,
+  Source,
+  standIn,
+  standInPart,
+  structure,
+  unplaced,
+  urlType,
+} from "./shared.ts";
 
 const API = "openai.chat";
 const EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -51,7 +84,21 @@ const STOP_READ: Record<string, ChatStopReason> = table({
   tool_calls: "tool_calls",
   content_filter: "content_filter",
   function_call: "tool_calls",
+  // @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#finish-reasons-of-other-vendors
+  model_length: "context_limit",
+  model_context_window_exceeded: "context_limit",
+  sensitive: "content_filter",
+  eos: "end",
 });
+/** The finish reasons with which vendors say that they cut an answer, which isn't a model's stop. */
+const CUT: ReadonlySet<unknown> = new Set([
+  "error",
+  "network_error",
+  "insufficient_system_resource",
+  "aborted",
+  "abort",
+  "server_interrupted",
+]);
 const STOP_WRITE: Partial<Record<ChatStopReason, string>> = {
   end: "stop",
   max_tokens: "length",
@@ -76,18 +123,58 @@ export const SIBLING_FIELDS = [
   "prompt_cache_breakpoint",
 ] as const;
 
-const FOREIGN_FAILS: Record<string, (key: string, value: unknown) => boolean> = {
-  "openai.responses": (key) =>
-    ["previous_response_id", "conversation", "prompt", "background", "background_options"].includes(
-      key,
-    ),
-  "anthropic.messages": (key) => ["mcp_servers", "container", "thread"].includes(key),
-};
-
 const AUDIO_TYPES: Record<string, string> = table({ wav: "audio/wav", mp3: "audio/mpeg" });
 
 function vendor(value: unknown, path: string): VendorItem {
   return { type: "vendor", api: API, value: keep(value, path) };
+}
+
+/** Whether a vendor part of an answer is a call that racku doesn't know, and no chunk of content. */
+function isCall(value: unknown): value is Record<string, unknown> {
+  return (
+    isRecord(value) &&
+    (typeof value.id === "string" || isRecord(value.function) || isRecord(value.custom))
+  );
+}
+
+/**
+ * Reads a finish reason, which stays beside a stop reason of the form that writes another one, such
+ * as the `stop` with which a vendor ends an answer that calls tools.
+ *
+ * @param target The choice, or the event that finishes it.
+ * @param reason The finish reason.
+ * @param called Whether the choice holds a call that a caller can run, a `tool_call` part.
+ */
+function readStop(
+  target: { stopReason?: ChatStopReason; extensions?: Extensions },
+  reason: string,
+  called: boolean,
+): void {
+  const stop = called && reason === "stop" ? "tool_calls" : STOP_READ[reason];
+  if (stop !== undefined) target.stopReason = stop;
+  if (stop === undefined || STOP_WRITE[stop] !== reason)
+    extend(target, API, { finish_reason: reason });
+}
+
+/** The error of an answer whose finish reason says that the vendor cut it. */
+function cutError(reason: string): AiError {
+  return {
+    message: `the vendor cut the answer, with the finish_reason "${reason}"`,
+    type: "server",
+    code: reason,
+  };
+}
+
+/**
+ * Whether the fields of this API that a response keeps, for itself or for a choice, say that its
+ * vendor failed: with an error, or with a finish reason that stands for one.
+ *
+ * @param fields The extension fields, if any.
+ * @returns Whether they do.
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#errors-inside-answers
+ */
+export function reportsFailure(fields: Record<string, unknown> | undefined): boolean {
+  return isRecord(fields?.error) || CUT.has(fields?.finish_reason);
 }
 
 // --- Reading ----------------------------------------------------------------------------------
@@ -97,6 +184,56 @@ function readMediaUrl(url: string): Media {
   return data === undefined
     ? { type: "url", url }
     : { type: "data", data: data.data, mediaType: data.mediaType };
+}
+
+/**
+ * The fields in which a message, or a delta, of other vendors' Chat Completions holds a model's
+ * reasoning as text, the one that most of them read first.
+ *
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#reasoning-in-chat-completions
+ */
+const REASONING_TEXTS = ["reasoning_content", "reasoning"] as const;
+const REASONING_KEYS: ReadonlySet<string> = new Set([...REASONING_TEXTS, "reasoning_details"]);
+
+/** The field that holds the reasoning as text: the first that isn't empty, or else the first. */
+function reasoningText(
+  object: Record<string, unknown>,
+): (typeof REASONING_TEXTS)[number] | undefined {
+  const texts = REASONING_TEXTS.filter((field) => typeof object[field] === "string");
+  return texts.find((field) => object[field] !== "") ?? texts[0];
+}
+
+/** A reasoning part of this API, which its message holds in `field`. */
+function reasoningPart(field: ChatReasoningPart["field"]): ChatReasoningPart {
+  return field === undefined || field === "reasoning_content"
+    ? { type: "reasoning", api: API }
+    : { type: "reasoning", api: API, field };
+}
+
+/** Reads the reasoning that the fields of an assistant message hold. */
+function readReasoning(source: Source): ChatReasoningPart[] {
+  const field = reasoningText(source.object);
+  const details = source.list("reasoning_details");
+  if (field === undefined && details === undefined) return [];
+  // A text beside details only repeats them, and the details hold the signatures.
+  const part = reasoningPart(details === undefined ? field : "reasoning_details");
+  if (field !== undefined) part.text = source.string(field) as string;
+  if (details !== undefined) {
+    source.take("reasoning_details");
+    const kept = keep(details, `${source.path}.reasoning_details`);
+    extend(part, API, { reasoning_details: kept });
+  }
+  return [part];
+}
+
+/** Whether a value is a text chunk with no other field. */
+function isPlainText(value: unknown): value is { type: "text"; text: string } {
+  return (
+    isRecord(value) &&
+    value.type === "text" &&
+    typeof value.text === "string" &&
+    Object.keys(value).length === 2
+  );
 }
 
 function readPart(value: unknown, path: string): ChatPart {
@@ -186,6 +323,32 @@ function readPart(value: unknown, path: string): ChatPart {
   return vendor(value, path);
 }
 
+/**
+ * Reads a chunk of the list that the `content` of an answer can hold: text, a refusal, a
+ * `thinking` chunk, in which Mistral has its models' reasoning, or one that racku doesn't know.
+ */
+function readAnswerPart(
+  value: unknown,
+  path: string,
+): ChatTextPart | ChatRefusalPart | ChatReasoningPart | VendorItem {
+  const part = readPart(value, path);
+  if (part.type === "text" || part.type === "refusal") return part;
+  if (isRecord(value) && value.type === "thinking" && Array.isArray(value.thinking)) {
+    const texts: unknown[] = value.thinking;
+    if (texts.every(isPlainText)) {
+      const source = new Source(value, path);
+      source.take("type", "thinking");
+      const reasoning = reasoningPart("content");
+      reasoning.text = texts.map(({ text }) => text).join("");
+      const signature = source.string("signature");
+      if (signature !== undefined) reasoning.signature = signature;
+      extend(reasoning, API, source.rest());
+      return reasoning;
+    }
+  }
+  return vendor(value, path);
+}
+
 function readContent(value: unknown, path: string): ChatPart[] | undefined {
   if (typeof value === "string") return [{ type: "text", text: value }];
   if (Array.isArray(value)) return value.map((part, i) => readPart(part, `${path}[${i}]`));
@@ -244,11 +407,14 @@ function readMessage(
   if (role === "assistant" && (value.content === null || value.content === undefined)) {
     content = [];
     source.isNull("content");
+  } else if (role === "assistant" && Array.isArray(value.content)) {
+    content = value.content.map((part, i) => readAnswerPart(part, `${path}.content[${i}]`));
   } else content = readContent(value.content, `${path}.content`);
   if (content === undefined) return vendor(value, path);
   source.take("content");
   const message: ChatMessage = { role, content };
   if (role === "assistant") {
+    content.unshift(...readReasoning(source));
     const refusal = source.string("refusal");
     if (refusal !== undefined) content.push({ type: "refusal", text: refusal });
     const calls = source.list("tool_calls");
@@ -522,13 +688,20 @@ function readAnnotation(value: unknown, path: string): ChatCitation {
  * Reads the body of a response of OpenAI's Chat Completions API into the chat form.
  *
  * @param body The body, as JSON.
- * @returns The response.
- * @throws RackError `AI_INVALID` when the body isn't an object or its choices aren't a list.
+ * @returns The response, with an `error` where its vendor reports one, or says with a finish reason
+ *   that it cut the answer.
+ * @throws RackError `AI_INVALID` when the body isn't an object, or its choices aren't a list and it
+ *   holds no error.
  */
 export function readResponse(body: unknown): ChatResponse {
   const object = structure(body, "body");
   const source = new Source(object, "body");
-  const choices = source.list("choices");
+  // A vendor that fails once its answer began reports that inside it, at the top or in a choice.
+  // The report stays among the extension fields too, with which the writer puts it back.
+  // @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#errors-inside-answers
+  let error = isRecord(object.error) ? readOpenAiError(API, { error: object.error }) : undefined;
+  let cut: AiError | undefined;
+  const choices = source.list("choices") ?? (error === undefined ? undefined : []);
   if (choices === undefined) throw invalid("body.choices isn't a list", { path: "choices" });
   source.take("choices");
   if (object.object === "chat.completion") source.take("object");
@@ -547,7 +720,15 @@ export function readResponse(body: unknown): ChatResponse {
         outer.take("message");
         const inner = new Source(message, `${path}.message`);
         if (message.role === "assistant") inner.take("role");
-        if (typeof message.content === "string") {
+        choice.content.push(...readReasoning(inner));
+        if (Array.isArray(message.content)) {
+          inner.take("content");
+          choice.content.push(
+            ...message.content.map((part, j) =>
+              readAnswerPart(part, `${path}.message.content[${j}]`),
+            ),
+          );
+        } else if (typeof message.content === "string") {
           inner.take("content");
           const text: ChatTextPart = { type: "text", text: message.content };
           const annotations = inner.list("annotations");
@@ -574,17 +755,21 @@ export function readResponse(body: unknown): ChatResponse {
         const extra = inner.rest();
         extend(choice, API, extra === undefined ? undefined : { message: extra });
       }
+      if (isRecord(value.error)) error ??= readOpenAiError(API, { error: value.error });
       const reason = outer.string("finish_reason");
-      if (reason !== undefined && STOP_READ[reason] !== undefined) {
-        choice.stopReason = STOP_READ[reason];
-        if (reason === "function_call") extend(choice, API, { finish_reason: reason });
-      } else if (reason !== undefined) extend(choice, API, { finish_reason: reason });
-      else outer.isNull("finish_reason");
+      if (reason !== undefined) {
+        const called = choice.content.some((part) => part.type === "tool_call");
+        readStop(choice, reason, called);
+        if (CUT.has(reason)) cut ??= cutError(reason);
+      } else outer.isNull("finish_reason");
       outer.isNull("logprobs");
       extend(choice, API, outer.rest());
       return choice;
     }),
   };
+  // What a vendor says of its failure comes before what only a finish reason says.
+  error ??= cut;
+  if (error !== undefined) response.error = error;
   const id = source.string("id");
   if (id !== undefined) response.id = id;
   const model = source.string("model");
@@ -602,56 +787,68 @@ export function readResponse(body: unknown): ChatResponse {
 
 // --- Writing ----------------------------------------------------------------------------------
 
+/**
+ * The formats of `reasoning_details` whose texts go back only with their signature. An item without
+ * one counts as Claude's, as in OpenRouter's own SDK.
+ */
+const SIGNED: ReadonlySet<unknown> = new Set([
+  "anthropic-claude-v1",
+  "google-gemini-v1",
+  undefined,
+  null,
+]);
+
+/** Whether an item of `reasoning_details` is a text that lacks the signature it goes back with. */
+function isUnsigned(item: unknown): boolean {
+  return (
+    isRecord(item) && item.type === "reasoning.text" && SIGNED.has(item.format) && !item.signature
+  );
+}
+
 class Writer {
   constructor(
     readonly out: Output,
     readonly tools: readonly ChatTool[] = [],
   ) {}
 
-  ext(extensions: Extensions | undefined, path: string, target: Record<string, unknown>): void {
+  /** Writes a form object's extension fields; `foreign` as {@link Output.extensions} has it. */
+  ext(
+    extensions: Extensions | undefined,
+    path: string,
+    target: Record<string, unknown>,
+    foreign = false,
+  ): void {
     this.out.extensions(extensions, path, target, {
       fail: FOREIGN_FAILS,
       siblings: { "openai.responses": SIBLING_FIELDS },
+      foreign,
     });
-  }
-
-  unmapped(
-    part: unknown,
-    path: string,
-    otherwise: "drop" | "fail",
-    rewrite: (replacement: ChatPart) => unknown,
-  ): unknown {
-    const outcome = this.out.unmapped("item", path, part, otherwise);
-    if ("raw" in outcome) return outcome.raw;
-    if ("replace" in outcome)
-      return this.out.replacement(() => rewrite(outcome.replace as ChatPart));
-    return undefined;
   }
 
   /** A part of a user message. */
   userPart(part: ChatPart, path: string, role: "user" | "system" | "developer" | "tool"): unknown {
-    const again = (replacement: ChatPart) => this.userPart(replacement, path, role);
     if (part.type === "text") {
       const written: Record<string, unknown> = { type: "text", text: part.text };
       if (part.citations !== undefined)
-        this.out.unmapped("field", `${path}.citations`, part.citations, "drop");
+        settle(this.out, `${path}.citations`, part.citations, "drop", written);
       this.ext(part.extensions, path, written);
       return written;
     }
-    if (role !== "user") {
-      if (part.type === "vendor" && part.api === API) return part.value;
-      return this.unmapped(part, path, part.type === "reasoning" ? "drop" : "fail", again);
-    }
+    if (part.type === "vendor" && part.api === API) return part.value;
+    const unmapped = (): unknown =>
+      standInPart(this.out, path, part, (given) => this.userPart(given, path, role));
+    if (role !== "user") return unmapped();
     switch (part.type) {
       case "image": {
         const source = part.source;
         let url: string | undefined;
         if (source.type === "url") url = source.url;
         else if (source.type === "data") url = toDataUrl(source.mediaType, source.data);
-        if (url === undefined) return this.unmapped(part, path, "fail", again);
+        if (url === undefined) return unmapped();
         const image: Record<string, unknown> = { url };
         if (part.detail !== undefined) image.detail = part.detail;
         const written: Record<string, unknown> = { type: "image_url", image_url: image };
+        urlType(this.out, source, path, written);
         this.ext(part.extensions, path, written);
         return written;
       }
@@ -668,7 +865,7 @@ class Writer {
           format === undefined ||
           !source.mediaType.startsWith("audio/")
         ) {
-          return this.unmapped(part, path, "fail", again);
+          return unmapped();
         }
         const written: Record<string, unknown> = {
           type: "input_audio",
@@ -682,39 +879,31 @@ class Writer {
         const file: Record<string, unknown> = {};
         if (source.type === "file" && source.vendor === "openai") file.file_id = source.id;
         else if (source.type === "data") file.file_data = toDataUrl(source.mediaType, source.data);
-        else return this.unmapped(part, path, "fail", again);
+        else return unmapped();
         if (part.filename !== undefined) file.filename = part.filename;
-        if (part.title !== undefined)
-          this.out.unmapped("field", `${path}.title`, part.title, "drop");
         const written: Record<string, unknown> = { type: "file", file };
+        if (part.title !== undefined)
+          settle(this.out, `${path}.title`, part.title, "drop", written);
         this.ext(part.extensions, path, written);
         return written;
       }
-      case "vendor":
-        if (part.api === API) return part.value;
-        return this.unmapped(part, path, "fail", again);
-      case "reasoning":
-        return this.unmapped(part, path, "drop", again);
       default:
-        return this.unmapped(part, path, "fail", again);
+        return unmapped();
     }
   }
 
-  content(
-    parts: readonly ChatPart[],
-    path: string,
-    role: "user" | "system" | "developer" | "tool",
-  ): unknown {
-    const only = parts[0];
-    if (parts.length === 1 && only?.type === "text" && only.citations === undefined) {
+  content(parts: readonly PlacedPart[], role: "user" | "system" | "developer" | "tool"): unknown {
+    const [only] = parts;
+    if (parts.length === 1 && only?.part.type === "text" && only.part.citations === undefined) {
       // One text part is a string, unless fields of the API remain once the fallback has seen the others.
+      const { text, extensions } = only.part;
       const fields: Record<string, unknown> = {};
-      this.ext(only.extensions, `${path}[0]`, fields);
-      if (Object.keys(fields).length === 0) return only.text;
-      return [{ type: "text", text: only.text, ...fields }];
+      this.ext(extensions, only.path, fields);
+      if (Object.keys(fields).length === 0) return text;
+      return [{ type: "text", text, ...fields }];
     }
     return parts
-      .map((part, i) => this.userPart(part, `${path}[${i}]`, role))
+      .map(({ part, path }) => this.userPart(part, path, role))
       .filter((part) => part !== undefined);
   }
 
@@ -727,47 +916,118 @@ class Writer {
     return written;
   }
 
+  /** The chunk of a list of `content` that holds a model's reasoning. */
+  thinking(part: ChatReasoningPart, path: string): Record<string, unknown> {
+    const { text = "" } = part;
+    const written: Record<string, unknown> = {
+      type: "thinking",
+      thinking: text === "" ? [] : [{ type: "text", text }],
+    };
+    if (part.signature !== undefined) written.signature = part.signature;
+    unplaced(this.out, part, path, written, "summary", "encrypted");
+    this.ext(part.extensions, path, written);
+    return written;
+  }
+
+  /** Puts a model's reasoning into the fields of its message, or of a delta, that held it. */
+  private fields(
+    part: ChatReasoningPart,
+    path: string,
+    message: Record<string, unknown>,
+    answer: boolean,
+  ): void {
+    const { field = "reasoning_content", text } = part;
+    const fields: Record<string, unknown> = {};
+    unplaced(this.out, part, path, fields, "summary", "signature", "encrypted");
+    this.ext(part.extensions, path, fields);
+    if (field !== "reasoning_details") {
+      if (text !== undefined) message[field] = `${message[field] ?? ""}${text}`;
+    } else if (answer) {
+      if (text !== undefined) message.reasoning = `${message.reasoning ?? ""}${text}`;
+    } else if (Array.isArray(fields.reasoning_details)) {
+      // The vendor refuses a request with an unsigned text of these models, and takes one without.
+      fields.reasoning_details = fields.reasoning_details.flatMap((item, i) => {
+        if (!isUnsigned(item)) return [item];
+        const at = `${path}.reasoning_details[${i}]`;
+        const outcome = this.out.unmapped("item", at, item, "drop");
+        if ("replace" in outcome)
+          throw invalid(`the fallback's answer for ${at} can't be a value of the form`, {
+            path: at,
+          });
+        return "raw" in outcome ? [outcome.raw] : [];
+      });
+    }
+    const { reasoning_details: held } = message;
+    if (Array.isArray(held) && Array.isArray(fields.reasoning_details))
+      fields.reasoning_details = [...held, ...fields.reasoning_details];
+    mergeInto(message, fields);
+  }
+
+  /**
+   * Puts a part that only answers of this API have where its message held it: a model's reasoning,
+   * a call that racku doesn't know, or another chunk of the list of `content`.
+   *
+   * @param part The part.
+   * @param path Its place.
+   * @param message What takes a model's reasoning: the fields of the message, or its delta.
+   * @param calls The message's calls.
+   * @param answer Whether the message answers a request, rather than goes back in one.
+   * @returns `undefined` for a part that isn't one of these, or that lacks what goes back;
+   *   otherwise the part's `chunk` in the list of `content`, where it has one there.
+   * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#reasoning-in-chat-completions
+   */
+  own(
+    part: ChatPart,
+    path: string,
+    message: Record<string, unknown>,
+    calls: unknown[],
+    answer: boolean,
+  ): { chunk?: unknown } | undefined {
+    if (part.type === "reasoning" && part.api === API) {
+      if (part.field === "content") return { chunk: this.thinking(part, path) };
+      const details = part.extensions?.[API]?.reasoning_details;
+      // The text only repeats the details, so it doesn't go back without them.
+      if (part.field === "reasoning_details" && !answer && !Array.isArray(details))
+        return undefined;
+      this.fields(part, path, message, answer);
+      return {};
+    }
+    if (part.type !== "vendor" || part.api !== API) return undefined;
+    if (!isCall(part.value)) return { chunk: part.value };
+    calls.push(part.value);
+    return {};
+  }
+
   assistant(message: ChatMessage, path: string): Record<string, unknown> {
     const written: Record<string, unknown> = { role: "assistant" };
     const texts: unknown[] = [];
     const refusals: string[] = [];
     const calls: unknown[] = [];
-    const only = message.content[0];
+    // A model's reasoning, and what a fallback gives for a part that the message holds as text.
+    const fields: Record<string, unknown> = {};
+    const add = (part: ChatPart, at: string): void => {
+      const own = this.own(part, at, fields, calls, false);
+      if (own !== undefined) {
+        if (own.chunk !== undefined) texts.push(own.chunk);
+      } else if (part.type === "text") texts.push(this.userPart(part, at, "system"));
+      else if (part.type === "refusal") {
+        refusals.push(part.text);
+        this.ext(part.extensions, at, fields, true);
+      } else if (part.type === "tool_call") calls.push(this.toolCall(part, at));
+      else standInPart(this.out, at, part, (given) => add(given, at));
+    };
+    for (const [i, part] of message.content.entries()) add(part, `${path}.content[${i}]`);
+    const [only] = texts;
     const plain =
-      message.content.length === 1 &&
-      only?.type === "text" &&
-      only.citations === undefined &&
-      only.extensions === undefined
-        ? only.text
-        : undefined;
-    for (const [i, part] of message.content.entries()) {
-      const at = `${path}.content[${i}]`;
-      if (part.type === "text") texts.push(this.userPart(part, at, "system"));
-      else if (part.type === "refusal") refusals.push(part.text);
-      else if (part.type === "tool_call") calls.push(this.toolCall(part, at));
-      else {
-        const raw = this.unmapped(
-          part,
-          at,
-          part.type === "reasoning" ? "drop" : "fail",
-          (replacement) =>
-            replacement.type === "text" ? this.userPart(replacement, at, "system") : undefined,
-        );
-        if (raw !== undefined) texts.push(raw);
-      }
-    }
-    written.content =
-      plain ??
-      (texts.length > 0
-        ? texts.length === 1 &&
-          isRecord(texts[0]) &&
-          Object.keys(texts[0]).length === 2 &&
-          texts[0].type === "text"
-          ? texts[0].text
-          : texts
-        : null);
+      texts.length === 1 &&
+      isRecord(only) &&
+      Object.keys(only).length === 2 &&
+      only.type === "text" &&
+      typeof only.text === "string";
+    written.content = plain ? only.text : texts.length > 0 ? texts : null;
     if (refusals.length > 0) written.refusal = refusals.join("");
     if (calls.length > 0) written.tool_calls = calls;
+    mergeInto(written, fields);
     this.ext(message.extensions, path, written);
     return written;
   }
@@ -791,11 +1051,7 @@ class Writer {
       return written;
     }
     if (tool.type === "vendor" && tool.api === API) return tool.value;
-    const outcome = this.out.unmapped("item", path, tool, "fail");
-    if ("raw" in outcome) return outcome.raw;
-    if ("replace" in outcome)
-      return this.out.replacement(() => this.tool(outcome.replace as ChatTool, path));
-    return undefined;
+    return standIn(this.out, path, tool, "fail", ChatToolSchema, (given) => this.tool(given, path));
   }
 }
 
@@ -814,91 +1070,79 @@ export function writeRequest(
   const out = new Output(API, options);
   const writer = new Writer(out, request.tools);
   const body: Record<string, unknown> = {};
+  // What the fallback gives for fields goes into the body last, so that no field replaces it.
+  const given: Record<string, unknown> = {};
   if (request.model !== undefined) body.model = request.model;
-  else {
-    const outcome = out.unmapped("required", "model", undefined, "fail");
-    if ("replace" in outcome && typeof outcome.replace === "string") body.model = outcome.replace;
-    if ("raw" in outcome && isRecord(outcome.raw)) mergeInto(body, outcome.raw);
-  }
+  else required(out, "model", given, puts(body, "model", "string"));
   const messages: unknown[] = [];
   if (request.system !== undefined && request.system.length > 0) {
-    messages.push({ role: "system", content: writer.content(request.system, "system", "system") });
+    messages.push({
+      role: "system",
+      content: writer.content(placed(request.system, "system"), "system"),
+    });
   }
-  for (const [i, message] of request.messages.entries()) {
-    const path = `messages[${i}]`;
+  const write = (message: ChatMessage | VendorItem, path: string): void => {
     if (!("role" in message)) {
       if (message.type === "vendor" && message.api === API) messages.push(message.value);
-      else {
-        const outcome = out.unmapped("item", path, message, "fail");
-        if ("raw" in outcome) messages.push(outcome.raw);
-      }
-      continue;
+      else standIn(out, path, message, "fail", ChatMessageItemSchema, (item) => write(item, path));
+      return;
     }
     if (message.role === "assistant") {
       messages.push(writer.assistant(message, path));
-      continue;
+      return;
     }
     if (message.role === "user") {
-      const rest: { part: ChatPart; index: number }[] = [];
+      const rest: PlacedPart[] = [];
       for (const [j, part] of message.content.entries()) {
+        const at = `${path}.content[${j}]`;
         if (part.type !== "tool_result") {
-          rest.push({ part, index: j });
+          rest.push({ part, path: at });
           continue;
         }
-        const at = `${path}.content[${j}]`;
         const written: Record<string, unknown> = {
           role: "tool",
-          content: writer.content(part.content, `${at}.content`, "tool"),
+          content: writer.content(placed(part.content, `${at}.content`), "tool"),
           tool_call_id: part.id,
         };
-        if (part.error !== undefined) out.unmapped("field", `${at}.error`, part.error, "drop");
+        if (part.error !== undefined) settle(out, `${at}.error`, part.error, "drop", written);
         writer.ext(part.extensions, at, written);
         messages.push(written);
       }
       if (rest.length > 0 || message.content.length === 0) {
-        const parts = rest.map(({ part }) => part);
-        const single = rest.length === 1 ? rest[0] : undefined;
         const written: Record<string, unknown> = {
           role: "user",
-          content:
-            single !== undefined
-              ? writer.content(parts, `${path}.content`, "user")
-              : rest
-                  .map(({ part, index }) =>
-                    writer.userPart(part, `${path}.content[${index}]`, "user"),
-                  )
-                  .filter((p) => p !== undefined),
+          content: writer.content(rest, "user"),
         };
         writer.ext(message.extensions, path, written);
         messages.push(written);
-      } else if (message.extensions !== undefined) {
-        writer.ext(message.extensions, path, {});
-      }
-      continue;
+        // A message of results only is no message of its own, but one for each.
+      } else writer.ext(message.extensions, path, given, true);
+      return;
     }
     const written: Record<string, unknown> = {
       role: message.role,
-      content: writer.content(message.content, `${path}.content`, message.role),
+      content: writer.content(placed(message.content, `${path}.content`), message.role),
     };
     writer.ext(message.extensions, path, written);
     messages.push(written);
-  }
+  };
+  for (const [i, message] of request.messages.entries()) write(message, `messages[${i}]`);
   body.messages = messages;
   if (request.stream !== undefined) body.stream = request.stream;
   if (request.temperature !== undefined) body.temperature = request.temperature;
   if (request.topP !== undefined) body.top_p = request.topP;
-  if (request.topK !== undefined) out.unmapped("field", "topK", request.topK, "drop");
+  if (request.topK !== undefined) settle(out, "topK", request.topK, "drop", given);
   if (request.maxOutputTokens !== undefined) body.max_completion_tokens = request.maxOutputTokens;
   if (request.stop !== undefined) body.stop = request.stop;
   if (request.parallelToolCalls !== undefined) body.parallel_tool_calls = request.parallelToolCalls;
   const reasoning = request.reasoning;
   if (reasoning !== undefined) {
-    if (reasoning.effort !== undefined) body.reasoning_effort = reasoning.effort;
-    else if (reasoning.enabled === false) body.reasoning_effort = "none";
-    if (reasoning.budgetTokens !== undefined)
-      out.unmapped("field", "reasoning.budgetTokens", reasoning.budgetTokens, "drop");
-    if (reasoning.summary !== undefined)
-      out.unmapped("field", "reasoning.summary", reasoning.summary, "drop");
+    const effort = effortOf(out, reasoning, given);
+    if (effort !== undefined) body.reasoning_effort = effort;
+    for (const field of ["budgetTokens", "summary"] as const) {
+      if (reasoning[field] !== undefined)
+        settle(out, `reasoning.${field}`, reasoning[field], "drop", given);
+    }
   }
   const format = request.output?.format;
   if (format !== undefined) {
@@ -914,26 +1158,25 @@ export function writeRequest(
   }
   if (request.output?.verbosity !== undefined) body.verbosity = request.output.verbosity;
   if (request.userId !== undefined) body.safety_identifier = request.userId;
-  if (request.tools !== undefined) {
-    body.tools = request.tools
-      .map((tool, i) => writer.tool(tool, `tools[${i}]`))
-      .filter((tool) => tool !== undefined);
-  }
+  const tools = request.tools
+    ?.map((tool, i) => writer.tool(tool, `tools[${i}]`))
+    .filter((tool) => tool !== undefined);
+  if (tools !== undefined) body.tools = tools;
   if (request.toolChoice !== undefined) {
     const choice = request.toolChoice;
     if (choice.type === "tool") {
-      const freeform =
-        request.tools?.some((tool) => tool.type === "freeform" && tool.name === choice.name) ===
-        true;
+      // The tools as they are written count, since a fallback can have given the one chosen.
+      const freeform = tools?.some(
+        (tool) => isRecord(tool) && isRecord(tool.custom) && tool.custom.name === choice.name,
+      );
       body.tool_choice = freeform
         ? { type: "custom", custom: { name: choice.name } }
         : { type: "function", function: { name: choice.name } };
     } else body.tool_choice = choice.type;
-    if (choice.extensions !== undefined) {
-      const target: Record<string, unknown> = isRecord(body.tool_choice) ? body.tool_choice : {};
-      writer.ext(choice.extensions, "toolChoice", target);
-    }
+    if (isRecord(body.tool_choice)) writer.ext(choice.extensions, "toolChoice", body.tool_choice);
+    else writer.ext(choice.extensions, "toolChoice", given, true);
   }
+  mergeInto(body, given);
   writer.ext(request.extensions, "", body);
   out.finish();
   return body;
@@ -955,38 +1198,62 @@ function writeUsage(usage: ChatUsage, out: Output, path: string): Record<string,
   return written;
 }
 
-/** Joins a choice's text parts into one string, with the ranges of their citations moved into it. */
-function joinText(
-  parts: readonly ChatTextPart[],
+/**
+ * Writes the citations of a text part as annotations of its message, whose content is one string.
+ *
+ * @param part The part.
+ * @param out The write.
+ * @param path The part's place.
+ * @param offset Where the part begins in the content, which moves the ranges of its citations.
+ * @param annotations The annotations, to add to.
+ */
+function annotate(
+  part: ChatTextPart,
   out: Output,
   path: string,
-): { content: string; annotations: unknown[] } {
-  let content = "";
-  const annotations: unknown[] = [];
-  for (const [i, part] of parts.entries()) {
-    const offset = content.length;
-    for (const [j, citation] of (part.citations ?? []).entries()) {
-      const at = `${path}[${i}].citations[${j}]`;
-      if (citation.type === "url") {
-        const inner: Record<string, unknown> = {
-          end_index: offset + (citation.end ?? part.text.length),
-          start_index: offset + (citation.start ?? 0),
-          title: citation.title ?? "",
-          url: citation.url,
-        };
-        const annotation: Record<string, unknown> = { type: "url_citation", url_citation: inner };
-        out.extensions(citation.extensions, at, annotation);
-        annotations.push(annotation);
-      } else if (citation.type === "vendor" && citation.api === API)
-        annotations.push(citation.value);
-      else {
-        const outcome = out.unmapped("item", at, citation, "drop");
-        if ("raw" in outcome) annotations.push(outcome.raw);
-      }
-    }
-    content += part.text;
-  }
-  return { content, annotations };
+  offset: number,
+  annotations: unknown[],
+): void {
+  const write = (citation: ChatCitation, at: string): void => {
+    if (citation.type === "url") {
+      const inner: Record<string, unknown> = {
+        end_index: offset + (citation.end ?? part.text.length),
+        start_index: offset + (citation.start ?? 0),
+        title: citation.title ?? "",
+        url: citation.url,
+      };
+      const annotation: Record<string, unknown> = { type: "url_citation", url_citation: inner };
+      if (citation.citedText !== undefined)
+        settle(out, `${at}.citedText`, citation.citedText, "drop", annotation);
+      out.extensions(citation.extensions, at, annotation);
+      annotations.push(annotation);
+    } else if (citation.type === "vendor" && citation.api === API) annotations.push(citation.value);
+    else standIn(out, at, citation, "drop", ChatCitationSchema, (given) => write(given, at));
+  };
+  for (const [i, citation] of (part.citations ?? []).entries())
+    write(citation, `${path}.citations[${i}]`);
+}
+
+/** Writes a stop reason as the finish reason of a choice, whose object `choice` is. */
+function writeStop(
+  reason: ChatStopReason,
+  out: Output,
+  path: string,
+  choice: Record<string, unknown>,
+): void {
+  const write = (value: ChatStopReason): boolean => {
+    const written = STOP_WRITE[value];
+    if (written !== undefined) choice.finish_reason = written;
+    return written !== undefined;
+  };
+  mapValue(out, path, reason, "fail", choice, write, ChatStopReasonSchema);
+}
+
+/** Whether a response keeps, among its extension fields, how its vendor reported the error. */
+function reportsError(response: ChatResponse): boolean {
+  return [response, ...response.choices].some(({ extensions }) =>
+    reportsFailure(extensions?.[API]),
+  );
 }
 
 /**
@@ -1008,58 +1275,75 @@ export function writeResponse(
     object: "chat.completion",
     created: response.created ?? Math.floor(Date.now() / 1000),
   };
+  const given: Record<string, unknown> = {};
   if (response.model !== undefined) body.model = response.model;
-  else {
-    const outcome = out.unmapped("required", "model", undefined, "fail");
-    if ("replace" in outcome && typeof outcome.replace === "string") body.model = outcome.replace;
-  }
+  // An answer that is only its vendor's error names no model.
+  else if (response.choices.length > 0 || !reportsError(response))
+    required(out, "model", given, puts(body, "model", "string"));
   body.choices = response.choices.map((choice, i) => {
     const path = `choices[${i}]`;
-    const texts: ChatTextPart[] = [];
+    // The content is one string, or a list where a chunk of it has no place in a string.
+    const list: ({ text: ChatTextPart; at: string; given: boolean } | { chunk: unknown })[] = [];
     const refusals: string[] = [];
     const calls: unknown[] = [];
-    for (const [j, part] of choice.content.entries()) {
-      const at = `${path}.content[${j}]`;
-      if (part.type === "text") texts.push(part);
-      else if (part.type === "refusal") refusals.push(part.text);
-      else if (part.type === "tool_call") calls.push(writer.toolCall(part, at));
-      else {
-        const outcome = out.unmapped("item", at, part, part.type === "reasoning" ? "drop" : "fail");
-        if ("replace" in outcome && isRecord(outcome.replace) && outcome.replace.type === "text") {
-          texts.push(outcome.replace as unknown as ChatTextPart);
-        }
-      }
-    }
-    const message: Record<string, unknown> = { role: "assistant" };
-    if (texts.length > 0) {
-      const { content, annotations } = joinText(texts, out, `${path}.content`);
-      message.content = content;
-      for (const text of texts) out.extensions(text.extensions, path, {}, { fail: FOREIGN_FAILS });
-      if (annotations.length > 0) message.annotations = annotations;
-    } else message.content = null;
-    message.refusal = refusals.length > 0 ? refusals.join("") : null;
+    // A model's reasoning, and what a fallback gives for a part that the message holds as text.
+    const fields: Record<string, unknown> = {};
+    const add = (part: ChatPart, at: string, given = false): void => {
+      const own = writer.own(part, at, fields, calls, true);
+      if (own !== undefined) {
+        if (own.chunk !== undefined) list.push({ chunk: own.chunk });
+      } else if (part.type === "text") list.push({ text: part, at, given });
+      else if (part.type === "refusal") {
+        refusals.push(part.text);
+        writer.ext(part.extensions, at, fields, true);
+      } else if (part.type === "tool_call") calls.push(writer.toolCall(part, at));
+      else standInPart(out, at, part, (item) => add(item, at, true));
+    };
+    for (const [j, part] of choice.content.entries()) add(part, `${path}.content[${j}]`);
+    const chunked = list.some((item) => "chunk" in item);
+    const annotations: unknown[] = [];
+    let joined = "";
+    const chunks = list.map((item) => {
+      if ("chunk" in item) return item.chunk;
+      const { text, at } = item;
+      const write = (): unknown => {
+        if (chunked) return writer.userPart(text, at, "system");
+        annotate(text, out, at, joined.length, annotations);
+        writer.ext(text.extensions, at, fields, true);
+        joined += text.text;
+        return undefined;
+      };
+      return item.given ? out.replacement(write) : write();
+    });
+    const message: Record<string, unknown> = {
+      role: "assistant",
+      content: chunked ? chunks : list.length > 0 ? joined : null,
+      refusal: refusals.length > 0 ? refusals.join("") : null,
+    };
+    if (annotations.length > 0) message.annotations = annotations;
     if (calls.length > 0) message.tool_calls = calls;
-    const written: Record<string, unknown> = { index: i, message, logprobs: null };
-    let reason: string | null = null;
-    if (choice.stopReason !== undefined) {
-      const mapped = STOP_WRITE[choice.stopReason];
-      if (mapped !== undefined) reason = mapped;
-      else {
-        const outcome = out.unmapped("field", `${path}.stopReason`, choice.stopReason, "fail");
-        if ("replace" in outcome && typeof outcome.replace === "string") {
-          reason = STOP_WRITE[outcome.replace as ChatStopReason] ?? null;
-        }
-        if ("raw" in outcome && isRecord(outcome.raw)) mergeInto(written, outcome.raw);
-      }
-    }
-    written.finish_reason = written.finish_reason ?? reason;
-    if (choice.stopSequence !== undefined)
-      out.unmapped("field", `${path}.stopSequence`, choice.stopSequence, "drop");
+    mergeInto(message, fields);
+    const written: Record<string, unknown> = {
+      index: i,
+      message,
+      logprobs: null,
+      finish_reason: null,
+    };
+    const { stopReason, stopSequence } = choice;
+    if (stopReason !== undefined) writeStop(stopReason, out, `${path}.stopReason`, written);
+    if (stopSequence !== undefined)
+      settle(out, `${path}.stopSequence`, stopSequence, "drop", written);
     writer.ext(choice.extensions, path, written);
+    // The empty list that the reader keeps for an answer without annotations takes none away.
+    const { message: held } = written;
+    if (isRecord(held) && Array.isArray(held.annotations) && held.annotations.length === 0)
+      held.annotations = annotations;
     return written;
   });
   if (response.usage !== undefined) body.usage = writeUsage(response.usage, out, "usage");
-  if (response.error !== undefined) out.unmapped("field", "error", response.error, "fail");
+  if (response.error !== undefined && !reportsError(response))
+    settle(out, "error", response.error, "fail", given);
+  mergeInto(body, given);
   writer.ext(response.extensions, "", body);
   out.finish();
   return body;
@@ -1110,9 +1394,11 @@ export function responseFields(
   const { delta, ...choice } = Array.isArray(choices) && isRecord(choices[0]) ? choices[0] : {};
   if (reason !== undefined) choice.finish_reason = reason;
   if (isRecord(delta)) {
+    // The reasoning of a delta is in the choice's parts, which hold it whole.
     const message = Object.fromEntries(
       Object.entries(delta).filter(
         ([key, value]) =>
+          !REASONING_KEYS.has(key) &&
           !((key === "content" || key === "refusal") && (value === "" || value === null)),
       ),
     );
@@ -1140,22 +1426,95 @@ export function finishFields(fields: Record<string, unknown>): Record<string, un
 
 /** Reports whether the writer writes an event as a chunk of its own. */
 function writesChunk(event: ChatStreamEvent): boolean {
-  if (event.type === "part") return event.part.type === "tool_call";
+  if (event.type === "part") {
+    const { part } = event;
+    return (
+      part.type === "tool_call" ||
+      ((part.type === "reasoning" || part.type === "vendor") && part.api === API)
+    );
+  }
   return event.type !== "part_end" && event.type !== "citation" && event.type !== "vendor";
+}
+
+/** A choice's reasoning that comes in fields of its deltas, as far as it has come. */
+interface OpenReasoning {
+  index: number;
+  part: ChatReasoningPart;
+  /** The pieces of `reasoning_details`, joined, once one came. */
+  details?: unknown[];
 }
 
 interface ChoiceState {
   next: number;
   text?: number;
   refusal?: number;
+  reasoning?: OpenReasoning;
+  /** The part that the next `thinking` chunk of a list goes on with, if any. */
+  thinking?: number;
   tools: Map<number, number>;
+  /** The part of the last call, with which a delta without an index goes on. */
+  call?: number;
+  /** Whether a call came, also in a choice that has finished: its closing chunk can come twice. */
+  called?: true;
   open: Set<number>;
+}
+
+/** Whether an item of `reasoning_details` has nothing in a field that holds this. */
+function isLacking(value: unknown): boolean {
+  return value === undefined || value === null || value === "";
+}
+
+/**
+ * Adds the pieces of `reasoning_details` that a chunk brings to those that came before, as
+ * OpenRouter's own SDK does: a piece of a text joins a text without a signature that comes just
+ * before it, a piece of a summary a summary, and every other item stays as it came. The item that a
+ * piece joins takes each other field that it lacks, such as its signature.
+ *
+ * @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#reasoning-in-chat-completions
+ */
+function joinDetails(details: unknown[], pieces: readonly unknown[]): void {
+  for (const piece of pieces) {
+    const last = details.at(-1);
+    const key =
+      !isRecord(piece) || !isRecord(last) || piece.type !== last.type
+        ? undefined
+        : piece.type === "reasoning.text" && !last.signature
+          ? "text"
+          : piece.type === "reasoning.summary"
+            ? "summary"
+            : undefined;
+    if (key === undefined) {
+      details.push(isRecord(piece) ? { ...piece } : piece);
+      continue;
+    }
+    const joined = last as Record<string, unknown>;
+    for (const [field, value] of Object.entries(piece as Record<string, unknown>)) {
+      if (field === key) define(joined, key, `${joined[key] ?? ""}${value ?? ""}`);
+      else if (isLacking(joined[field]) && !isLacking(value)) define(joined, field, value);
+    }
+  }
+}
+
+/**
+ * Adds fields of a chunk's choice to an event, in the shape of the chunk. Those of a call, or of a
+ * chunk of a list of `content`, are its own only: the event has the text.
+ */
+function extendChoice(
+  event: Exclude<ChatStreamEvent, VendorItem>,
+  fields: Record<string, unknown>,
+): void {
+  const { choices } = event.extensions?.[API] ?? {};
+  const choice = Array.isArray(choices) && isRecord(choices[0]) ? choices[0] : {};
+  mergeInto(choice, fields);
+  extend(event, API, { choices: [choice] });
 }
 
 /** Reads the chunks of a stream of OpenAI's Chat Completions API. */
 export class StreamReader {
   private state: "before" | "open" | "ended" | "failed" = "before";
   private readonly choices = new Map<number, ChoiceState>();
+  /** What the reader holds of a stream: the reasoning that a `part_end` brings whole. */
+  private readonly held = new Budget(MAX_BYTES);
 
   private choiceState(index: number): ChoiceState {
     checkPlace(index, 0);
@@ -1180,13 +1539,159 @@ export class StreamReader {
     return index;
   }
 
+  private delta(
+    choice: number,
+    index: number,
+    field: "text" | "input" | "signature",
+    text: string,
+    fields?: Record<string, unknown>,
+  ): ChatStreamEvent {
+    const event: ChatStreamEvent = {
+      type: "delta",
+      ...(choice === 0 ? {} : { choice }),
+      index,
+      field,
+      text,
+    };
+    if (fields !== undefined) extendChoice(event, { delta: fields });
+    return event;
+  }
+
+  /**
+   * Reads the reasoning in the fields of a delta. Its `reasoning_details` repeat its text, so that
+   * a client reads the ones or the other: they go on with that text, in one chunk, and stay the
+   * delta's own field where it has none.
+   */
+  private reasoning(
+    choice: number,
+    state: ChoiceState,
+    delta: Source,
+    events: ChatStreamEvent[],
+  ): void {
+    const field = reasoningText(delta.object);
+    const pieces = delta.list("reasoning_details");
+    if (field === undefined && pieces === undefined) return;
+    if (state.reasoning === undefined) {
+      const part = reasoningPart(pieces === undefined ? field : "reasoning_details");
+      if (field !== undefined) part.text = "";
+      state.reasoning = { index: this.begin(choice, state, { ...part }, events), part };
+    }
+    const { index, part } = state.reasoning;
+    const kept = pieces === undefined ? undefined : keep(pieces, "delta.reasoning_details");
+    if (field !== undefined && delta.object[field] !== "") {
+      const text = delta.string(field) as string;
+      this.held.add(text);
+      part.text = `${part.text ?? ""}${text}`;
+      if (kept !== undefined) delta.take("reasoning_details");
+      const beside = kept === undefined ? undefined : { reasoning_details: kept };
+      events.push(this.delta(choice, index, "text", text, beside));
+    }
+    if (kept !== undefined) {
+      this.held.add(json(kept));
+      state.reasoning.details ??= [];
+      joinDetails(state.reasoning.details, kept);
+    }
+  }
+
+  /** Reads the list that a delta's `content` can hold, one part after the other. */
+  private list(
+    choice: number,
+    state: ChoiceState,
+    items: readonly unknown[],
+    events: ChatStreamEvent[],
+  ): void {
+    for (const [i, item] of items.entries()) {
+      const part = readAnswerPart(item, `delta.content[${i}]`);
+      if (part.type !== "text") state.text = undefined;
+      if (part.type !== "reasoning") state.thinking = undefined;
+      if (part.type === "vendor") {
+        this.begin(choice, state, part, events);
+        continue;
+      }
+      const own = part.extensions?.[API];
+      const fields = own === undefined ? undefined : { content: [own] };
+      if (part.type === "text") {
+        state.text ??= this.begin(choice, state, { type: "text", text: "" }, events);
+        events.push(this.delta(choice, state.text, "text", part.text, fields));
+      } else if (part.type === "refusal") {
+        state.refusal ??= this.begin(choice, state, { type: "refusal", text: "" }, events);
+        events.push(this.delta(choice, state.refusal, "text", part.text, fields));
+      } else {
+        const begun: ChatPart = { ...reasoningPart("content"), text: "" };
+        state.thinking ??= this.begin(choice, state, begun, events);
+        const { text = "" } = part;
+        if (text !== "" || fields !== undefined)
+          events.push(this.delta(choice, state.thinking, "text", text, fields));
+        if (part.signature !== undefined) {
+          events.push(this.delta(choice, state.thinking, "signature", part.signature));
+          // A signature closes the reasoning that it signs.
+          state.thinking = undefined;
+        }
+      }
+    }
+  }
+
+  /** Reads a delta of a call, which without an `index` begins one when it names a function. */
+  private call(
+    choice: number,
+    state: ChoiceState,
+    call: Record<string, unknown>,
+    events: ChatStreamEvent[],
+  ): void {
+    const key = call.type === "custom" || isRecord(call.custom) ? "custom" : "function";
+    const fn = isRecord(call[key]) ? (call[key] as Record<string, unknown>) : {};
+    const argument = key === "custom" ? "input" : "arguments";
+    const outer = new Source(call, "delta.tool_calls");
+    const place = outer.number("index");
+    outer.isNull("index");
+    outer.take("id", "type", key);
+    const inner = new Source(fn, `delta.tool_calls.${key}`);
+    inner.take("name", argument);
+    const extra = inner.rest();
+    const fields = { ...(extra === undefined ? {} : { [key]: extra }), ...(outer.rest() ?? {}) };
+    const own = Object.keys(fields).length > 0;
+    let index =
+      place !== undefined
+        ? state.tools.get(place)
+        : typeof fn.name === "string" && fn.name !== ""
+          ? undefined
+          : state.call;
+    const begins = index === undefined;
+    if (index === undefined) {
+      if (typeof call.id !== "string" || typeof fn.name !== "string") {
+        const which = place === undefined ? "a tool call" : `tool call ${place}`;
+        throw invalid(`the first delta of ${which} lacks its id or name`, { api: API });
+      }
+      const part: ChatToolCallPart = { type: "tool_call", id: call.id, name: fn.name, input: "" };
+      if (key === "custom") part.freeform = true;
+      if (own) extend(part, API, fields);
+      index = this.begin(choice, state, part, events);
+      if (place !== undefined) state.tools.set(place, index);
+    }
+    state.call = index;
+    state.called = true;
+    const text = typeof fn[argument] === "string" ? fn[argument] : "";
+    const late = own && !begins ? { tool_calls: [fields] } : undefined;
+    if (text !== "" || late !== undefined)
+      events.push(this.delta(choice, index, "input", text, late));
+  }
+
   private close(choice: number, state: ChoiceState, events: ChatStreamEvent[]): void {
     for (const index of [...state.open].sort((a, b) => a - b)) {
-      events.push({ type: "part_end", ...(choice === 0 ? {} : { choice }), index });
+      const end: ChatStreamEvent = { type: "part_end", ...(choice === 0 ? {} : { choice }), index };
+      const { reasoning } = state;
+      if (reasoning?.index === index && reasoning.details !== undefined) {
+        end.part = { ...reasoning.part, field: "reasoning_details" };
+        extend(end.part, API, { reasoning_details: reasoning.details });
+      }
+      events.push(end);
     }
     state.open.clear();
     state.text = undefined;
     state.refusal = undefined;
+    state.reasoning = undefined;
+    state.thinking = undefined;
+    state.call = undefined;
     state.tools.clear();
   }
 
@@ -1195,12 +1700,14 @@ export class StreamReader {
    *
    * @param event The server-sent event: a chunk, `[DONE]`, or an error.
    * @returns The events of the form.
-   * @throws RackError `AI_INVALID` for data that isn't JSON, or chunks after the end.
+   * @throws RackError `AI_INVALID` for data that isn't JSON, a call without its id or name, or
+   *   chunks after the end; `AI_LIMIT` beyond the bounds of choices and parts, and of the reasoning
+   *   that the reader holds.
    */
   push(event: SseEvent): ChatStreamEvent[] {
     if (this.state === "ended") throw invalid(`a chunk of ${API} came after [DONE]`, { api: API });
     const events: ChatStreamEvent[] = [];
-    if (event.data.trim() === "[DONE]") {
+    if (isDone(event)) {
       // Only the end follows an error: the parts that it broke off never ended.
       if (this.state !== "failed") {
         for (const [choice, state] of [...this.choices.entries()].sort((a, b) => a[0] - b[0]))
@@ -1210,14 +1717,16 @@ export class StreamReader {
       this.state = "ended";
       return events;
     }
+    // What follows an error, such as a chunk with the usage, belongs to no answer.
+    if (this.state === "failed") return events;
     const data = eventData(event, API);
-    if (isRecord(data.error) && !Array.isArray(data.choices)) {
+    // A gateway sends an error in a chunk like any other, beside its choices.
+    // @decision .agents/decisions/261227_204509-ai-chat-of-other-vendors.md#errors-inside-answers
+    if (isRecord(data.error)) {
       events.push({ type: "error", error: readOpenAiError(API, data) });
       this.state = "failed";
       return events;
     }
-    if (this.state === "failed")
-      throw invalid(`a chunk of ${API} came after its error`, { api: API });
     const source = new Source(data, "chunk");
     if (data.object === "chat.completion.chunk") source.take("object");
     const first = this.state === "before";
@@ -1234,9 +1743,16 @@ export class StreamReader {
     } else source.take("id", "model", "created");
     const choices = source.list("choices") ?? [];
     source.take("choices");
+    let reported: AiError | undefined;
+    let cut: AiError | undefined;
     for (const [position, value] of choices.entries()) {
       if (!isRecord(value)) continue;
       const choiceSource = new Source(value, `chunk.choices[${position}]`);
+      const failed = reportsFailure(value);
+      if (isRecord(value.error)) {
+        choiceSource.take("error");
+        reported ??= readOpenAiError(API, { error: value.error });
+      }
       const choice = choiceSource.number("index") ?? 0;
       const state = this.choiceState(choice);
       const before = events.length;
@@ -1246,20 +1762,20 @@ export class StreamReader {
         choiceSource.take("delta");
         const inner = new Source(delta, "delta");
         inner.take("role");
+        this.reasoning(choice, state, inner, events);
+        if (Array.isArray(delta.content) && delta.content.length > 0) {
+          inner.take("content");
+          this.list(choice, state, delta.content, events);
+        }
         // Empty content and null stay as the delta's own fields, so that its chunk is written back.
         const content =
           typeof delta.content === "string" && delta.content !== ""
             ? inner.string("content")
             : undefined;
         if (content !== undefined) {
+          state.thinking = undefined;
           state.text ??= this.begin(choice, state, { type: "text", text: "" }, events);
-          events.push({
-            type: "delta",
-            ...(choice === 0 ? {} : { choice }),
-            index: state.text,
-            field: "text",
-            text: content,
-          });
+          events.push(this.delta(choice, state.text, "text", content));
         }
         const refusal =
           typeof delta.refusal === "string" && delta.refusal !== ""
@@ -1267,61 +1783,25 @@ export class StreamReader {
             : undefined;
         if (refusal !== undefined) {
           state.refusal ??= this.begin(choice, state, { type: "refusal", text: "" }, events);
-          events.push({
-            type: "delta",
-            ...(choice === 0 ? {} : { choice }),
-            index: state.refusal,
-            field: "text",
-            text: refusal,
-          });
+          events.push(this.delta(choice, state.refusal, "text", refusal));
         }
         const calls = inner.list("tool_calls");
         if (calls !== undefined) {
           inner.take("tool_calls");
           for (const call of calls) {
-            if (!isRecord(call) || typeof call.index !== "number")
-              throw invalid("a tool call delta lacks its index", { api: API });
-            const key = call.type === "custom" || isRecord(call.custom) ? "custom" : "function";
-            const fn = isRecord(call[key]) ? (call[key] as Record<string, unknown>) : {};
-            let index = state.tools.get(call.index);
-            if (index === undefined) {
-              if (typeof call.id !== "string" || typeof fn.name !== "string") {
-                throw invalid(`the first delta of tool call ${call.index} lacks its id or name`, {
-                  api: API,
-                });
-              }
-              const part: ChatToolCallPart = {
-                type: "tool_call",
-                id: call.id,
-                name: fn.name,
-                input: "",
-              };
-              if (key === "custom") part.freeform = true;
-              index = this.begin(choice, state, part, events);
-              state.tools.set(call.index, index);
-            }
-            const text = fn[key === "custom" ? "input" : "arguments"];
-            if (typeof text === "string" && text !== "") {
-              events.push({
-                type: "delta",
-                ...(choice === 0 ? {} : { choice }),
-                index,
-                field: "input",
-                text,
-              });
-            }
+            if (!isRecord(call)) throw invalid("a tool call delta isn't an object", { api: API });
+            this.call(choice, state, call, events);
           }
         }
         deltaRest = inner.rest();
       }
       const reason = choiceSource.string("finish_reason");
       if (reason === undefined) choiceSource.isNull("finish_reason");
-      if (reason !== undefined) {
+      else if (CUT.has(reason)) cut ??= cutError(reason);
+      else if (!failed) {
         this.close(choice, state, events);
         const finish: ChatStreamEvent = { type: "finish", ...(choice === 0 ? {} : { choice }) };
-        if (STOP_READ[reason] !== undefined) finish.stopReason = STOP_READ[reason];
-        if (STOP_READ[reason] === undefined || reason === "function_call")
-          extend(finish, API, { finish_reason: reason });
+        readStop(finish, reason, state.called === true);
         events.push(finish);
       }
       choiceSource.isNull("logprobs");
@@ -1337,9 +1817,19 @@ export class StreamReader {
           events.slice(before).find((e) => writesChunk(e)) ??
           events[before] ??
           (first && choice === 0 ? events[0] : undefined);
-        if (target !== undefined && target.type !== "vendor")
-          extend(target, API, { choices: [choiceRest] });
-        else events.push({ type: "vendor", api: API, value: keep(data, "chunk") });
+        if (target !== undefined && target.type !== "vendor") extendChoice(target, choiceRest);
+        else if (!failed) events.push({ type: "vendor", api: API, value: keep(data, "chunk") });
+      }
+    }
+    const error = reported ?? cut;
+    const alone = error !== undefined && events.every((event) => event.type === "start");
+    if (alone) {
+      const [start] = events.splice(0);
+      // No writer begins a stream without a model, and its failure would hide the vendor's error.
+      if (start?.type === "start" && start.model !== undefined) {
+        // The chunk's own fields go with its error.
+        delete start.extensions;
+        events.push(start);
       }
     }
     const usage = source.record("usage");
@@ -1348,7 +1838,11 @@ export class StreamReader {
       events.push({ type: "usage", usage: readUsage(usage, "usage") });
     } else source.isNull("usage");
     const chunkRest = source.rest();
-    if (events.length === 0) {
+    if (alone) {
+      // A chunk that brings nothing but an error goes on as one with the error at its top does.
+      const { error: _, ...fields } = data;
+      extend(error, API, keep(fields, "chunk"));
+    } else if (events.length === 0) {
       events.push({ type: "vendor", api: API, value: keep(data, "chunk") });
     } else if (chunkRest !== undefined) {
       // The chunk's fields go with the first event that the writer writes as a chunk again.
@@ -1356,6 +1850,11 @@ export class StreamReader {
         events.find((e): e is Exclude<ChatStreamEvent, VendorItem> => writesChunk(e)) ??
         events.find((e): e is Exclude<ChatStreamEvent, VendorItem> => e.type !== "vendor");
       if (target !== undefined) extend(target, API, chunkRest);
+    }
+    if (error !== undefined) {
+      // What else the chunk brought comes first; the parts that the vendor cut off never end.
+      events.push({ type: "error", error });
+      this.state = "failed";
     }
     return events;
   }
@@ -1375,9 +1874,40 @@ export class StreamReader {
 }
 
 interface WrittenPart {
-  kind: "text" | "refusal" | "tool_call";
+  kind: "text" | "refusal" | "tool_call" | "reasoning" | "vendor";
   call?: number;
   freeform?: boolean;
+  /** Where the message holds a reasoning part. */
+  field?: ChatReasoningPart["field"];
+  /** Whether a fallback gave it, so that the stream's own deltas belong to the part it replaced. */
+  given?: true;
+}
+
+/**
+ * Adds an event's own fields to the choice of the chunk that it writes. Those of its call, or of
+ * its chunk of a list of `content`, come in a list of one.
+ */
+function mergeChoice(choice: Record<string, unknown>, fields: Record<string, unknown>): void {
+  const { delta: given, ...others } = fields;
+  mergeInto(choice, others);
+  if (!isRecord(given) || !isRecord(choice.delta)) return;
+  const { delta } = choice;
+  const rest = { ...given };
+  for (const key of ["tool_calls", "content"]) {
+    const own = Array.isArray(rest[key]) ? rest[key][0] : undefined;
+    const held = Array.isArray(delta[key])
+      ? delta[key][0]
+      : typeof delta[key] === "string"
+        ? { type: "text", text: delta[key] }
+        : undefined;
+    if (!isRecord(own) || !isRecord(held)) continue;
+    // What is held can be a vendor item of the form, which stays as it is.
+    const merged = { ...held };
+    mergeInto(merged, own);
+    delta[key] = [merged];
+    delete rest[key];
+  }
+  mergeInto(delta, rest);
 }
 
 /** Writes events of the form as the chunks of a stream of OpenAI's Chat Completions API. */
@@ -1391,7 +1921,8 @@ export class StreamWriter {
   private started = false;
   private ended = false;
   private usage: ChatUsage | undefined;
-  private usageExtensions: Extensions | undefined;
+  /** The fields of the chunk that reports the usage. */
+  private readonly usageFields: Record<string, unknown> = {};
   private readonly parts = new Map<string, WrittenPart | null>();
   private readonly calls = new Map<number, number>();
   private readonly roles = new Set<number>();
@@ -1417,10 +1948,10 @@ export class StreamWriter {
     return result;
   }
 
+  /** A chunk, with fields in its own shape: those of its choice under `choices`, a list of one. */
   private chunk(
-    choices: unknown[],
-    extensions?: Extensions,
-    extra?: Record<string, unknown>,
+    choices: Record<string, unknown>[],
+    fields: Record<string, unknown> = {},
   ): SseEvent {
     const chunk: Record<string, unknown> = {
       id: this.id,
@@ -1429,30 +1960,102 @@ export class StreamWriter {
       model: this.model,
       choices,
     };
-    if (extra !== undefined) mergeInto(chunk, extra);
-    const own = extensions?.[API];
-    if (own !== undefined) {
-      // The fields of the event's choice come as a list of one, in the chunk's own shape.
-      const { choices: extra, ...others } = own as Record<string, unknown>;
-      const first = choices[0];
-      if (Array.isArray(extra) && isRecord(extra[0]) && isRecord(first)) mergeInto(first, extra[0]);
+    const [first] = choices;
+    // The closing chunk has no choice, so that a list of choices is a field like any other.
+    if (first === undefined) mergeInto(chunk, fields);
+    else {
+      const { choices: given, ...others } = fields;
+      if (Array.isArray(given) && isRecord(given[0])) mergeChoice(first, given[0]);
       mergeInto(chunk, others);
     }
-    if (extensions !== undefined) {
-      const foreign = Object.fromEntries(Object.entries(extensions).filter(([api]) => api !== API));
-      if (Object.keys(foreign).length > 0) this.writer.ext(foreign, "event", {});
-    }
     return { data: json(chunk) };
+  }
+
+  /** The chunk of a choice's delta. */
+  private delta(
+    choice: number,
+    delta: Record<string, unknown>,
+    fields?: Record<string, unknown>,
+  ): SseEvent {
+    return this.chunk([{ index: choice, delta, logprobs: null, finish_reason: null }], fields);
+  }
+
+  /** An event's fields for the chunk that it writes: its own, and those that a fallback gives. */
+  private fields(
+    extensions: Extensions | undefined,
+    path: string,
+    fields: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    this.out.extensions(extensions, path, fields, { fail: FOREIGN_FAILS });
+    return fields;
+  }
+
+  /** The next index of a call in the deltas of a choice. */
+  private call(choice: number): number {
+    const index = this.calls.get(choice) ?? 0;
+    this.calls.set(choice, index + 1);
+    return index;
+  }
+
+  /** The delta of a part that only answers of this API have, or `undefined` for any other. */
+  private own(part: ChatPart, path: string, choice: number): Record<string, unknown> | undefined {
+    const delta: Record<string, unknown> = {};
+    const calls: Record<string, unknown>[] = [];
+    const own = this.writer.own(part, path, delta, calls, true);
+    if (own === undefined) return undefined;
+    if (own.chunk !== undefined) delta.content = [own.chunk];
+    if (calls.length > 0)
+      delta.tool_calls = calls.map((call) => ({ index: this.call(choice), ...call }));
+    return delta;
   }
 
   private role(choice: number): SseEvent[] {
     if (this.roles.has(choice)) return [];
     this.roles.add(choice);
-    return [
-      this.chunk([
-        { index: choice, delta: { role: "assistant" }, logprobs: null, finish_reason: null },
-      ]),
-    ];
+    return [this.delta(choice, { role: "assistant" })];
+  }
+
+  /**
+   * How a part begins: its state, its delta, and the whole part where a fallback gave it. A text
+   * begins with an empty delta, and so does a part whose fields are all empty; a model's reasoning
+   * begins with all that its part has. `undefined` for a part that is left out.
+   */
+  private begin(
+    part: ChatPart,
+    path: string,
+    choice: number,
+  ): { written: WrittenPart; delta: Record<string, unknown>; given?: ChatPart } | undefined {
+    if (part.type === "text" || part.type === "refusal") {
+      const delta: Record<string, unknown> = {};
+      this.writer.ext(part.extensions, path, delta, true);
+      return { written: { kind: part.type }, delta };
+    }
+    if (part.type === "tool_call") {
+      const call = this.call(choice);
+      const written = { index: call, ...this.writer.toolCall({ ...part, input: "" }, path) };
+      return {
+        written: { kind: "tool_call", call, freeform: part.freeform === true },
+        delta: { tool_calls: [written] },
+      };
+    }
+    const delta = this.own(part, path, choice);
+    if (delta !== undefined) {
+      const field = part.type === "reasoning" ? part.field : undefined;
+      return { written: { kind: part.type as "reasoning" | "vendor", field }, delta };
+    }
+    return standInPart(this.out, path, part, (given) => {
+      const begun = this.begin(given, path, choice);
+      return begun && { ...begun, given };
+    });
+  }
+
+  /** A citation as an annotation, or `undefined` for one that is left out. */
+  private annotation(citation: ChatCitation, path: string): unknown {
+    if (citation.type === "vendor" && citation.api === API) return citation.value;
+    // The range of a page's citation counts from the start of the content, of which this is a part.
+    return standIn(this.out, path, citation, "drop", ChatCitationSchema, (given) =>
+      this.annotation(given, path),
+    );
   }
 
   private write(event: ChatStreamEvent): SseEvent[] {
@@ -1466,71 +2069,41 @@ export class StreamWriter {
         this.started = true;
         this.id = event.id ?? newId("chatcmpl-");
         this.created = event.created ?? Math.floor(Date.now() / 1000);
-        if (event.model !== undefined) this.model = event.model;
-        else {
-          const outcome = this.out.unmapped("required", "start.model", undefined, "fail");
-          if ("replace" in outcome && typeof outcome.replace === "string")
-            this.model = outcome.replace;
-        }
+        const given: Record<string, unknown> = {};
+        if (event.model === undefined)
+          required(this.out, "start.model", given, puts(given, "model", "string"));
+        // Every chunk names the model.
+        this.model = event.model ?? (typeof given.model === "string" ? given.model : "");
         if (event.usage !== undefined) this.usage = event.usage;
         this.roles.add(0);
-        return [
-          this.chunk(
-            [{ index: 0, delta: { role: "assistant" }, logprobs: null, finish_reason: null }],
-            event.extensions,
-          ),
-        ];
+        // The start has the fields of a response, some of which Responses shares.
+        this.writer.ext(event.extensions, "start", given);
+        return [this.delta(0, { role: "assistant" }, given)];
       }
       case "part": {
         this.mustStart();
         checkPlace(choice, event.index);
-        const key = `${choice}:${event.index}`;
+        const path = `part[${event.index}]`;
         const result = this.role(choice);
-        const part = event.part;
-        if (part.type === "text" || part.type === "refusal") {
-          this.parts.set(key, { kind: part.type });
-          return result;
+        const begun = this.begin(event.part, path, choice);
+        this.parts.set(`${choice}:${event.index}`, begun?.written ?? null);
+        if (begun === undefined) return result;
+        const { written, delta, given } = begun;
+        const fields = this.fields(event.extensions, path);
+        if (Object.keys(delta).length > 0 || Object.keys(fields).length > 0)
+          result.push(this.delta(choice, delta, fields));
+        if (given !== undefined) {
+          const at = { choice, index: event.index };
+          if (given.type !== "reasoning")
+            result.push(...fill(this.out, given, at, (more) => this.write(more)));
+          written.given = true;
         }
-        if (part.type === "tool_call") {
-          const call = this.calls.get(choice) ?? 0;
-          this.calls.set(choice, call + 1);
-          const freeform = part.freeform === true;
-          this.parts.set(key, { kind: "tool_call", call, freeform });
-          const written = freeform
-            ? { index: call, id: part.id, type: "custom", custom: { name: part.name, input: "" } }
-            : {
-                index: call,
-                id: part.id,
-                type: "function",
-                function: { name: part.name, arguments: "" },
-              };
-          result.push(
-            this.chunk(
-              [
-                {
-                  index: choice,
-                  delta: { tool_calls: [written] },
-                  logprobs: null,
-                  finish_reason: null,
-                },
-              ],
-              event.extensions,
-            ),
-          );
-          return result;
-        }
-        this.parts.set(key, null);
-        this.out.unmapped(
-          "item",
-          `part[${event.index}]`,
-          part,
-          part.type === "reasoning" ? "drop" : "fail",
-        );
         return result;
       }
       case "delta": {
         const part = this.place(choice, event.index);
-        if (part === null) return [];
+        if (part === null || part.given) return [];
+        const path = `delta[${event.index}]`;
         let delta: Record<string, unknown> | undefined;
         if (event.field === "text" && part.kind === "text") delta = { content: event.text };
         else if (event.field === "text" && part.kind === "refusal") delta = { refusal: event.text };
@@ -1542,98 +2115,87 @@ export class StreamWriter {
                 : { index: part.call, function: { arguments: event.text } },
             ],
           };
+        } else if (
+          part.kind === "reasoning" &&
+          (event.field === "text" || (event.field === "signature" && part.field === "content"))
+        ) {
+          const piece: ChatReasoningPart = { type: "reasoning", api: API, field: part.field };
+          piece[event.field] = event.text;
+          delta = this.own(piece, path, choice);
         }
-        if (delta === undefined) {
-          this.out.unmapped("item", `delta[${event.index}].${event.field}`, event, "drop");
-          return [];
-        }
-        return [
-          this.chunk(
-            [{ index: choice, delta, logprobs: null, finish_reason: null }],
-            event.extensions,
-          ),
-        ];
+        if (delta === undefined) return this.unmapped(`${path}.${event.field}`, event);
+        return [this.delta(choice, delta, this.fields(event.extensions, path))];
       }
       case "citation": {
-        this.place(choice, event.index);
-        this.out.unmapped("item", `citation[${event.index}]`, event.citation, "drop");
-        return [];
+        const part = this.place(choice, event.index);
+        if (part === null || part.given) return [];
+        const path = `citation[${event.index}]`;
+        const annotation = this.annotation(event.citation, path);
+        if (annotation === undefined) return [];
+        const fields = this.fields(event.extensions, path);
+        return [this.delta(choice, { annotations: [annotation] }, fields)];
       }
-      case "part_end":
-        this.place(choice, event.index);
-        return [];
+      case "part_end": {
+        if (this.place(choice, event.index) === null) return [];
+        // Nothing ends a part but what comes next, so only fields need a chunk.
+        const fields = this.fields(event.extensions, `part_end[${event.index}]`);
+        return Object.keys(fields).length === 0 ? [] : [this.delta(choice, {}, fields)];
+      }
       case "finish": {
         this.mustStart();
-        const result = this.role(choice);
-        let reason: string | null = null;
-        if (event.stopReason !== undefined) {
-          const mapped = STOP_WRITE[event.stopReason];
-          if (mapped !== undefined) reason = mapped;
-          else {
-            const outcome = this.out.unmapped(
-              "field",
-              "finish.stopReason",
-              event.stopReason,
-              "fail",
-            );
-            if ("replace" in outcome && typeof outcome.replace === "string") {
-              reason = STOP_WRITE[outcome.replace as ChatStopReason] ?? null;
-            }
-          }
-        }
-        const own = event.extensions?.[API];
-        const override =
-          own !== undefined && typeof own.finish_reason === "string"
-            ? own.finish_reason
-            : undefined;
-        const extensions =
-          own === undefined
-            ? event.extensions
-            : {
-                ...event.extensions,
-                [API]: Object.fromEntries(
-                  Object.entries(own).filter(([key]) => key !== "finish_reason"),
-                ),
-              };
-        result.push(
-          this.chunk(
-            [{ index: choice, delta: {}, logprobs: null, finish_reason: override ?? reason }],
-            extensions,
-          ),
-        );
-        return result;
+        const { stopReason, stopSequence } = event;
+        const written: Record<string, unknown> = {
+          index: choice,
+          delta: {},
+          logprobs: null,
+          finish_reason: null,
+        };
+        if (stopReason !== undefined) writeStop(stopReason, this.out, "finish.stopReason", written);
+        if (stopSequence !== undefined)
+          settle(this.out, "finish.stopSequence", stopSequence, "drop", written);
+        const { finish_reason: reason, ...fields } = this.fields(event.extensions, "finish");
+        if (reason !== undefined) written.finish_reason = reason;
+        return [...this.role(choice), this.chunk([written], fields)];
       }
       case "usage":
-        // Usage reports the usage so far; a later report may leave out what an earlier one gave.
-        this.usage = { ...this.usage, ...event.usage };
-        this.usageExtensions = event.extensions;
+        this.usage = laterUsage(this.usage, event.usage);
+        if (this.includeUsage) this.fields(event.extensions, "usage", this.usageFields);
         return [];
       case "end": {
         this.mustStart();
         this.ended = true;
         const result: SseEvent[] = [];
+        const fields: Record<string, unknown> = {};
         if (this.includeUsage && this.usage !== undefined) {
-          result.push(
-            this.chunk([], this.usageExtensions, {
-              usage: writeUsage(this.usage, this.out, "usage"),
-            }),
-          );
+          fields.usage = writeUsage(this.usage, this.out, "usage");
+          mergeInto(fields, this.usageFields);
         }
+        this.fields(event.extensions, "end", fields);
+        if (Object.keys(fields).length > 0) result.push(this.chunk([], fields));
         result.push({ data: "[DONE]" });
         return result;
       }
       case "error": {
         this.ended = true;
-        return [{ data: json(writeOpenAiError(API, event.error).body) }];
+        const { body } = writeOpenAiError(API, event.error);
+        this.out.extensions(event.error.extensions, "error", body, { foreign: true });
+        this.out.extensions(event.extensions, "error", body);
+        return [{ data: json(body) }];
       }
       case "vendor":
         if (event.api === API) return [{ data: json(event.value) }];
-        this.out.unmapped("item", "event", event, "drop");
-        return [];
+        return this.unmapped("event", event);
       default:
-        this.out.unmapped("item", "event", event, "drop");
-        return [];
+        return this.unmapped("event", event);
     }
+  }
+
+  /** Settles an event without an equivalent; what the fallback gives for it is another event. */
+  private unmapped(path: string, event: ChatStreamEvent): SseEvent[] {
+    return (
+      standIn(this.out, path, event, "drop", ChatStreamEventSchema, (given) => this.write(given)) ??
+      []
+    );
   }
 
   private mustStart(): void {
