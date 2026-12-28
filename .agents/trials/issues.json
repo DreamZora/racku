@@ -1,158 +1,203 @@
 {
   "issues": [
     {
-      "title": "expect(bench.call(...)).rejects hangs until the call times out",
-      "kind": "documentation",
-      "apps": ["links", "files"],
-      "commit": "76ec9c28a930ab6d0d6e6260980764cdaaddd616",
-      "doing": "Testing on the bench that a device call fails with a code: links, that the store turns a unique-constraint failure into LINK_TAKEN with await expect(store.call(\"links\",\"add\",...)).rejects.toMatchObject({code:\"LINK_TAKEN\"}); files, that the store refuses a too-large upload with await expect(store.call(...)).rejects.toMatchObject({ code: \"TOO_LARGE\" }).",
-      "happened": "links: the test timed out; the received error was 'RackError: store.links.add timed out after 30000 ms', though the stub had thrown at once. store.call(...).catch((e)=>e) returned LINK_TAKEN in 1 ms. files: the test timed out (5 s, then 30 s when raised) and bun test took 60 s to end. The same call caught with .catch(e => e) returns the RackError in 3 ms. The same rejects.toMatchObject on a BAD_NAME error passed.",
-      "expected": ".rejects to see the rejection with its code as for any promise, or the testing guide to say how to assert that a call fails with a code",
-      "fellShort": "documentation",
-      "where": "docs/guides/testing.md#members-of-a-bench, call(...): does not say what call returns or how to assert on a rejection (a Bun quirk or a property of RackError may be involved; the cause was not found)",
-      "workaround": ".catch((e) => e) then expect(failure.code).toBe(...); source not read, cause not found",
+      "title": "A collected OpenAI Chat Completions stream writes back with empty choices",
+      "kind": "bug",
+      "apps": ["support"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "Answering /v1/chat/completions without streaming, from an OpenAI vendor's stream: streamChat, or a chat client's stream, then collectChat(), then writeChatResponse(\"openai.chat\", ...)",
+      "happened": "The answer was {\"id\":\"chatcmpl-1\",...,\"choices\":[{\"delta\":{\"content\":\"\"}}]}, with no message, error or warning. The first chunk, choices: [{ index: 0, delta: { role: \"assistant\", content: \"\" }, finish_reason: null }], as OpenAI sends it, is kept by the reader as start.extensions[\"openai.chat\"].choices; the collected response carries it, and the writer puts it over the real choices. collector.result() itself holds the right text.",
+      "expected": "A message with the text, as guides/ai.md says that a collected stream can answer a client that doesn't stream",
+      "fellShort": "api",
+      "where": "racku/ai: the openai.chat stream reader (src/ai/chat/openai-chat.ts keeps the rest of the first chunk's choice as an extension of the start event) with collectChat() and the openai.chat response writer",
+      "workaround": "dropExtensions(collector.result()) before writing; reproduced in a small probe",
       "readSource": false,
       "cost": "slowed",
       "sources": [
-        {"app": "links", "title": "expect(bench.call(...)).rejects hangs until the call times out"},
-        {"app": "files", "title": "rejects.toMatchObject on a RackError hangs a bench test"}
+        {"app": "support", "title": "A collected OpenAI stream writes back with empty choices (a bug)"}
       ]
     },
     {
-      "title": "Shipping an outside file needs its relative imports beside it",
+      "title": "AgentStore's methods are not documented",
       "kind": "documentation",
-      "apps": ["links"],
-      "commit": "76ec9c28a930ab6d0d6e6260980764cdaaddd616",
-      "doing": "Replacing devices/codes.ts beside the executable in dist/, which imports ../connectors.ts",
-      "happened": "Works only because connectors.ts was also copied into dist/; the doc says any other import must resolve from the file's place but gives no example with a shared connector file",
-      "expected": "A note that a replacement device needs its connector file next to it",
+      "apps": ["support"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "Writing a store for agentHost, so that chats survive a restart",
+      "happened": "docs/reference/ai.md gives only \"{ get, set, delete, list } of states by id\"; api.md only names the type AgentStore. Neither says the arguments (set(id, state) or set(state)), nor whether list() returns ids or states.",
+      "expected": "The interface's signatures",
       "fellShort": "documentation",
-      "where": "docs/guides/running.md#a-rack-in-one-executable, Outside files",
-      "workaround": "Copied connectors.ts too",
-      "readSource": false,
-      "cost": "minor",
+      "where": "reference/ai.md, \"The agent connector\", option store",
+      "workaround": "Read node_modules/racku/src/ai/agent/host.ts",
+      "readSource": true,
+      "cost": "slowed",
       "sources": [
-        {"app": "links", "title": "Shipping an outside file needs its relative imports beside it"}
+        {"app": "support", "title": "AgentStore's methods are not documented"}
       ]
     },
     {
-      "title": "No example of testing a WebSocket device on the bench",
+      "title": "The shapes of pending calls, run statuses, and chat stream events are not documented",
       "kind": "documentation",
-      "apps": ["chat"],
-      "commit": "76ec9c28a930ab6d0d6e6260980764cdaaddd616",
-      "doing": "Writing the unit test of the chat device, which serves WebSockets behind the HTTP panel",
-      "happened": "No command failed. The bench has no WebSocket client, so I drove the http/v2 port by hand: call('http','handle',{..., socket}), then 'opened' and 'message', and read the 'send' events.",
-      "expected": "An example in the testing guide of testing a device that handles WebSockets",
+      "apps": ["support"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "Relaying an agent run's text to HTTP, and reading what a paused run waits for",
+      "happened": "The docs name the events (delta, part) and say a call waits with the status approval, but not that a delta is { type: \"delta\", index, field, text }, that a pending call is { id, name, input (JSON text), status, runInput? }, or that a run waiting for approval has the status paused.",
+      "expected": "The fields of these plain-data types in the reference",
       "fellShort": "documentation",
-      "where": "guides/testing.md and guides/http.md: the http/v2 members are listed, but no bench example for WebSocket devices",
-      "workaround": "Read the http/v2 member table in http.md and worked out the inputs; did not read source",
-      "readSource": false,
-      "cost": "minor",
+      "where": "reference/ai.md, \"Events of a run\", \"The state of a run\", \"Streams of the chat APIs\"",
+      "workaround": "Read node_modules/racku/src/ai/agent/form.ts and src/ai/chat/form.ts",
+      "readSource": true,
+      "cost": "slowed",
       "sources": [
-        {"app": "chat", "title": "No example of testing a WebSocket device on the bench"}
+        {"app": "support", "title": "The shapes of AgentState, pending calls, and chat stream events are not documented"}
       ]
     },
     {
-      "title": "A comment-only change to a device doesn't swap it, and ctl reload does not say why",
+      "title": "How collectChat() is used is not documented",
       "kind": "documentation",
-      "apps": ["files"],
-      "commit": "76ec9c28a930ab6d0d6e6260980764cdaaddd616",
-      "doing": "In check.ts, changing the store while the app runs by appending a comment, then rack ctl reload",
-      "happened": "rack ctl reload printed [] and rack ctl history was empty, because the bundle drops comments so the firmware is identical",
-      "expected": "A report that nothing changed, or documentation saying so",
+      "apps": ["support"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "Answering a request that doesn't stream from the vendor's stream, in the gateway",
+      "happened": "`await collectChat(events)`, as I read the guide, then writeChatResponse failed and the request got 500. collectChat(options?) returns a collector with push(event) and result().",
+      "expected": "The guide or API reference to say it returns a collector, and its members",
       "fellShort": "documentation",
-      "where": "guides/updates.md reload / ctl reload: does not say that only devices whose firmware changed are replaced, nor what [] means",
-      "workaround": "Changed code (added a log line) instead; source not read",
-      "readSource": false,
-      "cost": "minor",
+      "where": "guides/ai.md, \"Streams\": \"collectChat() collects events into the response they describe\"; reference/api.md gives collectChat(options?) but not the members of ChatCollector",
+      "workaround": "Read node_modules/racku/src/ai/chat/index.ts",
+      "readSource": true,
+      "cost": "slowed",
       "sources": [
-        {"app": "files", "title": "A comment-only change to a device doesn't swap it"}
+        {"app": "support", "title": "How collectChat() is used is not documented"}
       ]
     },
     {
-      "title": "A bench's base directory is not cleaned up, and reuse between tests fails",
-      "kind": "documentation",
-      "apps": ["files"],
-      "commit": "76ec9c28a930ab6d0d6e6260980764cdaaddd616",
-      "doing": "Running bench tests with a baseDir of my own under scratch/",
-      "happened": "Directories with .rack/ and data/ stay after stop(); a first attempt that rm-ed and recreated one fixed base dir per test failed with RACK_MANIFEST: ENOENT ... .rack/no-tsconfig.json...tmp",
-      "expected": "Docs to say what the bench keeps and that a fresh base per test is the way",
-      "fellShort": "documentation",
-      "where": "guides/testing.md, The bench paragraph on baseDir: nothing on who removes it or on reuse between tests",
-      "workaround": "One new directory per test, named by pid and a counter; source not read",
+      "title": "rack start and rack dev can't set probation or the watchdog's timeout, and neither can a single device",
+      "kind": "enhancement",
+      "apps": ["thumbs"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "Planning how a bad image right after a change keeps the new firmware, and how a hung library is ended in time",
+      "happened": "`probation`, `watchdog` and `hookTimeout` are options of `start()` only; `rack start` and `rack dev` have `--no-watchdog`, and no flag or manifest field for these values, and there is no per-device setting",
+      "expected": "To say in the manifest, or per device, that a crash of the library device is caused by its input so it doesn't take a change back, and how long it may block",
+      "fellShort": "api",
+      "where": "reference/cli.md#flags-of-rack-start-and-rack-dev and reference/api.md#start; guides/faults.md#faults-in-native-code says a crash during probation takes an update back, and that the caller should remember the inputs that ended the device, but offers no setting per device",
+      "workaround": "Own main.ts calling start() with probation: 0 (for every device), watchdog: 3000, hookTimeout: 2000, control: true; no source read",
       "readSource": false,
-      "cost": "minor",
+      "cost": "slowed",
       "sources": [
-        {"app": "files", "title": "A bench's base directory is not cleaned up"}
+        {"app": "thumbs", "title": "rack start can't set probation or the watchdog"}
       ]
     },
     {
-      "title": "Streaming upload, download with Content-Length, and a limit: pieces had to be put together, and the 413 row does not match behaviour",
-      "kind": "documentation",
-      "apps": ["files"],
-      "commit": "76ec9c28a930ab6d0d6e6260980764cdaaddd616",
-      "doing": "Finding how to stream 50 MiB in and out with Content-Length through the panel",
-      "happened": "Pieces are spread over data.md, http.md (maxBodySize default 1 MiB, fileResponse) and listeners.md. http.md says a streamed body over maxBodySize fails at the device with RACK_INVALID_INPUT, but the client got 413 in my run",
-      "expected": "One example of a file store (stream in, fileResponse out); the 413 row to match behaviour",
-      "fellShort": "documentation",
-      "where": "guides/http.md#requests, the 413 row of the statuses table",
-      "workaround": "Tried it by running; the store passes its path back via stat and the web device calls fileResponse(path); source not read",
+      "title": "A change made while a device is stuck in native code fails, since no watchdog watches during deactivate",
+      "kind": "enhancement",
+      "apps": ["thumbs"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "Probing `rack ctl reload` while never-returns.ppm was with the chassis library device and a good image waited behind it",
+      "happened": "The 3 s event-loop watchdog did not bite the old instance. Reload printed \"mode\": \"hot\", \"error\": { \"code\": \"RACK_HOOK_FAILED\", \"message\": \"library: deactivate timed out after 30000 ms\" }. My 5 s call timeout ended the stuck call, and the good image sent to the same blocked instance timed out too: `good 422`, remembered as bad",
+      "expected": "The watchdog to end a stuck instance during a change too, and the change to apply",
+      "fellShort": "api",
+      "where": "guides/faults.md#hangs-and-watchdogs (watchdogs watch only up to deactivate) and guides/updates.md#the-swap-sequence (unanswered deactivate waits hookTimeout); neither, nor faults.md#faults-in-native-code, says what an app does so that a device that can hang in native code can still be changed",
+      "workaround": "swap: \"cold\" on the library device and hookTimeout: 2000 for the rack; the change then applies (\"mode\": \"cold\") while the library is stuck; no source read",
       "readSource": false,
-      "cost": "minor",
+      "cost": "slowed",
       "sources": [
-        {"app": "files", "title": "Streaming upload, download with Content-Length, and a limit: pieces had to be put together"}
+        {"app": "thumbs", "title": "A change made while the library is stuck fails, and a good image is then taken for a bad one"}
       ]
     },
     {
-      "title": "Getting started puts a test in devices/, which a scanned rack would load as a device",
-      "kind": "documentation",
-      "apps": ["bot"],
-      "commit": "76ec9c28a930ab6d0d6e6260980764cdaaddd616",
-      "doing": "placing *.test.ts next to plugin and device files, as the getting-started guide does (devices/notes.test.ts)",
-      "happened": "Nothing failed; I noticed the rule that every file in a scanned directory must default-export a device, which the guide's own devices/notes.test.ts example seems to contradict. Behaviour not verified.",
-      "expected": "the guide to say where tests go in a scanned rack (a test/ folder or _-prefixed names)",
-      "fellShort": "documentation",
-      "where": "getting-started.md 'Test a device' puts the test in devices/; racks.md#scanned-racks has the rule; the testing guide doesn't link them",
-      "workaround": "moved the tests to test/, deleting the already-written files with bun -e since rm is denied",
+      "title": "A failed call doesn't say whether the provider's handler began",
+      "kind": "enhancement",
+      "apps": ["thumbs"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "Telling a bad image from one that never reached the library",
+      "happened": "RACK_TIMEOUT is the same for a call that hung the library and one that only waited for a blocked or swapping instance; RACK_LINK_DOWN the same for a call made during a reset and one still running on a retired instance",
+      "expected": "Something in the error, such as in data, that says whether the provider's handler began",
+      "fellShort": "api",
+      "where": "reference/errors.md#codes, RACK_TIMEOUT and RACK_LINK_DOWN",
+      "workaround": "The api device gives the library one call at a time, and the timeouts are ordered (watchdog 3 s, or hookTimeout 2 s during a change, below the call's 8 s), so a call only times out when the library really holds it",
       "readSource": false,
-      "cost": "minor",
+      "cost": "slowed",
       "sources": [
-        {"app": "bot", "title": "Tests beside plugins and devices would be scanned as devices"}
+        {"app": "thumbs", "title": "A timed out call doesn't say whether the provider started it"}
       ]
     },
     {
-      "title": "Docs for a command's JSON Schema need an extra package that is not installed",
+      "title": "The chat client's section doesn't say that its timeout bounds a stream's idle time, not its length",
       "kind": "documentation",
-      "apps": ["bot"],
-      "commit": "76ec9c28a930ab6d0d6e6260980764cdaaddd616",
-      "doing": "giving /commands the JSON Schema of each argument",
-      "happened": "hotplug.md says Valibot gives a JSON Schema through toStandardJsonSchema() of @valibot/to-json-schema, which `bun add racku valibot` doesn't install; I added it myself and it worked as documented",
-      "expected": "the extra dependency noted in the skill or getting-started",
+      "apps": ["support"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "Bounding the model's silence to 10 s while letting an answer take 20 s",
+      "happened": "guides/ai.md says a chat client's calls wait 600 s by default, and reference/ai.md that a call's timeout is that of its call through the port. That { timeout: 10_000 } bounds a stream's idle time, not its length, follows only from streamTimeout in guides/data.md. It held in the check: a 20 s answer arrived whole, and a silent vendor failed after 10 s with RACK_TIMEOUT.",
+      "expected": "The chat client's section to say so, or to name an idle timeout",
       "fellShort": "documentation",
-      "where": "hotplug.md#commands, JSON Schemas bullet",
-      "workaround": "bun add @valibot/to-json-schema",
+      "where": "guides/ai.md, \"The chat connector\"; reference/ai.md, \"Clients\"",
+      "workaround": "Inferred it from guides/data.md and checked it",
       "readSource": false,
       "cost": "minor",
       "sources": [
-        {"app": "bot", "title": "Docs for a command's JSON Schema need an extra package"}
+        {"app": "support", "title": "What a chat client's timeout means for a stream is left to infer"}
+      ]
+    },
+    {
+      "title": "agentHost can't keep conversations in its store without a bound and without holding all of them in memory",
+      "kind": "enhancement",
+      "apps": ["support"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "Keeping each chat as one run of agentHost with a store",
+      "happened": "By the reference, maxEnded (64) lets the oldest ended run give way, out of the store too, and maxRuns (64) counts runs waiting for approval, so a chat would lose its history. The guide's agent device says nothing of runs that are resumed with new input as a conversation.",
+      "expected": "An option to keep conversations in the store without a bound and without all of them in memory",
+      "fellShort": "api",
+      "where": "reference/ai.md, \"The agent connector\", options maxRuns and maxEnded",
+      "workaround": "Set maxRuns and maxEnded to Number.MAX_SAFE_INTEGER, so every chat stays in memory",
+      "readSource": false,
+      "cost": "minor",
+      "sources": [
+        {"app": "support", "title": "Runs as conversations: the host's defaults drop them"}
+      ]
+    },
+    {
+      "title": "A chassis device's native crash prints Bun's crash report, which calls it a bug in Bun and names no device",
+      "kind": "enhancement",
+      "apps": ["thumbs"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "First run of the library tests with the bad samples",
+      "happened": "`panic: Segmentation fault at address 0x0` and `oh no: Bun has crashed. This indicates a bug in Bun, not your code.` in the output of bun test and the rack's stderr, with no device named on those lines",
+      "expected": "Only the rack's `library crashed: process N ended by SIGSEGV`, or Bun's report marked as the device process's",
+      "fellShort": "error message",
+      "where": "Output of a chassis device's process; guides/faults.md#faults-in-native-code doesn't mention it",
+      "workaround": "None needed, the rack recovered; no source read",
+      "readSource": false,
+      "cost": "minor",
+      "sources": [
+        {"app": "thumbs", "title": "A chassis crash prints Bun's own crash report, which calls it a bug in Bun"}
+      ]
+    },
+    {
+      "title": "A config schema with only optional fields fails when the slot has no config",
+      "kind": "documentation",
+      "apps": ["thumbs"],
+      "commit": "95157f4878168c190ebf9a90fe1811fc785bc8d4",
+      "doing": "Giving the api device two timeouts with defaults and mounting it without config",
+      "happened": "RackError: api: invalid config: Invalid type: Expected Object but received undefined\n(at start, while the bench tests, which pass a config, passed)",
+      "expected": "A slot without config to give {} to an object schema, or the documentation to say it gives undefined",
+      "fellShort": "documentation",
+      "where": "guides/devices.md (shows config: v.object(...)) and guides/racks.md#placing-devices-by-hand",
+      "workaround": "v.optional(v.object(...), {}); no source read",
+      "readSource": false,
+      "cost": "minor",
+      "sources": [
+        {"app": "thumbs", "title": "A config schema with only optional fields fails without a config"}
       ]
     }
   ],
   "leftOut": [
     {
-      "app": "links",
-      "title": "Trial setup: cp denied",
-      "why": "The denial follows the trial rules (only bun, curl, echo and read commands are allowed); neither the skill nor the documentation could have prevented it."
+      "app": "support",
+      "title": "A call to remove a scratch file was denied",
+      "why": "The agent's own mistake: the trial instructions name rm among the commands that are or may be denied, so neither the skill nor the documentation could have prevented it."
     },
     {
-      "app": "watcher",
-      "title": "A command that listed sibling folders was denied",
-      "why": "The agent's own mistake: the instructions forbid looking at the other apps, and the denial was right."
-    },
-    {
-      "app": "bot",
-      "title": "A compound command with a redirect-free `head -c 0` was denied",
-      "why": "The command was not one of the allowed forms; the agent's own mistake, unrelated to the skill or the documentation."
+      "app": "thumbs",
+      "title": "A command with an inline script was denied",
+      "why": "The agent's own mistake: it wrote to a file with a script, while the trial instructions say to change files with the editing tools; unrelated to the skill or the documentation."
     }
   ]
 }

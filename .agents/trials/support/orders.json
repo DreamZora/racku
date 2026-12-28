@@ -1,0 +1,12 @@
+[
+  { "number": "1001", "item": "Teapot", "price": 34.5, "status": "delivered" },
+  { "number": "1002", "item": "Wool blanket", "price": 89, "status": "shipped" },
+  { "number": "1003", "item": "Desk lamp", "price": 45.9, "status": "delivered" },
+  { "number": "1004", "item": "Notebook, pack of 3", "price": 12, "status": "processing" },
+  { "number": "1005", "item": "Chef's knife", "price": 120, "status": "delivered" },
+  { "number": "1006", "item": "Coffee grinder", "price": 67.25, "status": "shipped" },
+  { "number": "1007", "item": "Running socks", "price": 15.5, "status": "delivered" },
+  { "number": "1008", "item": "Backpack", "price": 74, "status": "processing" },
+  { "number": "1009", "item": "Plant pot", "price": 22, "status": "delivered" },
+  { "number": "1010", "item": "Headphones", "price": 159, "status": "shipped" }
+]

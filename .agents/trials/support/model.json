@@ -1,0 +1,1 @@
+{ "api": "anthropic", "url": "http://127.0.0.1:4000", "key": "sk-made-up-key", "model": "stand-in" }

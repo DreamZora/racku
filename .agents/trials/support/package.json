@@ -1,0 +1,15 @@
+{
+  "name": "support",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "rack start",
+    "dev": "rack dev",
+    "test": "bun test",
+    "check": "bun check.ts"
+  },
+  "dependencies": {
+    "racku": "git+file:///home/zmmfly/prjs/rack42u#95157f4878168c190ebf9a90fe1811fc785bc8d4",
+    "valibot": "^1.6.0"
+  }
+}
