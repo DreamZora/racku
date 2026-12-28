@@ -134,7 +134,7 @@ A vendor's setting, `AiVendor`, names the vendor of a request: its API, where it
 
 `aiDevice(options?)` mounts the AI device, of the model `ai`, which provides `ai-chat/v1` as `chat`, `ai-generation/v1` as `generation`, and `ai-decision/v1` as `decision`. It has no configuration; `options.name` names it.
 
-- Each call carries its setting, `{ vendor, request }`, or `{ vendor, task }` for `get` and `cancel`, and the device makes the request with the request functions and the call's signal, so that a call that its caller cancels, or whose timeout passes, aborts it.
+- Each call carries its setting, `{ vendor, request }`, or `{ vendor, task }` for `get` and `cancel`, and the device makes the request with the request functions and the call's signal, so that a call that its caller cancels, or whose timeout passes, aborts it. The call's timeout is the only bound of the request's time: the default of the request functions doesn't apply.
 - It holds nothing between calls: no setting, no state, and no retries. A swap or a restart loses nothing.
 - Items without an equivalent take their defaults there, since a call can't carry a fallback.
 - A setting travels next to the request, never inside a form, so the container, an agent's state, and stores never hold a key. racku writes no call's input to a file, a log, a report, or an event, and the device's errors name fields and hosts, never a value of a key or a header.

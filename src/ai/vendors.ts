@@ -471,7 +471,9 @@ async function exchange(
   const request = toRequest(endpointOf(setting), http, { headers, signal: wait.signal });
   const host = new URL(request.url).host;
   wait.arm();
-  const response = await within(wait, host, () => fetch(request));
+  // Bun's fetch ends a request whose connection stays idle for 5 minutes, by default, before the
+  // bound of a wait for a model that thinks for longer. `timeout: false` leaves it to that bound.
+  const response = await within(wait, host, () => fetch(request, { timeout: false }));
   return { response, host };
 }
 

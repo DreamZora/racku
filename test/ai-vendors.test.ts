@@ -34,9 +34,10 @@ import {
   writeGenerationRequest,
 } from "racku/ai";
 import * as v from "valibot";
+import aiDeviceFile from "../src/ai/device.ts";
 import type { RackError } from "../src/errors.ts";
 import * as F from "./fixtures/ai/chat.ts";
-import { errorOf, useRacks, waitFor } from "./fixtures/app.ts";
+import { errorOf, ROOT, useRacks, waitFor } from "./fixtures/app.ts";
 
 interface Received {
   path: string;
@@ -49,6 +50,12 @@ const received: Received[] = [];
 let aborted = 0;
 let upstream: ReturnType<typeof Bun.serve>;
 const encoder = new TextEncoder();
+
+/** How long the model `late` is silent, in ms: before its answer, or after its first piece. */
+const LATE = 7_000;
+/** The model `slow` streams its answer in this many pieces, with a pause before each, in ms. */
+const SLOW_PIECES = 24;
+const SLOW_PAUSE = 60;
 
 /** The path of each chat API's requests, with its version prefix. */
 const PATHS: Record<ChatApi, string> = {
@@ -112,6 +119,7 @@ beforeAll(() => {
         });
       }
       if (model === "hang") return new Promise<Response>(() => {});
+      if (model === "late" && body?.stream !== true) await Bun.sleep(LATE);
       if (model === "stall" || model === "cut") {
         return new Response(
           new ReadableStream({
@@ -131,11 +139,14 @@ beforeAll(() => {
       if (body?.stream !== true) return Response.json(answer.whole);
       // The stream comes in small pieces, which split its events anywhere.
       const bytes = encoder.encode(answer.stream);
+      const step = model === "slow" ? Math.ceil(bytes.length / SLOW_PIECES) : 97;
       return new Response(
         new ReadableStream({
-          start(controller) {
-            for (let at = 0; at < bytes.length; at += 97) {
-              controller.enqueue(bytes.subarray(at, at + 97));
+          async start(controller) {
+            for (let at = 0; at < bytes.length; at += step) {
+              if (model === "late" && at === step) await Bun.sleep(LATE);
+              if (model === "slow") await Bun.sleep(SLOW_PAUSE);
+              controller.enqueue(bytes.subarray(at, at + step));
             }
             controller.close();
           },
@@ -629,6 +640,27 @@ describe("failures", () => {
     expect((error.data as { error: unknown }).error).toMatchObject({ type: "timeout" });
   });
 
+  // Bun's fetch gives up on a silent connection after 5 minutes, by default. The child's fetch does
+  // after 1 to 5 s: Bun looks at its timers every 4 s.
+  test("a request waits as long as its timeout says, however long Bun's fetch lets a connection be silent", async () => {
+    const code = `
+      import { sendChat, streamChat } from "racku/ai";
+      const vendor = { api: "openai.chat", url: "${upstream.url.origin}", key: "k", model: "late" };
+      const request = { messages: [{ role: "user", content: [{ type: "text", text: "Hello" }] }] };
+      const whole = async () => (await sendChat(vendor, request)).choices.length;
+      const events = async () => (await Array.fromAsync(await streamChat(vendor, request))).at(-1);
+      const outcome = (work) => work.catch((error) => error.name + ": " + error.message);
+      console.log(JSON.stringify(await Promise.all([outcome(whole()), outcome(events())])));
+    `;
+    const child = Bun.spawn([process.execPath, "-e", code], {
+      cwd: ROOT,
+      env: { ...process.env, BUN_CONFIG_HTTP_IDLE_TIMEOUT: "1" },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    expect(JSON.parse(await new Response(child.stdout).text())).toEqual([1, { type: "end" }]);
+  }, 30_000);
+
   test("the caller's abort fails the request with its reason", async () => {
     const controller = new AbortController();
     const reason = new Error("the caller went away");
@@ -821,6 +853,75 @@ describe("the AI device and clients", () => {
     );
     expect(answered.code).toBe("AI_VENDOR");
     expect(last().headers.authorization).toBe("Bearer jev-key");
+  });
+
+  // @doc docs/guides/ai.md#the-chat-connector
+  test("a chat client's timeout bounds an answer that comes whole, and of a stream the time in which nothing comes, not its length", async () => {
+    const { chatPort } = await portsOf();
+    const timeout = 1_000;
+    const client = chatClient(
+      chatPort,
+      { api: "openai.chat", url: upstream.url.origin, key: "k" },
+      { timeout },
+    );
+    const started = performance.now();
+    const events = await collect(await client.stream(chat("slow")));
+    expect(events).toEqual(eventsOf("openai.chat", F.chatStream));
+    expect(performance.now() - started).toBeGreaterThan(timeout);
+    const before = aborted;
+    const failures = await Promise.all([
+      errorOf(client.complete(chat("hang"))),
+      errorOf(client.stream(chat("hang"))),
+      client.stream(chat("stall")).then((stream) => errorOf(collect(stream))),
+    ]);
+    expect(failures.map(({ code }) => code)).toEqual(Array(3).fill("RACK_TIMEOUT"));
+    // The device ends the vendor's requests too.
+    await waitFor(() => (aborted >= before + 3 ? true : undefined));
+  });
+
+  // @doc docs/reference/limits.md#rackuai
+  test("the AI device's requests wait as long as their calls do, past the default of the request functions", async () => {
+    type Handler = (input: unknown, call: { signal: AbortSignal }) => Promise<unknown>;
+    const ports = (await aiDeviceFile.powerOn?.({} as never)) as unknown as Record<
+      "chat" | "generation" | "decision",
+      Record<string, Handler>
+    >;
+    const url = `${upstream.url.origin}/keys`;
+    const chats = { vendor: { api: "openai.chat", url }, request: chat("m") };
+    const images = { output: "image", model: "flux-2-pro", prompt: "p" };
+    const task = { api: "runway.videos", id: "t", status: "running", outputs: [] };
+    const questions = [{ type: "boolean", instructions: "q?" }];
+    const calls: ["chat" | "generation" | "decision", string, unknown][] = [
+      ["chat", "complete", chats],
+      ["chat", "stream", chats],
+      ["generation", "start", { vendor: { api: "bfl.flux", url }, request: images }],
+      ["generation", "get", { vendor: { api: "runway.videos", url }, task }],
+      ["generation", "cancel", { vendor: { api: "runway.videos", url }, task }],
+      [
+        "decision",
+        "decide",
+        {
+          vendor: { api: "typesafe.systemone", url },
+          request: { model: "m", input: "x", questions },
+        },
+      ],
+    ];
+    const timers = spyOn(globalThis, "setTimeout");
+    try {
+      const codes = calls.map(([port, member, input]) =>
+        errorOf(
+          ports[port][member]?.(input, {
+            signal: new AbortController().signal,
+          }) as Promise<unknown>,
+        ).then(({ code }) => code),
+      );
+      // The vendor refuses every key, so each call made its request.
+      expect(await Promise.all(codes)).toEqual(Array(calls.length).fill("AI_VENDOR"));
+      const waits = timers.mock.calls.map(([, ms]) => ms ?? 0).filter((ms) => ms >= 600_000);
+      expect(waits).toEqual(Array(calls.length).fill(2_147_483_647));
+    } finally {
+      timers.mockRestore();
+    }
   });
 
   test("a swap of the device between two requests loses nothing", async () => {
