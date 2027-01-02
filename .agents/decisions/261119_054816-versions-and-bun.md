@@ -104,6 +104,7 @@ Status: accepted
 - `test/bun-version.test.ts` checks that `engines.bun`, `@types/bun`, the workflow, the README's Requirements, and `AGENTS.md` name the same minimum, and which Bun each job installs.
 - The README's Requirements say what CI tests, and its status says that any version before the first formal release may break the API.
 - `AGENTS.md` holds the rules in its section "Versions", and "Current state" points there.
+- The informal tags, v0.1.0 to v0.7.0, are deleted since 2027-01-01, as [Informal versions](#informal-versions) lets the user have it, and as [the decision on the withdrawn releases](261228_045748-withdrawn-releases.md#implementation) records.
 - The minimum is 1.5.0 since 2026-12-24, by [Once a Bun release has the fix](261122_215551-watching-a-third-bun-bug.md#once-a-bun-release-has-the-fix), which drops the workaround for the third watched bug.
 
 ## Confirmation

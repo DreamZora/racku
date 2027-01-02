@@ -62,3 +62,26 @@ Status: accepted
 - **Accepted by the user,** on 2026-12-27, in the words above: that the two releases are deleted, and that neither a patch nor an advisory comes. The Agent (Claude Opus 5.6) accepted what is its own on 2026-12-28, under [Agents accept decisions on their own](261210_204253-agents-accept-decisions.md): the decision was drafted in the user's sessions, both rounds of its review are done and every finding is taken up, and what changed after round 2 is the wording that it asked for, and this record. The grounds: the deletion does what the user asked without a moment in which the documentation names a tag that is gone, it can be undone, and those who have one of the versions can read which ones have the vulnerability and what to do.
 - **Not checked:** that nobody uses racku, which is the user's word: the repository has no forks and no stars, and its clones may be CI's; and what npm would say to the two numbers.
 - **The user's answer to the open question,** on 2027-01-01: "非正式标签同意都删掉" ("I agree to delete all the informal tags"). It replaces the choice that the entry on the question records. So v0.1.0 to v0.7.0 go together with v1.0.0 and v1.1.0, as [Decision](#decision) has it for the two: after v1.2.0 is out and an app has installed it from the repository, with the tag objects kept in the Agent's clone under `refs/keep/tags/`. Each of their commits is in the history of `main`, as `git merge-base --is-ancestor` showed for all nine tags. The release notes of 1.2.0 say that the tags of all earlier versions are deleted, in place of what [Decision](#decision) has them say of the informal ones, and v1.2.0 is then the only tag. Added by the Agent (Claude Opus 5.6).
+- **2027-01-01, added by the Agent: what an app that names an earlier version gets.** Tried after the deletion, with v1.1.0, Bun 1.5.0, and an empty cache each time. Bun gets a repository on GitHub as an archive, so two things differ from what [Decision](#decision) says, which the probe with `git+file:` showed:
+  - Without a lockfile, `bun install` fails with `GET https://codeload.github.com/DreamZora/racku/legacy.tar.gz/refs/tags/v1.1.0 - 404`, and not with the error that is quoted there.
+  - A `bun.lock` names the object of the tag, c0bd69d, and not the commit. It still installs 1.1.0, for as long as GitHub serves an object that no ref holds.
+  - A `package.json` that names the commit, 347037d, installs it, as is said there.
+
+## Implementation
+
+- **v1.2.0** is tagged since 2027-01-01, at 0aec2ef, on which all nine jobs of `check.yml` passed, in run 53250604376. The tag was checked from the repository: an app of its own, with an empty cache of Bun's, added racku at `#v1.2.0`, followed [Getting started](../../docs/getting-started.md) to its end, ran a device in a child process, and loaded `racku/ai`.
+- **All nine earlier tags** were deleted after that, on the same day, on the repository and in the Agent's clone, which keeps their objects as `refs/keep/tags/v0.1.0` to `refs/keep/tags/v1.1.0`. The commits that they named, all in the history of `main`:
+
+  | Version | Commit | Tag object |
+  |---|---|---|
+  | 0.1.0 | 821473c | c9c2993 |
+  | 0.2.0 | 00acd8c | ba1881c |
+  | 0.3.0 | d1bb08c | bfaf1b3 |
+  | 0.4.0 | 57ff5a4 | bd03c9c |
+  | 0.5.0 | 6eaf309 | eed3da4 |
+  | 0.6.0 | a2db60a | 0d88ece |
+  | 0.7.0 | a3bb689 | 629d0f3 |
+  | 1.0.0 | 5b4bcfd | 59c22db |
+  | 1.1.0 | 347037d | c0bd69d |
+
+- `AGENTS.md` names 1.2.0 as the newest version, and those before it as withdrawn. No GitHub release was made of v1.2.0 yet: as [the first release](261122_005312-first-formal-release.md#after-100) has it, one comes with npm.
