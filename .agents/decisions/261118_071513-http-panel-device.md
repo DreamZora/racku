@@ -395,7 +395,7 @@ The tests run on Linux, macOS, and Windows:
     - for the device to take them, it gives up the call and answers 504.
   - Response bodies: `httpHandler` returns bytes when the body ends within its `streamThreshold`, and each read settles within four microtask turns or before a `setImmediate`, which ends the event loop's turn. Otherwise it returns a stream that starts with the chunks read so far.
   - Bun's timer, which the panel lifts for each exchange, is set back once the response ends. That also happens when the device's stream fails while Bun isn't reading, so Bun closes the connection of a client that stopped reading.
-  - Certificates:
+  - Certificates, which `Certificates` in `src/std/listening.ts` loads since 2027-01-02, for the panel and for the switch of [connected racks](261226_183908-connected-racks.md#where-it-lives):
     - The panel checks that a changed pair loads with `X509Certificate.checkPrivateKey()` before it calls `setTls()`.
     - It resolves paths with `resolve(baseDir, path)`, so absolute paths work too.
   - Sockets lost after a panel crash:

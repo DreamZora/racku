@@ -14,22 +14,21 @@
  * @decision .agents/decisions/261118_165318-stream-threshold.md#the-threshold
  * @decision .agents/decisions/261118_215039-content-length-for-known-sizes.md#wholeresponse
  */
-import { createPrivateKey, X509Certificate } from "node:crypto";
 import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute } from "node:path";
 import {
   type CallOptions,
   type DeviceContext,
   device,
   type Listener,
-  type ListenerTls,
   patched,
   RackError,
   wholeResponse,
 } from "racku";
 import { Http } from "racku/std";
 import * as v from "valibot";
+import { Certificates, SampledWarnings } from "./listening.ts";
 
 const MiB = 1024 * 1024;
 
@@ -166,17 +165,6 @@ interface SocketData {
   need: string;
 }
 
-/** A certificate pair as the panel loaded it from its files. */
-interface Loaded {
-  certPath: string;
-  keyPath: string;
-  serverName: string | undefined;
-  cert: string;
-  key: string;
-  /** Contents that didn't load, and how many checks in a row found them. */
-  bad: { cert: string; key: string; seen: number } | undefined;
-}
-
 /** Which instance of the panel this is, for the ids of its sockets. */
 const instance = Math.random().toString(36).slice(2, 10);
 const sockets = new Map<string, Socket>();
@@ -188,7 +176,7 @@ const upgrades = new Map<string, ReturnType<typeof setTimeout> | undefined>();
 let socketCount = 0;
 let refusing = false;
 let listener: Listener<SocketData> | undefined;
-let loaded: Loaded[] = [];
+let certificates: Certificates | undefined;
 
 /**
  * How long a call waits for its response head before the panel reads its client's signal: one
@@ -289,25 +277,6 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** Whether a certificate and a key belong together and load. */
-function pairLoads(cert: string, key: string): boolean {
-  try {
-    return new X509Certificate(cert).checkPrivateKey(createPrivateKey(key));
-  } catch {
-    // A file written halfway, or not PEM at all: the pair doesn't load.
-    return false;
-  }
-}
-
-function tlsOf(pairs: readonly Loaded[]): ListenerTls | ListenerTls[] {
-  const list = pairs.map((p) => ({
-    cert: p.cert,
-    key: p.key,
-    ...(p.serverName === undefined ? {} : { serverName: p.serverName }),
-  }));
-  return list.length === 1 && list[0]?.serverName === undefined ? (list[0] as ListenerTls) : list;
-}
-
 /**
  * What the body of a failed request says for the codes that the rack makes, in general terms:
  * the log keeps the details, such as an exception's message, paths, device names, and limits.
@@ -324,27 +293,11 @@ const GENERAL: Record<string, string> = {
   RACK_INVALID_OUTPUT: "the device's answer isn't valid",
 };
 
-/** When each kind of sampled warning last went to the log, and how many came since. */
-const warned = new Map<string, { at: number; since: number }>();
-
 /**
- * Logs a warning at most once a minute for each `key`, with `since`, how many came after the last
- * one that the log got. The keys are few: kinds of warning, and the codes of {@link GENERAL} per
- * route target.
+ * The warnings that clients can cause any number of. Their kinds are few: some of their own, and
+ * the codes of {@link GENERAL} per route target.
  */
-function warnSampled(ctx: Ctx, key: string, message: string, data: Record<string, unknown>): void {
-  const now = Date.now();
-  const last = warned.get(key);
-  if (last !== undefined && now - last.at < WARN_EVERY_MS) {
-    last.since++;
-    return;
-  }
-  warned.set(key, { at: now, since: 0 });
-  ctx.log.warn(
-    message,
-    last === undefined || last.since === 0 ? data : { ...data, since: last.since },
-  );
-}
+const warnings = new SampledWarnings(WARN_EVERY_MS);
 
 /** A route's target: the need that the panel calls, and the address that it names. */
 interface Target {
@@ -359,7 +312,7 @@ interface Target {
 function warnOf(ctx: Ctx, target: Target, message: string, error: unknown): void {
   const code = codeOf(error);
   const kind = Object.hasOwn(GENERAL, code) ? code : "other";
-  warnSampled(ctx, `${message} ${kind} ${target.address}`, message, {
+  warnings.warn(ctx.log, `${message} ${kind} ${target.address}`, message, {
     route: target.address,
     code,
     error: messageOf(error),
@@ -368,7 +321,7 @@ function warnOf(ctx: Ctx, target: Target, message: string, error: unknown): void
 
 /** Warns of a client that took nothing more of its answer for `idleTimeout`. */
 function warnOfStalled(ctx: Ctx, target: Target): void {
-  warnSampled(ctx, "stopped reading", "a client stopped reading its response", {
+  warnings.warn(ctx.log, "stopped reading", "a client stopped reading its response", {
     route: target.address,
   });
 }
@@ -381,7 +334,7 @@ function statusFor(
   stalled: { client: string | undefined; device: boolean },
 ): Response {
   if (stalled.client !== undefined) {
-    warnSampled(ctx, "slow body", "a client's body stalled or came too slowly", {
+    warnings.warn(ctx.log, "slow body", "a client's body stalled or came too slowly", {
       route: target.address,
       reason: stalled.client,
     });
@@ -1037,7 +990,8 @@ function upgradeTo(
 
 /** The answer for a response whose headers HTTP refuses, with the details in the log. */
 function invalidAnswer(ctx: Ctx, target: Target, error: unknown): Response {
-  warnSampled(ctx, `answer ${target.address}`, "a device's answer has headers that HTTP refuses", {
+  const message = "a device's answer has headers that HTTP refuses";
+  warnings.warn(ctx.log, `answer ${target.address}`, message, {
     route: target.address,
     error: messageOf(error),
   });
@@ -1144,60 +1098,6 @@ async function sync(ctx: Ctx): Promise<void> {
   );
 }
 
-/** Reads a certificate file: a path relative to the base directory, or an absolute one. */
-async function readPair(path: string, ctx: Ctx): Promise<string> {
-  return await Bun.file(resolve(ctx.baseDir, path)).text();
-}
-
-/** Checks the certificate files, and replaces the pairs that changed and load. */
-async function checkCertificates(ctx: Ctx): Promise<void> {
-  if (listener === undefined) return;
-  let changed = false;
-  const next: Loaded[] = [];
-  for (const pair of loaded) {
-    let cert: string;
-    let key: string;
-    try {
-      [cert, key] = await Promise.all([readPair(pair.certPath, ctx), readPair(pair.keyPath, ctx)]);
-    } catch (error) {
-      ctx.log.warn("certificate files can't be read", {
-        cert: pair.certPath,
-        error: messageOf(error),
-      });
-      next.push(pair);
-      continue;
-    }
-    if (cert === pair.cert && key === pair.key) {
-      next.push({ ...pair, bad: undefined });
-      continue;
-    }
-    if (pairLoads(cert, key)) {
-      next.push({ ...pair, cert, key, bad: undefined });
-      changed = true;
-      continue;
-    }
-    // A renewal that writes the certificate and the key one after the other gets one more check.
-    const seen = pair.bad?.cert === cert && pair.bad.key === key ? pair.bad.seen + 1 : 1;
-    if (seen === 2) {
-      ctx.log.error("certificates rejected", {
-        url: listener.url.href,
-        cert: pair.certPath,
-        error: "the certificate and the key don't load together",
-      });
-    }
-    next.push({ ...pair, bad: { cert, key, seen } });
-  }
-  if (changed) {
-    try {
-      await listener.setTls(tlsOf(next));
-    } catch {
-      // setTls() logged the rejection; the old pairs stay, and the next check tries again.
-      return;
-    }
-  }
-  loaded = next;
-}
-
 /** The standard HTTP panel. */
 export default device({
   model: "http-panel",
@@ -1212,18 +1112,10 @@ export default device({
         deliver(ctx.slot.name, socket, (ws) => ws.close(code ?? 1000, reason ?? "")),
       );
     }
-    const pairs =
-      config.tls === undefined ? [] : Array.isArray(config.tls) ? config.tls : [config.tls];
-    loaded = await Promise.all(
-      pairs.map(async (pair) => ({
-        certPath: pair.cert,
-        keyPath: pair.key,
-        serverName: pair.serverName,
-        cert: await readPair(pair.cert, ctx),
-        key: await readPair(pair.key, ctx),
-        bad: undefined,
-      })),
-    );
+    if (config.tls !== undefined) {
+      const pairs = Array.isArray(config.tls) ? config.tls : [config.tls];
+      certificates = await Certificates.load(ctx, pairs);
+    }
     const routes: Record<
       string,
       (request: Bun.BunRequest<string>, l: Listener<SocketData>) => Promise<Response | undefined>
@@ -1238,7 +1130,7 @@ export default device({
       maxRequestBodySize: config.maxBodySize,
       idleTimeout: config.idleTimeout,
       ...(config.allowedHosts === undefined ? {} : { allowedHosts: config.allowedHosts }),
-      ...(loaded.length === 0 ? {} : { tls: tlsOf(loaded) }),
+      ...(certificates === undefined ? {} : { tls: certificates.tls }),
       routes,
       fetch: () => json(404, "RACK_NO_ROUTE", "no route matches"),
       // Bun opens a file body once the handler has returned, and reports here a file that went
@@ -1306,8 +1198,11 @@ export default device({
     return {};
   },
   activate(ctx, scope) {
-    if (loaded.length > 0) {
-      scope.every(ctx.config.certificateCheck * 1000, () => checkCertificates(ctx));
+    const pairs = certificates;
+    if (pairs !== undefined) {
+      scope.every(ctx.config.certificateCheck * 1000, async () => {
+        if (listener !== undefined) await pairs.check(listener);
+      });
     }
     scope.every(SYNC_MS, () => sync(ctx));
   },
