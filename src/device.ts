@@ -15,6 +15,7 @@
  * @decision .agents/decisions/261118_071155-backplane-streams.md#timeouts
  * @decision .agents/decisions/261118_070617-panels-as-devices.md#listeners
  * @decision .agents/decisions/261118_071513-http-panel-device.md#needs-from-configuration
+ * @decision .agents/decisions/261226_183908-connected-racks.md#a-state-that-another-instance-went-on-from
  */
 import {
   type Connector,
@@ -537,11 +538,21 @@ export interface DeviceSpec<
   /**
    * Receives the state of the previous instance; validate it, since older firmware may have
    * written a different shape.
+   *
+   * @param state What `snapshot` of the previous instance returned.
+   * @param fromFirmware The version of the firmware that wrote it.
+   * @param stale Whether another instance has gone on from this state since, as far as the start of
+   *   its `activate`. It is `true` after one failure only: a cold replacement, of this device or of
+   *   several together, failed after that start, and the rack starts the firmware from before again
+   *   with the state that it took before. What the other instance did isn't in the state, such as
+   *   the numbers that it gave out. A device to which that matters starts without the state, or
+   *   checks it.
    */
   restore?(
     ctx: DeviceContext<N, P, ConfigOf<S>>,
     state: unknown,
     fromFirmware: string,
+    stale: boolean,
   ): void | Promise<void>;
   /**
    * Finishes what calls and event handlers have left for later, and releases resources; `ctx.signal`

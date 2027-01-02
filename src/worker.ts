@@ -2441,7 +2441,7 @@ async function runHook(request: HookRequest): Promise<unknown> {
       listeners.refuse();
       return await def.snapshot?.(ctx);
     case "restore":
-      await def.restore?.(ctx, request.state, request.from ?? "");
+      await def.restore?.(ctx, request.state, request.from ?? "", request.stale === true);
       return undefined;
     case "powerOff":
       stopScope();

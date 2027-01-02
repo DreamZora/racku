@@ -4601,7 +4601,7 @@ class Rack implements InstanceHost {
   async #startReplacement(
     slot: Slot,
     instance: Instance,
-    saved: { state: unknown; from: string } | undefined,
+    saved: { state: unknown; from: string; stale?: boolean } | undefined,
   ): Promise<void> {
     await this.#backplane.connect(instance);
     await this.#powerOnHook(instance);
@@ -4647,11 +4647,13 @@ class Rack implements InstanceHost {
   /**
    * Brings a group back to its old firmware after a cold replacement failed to start: stops the
    * new instances already installed, from the top down, then starts the old firmware with the
-   * snapshots taken before, each device after those that it needs, in the form that it ran in. A
-   * device whose old firmware fails too is left without an instance, for a reset to start one, and
-   * the calls held for it fail.
+   * snapshots taken before, each device after those that it needs, in the form that it ran in. Its
+   * `restore` hears that the snapshot is stale when the new instance had gone on from it. A device
+   * whose old firmware fails too is left without an instance, for a reset to start one, and the
+   * calls held for it fail.
    *
    * @decision .agents/decisions/261223_010700-where-devices-sit.md#wires
+   * @decision .agents/decisions/261226_183908-connected-racks.md#a-state-that-another-instance-went-on-from
    */
   async #rollBackCold(
     ordered: Member[],
@@ -4692,7 +4694,9 @@ class Rack implements InstanceHost {
           was.fields.form,
         );
         instance.wiring = was.fields.wiring;
-        await this.#startReplacement(m.slot, instance, states.get(m.slot));
+        const saved = states.get(m.slot);
+        const stale = neos.get(m.slot)?.wentOn === true;
+        await this.#startReplacement(m.slot, instance, saved && { ...saved, stale });
         await this.#installReplacement(m.slot, instance, was.fields.firmware, was.fields.source, {
           state: "degraded",
         });

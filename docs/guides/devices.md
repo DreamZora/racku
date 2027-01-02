@@ -109,7 +109,10 @@ export default device({
 });
 ```
 
-The state that `restore` receives is `unknown`, since an older instance gave it, which may run another version of the device: `restore` checks it with a schema, as the greeter of [A device file](#a-device-file) does.
+The state that `restore` receives is `unknown`, since an older instance gave it, which may run another version of the device: `restore` checks it with a schema, as the greeter of [A device file](#a-device-file) does. Two more arguments follow:
+
+- **`fromFirmware`,** the version of the firmware that gave the state.
+- **`stale`,** whether another instance has gone on from that state since. It's `true` only when a [cold swap](updates.md#hot-swaps-cold-swaps-and-restarts), of the device alone or in a group, fails once the new instance has begun its `activate`: the old firmware then starts again with the snapshot from before, which has nothing of what the new one did. A device to which that matters, such as one that gives out numbers, starts without the state then, or checks it.
 
 ## Background work
 

@@ -252,6 +252,13 @@ export interface HookRequest {
   state?: unknown;
   /** For `restore`: the previous instance's firmware version. */
   from?: string;
+  /**
+   * For `restore`: whether another instance has gone on from the snapshot since; `false` when left
+   * out.
+   *
+   * @decision .agents/decisions/261226_183908-connected-racks.md#a-state-that-another-instance-went-on-from
+   */
+  stale?: boolean;
   /** For `powerOn`: the listeners of the device's earlier instances. */
   listeners?: InheritedListener[];
 }

@@ -198,6 +198,7 @@ Status: accepted
 - **Old firmware that doesn't start either**, since 2026-12-25, by [When the old firmware doesn't start either](261224_055131-starting-once-providers-run.md#when-the-old-firmware-doesnt-start-either), which comes first over [Cold swaps](#cold-swaps) there: the device resets with it, up to its crash limit. A restart leaves out the direct consumers that wait, over [Restarts](#restarts), and those that began to start after the device's new instance did, and a changed wire of a device that waits holds nothing back.
 - **An edited manifest that asks for a restart**, since 2026-12-28, by [An edited manifest](261227_205737-start-options-in-the-manifest.md#an-edited-manifest): one that would change the value that holds for one of its `options` is refused, as one with a new name is.
 - **Old instances that hang or end during a change,** since 2026-12-28, by [the decision on hot swaps of hung devices](261227_210334-hot-swaps-of-hung-devices.md#calls-and-events-once-the-old-instance-is-gone), which comes first over step 2 of [Cold swaps](#cold-swaps) here: the calls wait from the old instance's end on, when that comes before its stop.
+- **The old firmware after a replacement that fails late**, since 2027-01-02, by [A state that another instance went on from](261226_183908-connected-racks.md#a-state-that-another-instance-went-on-from): `#rollBackCold` in `src/rack.ts` has its `restore` hear, as `stale`, whether the rack had asked for the new instance's `activate`, which `wentOn` in `src/instance.ts` notes.
 
 ## Confirmation
 

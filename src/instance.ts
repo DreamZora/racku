@@ -201,6 +201,12 @@ export class Instance {
   poweredOn = false;
   /** `activate` succeeded and `deactivate` has not run. */
   active = false;
+  /**
+   * The rack has asked for its `activate`, from when on it can go beyond the state that it restored.
+   *
+   * @decision .agents/decisions/261226_183908-connected-racks.md#a-state-that-another-instance-went-on-from
+   */
+  wentOn = false;
   /** Wiring of this instance's needs; set when the instance is assembled into the rack. */
   wiring = new Map<string, Wire>();
   /**
@@ -488,10 +494,16 @@ export class Instance {
   async hook(
     hook: HookName,
     timeout: number,
-    extra: { state?: unknown; from?: string; listeners?: InheritedListener[] } = {},
+    extra: {
+      state?: unknown;
+      from?: string;
+      stale?: boolean;
+      listeners?: InheritedListener[];
+    } = {},
   ): Promise<unknown> {
     // @decision .agents/decisions/261227_210334-hot-swaps-of-hung-devices.md#what-the-watchdogs-watch
     this.#unanswered = ++this.#hooks;
+    if (hook === "activate") this.wentOn = true;
     try {
       const value = await this.request({ op: "hook", hook, ...extra }, timeout, hook);
       if (hook === "activate") this.#watch();

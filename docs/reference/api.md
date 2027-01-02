@@ -38,7 +38,7 @@ The rack runtime: connectors, devices, manifests, starting a rack, and its handl
 | `isOwn(need)` | function | Whether a need was made by `own()`. |
 | `isPatched(need)` | function | Whether a need was made by `patched()`. |
 | `isEvery(need)` | function | Whether a need was made by `every()`. |
-| `DeviceSpec` | type | What a device file passes to `device()`: its model, height, priority, needs, provides, configuration schema, swap mode, and hooks. |
+| `DeviceSpec` | type | What a device file passes to `device()`: its model, height, priority, needs, provides, configuration schema, swap mode, and hooks, of which `restore` gets the state, the version of the firmware that gave it, and [`stale`](../guides/devices.md#the-context). |
 | `DeviceDefinition` | type | A device, as `device()` returns it. |
 | `DeviceContext` | type | `ctx`, the first argument of every hook: ports, events, `serve()`, configuration, log, signal, slot, firmware, and base directory. See [The context](../guides/devices.md#the-context). |
 | `ActivateScope` | type | `scope`, the second argument of `activate`: timers, a signal, and watchdogs that stop on `deactivate`. See [Background work](../guides/devices.md#background-work). |
