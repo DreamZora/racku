@@ -1,4 +1,4 @@
-import { device, RackError } from "racku";
+import { type DeviceLog, device, RackError } from "racku";
 import { Streams } from "../connectors.ts";
 
 /** Bytes the instance's sources made. */
@@ -31,16 +31,27 @@ interface SourceOptions {
   junk?: boolean | undefined;
   stall?: boolean | undefined;
   reuse?: boolean | undefined;
+  closes?: boolean | undefined;
 }
 
 /** A source that makes each chunk only when the stream reads it, as `produce` describes. */
-function source(options: SourceOptions): ReadableStream<Uint8Array> {
+function source(
+  options: SourceOptions,
+  signal: AbortSignal,
+  log: DeviceLog,
+): ReadableStream<Uint8Array> {
   const fill = options.fill ?? 1;
   let sent = 0;
   let index = 0;
   const shared = options.reuse ? new Uint8Array(options.chunk) : undefined;
   return new ReadableStream<Uint8Array>(
     {
+      start(controller) {
+        signal.addEventListener("abort", () => {
+          log.info(`heard signal ${codeOf(signal.reason)}`);
+          if (options.closes) controller.close();
+        });
+      },
       async pull(controller) {
         if (options.delay) await Bun.sleep(options.delay);
         if (options.stall && index >= 1) {
@@ -74,6 +85,7 @@ function source(options: SourceOptions): ReadableStream<Uint8Array> {
         index++;
       },
       cancel(reason) {
+        log.info(`heard cancel ${codeOf(reason)}`);
         cancelled.push(codeOf(reason));
       },
     },
@@ -112,7 +124,10 @@ export default device({
         if (after) await Bun.sleep(after);
         return { total, chunks, largest, sum, deadline: call.deadline, error };
       },
-      produce: (options) => ({ size: options.size, bytes: source(options) }),
+      produce: (options, { signal }) => ({
+        size: options.size,
+        bytes: source(options, signal, ctx.log),
+      }),
       echo: (input) => input.pipeThrough(new TransformStream<Uint8Array, Uint8Array>()),
       report: () => ({
         firmware: ctx.firmware,
@@ -121,9 +136,14 @@ export default device({
         detached,
         consumeErrors: [...consumeErrors],
       }),
-      bad(how) {
-        const one = () => source({ size: 4, chunk: 4 });
+      bad(how, { signal }) {
+        const one = () => source({ size: 4, chunk: 4 }, signal, ctx.log);
         if (how === "two") return { a: one(), b: one() };
+        if (how === "locked") {
+          const stream = one();
+          stream.getReader();
+          return stream;
+        }
         if (how === "nested") return { inner: { bytes: one() } };
         return {
           get first() {
@@ -133,7 +153,7 @@ export default device({
         };
       },
       async publish() {
-        await ctx.emit.streams.streamed(source({ size: 4, chunk: 4 }));
+        await ctx.emit.streams.streamed(source({ size: 4, chunk: 4 }, ctx.signal, ctx.log));
       },
       slowSnapshot(ms) {
         snapshotDelay = ms;

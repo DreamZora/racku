@@ -6,6 +6,7 @@
  * @decision .agents/decisions/261118_071513-http-panel-device.md#the-connector
  * @decision .agents/decisions/261118_071513-http-panel-device.md#websocket
  * @decision .agents/decisions/261119_205344-file-responses.md#fileresponse
+ * @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
  */
 import * as v from "valibot";
 import { connector, event, rpc, stream } from "../connector.ts";
@@ -210,6 +211,23 @@ async function soon(next: Promise<Read>): Promise<Read | typeof LATER> {
   return Bun.peek.status(next) === "pending" ? LATER : await next;
 }
 
+const encoder = new TextEncoder();
+
+/**
+ * The bytes of a body's chunk, as Bun's server takes it: text, a buffer, or a view of any kind.
+ * `undefined` for what it can't send, which goes on to the rack as it is: that fails the stream with
+ * `RACK_INVALID_OUTPUT`, and tells the source so, by the request's `signal` too.
+ */
+function bytesOf(chunk: unknown): Uint8Array | undefined {
+  if (chunk instanceof Uint8Array) return chunk;
+  if (typeof chunk === "string") return encoder.encode(chunk);
+  if (ArrayBuffer.isView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  const buffer = chunk instanceof ArrayBuffer || chunk instanceof SharedArrayBuffer;
+  return buffer ? new Uint8Array(chunk) : undefined;
+}
+
 /**
  * The body of a response: `null`, its bytes when it ends within `threshold` without waiting, or
  * a stream otherwise, so that a large or slow body, such as server-sent events, starts at once.
@@ -235,10 +253,8 @@ async function bodyOf(
       if (read === LATER) return rest(taken, reader, next);
     }
     if (read.done) break;
-    const chunk = read.value as unknown;
-    if (!(chunk instanceof Uint8Array)) {
-      throw new RackError("RACK_INVALID_OUTPUT", "a response body chunk must be a Uint8Array");
-    }
+    const chunk = bytesOf(read.value);
+    if (chunk === undefined) return rest([...taken, read.value as Uint8Array], reader, undefined);
     taken.push(chunk);
     size += chunk.byteLength;
     if (size > threshold) return rest(taken, reader, undefined);
@@ -263,15 +279,14 @@ function rest(
   return new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
-        const chunk = taken.shift();
-        if (chunk !== undefined) {
-          controller.enqueue(chunk);
+        if (taken.length > 0) {
+          controller.enqueue(taken.shift() as Uint8Array);
           return;
         }
         const next: Read = await (waiting ?? reader.read());
         waiting = undefined;
-        if (next.done || next.value === undefined) controller.close();
-        else controller.enqueue(next.value);
+        if (next.done) controller.close();
+        else controller.enqueue(bytesOf(next.value) ?? (next.value as Uint8Array));
       },
       cancel: (reason) => reader.cancel(reason),
     },
@@ -282,11 +297,13 @@ function rest(
 /**
  * Wraps fetch-style handlers into an implementation of `http/v2`.
  *
- * `fetch` receives a standard `Request`, whose `signal` aborts when the client goes away or the
- * call times out, and whose body streams when the panel streams it. A `Response` whose body
- * ends at once within `streamThreshold`, 16 MiB by default, goes back in one message, which
- * moves its bytes instead of copying them from 1 KiB on; any other body streams, so server-sent
- * events and large downloads work. With `websocket`, `fetch` accepts an upgrade with
+ * `fetch` receives a standard `Request`, whose `signal` aborts once nobody takes the answer any
+ * more, such as when the client goes away or the call times out, and whose body streams when the
+ * panel streams it. A `Response` whose body ends at once within `streamThreshold`, 16 MiB by
+ * default, goes back in one message, which moves its bytes instead of copying them from 1 KiB on;
+ * any other body streams, so server-sent events and large downloads work. The chunks of a body can
+ * be text, buffers, and views of them, as in Bun's server; any other fails the body, as a stream,
+ * with `RACK_INVALID_OUTPUT`. With `websocket`, `fetch` accepts an upgrade with
  * `server.upgrade(request, options)`; the sockets' `send()` and `close()` travel as the events
  * of `emit`, the port's emitter.
  *

@@ -7,7 +7,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { rack, slot, start } from "racku";
+import { type LogEntry, rack, slot, start } from "racku";
 import { httpPanel } from "racku/std";
 import { ROOT, type TempApp, tempApp, waitFor } from "./fixtures/app.ts";
 import { dripResponse } from "./fixtures/net.ts";
@@ -86,6 +86,7 @@ test("the greeter app of the guides runs as written", async () => {
   const sources = files();
   expect([...sources.keys()].sort()).toEqual([
     "connectors.ts",
+    "devices/clock.ts",
     "devices/files.ts",
     "devices/greeter.ts",
     "devices/room.ts",
@@ -223,6 +224,63 @@ test("the file store of the HTTP panel guide streams uploads to disk, and sends 
     expect(await dripResponse(port, head, pieces, 100)).toStartWith("HTTP/1.1 413");
     await waitFor(() => readdirSync(stored).length === 1);
     expect(readdirSync(stored)).toEqual(["a.bin"]);
+  } finally {
+    await running.stop();
+  }
+}, 30_000);
+
+// @doc docs/guides/http.md#server-sent-events
+// @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
+test("the clock of the HTTP panel guide ticks for each client until that leaves, and across a swap for one that comes again", async () => {
+  const app = await tempApp();
+  apps.push(app);
+  for (const [path, code] of files()) await app.write(path, code);
+  const port = await freePort();
+  const routes = { "/clock": "clock.http" };
+  const logs: LogEntry[] = [];
+  const running = await start(
+    rack("clock", { slots: { 1: slot("./devices/clock.ts"), 2: httpPanel({ port, routes }) } }),
+    { baseDir: app.dir, logger: (entry) => logs.push(entry), drainTimeout: 500 },
+  );
+  /** A client that reads the clock's events, and leaves as `left` aborts. */
+  const client = async () => {
+    const left = new AbortController();
+    const response = await fetch(`http://127.0.0.1:${port}/clock`, { signal: left.signal });
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    const reader = (response.body as ReadableStream<Uint8Array>).getReader();
+    const next = async () => new TextDecoder().decode((await reader.read()).value);
+    expect(await next()).toMatch(/^data: \d{4}-\d\d-\d\dT[\d:.]+Z\n\n$/);
+    return { left, next };
+  };
+  const streams = async () => {
+    const clock = (await running.metrics()).devices.find(({ device }) => device === "clock");
+    const handle = clock?.provides.http?.handle;
+    return handle?.kind === "rpc" ? handle.streams : undefined;
+  };
+  try {
+    // More clients than the crashes that a device may have in a minute.
+    const clients = await Promise.all([client(), client(), client(), client(), client()]);
+    for (const { next } of clients) expect(await next()).toStartWith("data: ");
+    expect(await streams()).toMatchObject({ opened: 5, open: 5 });
+    for (const { left } of clients) left.abort();
+    // Past the next tick, at which a timer that went on would send on a closed stream.
+    await Bun.sleep(1_200);
+    expect(await streams()).toMatchObject({ opened: 5, open: 0, errors: { RACK_CANCELLED: 5 } });
+
+    const staying = await client();
+    await running.swap("clock");
+    const ended = Promise.withResolvers<unknown>();
+    (async () => {
+      while ((await staying.next()) !== "") {}
+    })().then(ended.resolve, ended.resolve);
+    await ended.promise;
+    const again = await client();
+    again.left.abort();
+    expect(running.status().map(({ name, state }) => [name, state])).toEqual([
+      ["clock", "online"],
+      ["http-panel", "online"],
+    ]);
+    expect(logs.filter(({ message }) => message.includes("crashed"))).toEqual([]);
   } finally {
     await running.stop();
   }

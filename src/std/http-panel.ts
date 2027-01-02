@@ -352,6 +352,27 @@ interface Target {
   address: string;
 }
 
+/**
+ * Warns of a request that failed, or of the body of its answer, with what the client doesn't get to
+ * see. Codes that the panel doesn't know share a kind, since a device can make up any number.
+ */
+function warnOf(ctx: Ctx, target: Target, message: string, error: unknown): void {
+  const code = codeOf(error);
+  const kind = Object.hasOwn(GENERAL, code) ? code : "other";
+  warnSampled(ctx, `${message} ${kind} ${target.address}`, message, {
+    route: target.address,
+    code,
+    error: messageOf(error),
+  });
+}
+
+/** Warns of a client that took nothing more of its answer for `idleTimeout`. */
+function warnOfStalled(ctx: Ctx, target: Target): void {
+  warnSampled(ctx, "stopped reading", "a client stopped reading its response", {
+    route: target.address,
+  });
+}
+
 /** Why a request failed, as a status: what the decision's table of statuses says. */
 function statusFor(
   ctx: Ctx,
@@ -374,13 +395,7 @@ function statusFor(
     return json(502, code, messageOf(error));
   }
   const general = known ?? "the request failed";
-  // Codes that the panel doesn't know share a key, since a device can make up any number of them.
-  const kind = known === undefined ? "other" : code;
-  warnSampled(ctx, `call ${kind} ${target.address}`, "a request failed", {
-    route: target.address,
-    code,
-    error: messageOf(error),
-  });
+  warnOf(ctx, target, "a request failed", error);
   if (code === "RACK_LINK_DOWN" || code === "RACK_OVERLOADED") return json(503, code, general);
   if (code === "RACK_TIMEOUT") return json(504, code, general);
   return json(502, code, general);
@@ -728,31 +743,39 @@ function pieces(
 }
 
 /**
- * A response body stream that runs `done` once it ends, fails, or is cancelled. It runs `done`
- * when the device's stream fails even while Bun isn't reading, as for a client that stopped
- * reading, so that Bun's timer, set back by `done`, closes the connection.
+ * A response body stream that runs `done` once it ends, fails, or is cancelled, with the error of
+ * one that failed, and whether Bun was asking for more then, which it does once the client has
+ * taken what came before. It runs `done` when the device's stream fails even while Bun isn't
+ * reading, as for a client that stopped reading, so that Bun's timer, set back by `done`, closes
+ * the connection.
  */
-function watched(body: ReadableStream<Uint8Array>, done: () => void): ReadableStream<Uint8Array> {
+function watched(
+  body: ReadableStream<Uint8Array>,
+  done: (error: unknown, asking: boolean) => void,
+): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let ended = false;
-  const end = () => {
+  let asking = false;
+  const end = (error?: unknown) => {
     if (ended) return;
     ended = true;
-    done();
+    done(error, asking);
   };
   reader.closed.catch(end);
   return new ReadableStream<Uint8Array>(
     {
       async pull(controller) {
+        asking = true;
         try {
           const next = await reader.read();
+          asking = false;
           if (next.done) {
             end();
             controller.close();
           } else controller.enqueue(next.value);
         } catch (error) {
-          end();
-          // The body failed after its head: the client sees the response end abruptly.
+          end(error);
+          // The client sees the response end abruptly, or none when its head has yet to go.
           controller.error(error);
         }
       },
@@ -916,26 +939,29 @@ async function handle(
     server.timeout(request, idle);
     return fileAnswer(ctx, answer.file, output.status, output.headers);
   }
-  const streamed = output.body instanceof ReadableStream;
   try {
-    if (streamed) {
+    if (answer instanceof ReadableStream) {
+      // First, since HTTP can refuse them, and a stream that has a reader can't be cancelled.
+      const headers = new Headers(output.headers);
       // Bun sends a stream chunked, so its Content-Length can't go with it.
-      const body = watched(output.body as ReadableStream<Uint8Array>, () =>
-        server.timeout(request, idle),
-      );
-      return new Response(body, { status: output.status, headers: output.headers });
+      const body = watched(answer as ReadableStream<Uint8Array>, (error, asking) => {
+        server.timeout(request, idle);
+        // The client gets a connection that breaks, which doesn't say why.
+        // @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
+        if (error === undefined) return;
+        if (!asking && codeOf(error) === "RACK_TIMEOUT") warnOfStalled(ctx, target);
+        else warnOf(ctx, target, "a response body failed", error);
+      });
+      return new Response(body, { status: output.status, headers });
     }
-    const bytes = output.body as Uint8Array | null;
+    const bytes = answer;
     if (bytes !== null && bytes.byteLength >= PIECES_FROM) {
       // Bun can't send a stream with its length, so a large body goes without it: a client that
       // stops reading must not hold it for good.
       // @decision .agents/decisions/261122_061938-panel-bodies-in-watched-pieces.md
       const headers = new Headers(output.headers);
       if (!headers.has("content-type")) headers.set("content-type", BYTES_TYPE);
-      const stopped = () =>
-        warnSampled(ctx, "stopped reading", "a client stopped reading its response", {
-          route: target.address,
-        });
+      const stopped = () => warnOfStalled(ctx, target);
       const body = pieces(bytes, idle, stopped, () => server.timeout(request, idle));
       return new Response(body, { status: output.status, headers });
     }
@@ -950,6 +976,11 @@ async function handle(
   } catch (error) {
     // The device returned headers that `Response` rejects, such as an invalid header name.
     server.timeout(request, idle);
+    if (answer instanceof ReadableStream) {
+      // Its source would go on, and nobody takes what it sends.
+      const why = new RackError("RACK_INVALID_OUTPUT", "the answer has headers that HTTP refuses");
+      void answer.cancel(why).catch(() => undefined);
+    }
     return invalidAnswer(ctx, target, error);
   }
 }

@@ -614,6 +614,153 @@ describe("streams in calls", () => {
 });
 
 // @doc docs/guides/data.md#streams
+// @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
+describe("a provider whose answer nobody takes any more", () => {
+  type Started = Awaited<ReturnType<typeof startRack>>;
+  const endless = { size: 1024 * MiB, chunk: 64 * KiB };
+  /** The code it hears, as what ends the answer, which `end` does with the source's options. */
+  const ends: [
+    code: string,
+    what: string,
+    end: (started: Started, source: Record<string, unknown>) => Promise<unknown>,
+  ][] = [
+    [
+      "RACK_CANCELLED",
+      "its reader leaves",
+      async ({ running }, source) => {
+        const { bytes } = await produce(running, source);
+        await readAll(bytes, { cancelAt: 2 });
+      },
+    ],
+    [
+      "READ_ENOUGH",
+      "its reader leaves with a code of its own",
+      async ({ running }, source) => {
+        const { bytes } = await produce(running, source);
+        await bytes.cancel(new RackError("READ_ENOUGH", "the reader has what it wanted"));
+      },
+    ],
+    [
+      "RACK_CANCELLED",
+      "its caller gives up the call",
+      async ({ running }, source) => {
+        const { signal, abort } = giveUp();
+        await produce(running, source, { signal });
+        abort();
+      },
+    ],
+    [
+      "RACK_TIMEOUT",
+      "nothing moves for streamTimeout",
+      async ({ running }, source) => {
+        const { bytes } = await produce(
+          running,
+          { ...source, stall: true },
+          { streamTimeout: 200 },
+        );
+        await readAll(bytes);
+      },
+    ],
+    [
+      "RACK_INVALID_OUTPUT",
+      "its source makes a chunk that isn't bytes",
+      ({ running }, source) => produce(running, { ...source, junk: true }),
+    ],
+    [
+      "RACK_LINK_DOWN",
+      "the caller's device is unplugged",
+      async ({ running }, source) => {
+        await client(running, "open", { args: source });
+        await running.unplug("stream-client");
+      },
+    ],
+    [
+      "RACK_DEVICE_FAULT",
+      "the caller's device crashes",
+      async ({ running }, source) => {
+        await client(running, "open", { args: source });
+        await client(running, "crash", undefined);
+      },
+    ],
+  ];
+
+  const giveUp = () => {
+    const controller = new AbortController();
+    return { signal: controller.signal, abort: () => controller.abort() };
+  };
+  const heard = ({ rec }: Started) =>
+    rec.logs
+      .filter((e) => e.device === "streamer" && e.message.startsWith("heard "))
+      .map((e) => e.message.slice("heard ".length));
+  const crashed = ({ rec }: Started) =>
+    rec.logs.filter((e) => e.message.startsWith("streamer crashed"));
+
+  for (const [code, what, end] of ends) {
+    test(`hears its signal abort with ${code}, and then the cancel, as ${what}`, async () => {
+      for (const closes of [false, true]) {
+        const started = await startRack(RACK, { drainTimeout: 300 });
+        await end(started, { ...endless, closes });
+        // One that closes its source as the signal aborts, as handlers for Bun's server do, still
+        // can, and hears no more.
+        const wanted = closes ? [`signal ${code}`] : [`signal ${code}`, `cancel ${code}`];
+        await waitFor(() => heard(started).length >= wanted.length);
+        await started.running.call("streamer.streams", "report", undefined);
+        expect(heard(started)).toEqual(wanted);
+        expect(crashed(started)).toEqual([]);
+      }
+    });
+  }
+
+  test("hears so as well when its call fails once it has answered with a stream", async () => {
+    const signal = "signal RACK_CANCELLED";
+    const cancel = "cancel RACK_CANCELLED";
+    for (const [how, wanted] of [
+      ["two", [signal, signal, cancel, cancel]],
+      ["unreadable", [signal, cancel]],
+      // What the provider reads itself can't be cancelled, so that the signal alone says it.
+      ["locked", [signal]],
+    ] as const) {
+      const started = await startRack(RACK);
+      const { running } = started;
+      await codeOf(running.call("streamer.streams", "bad", how));
+      await waitFor(() => heard(started).length >= wanted.length);
+      await running.call("streamer.streams", "report", undefined);
+      expect(heard(started)).toEqual([...wanted]);
+    }
+  });
+
+  test("hears nothing of it as its own instance ends, with all that runs in it", async () => {
+    for (const how of ["swap", "restart"] as const) {
+      const started = await startRack(RACK, { drainTimeout: 300 });
+      const { running } = started;
+      const { bytes } = await produce(running, { ...endless, delay: 20 });
+      const read = readAll(bytes);
+      await running[how]("streamer");
+      expect(await read).toMatchObject({ code: "RACK_LINK_DOWN" });
+      await running.call("streamer.streams", "report", undefined);
+      expect(heard(started)).toEqual([]);
+      expect(crashed(started)).toEqual([]);
+    }
+  });
+
+  test("hears nothing once its source has ended, or failed, by itself", async () => {
+    const started = await startRack(RACK);
+    const { running } = started;
+    const { signal, abort } = giveUp();
+    const ended = await produce(running, { size: MiB, chunk: 64 * KiB }, { signal });
+    expect(await readAll(ended.bytes)).toMatchObject({ code: null });
+    const failed = await produce(running, { ...endless, failAt: 2 }, { signal });
+    expect(await readAll(failed.bytes)).toMatchObject({ code: "SOURCE_FAILED" });
+    abort();
+    const opened = await client(running, "open", { args: { size: MiB, chunk: 64 * KiB } });
+    expect(await client(running, "read", { id: opened })).toMatchObject({ code: null });
+    await running.unplug("stream-client");
+    await report(running);
+    expect(heard(started)).toEqual([]);
+  });
+});
+
+// @doc docs/guides/data.md#streams
 describe("streams through swaps, faults, and holds", () => {
   test("a call held during a swap reads nothing of its input stream until it goes out", async () => {
     const { running, rec } = await startRack(RACK);

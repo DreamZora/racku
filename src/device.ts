@@ -238,8 +238,11 @@ export interface CallOptions {
 /** The second argument of an RPC implementation. */
 export interface CallContext {
   /**
-   * Aborted when the caller cancels the call or its deadline passes, also after the result was
-   * sent while the call's streams are still open.
+   * Aborts once nobody takes the call's result any more: when the caller cancels the call, when its
+   * deadline passes, and, while the stream of a result is open, whenever the rack cancels that, such
+   * as when its reader leaves, when nothing moves on it, or when the caller's device is gone. It
+   * aborts before the stream's `cancel` runs, so that a listener can still close the stream. As the
+   * provider's own instance ends, it stays silent: that hears its `deactivate` and `powerOff`.
    */
   readonly signal: AbortSignal;
   /**

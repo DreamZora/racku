@@ -40,7 +40,15 @@ import * as v from "valibot";
 import { describeConnector } from "../src/connector.ts";
 import { planRack } from "../src/rack.ts";
 import { PanelConfig, SYNC_MS, WARN_EVERY_MS } from "../src/std/http-panel.ts";
-import { errorOf, FIXTURES, type TempApp, tempApp, useRacks, waitFor } from "./fixtures/app.ts";
+import {
+  errorOf,
+  FIXTURES,
+  type Recorder,
+  type TempApp,
+  tempApp,
+  useRacks,
+  waitFor,
+} from "./fixtures/app.ts";
 import {
   certificateOf,
   dripResponse,
@@ -84,6 +92,45 @@ async function panelRack(config: Partial<HttpPanelConfig> = {}, options: StartOp
   const get = (path: string, init?: RequestInit) => fetch(new URL(path, url), init);
   return { running, rec, url, port: Number(url.port), get };
 }
+
+/** Starts `endless`, whose answers don't end by themselves, with a panel above it. */
+async function endless() {
+  const panel = httpPanel({ port: 0, idleTimeout: 1, routes: { "/*": "endless.http" } });
+  const { running, rec } = await startRack(
+    { slots: { 1: slot("./devices/endless.ts"), 2: panel } },
+    { drainTimeout: 300 },
+  );
+  const at = (path: string) => new URL(path, rec.panelUrl());
+  // It leaves no connection behind: fetch asks again when one that it reuses breaks before the head
+  // of an answer, and the device would make another source.
+  const state = async () =>
+    (await (await fetch(at("/state"), { keepalive: false })).json()) as {
+      instance: string;
+      made: number;
+      open: number;
+      heard: string[];
+    };
+  const { instance } = await state();
+  /** Waits until all `sources` have stopped, and says what each one's `signal` told it. */
+  const stopped = async (sources: number) => {
+    const heard = await waitFor(async () => {
+      const now = await state();
+      return now.made === sources && now.open === 0 && now.heard;
+    });
+    // A device that had crashed would have got another instance.
+    await handled(running);
+    expect((await state()).instance).toBe(instance);
+    expect(rec.logs.filter((e) => e.level === "error" || / crashed/.test(e.message))).toEqual([]);
+    return heard;
+  };
+  return { running, at, stopped, warned: () => panelWarnings(rec) };
+}
+
+/** What the panel has warned of: each message with its data. */
+const panelWarnings = (rec: Recorder) =>
+  rec.logs
+    .filter((e) => e.device === "http-panel" && e.level === "warn")
+    .map(({ message, data }) => [message, data]);
 
 async function metricsOf(running: RackHandle, name: string): Promise<DeviceMetrics> {
   const found = (await running.metrics()).devices.find((d) => d.device === name);
@@ -465,8 +512,10 @@ describe("http-panel requests", () => {
     expect(await (await get("/web/sleep?ms=5500", { keepalive: false })).text()).toBe("slept");
   }, 15_000);
 
-  test("a response body that fails or stalls after its head ends the response abruptly", async () => {
-    const { get } = await panelRack({ idleTimeout: 1 });
+  // @doc docs/guides/http.md#observation
+  // @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
+  test("a response body that fails or stalls after its head ends the response abruptly, and the log says why", async () => {
+    const { running, rec, get } = await panelRack({ idleTimeout: 1 });
     const open = async (path: string) => {
       const response = await get(path);
       expect(response.status).toBe(200);
@@ -487,6 +536,22 @@ describe("http-panel requests", () => {
     const started = performance.now();
     expect(await rest(await open("/web/stall"))).toBe("cut");
     expect(performance.now() - started).toBeGreaterThan(900);
+    await handled(running);
+    const stalled = expect.stringContaining("the stream moved nothing for 1000 ms");
+    const [message, route] = ["a response body failed", "web.http"];
+    expect(panelWarnings(rec)).toEqual([
+      [message, { route, code: "RACK_DEVICE_FAULT", error: "the body broke" }],
+      [message, { route, code: "RACK_TIMEOUT", error: stalled }],
+    ]);
+  });
+
+  // @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
+  test("an answer that streams, with headers that HTTP refuses, gets 502, and its source hears why", async () => {
+    const { get } = await panelRack();
+    expect((await get("/web/bad-header?stream")).status).toBe(502);
+    await waitFor(async () => {
+      return (await (await get("/web/left")).text()) === "RACK_INVALID_OUTPUT";
+    });
   });
 
   test("a client that goes away cancels the call, with RACK_CANCELLED at the device", async () => {
@@ -551,51 +616,59 @@ describe("http-panel requests", () => {
 
   // @decision .agents/decisions/261122_061938-panel-bodies-in-watched-pieces.md
   // @decision .agents/decisions/261122_011655-security-review-fixes.md#the-http-panel-and-listeners
-  test("a client that stops reading a body of 1 MiB or more loses the response after idleTimeout", async () => {
-    // A body larger than the socket buffers of any system can hold, which on macOS take more than
-    // 16 MiB on loopback; the panel's pieces carry it.
-    const { rec } = await startRack({
-      slots: {
-        1: slot("./devices/big.ts"),
-        2: httpPanel({ port: 0, routes: { "/big": "big.http" }, idleTimeout: 1 }),
-      },
-    });
-    const port = Number(new URL(rec.panelUrl()).port);
-    const size = 64 * MiB;
-    const client = Bun.spawn(
-      [process.execPath, join(FIXTURES, "stalled-reader.ts"), String(port), String(size)],
-      { stdout: "pipe", stderr: "inherit" },
-    );
-    const output: string[] = [];
-    const reading = (async () => {
-      const decoder = new TextDecoder();
-      for await (const chunk of client.stdout) output.push(decoder.decode(chunk, { stream: true }));
-    })();
-    try {
-      await waitFor(() => output.join("").includes("stopped"), 10_000);
-      // A frozen process reads nothing, so the kernel's buffers fill, as for a client that hangs.
-      if (process.platform !== "win32") process.kill(client.pid, "SIGSTOP");
-      const stopped = () =>
-        rec.logs.filter((e) => e.message === "a client stopped reading its response");
-      const started = performance.now();
-      await waitFor(() => stopped().length > 0, 10_000);
-      expect(performance.now() - started).toBeLessThan(8_000);
-      expect(stopped()).toEqual([
-        expect.objectContaining({ level: "warn", data: { route: "big.http" } }),
-      ]);
-      // What the client reads once it goes on ends short of the body.
-      if (process.platform !== "win32") process.kill(client.pid, "SIGCONT");
-      await client.exited;
-      await reading;
-      const closed = /closed (\d+)/.exec(output.join(""));
-      expect(Number(closed?.[1])).toBeLessThan(size);
-    } finally {
-      if (client.exitCode === null) {
+  test.each([
+    ["of 1 MiB or more", undefined],
+    ["that streams", { config: { streamThreshold: 0 } }],
+  ])(
+    "a client that stops reading a body %s loses the response after idleTimeout",
+    async (_kind, streams) => {
+      // A body larger than the socket buffers of any system can hold, which on macOS take more than
+      // 16 MiB on loopback; the panel's pieces carry it, or a stream.
+      const { rec } = await startRack({
+        slots: {
+          1: slot("./devices/big.ts", streams),
+          2: httpPanel({ port: 0, routes: { "/big": "big.http" }, idleTimeout: 1 }),
+        },
+      });
+      const port = Number(new URL(rec.panelUrl()).port);
+      const size = 64 * MiB;
+      const client = Bun.spawn(
+        [process.execPath, join(FIXTURES, "stalled-reader.ts"), String(port), String(size)],
+        { stdout: "pipe", stderr: "inherit" },
+      );
+      const output: string[] = [];
+      const reading = (async () => {
+        const decoder = new TextDecoder();
+        for await (const chunk of client.stdout)
+          output.push(decoder.decode(chunk, { stream: true }));
+      })();
+      try {
+        await waitFor(() => output.join("").includes("stopped"), 10_000);
+        // A frozen process reads nothing, so the kernel's buffers fill, as for a client that hangs.
+        if (process.platform !== "win32") process.kill(client.pid, "SIGSTOP");
+        const stopped = () =>
+          rec.logs.filter((e) => e.message === "a client stopped reading its response");
+        const started = performance.now();
+        await waitFor(() => stopped().length > 0, 10_000);
+        expect(performance.now() - started).toBeLessThan(8_000);
+        expect(stopped()).toEqual([
+          expect.objectContaining({ level: "warn", data: { route: "big.http" } }),
+        ]);
+        // What the client reads once it goes on ends short of the body.
         if (process.platform !== "win32") process.kill(client.pid, "SIGCONT");
-        client.kill();
+        await client.exited;
+        await reading;
+        const closed = /closed (\d+)/.exec(output.join(""));
+        expect(Number(closed?.[1])).toBeLessThan(size);
+      } finally {
+        if (client.exitCode === null) {
+          if (process.platform !== "win32") process.kill(client.pid, "SIGCONT");
+          client.kill();
+        }
       }
-    }
-  }, 30_000);
+    },
+    30_000,
+  );
 
   // @doc docs/guides/http.md#configuration
   test("streamThreshold decides which request bodies go to the device as bytes and which stream", async () => {
@@ -735,6 +808,70 @@ describe("http-panel streams", () => {
     });
     const handle = (await metricsOf(running, "web")).provides.http?.handle;
     expect(handle?.kind === "rpc" && handle.streams?.errors).toEqual({ RACK_CANCELLED: 1 });
+    // The request's `signal` has aborted, for a device that ends its work by that.
+    expect(await (await get("/web/left")).text()).toBe("RACK_CANCELLED");
+  });
+
+  // @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
+  describe("an answer without an end, made as for Bun's server,", () => {
+    /** Takes the first piece of an answer of `kind`, then sees its source stop as `leave` ends it. */
+    async function stops(
+      kind: string,
+      leave: (rack: { running: RackHandle; left: AbortController }) => unknown,
+      { gap = 5, method = "GET", warnings = [] as unknown[][] } = {},
+    ) {
+      const { running, at, stopped, warned } = await endless();
+      const left = new AbortController();
+      const response = await fetch(at(`/${kind}?gap=${gap}`), { method, signal: left.signal });
+      expect(response.status).toBe(200);
+      const body = response.body?.getReader();
+      if (method === "GET") {
+        expect(new TextDecoder().decode((await body?.read())?.value)).toStartWith("piece\n");
+      }
+      await leave({ running, left });
+      await stopped(1);
+      expect(warned()).toEqual(warnings);
+      // What the client sees of it is not what this is about.
+      await body?.cancel().catch(() => undefined);
+    }
+
+    test.each(["bytes", "text", "guide", "transformed", "direct", "generated", "waiting"])(
+      "stops as its client leaves, and its device goes on: %s",
+      (kind) => stops(kind, ({ left }) => left.abort()),
+    );
+
+    test("stops for a client that asks for the head alone", () =>
+      stops("bytes", () => undefined, { method: "HEAD" }));
+
+    // @doc docs/guides/http.md#server-sent-events
+    test("stops once it has moved nothing for idleTimeout, and the log says so", () =>
+      stops("bytes", () => undefined, {
+        gap: 60_000,
+        warnings: [
+          [
+            "a response body failed",
+            {
+              route: "endless.http",
+              code: "RACK_TIMEOUT",
+              error: expect.stringContaining("the stream moved nothing for 1000 ms"),
+            },
+          ],
+        ],
+      }));
+
+    test("stops for a client that leaves before the answer is made", async () => {
+      const { at, stopped, warned } = await endless();
+      const left = new AbortController();
+      const asked = fetch(at("/late"), { signal: left.signal }).catch(() => "left");
+      await Bun.sleep(50);
+      left.abort();
+      expect(await asked).toBe("left");
+      await stopped(1);
+      expect(warned()).toEqual([]);
+    });
+
+    test("stops as the panel is replaced", () =>
+      stops("bytes", ({ running }) => running.restart("http-panel")));
   });
 });
 
@@ -1771,6 +1908,95 @@ describe("http/v2 and httpHandler", () => {
         expect.objectContaining({ code: "RACK_INVALID_INPUT" }),
       );
     }
+  });
+
+  // @doc docs/guides/http.md#requests
+  // @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
+  describe("a response body's chunks", () => {
+    const shared = new Uint8Array(new SharedArrayBuffer(3)).fill(66);
+    const SENT: [string, unknown, number[]][] = [
+      ["text", "\u00e9", [0xc3, 0xa9]],
+      ["no text", "", []],
+      ["a Uint8Array", new Uint8Array([1, 2]), [1, 2]],
+      ["a part of a buffer", new Uint8Array([9, 3, 4, 9]).subarray(1, 3), [3, 4]],
+      ["a Uint16Array", new Uint16Array([0x0505]), [5, 5]],
+      ["a DataView", new DataView(new Uint8Array([9, 6, 7]).buffer, 1), [6, 7]],
+      ["an ArrayBuffer", new Uint8Array([8, 9]).buffer, [8, 9]],
+      ["a SharedArrayBuffer", shared.buffer, [66, 66, 66]],
+      ["a view of shared memory", shared.subarray(1), [66, 66]],
+    ];
+    const request = { method: "GET", url: "http://r/", headers: [], params: {}, body: null };
+
+    /** A body of `chunk` and a last byte, after a byte that comes at once when `later`. */
+    const source = (chunk: unknown, later: boolean) =>
+      new ReadableStream({
+        async start(controller) {
+          if (later) {
+            controller.enqueue(new Uint8Array([0]));
+            await Bun.sleep(5);
+          }
+          controller.enqueue(chunk);
+          controller.enqueue(new Uint8Array([10]));
+        },
+        pull: (controller) => controller.close(),
+      });
+
+    describe.each([
+      ["at once", false],
+      ["later", true],
+    ])("that come %s", (_when, later) => {
+      test.each(SENT)("can be %s, as in Bun's server", async (_kind, chunk, bytes) => {
+        const expected = [...(later ? [0] : []), ...bytes, 10];
+        const answer = await httpHandler(() => new Response(source(chunk, later))).handle(
+          request,
+          CALL,
+        );
+        if (!("status" in answer)) throw new Error("not a response");
+        const { body } = answer;
+        expect(body).toBeInstanceOf(later ? ReadableStream : Uint8Array);
+        const sent: number[] = [];
+        // A call takes nothing else.
+        for await (const chunk of later ? (body as ReadableStream<unknown>) : [body]) {
+          expect(chunk).toBeInstanceOf(Uint8Array);
+          sent.push(...(chunk as Uint8Array));
+        }
+        expect(sent).toEqual(expected);
+        // What the handler takes is what Bun's own server takes.
+        const server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          fetch: () => new Response(source(chunk, later)),
+        });
+        try {
+          const plain = await fetch(`http://127.0.0.1:${server.port}/`);
+          expect([...(await plain.bytes())]).toEqual(expected);
+        } finally {
+          await server.stop(true);
+        }
+      });
+    });
+
+    test("can't be anything else, which breaks the connection, and the source and the log hear why", async () => {
+      // A minute, shortened for the test; the panel's Worker copies the environment as it starts.
+      process.env.RACKU_TEST_PANEL_WARN_MS = "400";
+      const { at, stopped, warned } = await endless();
+      const kinds = ["number", "object", "blob", "null", "undefined"];
+      const asked = kinds.flatMap((odd) => [`?odd=${odd}&after=0`, `?odd=${odd}&after=1`]);
+      const answer = (query: string) => fetch(at(`/${query}`)).then((answer) => answer.text());
+      const outcomes = (await Promise.allSettled(asked.map(answer))).map(({ status }) => status);
+      expect(outcomes).toEqual(asked.map(() => "rejected"));
+      expect(await stopped(asked.length)).toEqual(asked.map(() => "RACK_INVALID_OUTPUT"));
+      // The log has one warning a minute of them all, and the next one says how many came since.
+      const error = "endless.http.handle: a stream chunk must be a Uint8Array";
+      const data = { route: "endless.http", code: "RACK_INVALID_OUTPUT", error };
+      expect(warned()).toEqual([["a response body failed", data]]);
+      await Bun.sleep(450);
+      expect(await answer("?odd=number&after=0").catch(() => "cut")).toBe("cut");
+      await stopped(asked.length + 1);
+      expect(warned().slice(1)).toEqual([
+        ["a response body failed", { ...data, since: asked.length - 1 }],
+      ]);
+    });
   });
 
   // @doc docs/guides/http.md#requests

@@ -287,7 +287,8 @@ export const Streams = connector("test.streams/v1", {
    * source makes only when the stream reads it. The source waits `delay` ms before each chunk,
    * fails with `SOURCE_FAILED` at chunk `failAt`, makes a string at the first chunk with `junk`,
    * stops making anything after the first chunk with `stall`, and writes into the same buffer
-   * again for each chunk with `reuse`.
+   * again for each chunk with `reuse`. The log has what the source hears, `signal <code>` and
+   * `cancel <code>`; with `closes`, it closes as the `signal` aborts.
    */
   produce: rpc(
     v.object({
@@ -299,6 +300,7 @@ export const Streams = connector("test.streams/v1", {
       junk: v.optional(v.boolean()),
       stall: v.optional(v.boolean()),
       reuse: v.optional(v.boolean()),
+      closes: v.optional(v.boolean()),
     }),
     v.object({ size: v.number(), bytes: stream() }),
   ),
@@ -319,8 +321,11 @@ export const Streams = connector("test.streams/v1", {
       consumeErrors: v.array(v.string()),
     }),
   ),
-  /** Returns two streams at the top level, one nested deeper, or one beside a getter that throws. */
-  bad: rpc(v.picklist(["two", "nested", "unreadable"]), v.unknown()),
+  /**
+   * Returns two streams at the top level, one that has a reader, one nested deeper, or one beside a
+   * getter that throws, whose sources the log hears as those of `produce`.
+   */
+  bad: rpc(v.picklist(["two", "locked", "nested", "unreadable"]), v.unknown()),
   /** Emits a stream as the payload of `streamed`. */
   publish: rpc(v.undefined(), v.undefined()),
   /** Makes the next `snapshot` take `ms` ms. */

@@ -14,6 +14,7 @@
  * @decision .agents/decisions/261118_071155-backplane-streams.md#timeouts
  * @decision .agents/decisions/261118_071155-backplane-streams.md#cancellation-and-errors
  * @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
+ * @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
  */
 import { fromWireError, RackError, toWireError, type WireError } from "./errors.ts";
 import { countError, type StreamMetrics } from "./metrics.ts";
@@ -86,6 +87,8 @@ export interface StreamOptions {
   counters: StreamMetrics;
   /** Runs once, when the stream has ended, failed, or been cancelled; `error` unless it ended. */
   onEnd: (error: RackError | undefined) => void;
+  /** For a sending end: runs right before the source is cancelled with `error`. */
+  onCancel?: (error: RackError) => void;
 }
 
 /** Errors of cancelling a source are the source's own; the stream has ended either way. */
@@ -167,10 +170,14 @@ export function putStream(
  * Cancels the streams at the top level of a value, for a call or a result that fails before
  * they can go. A stream that something is reading can't be cancelled, and stays as it is. It never
  * throws, since the call has yet to end, though reading the value can, as a getter does.
+ *
+ * @param onStream Runs for each stream, before it is cancelled if it can be.
  */
-export function cancelStreams(value: unknown, error: RackError): void {
+export function cancelStreams(value: unknown, error: RackError, onStream?: () => void): void {
   const cancel = (item: unknown) => {
-    if (item instanceof ReadableStream && !item.locked) item.cancel(error).catch(ignore);
+    if (!(item instanceof ReadableStream)) return;
+    onStream?.();
+    if (!item.locked) item.cancel(error).catch(ignore);
   };
   try {
     cancel(value);
@@ -351,7 +358,10 @@ export class StreamSender {
     if (notify) {
       this.#channel?.post({ t: "stream", k: "error", s: this.#id, error: toWireError(error) });
     }
-    if (cancelSource) this.#reader.cancel(error).catch(ignore);
+    if (cancelSource) {
+      this.#options.onCancel?.(error);
+      this.#reader.cancel(error).catch(ignore);
+    }
     this.#finish(error);
   }
 

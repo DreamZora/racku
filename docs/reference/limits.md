@@ -72,7 +72,7 @@ See [Listeners](../guides/listeners.md).
 | `httpHandler`'s `streamThreshold`: the largest response body that goes back whole | 16 MiB | The body streams. |
 | A response body in memory of 1 MiB or more | goes in pieces of 256 KiB, without `Content-Length`, each taken by the client within `idleTimeout` | The response ends abruptly, and the body goes. |
 | Upgrades that `httpHandler` accepted and whose sockets haven't opened | 10 000, each for 10 s | The oldest is forgotten; its socket opens without its `data`. |
-| Warnings of the panel for one code and route target, or for slow bodies | 1 a minute | The next one says how many came since. |
+| Warnings of the panel for requests, or for response bodies, that fail with one code at one route target, or for slow clients | 1 a minute | The next one says how many came since. |
 
 See [The HTTP panel](../guides/http.md).
 

@@ -42,6 +42,7 @@
  * @decision .agents/decisions/261210_222556-worker-channels.md#what-a-failed-check-does
  * @decision .agents/decisions/261211_073412-device-log-data.md#a-devices-thread-writes-its-log-data
  * @decision .agents/decisions/261212_044259-log-entry-bounds.md#where-messages-are-cut
+ * @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
  */
 import { type ConnectorInfo, describeConnector, type EventSpec } from "./connector.ts";
 import {
@@ -291,7 +292,7 @@ interface ConsumerLink {
   /** The need has turned to another port, and takes no more events of this one. */
   left: boolean;
   /** Calls from the link being served, by their id on the link. */
-  readonly serving: Map<number, AbortController>;
+  readonly serving: Map<number, Served>;
   /** Events sent on the link, and how many of them the consumer reported taken. */
   sent: number;
   taken: number;
@@ -384,7 +385,7 @@ let since = Date.now();
 /** Calls being served, from links and from outside the rack. */
 let serving = 0;
 /** Calls from outside the rack being served, by backplane call id. */
-const external = new Map<number, AbortController>();
+const external = new Map<number, Served>();
 const needs = new Map<string, NeedState>();
 /** The every needs, by need name. */
 const everyNeeds = new Map<string, EveryState>();
@@ -1915,8 +1916,8 @@ function drop(id: number, error: WireError | undefined): void {
       ? new RackError("RACK_LINK_DOWN", `${link.consumer} is gone`)
       : fromWireError(error),
   );
-  for (const controller of link.serving.values()) {
-    controller.abort(new RackError("RACK_CANCELLED", "call cancelled"));
+  for (const call of link.serving.values()) {
+    call.abort(new RackError("RACK_CANCELLED", "call cancelled"));
   }
   forget(link.port);
   link.port.close();
@@ -1956,7 +1957,7 @@ function onData(data: MessagePort, streams: StreamChannel, message: unknown): vo
  */
 function cancelServed(
   id: number,
-  registry: ReadonlyMap<number, AbortController>,
+  registry: ReadonlyMap<number, Served>,
   reply: (result: CallResult) => void,
 ): void {
   const call = registry.get(id);
@@ -1964,6 +1965,12 @@ function cancelServed(
   const error = new RackError("RACK_CANCELLED", "call cancelled");
   call.abort(error);
   reply({ t: "result", id, ok: false, error: toWireError(error) });
+}
+
+/** A call that is being served, or whose streams go on after its result. */
+interface Served {
+  /** Ends it early. */
+  abort(reason: RackError): void;
 }
 
 /** A call to serve, from a link or from outside the rack. */
@@ -1984,7 +1991,7 @@ interface Incoming {
 async function serve(
   message: Incoming,
   channel: StreamChannel,
-  registry: Map<number, AbortController>,
+  registry: Map<number, Served>,
   reply: (result: CallResult, transfer: ArrayBuffer[] | undefined) => void,
 ): Promise<void> {
   const state = booted;
@@ -1994,7 +2001,19 @@ async function serve(
   const stats = served.get(port)?.get(member);
   const started = performance.now();
   const controller = new AbortController();
-  registry.set(id, controller);
+  let receiver: StreamReceiver | undefined;
+  let sender: StreamSender | undefined;
+  const call: Served = {
+    abort(reason) {
+      if (controller.signal.aborted) return;
+      // The `signal` first, as in Bun's server: an implementation that hears so there can still close
+      // the stream that it makes, which would throw once that is cancelled.
+      controller.abort(reason);
+      receiver?.cancel(reason);
+      sender?.cancel(reason);
+    },
+  };
+  registry.set(id, call);
   serving++;
   Atomics.add(gauge, SHARED_SERVING, 1);
   if (stats !== undefined) {
@@ -2009,12 +2028,10 @@ async function serve(
     if (complete || !answered || open > 0) return;
     complete = true;
     // A cancel that comes later finds nothing to abort.
-    if (registry.get(id) === controller) registry.delete(id);
+    if (registry.get(id) === call) registry.delete(id);
     if (stats !== undefined) stats.active--;
   };
   let input = message.input;
-  let receiver: StreamReceiver | undefined;
-  let sender: StreamSender | undefined;
   // The receiving end opens before anything awaits, so the stream's first piece finds it.
   if (message.stream !== undefined) {
     const [key, streamId] = message.stream;
@@ -2035,26 +2052,16 @@ async function serve(
       input = putStream(input, key, receiver.stream);
     }
   }
-  // A caller that cancels the call, also after its result, ends its streams.
-  controller.signal.addEventListener(
-    "abort",
-    () => {
-      const reason = abortReason(controller.signal, address);
-      receiver?.cancel(reason);
-      sender?.cancel(reason);
-    },
-    { once: true },
-  );
   // A call with an input stream has no deadline here; its caller cancels it. The signal aborts at
   // the caller's whole deadline, however far.
   // @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
   const timer = armTimer(deadline - Date.now(), () =>
-    controller.abort(new RackError("RACK_TIMEOUT", `${address}: deadline passed`)),
+    call.abort(new RackError("RACK_TIMEOUT", `${address}: deadline passed`)),
   );
   /** Buffers the implementation moves with the result; created when it lists one. */
   let moving: Set<ArrayBuffer> | undefined;
   let sent = false;
-  const call: CallContext = {
+  const context: CallContext = {
     signal: controller.signal,
     deadline,
     transfer(...buffers: ArrayBuffer[]) {
@@ -2092,7 +2099,7 @@ async function serve(
     }
     const parsed = await validate(spec.input, input);
     if (!parsed.ok) throw new RackError("RACK_INVALID_INPUT", `${address}: ${parsed.message}`);
-    returned = await impl(parsed.value, call);
+    returned = await impl(parsed.value, context);
     const output = await validate(spec.output, returned);
     if (!output.ok) throw new RackError("RACK_INVALID_OUTPUT", `${address}: ${output.message}`);
     returned = output.value;
@@ -2106,6 +2113,7 @@ async function serve(
         idle,
         where: address,
         counters: streamCounters(stats ?? {}),
+        onCancel: (reason) => controller.abort(reason),
         onEnd: () => {
           open--;
           // An input stream lasts as long as the output stream that reads it.
@@ -2120,7 +2128,8 @@ async function serve(
     }
   } catch (error) {
     // A result that fails takes the streams it would have carried.
-    cancelStreams(returned, new RackError("RACK_CANCELLED", `${address}: the call failed`));
+    const failed = new RackError("RACK_CANCELLED", `${address}: the call failed`);
+    cancelStreams(returned, failed, () => controller.abort(failed));
     result = { t: "result", id, ok: false, error: toWireError(error) };
   } finally {
     timer?.clear();

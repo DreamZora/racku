@@ -55,15 +55,17 @@ A configuration that doesn't validate fails the panel's boot with `RACK_INVALID_
 
 ## Requests
 
-The panel's call carries the method, URL, headers, route parameters, and body. `httpHandler` hands your function a standard `Request`, whose `signal` aborts when the client goes away or the call times out, and keeps duplicate response headers, such as several `Set-Cookie` headers.
+The panel's call carries the method, URL, headers, route parameters, and body. `httpHandler` hands your function a standard `Request`, and takes the `Response` that it would give Bun's server, duplicate headers included, such as several `Set-Cookie` headers. The request's `signal` aborts once nobody takes the answer any more, such as when the client goes away, also while a body streams, when the call times out, or when such a body moves nothing for `idleTimeout`.
 
-- **Bodies.** A request body of at most the panel's `streamThreshold`, 256 KiB by default, goes to the device whole, with a declared length or chunked, and a longer one streams, as [Streams](data.md#streams) describes. Either way, it reaches your function as `request.body`. A response body that ends at once within `httpHandler`'s `streamThreshold`, 16 MiB by default, goes back whole, and any other streams, so server-sent events and large downloads start at once:
+- **Bodies.** A request body of at most the panel's `streamThreshold`, 256 KiB by default, goes to the device whole, with a declared length or chunked, and a longer one streams, as [Streams](data.md#streams) describes. Either way, it reaches your function as `request.body`. A response body that ends at once within `httpHandler`'s `streamThreshold`, 16 MiB by default, goes back whole, and any other streams, so [server-sent events](#server-sent-events) and large downloads start at once:
 
   ```ts
   http: httpHandler({ fetch: app.fetch, streamThreshold: 256 * 1024 }), // responses over 256 KiB stream
   ```
 
   A body sent whole moves in one message, which is faster, while it holds all of its bytes until the other side takes them; a body that streams holds at most a stream's window in flight, and the slower side slows the other. `streamThreshold` is an integer of 0 or more, and 0 streams every body that has bytes.
+
+  The chunks of a response body are what Bun's server sends: text, which goes out as UTF-8, buffers, and views of them, such as a `Uint8Array`. Any other chunk, such as an object that has yet to become text, fails the response with `RACK_INVALID_OUTPUT`. The error in the log is the one of every stream between devices, `a stream chunk must be a Uint8Array`.
 
   A response body sent whole keeps its `Content-Length` below 1 MiB, as [`wholeResponse()`](listeners.md) builds it. From 1 MiB on, it goes out in pieces of 256 KiB, with chunked encoding and without `Content-Length`, since Bun can't send a stream with its length, and only a stream shows how far the client got. The panel watches the pieces: when the client takes none for `idleTimeout`, the panel ends the response abruptly, and lets the body go, so that a client that stops reading can't hold it, and the log warns `a client stopped reading its response`, at most once a minute, with how many came since. A `HEAD` request gets the head that a `GET` gets. A body that streams goes out with chunked encoding too, without `Content-Length`, even when the device names one.
 
@@ -83,7 +85,7 @@ The panel's call carries the method, URL, headers, route parameters, and body. `
 
 - **Clients.** The panel gives a device no client address. A panel that the internet reaches belongs behind a reverse proxy, which can buffer bodies, and limit clients by their address.
 
-- **After the head.** A response body that fails, or moves nothing for `idleTimeout`, after its head went out ends the response abruptly, so the client sees an incomplete body. A client that goes away cancels the call and its streams, with `RACK_CANCELLED` at the device.
+- **Bodies that fail.** A response body that fails as it streams, or that moves nothing for `idleTimeout`, ends the response abruptly. The client sees an incomplete body, or no answer at all when the first chunk fails already. Why is in the log, as the warning `a response body failed`, with the route target, the code, and the error, or as `a client stopped reading its response`. A client that goes away cancels the call and its streams, with `RACK_CANCELLED` at the device.
 
 A file store puts these together. An upload streams to disk as it comes, and `maxBodySize` bounds it: a larger one gets 413, and fails the device's read with `RACK_INVALID_INPUT`, so the store removes what it wrote. A download leaves from disk with its `Content-Length`:
 
@@ -131,6 +133,39 @@ export default device({
 ```
 
 Behind a panel with `routes: { "/files/:name": "files.http" }`, it keeps each file in `data/files/` under the base directory.
+
+## Server-sent events
+
+An answer of server-sent events is a body without an end. An async generator makes one, of text or of bytes. It goes on as the client takes its events, and once nobody does any more, it ends at its next `yield`:
+
+```ts
+// devices/clock.ts
+import { device } from "racku";
+import { Http, httpHandler } from "racku/std";
+
+/** The time, as an event every second. */
+async function* ticks() {
+  for (;;) {
+    yield `data: ${new Date().toISOString()}\n\n`;
+    await Bun.sleep(1_000);
+  }
+}
+
+const headers = { "content-type": "text/event-stream" };
+
+export default device({
+  model: "clock",
+  provides: { http: Http },
+  powerOn: () => ({ http: httpHandler(() => new Response(ticks(), { headers })) }),
+});
+```
+
+Behind a panel with `routes: { "/clock": "clock.http" }`, it tells each client the time every second.
+
+- **Silence.** The panel ends a body that moves nothing for `idleTimeout`, 10 s by default, and warns of it. A device that can have nothing to tell for so long sends a comment in the meantime, such as `":\n\n"`, which clients leave out.
+- **Waits.** A generator that waits for news, which may never come, needs the request's `signal` to end the wait, as in `await once(news, "item", { signal: request.signal })`. That aborts once nobody takes the answer any more.
+- **A stream of your own.** A `ReadableStream` made as for Bun's server works too. What feeds it, such as a timer, has to stop once the stream is cancelled, since each `enqueue()` throws then, and a timer that throws crashes the device. The source's `cancel()` is the place to stop it. A listener of the `signal` can do so too, and can still close the stream, since the `signal` aborts first; `cancel()` doesn't run on a stream that is closed. But no listener hears of a client that left before it was added, such as while the handler waited for another device.
+- **Swaps.** When the device is replaced, its old instance goes on with its streams for `drainTimeout` at most, and then the rack cuts them. A browser's `EventSource` connects again by itself, and gets the new instance.
 
 ## WebSocket
 
@@ -215,7 +250,7 @@ With `tls`, the panel serves HTTPS and WSS, and a pair that doesn't load fails i
 
 ## Observation
 
-The panel's needs count its calls per route target, as every need does, with `streams` for the bodies that streamed. The entry of its listener in `status()` shows its requests in flight and its open WebSockets. Answers for which no call reached a device count nowhere, such as 404, 403, and 413 for a declared length. The log warns when the panel starts refusing upgrades at `maxConnections`, and says when it accepts them again. It warns at most once a minute of a kind, with `since`, how many came after the last warning: of a request that failed with one of the rack's codes, for each code and route target; of a client whose body stalled or came too slowly; and of a client that stopped reading its response.
+The panel's needs count its calls per route target, as every need does, with `streams` for the bodies that streamed. The entry of its listener in `status()` shows its requests in flight and its open WebSockets. Answers for which no call reached a device count nowhere, such as 404, 403, and 413 for a declared length. The log warns when the panel starts refusing upgrades at `maxConnections`, and says when it accepts them again. It warns at most once a minute of a kind, with `since`, how many came after the last warning: of a request that failed with one of the rack's codes, and of a response body that failed, for each code and route target; of a client whose body stalled or came too slowly; and of a client that stopped reading its response.
 
 ## The http/v2 connector
 

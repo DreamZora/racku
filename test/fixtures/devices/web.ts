@@ -10,6 +10,8 @@ const instance = Math.random().toString(36).slice(2, 8);
 let produced = 0;
 /** Breaks the newest body of `/web/broken`. */
 let breakBody = () => {};
+/** The code with which the `signal` of the newest answer that streams aborted, if it has. */
+let left = "";
 
 /** Streams `size` bytes in chunks of `chunk`, or text lines `gap` ms apart. */
 function body(
@@ -109,9 +111,15 @@ const app = httpHandler(async (request) => {
         }),
       );
     }
+    case "/web/left":
+      return new Response(left);
     case "/web/events": {
       const n = number("n", 3);
       const encoder = new TextEncoder();
+      left = "";
+      request.signal.addEventListener("abort", () => {
+        left = (request.signal.reason as RackError).code;
+      });
       return new Response(
         body(n, (i) => encoder.encode(`data: ${i}\n\n`), number("gap", 200)),
         {
@@ -165,7 +173,7 @@ export default device({
     http: {
       ...app,
       // A raw http/v2 implementation for two paths: one shows the route parameters, and one
-      // answers with a header name that `Response` rejects.
+      // answers with a header name that `Response` rejects, also with `?stream`, as a stream.
       handle(input, call) {
         if (input.url.includes("/items/")) {
           const headers: [string, string][] = [["content-type", "application/json"]];
@@ -174,7 +182,11 @@ export default device({
         }
         if (input.url.includes("/bad-header")) {
           const headers: [string, string][] = [["bad header", "x"]];
-          return { status: 200, headers, body: null };
+          if (!input.url.endsWith("?stream")) return { status: 200, headers, body: null };
+          call.signal.addEventListener("abort", () => {
+            left = (call.signal.reason as RackError).code;
+          });
+          return { status: 200, headers, body: body(1_000, () => new Uint8Array(1), 20) };
         }
         if (input.url.includes("/relative-file")) {
           return { status: 200, headers: [], body: { file: "relative.bin" } };
