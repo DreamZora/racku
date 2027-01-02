@@ -34,7 +34,7 @@ This file defines the project background, architectural constraints, and working
   - [examples/net-tool, a TCP and UDP tool on Tauri 2 and Quasar](.agents/decisions/261118_173845-net-tool-example.md): the first project on racku, run from source.
   - [Content-Length for every response body of known size, without Bun's slow path](.agents/decisions/261118_215039-content-length-for-known-sizes.md): `wholeResponse()` in `racku`, with which the panel answers, so a body of bytes or text keeps its `Content-Length` at every size, sent from 15 KiB on as a direct stream that Bun writes in one piece.
 - racku's newest version, 1.2.0, is tagged v1.2.0 since 2027-01-01, and the versions before it are withdrawn. racku follows Bun by a minimum version; [Versions](#versions) holds the rules for both.
-- The documentation that [A README that explains racku, and complete documentation that tests hold to the code](.agents/decisions/261119_055008-documentation.md) decides is in place: `README.md` as the front page, and `docs/` with getting started, concepts, design, twelve guides, and five references, which tests hold to the code and `bun run check:docs` checks.
+- The documentation that [A README that explains racku, and complete documentation that tests hold to the code](.agents/decisions/261119_055008-documentation.md) decides is in place: `README.md` as the front page, and `docs/` with getting started, concepts, design, the guides, and the references, which tests hold to the code and `bun run check:docs` checks.
 - [A skill for racku, trial apps built by independent agents, and their problems filed as GitHub issues](.agents/decisions/261119_074252-trial-apps.md) is in place: the skill in `skills/racku/`, the issue forms, and `.agents/trials/` with seven app specs, as [the trials of the newer features](.agents/decisions/261122_005441-trials-of-the-newer-features.md) adds `bot`, and [the trials of racku/ai and of devices in child processes](.agents/decisions/261225_233420-trials-of-ai-and-chassis.md), accepted by the Agent on 2026-12-26, `support` and `thumbs`, and the workflow `racku-trials`. The user runs a round from a Claude Code session in `.agents/trials/`; the Agent then commits the round, in a commit of its own, and files its issues, as that decision says. Four rounds have run, and their issues, #1 to #41, are fixed on `main`, but for a `probation` of a single device's own, for which #35 stays open.
 - The issues of the first trials led to three decisions, all implemented:
   - [Files that a device answers with, sent with their length](.agents/decisions/261119_205344-file-responses.md): `fileResponse()` in `racku`, which a listener and the HTTP panel send from disk with their `Content-Length`.
@@ -47,7 +47,8 @@ This file defines the project background, architectural constraints, and working
   - [Installers for net-tool, whose shell runs the rack as a sidecar compiled by rack compile](.agents/decisions/261120_203926-net-tool-installers.md) is implemented: `bun run bundle` in `examples/net-tool/app` builds a `.deb`, a `.dmg`, or an NSIS setup whose shell runs the compiled rack, with a Devices dialog and the setting `replaceDevices`, manual or automatic; `.github/workflows/net-tool.yml` builds and smoke-tests the three.
   - [Hot-plug directories, whose devices come and go with their files, and the contracts through which hosts reach them](.agents/decisions/261121_065823-hot-plug-directories.md) is implemented: `hotplug` in scanned manifests, whose devices start on their own and are left out when they can't run; every needs, which reach every device below that provides a connector; the standard connector `commands/v1`; the bench's stubs by device name; and the watch of the hot-plug directories under `rack start`.
     - [The watches of rack start and rack dev count the changes of a hot-plug directory wherever it lies in the base directory, but none of the rack's own builds, and the rack's scan warns of one that a link leads out of it, whose changes apply at the next reload](.agents/decisions/261217_111526-watches-of-hot-plug-directories.md), accepted by the Agent on 2026-12-23, is implemented: `rack dev` watches a hot-plug directory in `node_modules` or under a dot name as `rack start` does, no watch counts the rack's own builds, and the rack warns of a hot-plug directory that a link leads out of the base directory, whose changes wait for the next reload.
-  - [Connected racks: a switch device offers ports of its rack to other racks, and an uplink device brings them into another one](.agents/decisions/261226_183908-connected-racks.md), accepted by the user on 2026-12-27, isn't implemented yet: `rackSwitch()` and `uplink()`, from an entry point of their own, `racku/racks`, will carry calls, events, and streams between racks over a WebSocket, with one token that both sides prove to each other, and with TLS beyond loopback. The work is under way since 2027-01-01.
+  - [Connected racks: a switch device offers ports of its rack to other racks, and an uplink device brings them into another one](.agents/decisions/261226_183908-connected-racks.md), accepted by the user on 2026-12-27, is implemented: `rackSwitch()` and `uplink()`, from an entry point of their own, `racku/racks`, carry calls, events, and streams between racks over a WebSocket, with one token that both sides prove to each other, and with TLS beyond loopback; and a device's `restore` gets a fourth argument, `stale`, which says that another instance went on from the state.
+    - [A switch keeps its last 5,000 events, so that those that come at once after a loss leave room for the next ones](.agents/decisions/270102_043229-events-kept-by-a-switch.md), accepted by the Agent on 2027-01-02, is implemented: a switch keeps half as many events as a rack lets wait for a device by default, and the guide says what `eventsSince` leaves out.
 - [The first formal release, 1.0.0, published to npm from a public repository](.agents/decisions/261122_005312-first-formal-release.md) was tagged v1.0.0 on 2026-11-22, but racku isn't on npm yet: npm refused the attempts to publish it, and on 2026-11-23 the user put publishing off. The GitHub release waits with it, as the decision's [Implementation](.agents/decisions/261122_005312-first-formal-release.md#implementation) records. Until racku is published, the documentation adds it through git, at the tag of its newest version, as [Apps add racku through git, at the tag of its newest version, until racku is on npm](.agents/decisions/261123_020201-git-installs-until-npm.md) decides.
   - [The releases 1.0.0 and 1.1.0, whose listeners' ports other users of the machine can share, are withdrawn](.agents/decisions/261228_045748-withdrawn-releases.md), accepted by the user on 2026-12-27: their tags, and those of the informal versions, are deleted since 2027-01-01, without a patch and without an advisory, and no later version gets their numbers.
   - [The fixes from the security review](.agents/decisions/261122_011655-security-review-fixes.md) came in 0.7.0, with [panel response bodies of 1 MiB or more in watched pieces](.agents/decisions/261122_061938-panel-bodies-in-watched-pieces.md).
@@ -178,6 +179,8 @@ Use the English identifiers in the table below consistently in code. Do not call
 | Patch | `patch` | An explicit connection that picks the target when the choice is ambiguous |
 | Panel | `panel` | A device that owns external connections, such as the standard HTTP panel, and passes the work to other devices through the backplane |
 | Listener | `listener` | An HTTP server, WebSocket included, that a device opens with `ctx.serve`, and that the rack hands over across swaps |
+| Switch | `rackSwitch` | A device that offers the ports of its needs to other racks |
+| Uplink | `uplink` | A device that provides, in its rack, ports that the switch of another rack offers |
 | Firmware | `firmware` | The hashed bundle a device is packaged into |
 | FRU data | `fru` | The model, height, and `needs`/`provides` that a loaded device reports |
 | Form | `form` | `sled` (Worker), `chassis` (child process) |
@@ -365,17 +368,25 @@ src/                 framework source
                      and the request functions; clients.ts; device.ts, the AI device, which
                      mount.ts mounts; chat/, generation/, and decision/, a form and a module per
                      API each; agent/, the agent loop
+  racks/             entry point of racku/racks, which the runtime never imports: wire.ts, the
+                     messages between two racks, and their bytes; session.ts, one connection at
+                     either end, with its proofs and its bounds; and switch.ts and uplink.ts, the
+                     two devices
   bench.ts           entry point of racku/bench: one device in a rack of its own, with stubs
   std/               entry point of racku/std and the standard devices
     http.ts          the http/v2 connector and httpHandler
     http-panel.ts    the standard HTTP panel device
     commands.ts      the commands/v1 connector and commands(), through which devices offer calls
+    listening.ts     what the panel and the switch share: certificates that load without a restart,
+                     and warnings of which the log gets one of a kind in a while
 test/                bun:test tests, named *.test.ts
   fixtures/          test devices, connectors, and helpers, such as browser.ts, which drives
                      headless Chrome for the page's tests; no tests
     chassis/         the devices, their helpers, the test host, and the test bridge of the chassis
                      tests, which no test scans; those that abort, or write to a child's channel,
                      refuse to in the test runner's own process
+    racks/           the connected racks of the tests, their devices, a peer that speaks the
+                     protocol on its own, and a proxy that breaks and slows connections
 examples/shop-api/   the example app
 examples/net-tool/   a TCP and UDP tool: its rack, devices, and connector, which the suite checks
   app/               the window, Vue 3 and Quasar with its own package.json, src-tauri/, the

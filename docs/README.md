@@ -27,12 +27,13 @@ Each guide covers one part of racku. Together they build one small app, a greete
 - [Updates](guides/updates.md): swaps, reloads, changed plans, fallback, rollback, and history.
 - [Faults and overload](guides/faults.md): crashes, hangs and watchdogs, stuck threads, devices in child processes for faults in native code, and bounded backlogs.
 - [Managing a running rack](guides/managing.md): `rack ctl`, the dashboard, and the management endpoint.
+- [Connected racks](guides/connected-racks.md): a switch and an uplink, through which a rack uses devices of another one, their token, TLS, what crosses, failures, a copy kept from events, and updates of either rack.
 - [Storage devices](guides/storage.md): `memkv` and `sqlite`.
 - [AI formats](guides/ai.md): `racku/ai`, the forms of chat, generation, and decision APIs and their converters, the container, vendors and the AI device, the connectors, a gateway, and agents that call tools in turns.
 
 ## Reference
 
-- [API](reference/api.md): every export of `racku`, `racku/std`, `racku/bench`, and `racku/ai`.
+- [API](reference/api.md): every export of `racku`, `racku/std`, `racku/bench`, `racku/ai`, and `racku/racks`.
 - [AI formats](reference/ai.md): what maps to what in `racku/ai`, API by API, the endpoints that requests go to, vendors' settings, the request functions, the AI device and its clients, the agent loop, and the container.
 - [The rack command](reference/cli.md): its commands, exit codes, flags, operations, and environment variables.
 - [Error codes](reference/errors.md): `RackError`, and the codes of the rack, of the standard devices, and of `racku/ai`.

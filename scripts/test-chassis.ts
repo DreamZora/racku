@@ -30,7 +30,7 @@ const ROOT = join(import.meta.dir, "..");
 /**
  * The set: the suites of the nine kinds that the chassis decision names, the file of the checks of
  * a device's control channel, the file of the worker-channels decision's checks, the file of the
- * ports of listeners, and the file of stale states.
+ * ports of listeners, the file of stale states, and those of connected racks.
  *
  * @decision .agents/decisions/261226_221627-listener-handover.md#tests
  * @decision .agents/decisions/261226_183908-connected-racks.md#tests
@@ -56,6 +56,15 @@ export const SET: readonly string[] = [
   "test/reset.test.ts",
   "test/control-channel.test.ts",
   "test/channels.test.ts",
+  "test/racks.test.ts",
+  "test/racks-bounds.test.ts",
+  "test/racks-guide.test.ts",
+  "test/racks-hostile.test.ts",
+  "test/racks-http.test.ts",
+  "test/racks-loss.test.ts",
+  "test/racks-port.test.ts",
+  "test/racks-swaps.test.ts",
+  "test/racks-tls.test.ts",
 ];
 
 /** The file whose `describe` {@link HUNG} the passes run by itself, in a run of its own. */

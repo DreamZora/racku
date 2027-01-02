@@ -29,6 +29,7 @@
     ".": "./src/index.ts",
     "./std": "./src/std/index.ts",
     "./ai": "./src/ai/index.ts",
+    "./racks": "./src/racks/index.ts",
     "./bench": "./src/bench.ts"
   },
   "bin": {

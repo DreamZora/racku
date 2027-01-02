@@ -92,7 +92,7 @@ When a handler answers after an `await`, Bun, up to 1.5.0, writes the head of a 
 `fileResponse(file, init?)` from `racku` builds the `Response` of a file, a path or a file of `Bun.file()`, which Bun sends from disk as the client reads it, with its `Content-Length` at every size, its answer to `HEAD` included. A relative path resolves against the working directory of the process, as `Bun.file()` resolves it.
 
 - **Its name stays private.** Its `Content-Disposition` is `inline` unless `init` names one, since Bun would send the file's name on disk.
-- **Through the HTTP panel.** `httpHandler` sends the panel the file's path, not its bytes, and the panel sends the file itself, as [Requests](http.md#requests) says.
+- **Through the HTTP panel.** `httpHandler` sends the panel the file's path, not its bytes, and the panel sends the file itself, as [Requests](http.md#requests) says, unless the two are in [different racks](connected-racks.md#an-http-panel-in-front-of-another-rack).
 - **A file that can't be read.** A file that is gone or can't be read when the response goes out fails it, as any error of the handler does.
 
 ## Observation

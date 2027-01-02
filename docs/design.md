@@ -97,6 +97,12 @@ The main thread supervises the devices, routes the calls from outside the rack, 
 
 **Cost:** no device can save the hop between threads.
 
+### Two devices between racks
+
+A rack is one process, and its backplane ends there. Racks connect through two devices, a [switch in one and an uplink in the other](guides/connected-racks.md), and the runtime has no part in it. So a connection has what every device has: a slot, a configuration, swaps, resets, counters, and a log, and the devices on both sides of it need and provide the connectors that they know. What a network adds isn't hidden, but has defined outcomes: a call runs at most once, and fails with `RACK_LINK_DOWN` when nobody can tell whether it has run; events are numbered, so that a gap is noticed and reported; and a connection on which nothing comes ends within a bound.
+
+**Cost:** a call to another rack took about five times as long as one between two Workers, and one with 100 KB of text about twenty times, before any network. A few kinds of values [can't cross](guides/connected-racks.md#what-crosses). And the gravity rule ends with each rack, so nothing but the app's own layout keeps calls between racks from going in a circle.
+
 ### Bun only
 
 racku runs on Bun, which provides Workers, the bundler that builds firmware, HTTP and WebSocket servers, SQLite, and a test runner, and which runs TypeScript as it is. racku names a minimum Bun version, which the [README](../README.md#requirements) states, and CI tests it on every system, and the latest Bun release on Linux.
@@ -111,4 +117,4 @@ racku runs on Bun, which provides Workers, the bundler that builds firmware, HTT
 - **State:** a crash or a restart loses a device's in-memory state. State that matters belongs in a storage device.
 - **One realm:** a device's code shares its Worker with racku's Worker host. That qualifies **Contained**: racku keeps a device's faults from the other devices and the rack, since each receiver checks what a device's thread sends, but code of a device that replaces the built-ins of its Worker reaches what its host holds, and racku is no sandbox for code that isn't trusted, in either form, as [A Worker shared with racku](guides/devices.md#a-worker-shared-with-racku) describes.
 - **Bun:** racku works around two bugs of Bun, which releases up to 1.5.0 have: an import or a build that Bun reports missing a file on disk is tried again, and a body of 15 KiB or more is sent in a form that Bun writes in one piece, as [`wholeResponse()`](guides/listeners.md#bodies-in-memory) does.
-- **Not built yet:** racks connected to each other, as the [README](../README.md#not-supported-yet) lists.
+- **Not built yet:** what connected racks lack, as the [README](../README.md#not-supported-yet) lists.

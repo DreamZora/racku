@@ -39,6 +39,9 @@ function files(): Map<string, string> {
       // The AI guide's app, under gateway/, calls a vendor, which test/ai-guide.test.ts fakes.
       // @decision .agents/decisions/261128_012949-ai-api-formats.md#documentation
       if (path.startsWith("gateway/")) continue;
+      // The guide to connected racks has two racks, under retail/, which test/racks-guide.test.ts runs.
+      // @decision .agents/decisions/261226_183908-connected-racks.md#tests
+      if (path.startsWith("retail/")) continue;
       if (result.has(path))
         throw new Error(`${path} appears twice in the guides, again in ${name}`);
       result.set(path, code);

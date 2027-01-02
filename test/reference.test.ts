@@ -72,6 +72,9 @@ function membersOf(source: string, declaration: string): Map<string, string[]> {
   return result;
 }
 
+/** A number as the reference writes it, with a space between each group of three digits. */
+const spaced = (value: number) => String(value).replace(/\B(?=(\d{3})+$)/g, " ");
+
 /** The names an entry point exports, types included. */
 function exportsOf(text: string): string[] {
   const found: string[] = [];
@@ -114,7 +117,8 @@ function exportsOf(text: string): string[] {
 // @doc docs/reference/api.md#agents
 // @doc docs/reference/api.md#errors-and-extensions
 // @doc docs/reference/api.md#the-container-and-server-sent-events
-test("the API reference lists every export of the four entry points, and nothing else", async () => {
+// @doc docs/reference/api.md#rackuracks
+test("the API reference lists every export of the five entry points, and nothing else", async () => {
   const api = await read("docs/reference/api.md");
   const entries = {
     racku: "src/index.ts",
@@ -122,6 +126,8 @@ test("the API reference lists every export of the four entry points, and nothing
     "racku/bench": "src/bench.ts",
     // @decision .agents/decisions/261128_012949-ai-api-formats.md#impact
     "racku/ai": "src/ai/index.ts",
+    // @decision .agents/decisions/261226_183908-connected-racks.md#where-it-lives
+    "racku/racks": "src/racks/index.ts",
   };
   for (const [entry, file] of Object.entries(entries)) {
     const start = api.indexOf(`\n## ${entry}\n`);
@@ -174,6 +180,130 @@ test("the defaults of start() in the reference are the ones the code has", async
   ]);
 });
 
+// @doc docs/reference/api.md#rackuracks
+// @decision .agents/decisions/261226_183908-connected-racks.md#two-devices
+test("the API reference lists every field that the configurations of a switch and of an uplink have, with its default", async () => {
+  const { SwitchConfig } = await import("../src/racks/switch.ts");
+  const { UplinkConfig } = await import("../src/racks/uplink.ts");
+  const api = await read("docs/reference/api.md");
+  for (const [table, { entries }] of [
+    ["| Field of a switch | Default | Meaning |", SwitchConfig],
+    ["| Field of an uplink | Default | Meaning |", UplinkConfig],
+  ] as const) {
+    const fields = Object.entries(entries).map(([name, schema]) => {
+      if (schema.type !== "optional") return [name, "required"];
+      const value = (schema as { default?: unknown }).default;
+      if (value === undefined) return [name, "none"];
+      return [name, typeof value === "number" ? `${spaced(value)} ms` : `\`${value}\``];
+    });
+    const listed = rows(api, table).map(([name = "", value]) => [names(name)[0], value]);
+    expect(listed.sort()).toEqual(fields.sort());
+  }
+});
+
+// @doc docs/reference/limits.md#connected-racks
+// @doc docs/guides/connected-racks.md#cost-and-bounds
+// @decision .agents/decisions/261226_183908-connected-racks.md#bounds
+test("the bounds of connected racks, in the reference and the guide, are the ones the code has", async () => {
+  const session = await import("../src/racks/session.ts");
+  const { CONTAINERS_MAX, DEPTH_MAX, encodeMessage, MESSAGE_MAX, PIECE, SMALL } = await import(
+    "../src/racks/wire.ts"
+  );
+  const { EVENT_BYTES_MAX, EVENTS_MAX, UNPROVED_MAX, UPLINKS_MAX } = await import(
+    "../src/racks/switch.ts"
+  );
+  const { UplinkConfig } = await import("../src/racks/uplink.ts");
+  const { STREAM_WINDOW } = await import("../src/streams.ts");
+  const files = ["session.ts", "switch.ts", "uplink.ts"];
+  const code = (await Promise.all(files.map((file) => read(join("src", "racks", file))))).join("");
+  /** A constant that the code doesn't export, which a test can shorten through the environment. */
+  const constant = (name: string) => {
+    const value = new RegExp(`const ${name} = (?:Number\\(.*\\) \\|\\| )?([\\d_]+);`).exec(
+      code,
+    )?.[1];
+    return Number(value?.replaceAll("_", ""));
+  };
+  const seconds = (ms: number) => `${ms / 1_000} s`;
+  const kib = (bytes: number) => `${bytes / 1024} KiB`;
+  const mib = (bytes: number) => `${bytes / 1024 ** 2} MiB`;
+  const silence = constant("DEAD_AFTER") * session.ALIVE_MS;
+
+  const limits = await read("docs/reference/limits.md");
+  const start = limits.indexOf("\n## Connected racks\n");
+  const section = limits.slice(start, limits.indexOf("\n## ", start + 1));
+  const bounds = rows(section, "| Bound | Value | Beyond it |");
+  const beyond = (text: string) => bounds.find(([bound]) => bound?.startsWith(text))?.[2];
+  expect(bounds.map(([bound, value]) => [bound, value])).toEqual([
+    ["Uplinks of a switch", `${UPLINKS_MAX}, beside the connections that it leaves`],
+    [
+      "Connections of a switch on which an uplink hasn't proved yet that it has the token",
+      `${UNPROVED_MAX}, each for ${seconds(session.PROVE_MS)}, and with messages of up to ${kib(session.UNPROVED_BYTES)}`,
+    ],
+    ["An attempt of an uplink to connect", seconds(constant("ATTEMPT_MS"))],
+    [
+      "`wait` of an uplink: how long its calls wait for a connection",
+      `${spaced(UplinkConfig.entries.wait.default)} ms, or another that its \`config\` gives`,
+    ],
+    ["Calls of an uplink under way, or waiting for a connection", spaced(session.CALLS_MAX)],
+    [
+      "A value that crosses, with what is around it in its message",
+      `${mib(MESSAGE_MAX)}, ${DEPTH_MAX} levels, and ${spaced(CONTAINERS_MAX)} (2^22) arrays and objects, as which a \`Date\`, a \`bigint\`, and an \`undefined\` count as two, and each entry of a \`Map\` as one`,
+    ],
+    ["Bytes unsent on a connection as a call comes, at either end", mib(session.REFUSE_ABOVE)],
+    ["Bytes unsent on a connection, with an answer that is to go", mib(session.ANSWERS_MAX)],
+    ["Bytes unsent on a connection", mib(session.UNSENT_MAX)],
+    [
+      "Events that a switch keeps, for uplinks that come back or lag behind",
+      `The last ${spaced(EVENTS_MAX)}, of up to ${mib(EVENT_BYTES_MAX)} together, or the last one alone`,
+    ],
+    [
+      `Silence on a connection, on which each side sends something every ${seconds(session.ALIVE_MS)}`,
+      seconds(silence),
+    ],
+    ["The wait for the other side to close a connection that is over", seconds(session.CLOSE_MS)],
+    [
+      "Connections that a switch has left and that an uplink keeps, for the calls still under way on them",
+      String(constant("LEFT_MAX")),
+    ],
+    [
+      "Warnings of a switch of one kind, such as of refused connections",
+      `1 in ${seconds(constant("WARN_EVERY_MS"))}`,
+    ],
+    ["Warnings of missed events, at either end", `1 in ${seconds(constant("WARN_EVERY_MS"))}`],
+    ["How often a switch reads its certificate files", seconds(constant("CERTIFICATES_EVERY_MS"))],
+  ]);
+  expect(beyond("An attempt")).toBe(
+    `It fails, and the next one starts ${constant("FIRST_DELAY")} ms later at first, and up to ${seconds(constant("LONGEST_DELAY"))} later after several.`,
+  );
+  expect(beyond("Bytes unsent on a connection, with")).toContain(
+    `An answer of up to ${kib(SMALL)}`,
+  );
+
+  const crosses = (value: unknown) => {
+    try {
+      return encodeMessage({ t: "result", id: 1, ok: true, value }).length > 0;
+    } catch {
+      return false;
+    }
+  };
+  // An array that is one itself, with three values that count as two each, and a map whose entries
+  // count as one each, beside the three for the map itself.
+  const map = new Map(Array.from({ length: 997 }, (_, key) => [key, key]));
+  const item = [new Date(0), 1n, undefined, map];
+  // Beside the message, and the array around them all.
+  const most = Math.floor((CONTAINERS_MAX - 2) / (1 + 3 * 2 + 1_000));
+  expect(crosses(new Array(most).fill(item))).toBe(true);
+  expect(crosses(new Array(most + 1).fill(item))).toBe(false);
+
+  const guide = await read("docs/guides/connected-racks.md");
+  const rate = `${(STREAM_WINDOW / 0.1 / 1e6).toFixed(1)} MB/s for each stream`;
+  for (const text of [section, guide])
+    expect(text).toContain(`100 ms there and back carries up to ${rate}`);
+  expect(guide).toContain(`**A stream** moves up to ${kib(STREAM_WINDOW)} at a time`);
+  expect(section).toContain(`in pieces of ${kib(PIECE)}`);
+  expect(section).toContain(`at less than ${(PIECE / silence).toFixed(1)} KB/s`);
+});
+
 // @doc docs/reference/limits.md#supervision-and-history
 // @doc docs/reference/limits.md#the-dashboard
 // @doc docs/reference/limits.md#rack-ctl
@@ -186,8 +316,6 @@ test("the bounds of the feed, the dashboard, and its page in the reference are t
   const rack = await read("src/rack.ts");
   const constant = (name: string) =>
     Number(new RegExp(`const ${name} = ([\\d_]+);`).exec(rack)?.[1]?.replaceAll("_", ""));
-  /** A number as the reference writes it, with a space between each group of three digits. */
-  const spaced = (value: number) => String(value).replace(/\B(?=(\d{3})+$)/g, " ");
 
   const limits = await read("docs/reference/limits.md");
   const bounds = new Map(
@@ -258,7 +386,6 @@ test("the bound of a log entry's message, and of a device's text in the rack's o
 // @decision .agents/decisions/261223_192543-log-budget.md#the-budget
 test("the bounds of what an instance logs in a window, in the reference, are the ones the code has", async () => {
   const { LOG_ENTRY_CHARACTERS, LOG_LIMIT, LOG_WINDOW } = await import("../src/logbudget.ts");
-  const spaced = (count: number) => String(count).replace(/\B(?=(\d{3})+$)/g, " ");
   const bounds = rows(await read("docs/reference/limits.md"), "| Bound | Value | Beyond it |");
   expect(
     bounds.filter(([bound = ""]) =>

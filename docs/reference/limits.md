@@ -236,6 +236,33 @@ See [Hot reload with rack dev](../guides/running.md#hot-reload-with-rack-dev) an
 
 See [Hot-plug devices](../guides/hotplug.md).
 
+## Connected racks
+
+| Bound | Value | Beyond it |
+|---|---|---|
+| Uplinks of a switch | 64, beside the connections that it leaves | The switch closes the connection of the next one with 1013, and that one tries again. |
+| Connections of a switch on which an uplink hasn't proved yet that it has the token | 256, each for 5 s, and with messages of up to 1 KiB | The oldest one ends, so that the next one gets its place. |
+| An attempt of an uplink to connect | 10 s | It fails, and the next one starts 100 ms later at first, and up to 2 s later after several. |
+| `wait` of an uplink: how long its calls wait for a connection | 15 000 ms, or another that its `config` gives | They fail with `RACK_LINK_DOWN`, and so does each later call at once, until there is a connection. |
+| Calls of an uplink under way, or waiting for a connection | 10 000 | A call fails at once with `RACK_OVERLOADED`. |
+| A value that crosses, with what is around it in its message | 64 MiB, 100 levels, and 4 194 304 (2^22) arrays and objects, as which a `Date`, a `bigint`, and an `undefined` count as two, and each entry of a `Map` as one | It can't cross, as [What crosses](../guides/connected-racks.md#what-crosses) says. |
+| Bytes unsent on a connection as a call comes, at either end | 64 MiB | The call fails with `RACK_OVERLOADED`. Calls that waited for the connection at the uplink go out once there is room. |
+| Bytes unsent on a connection, with an answer that is to go | 128 MiB | The call fails with `RACK_LINK_DOWN`, and the message says that it has run. An answer of up to 2 KiB still goes. |
+| Bytes unsent on a connection | 256 MiB | The connection ends. |
+| Events that a switch keeps, for uplinks that come back or lag behind | The last 5 000, of up to 16 MiB together, or the last one alone | An uplink misses those that are gone, which the logs of both racks say, with their number. |
+| Silence on a connection, on which each side sends something every 5 s | 15 s | The side that hears nothing ends the connection. |
+| The wait for the other side to close a connection that is over | 5 s | The connection is dropped. |
+| Connections that a switch has left and that an uplink keeps, for the calls still under way on them | 4 | The oldest one ends. |
+| Warnings of a switch of one kind, such as of refused connections | 1 in 10 s | The next one says how many came since. |
+| Warnings of missed events, at either end | 1 in 10 s | The next one has those that went missing since. |
+| How often a switch reads its certificate files | 60 s | |
+
+- **Streams** have the window of [Streams](#streams) between the racks too. So a connection that takes 100 ms there and back carries up to 2.6 MB/s for each stream.
+- **The messages of a connection** go one after the other, in pieces of 64 KiB, so a large value holds up what comes behind it. A connection that takes longer than the silence above for one piece, at less than 4.4 KB/s, ends.
+- **Large values** hold up the event loops of both devices while they are written and read. On a Linux workstation, one near the bounds took each over a second and about 1 GB of memory, and one of millions of small objects or byte arrays up to 8 s and almost 4 GB. So the `watchdog` can end the device, on a slower machine also with its default of 10 000 ms. Send such data as a stream.
+
+See [Connected racks](../guides/connected-racks.md).
+
 ## The bench
 
 | Bound | Value | Beyond it |

@@ -1,6 +1,6 @@
 # API
 
-racku has four entry points: `racku`, `racku/std`, `racku/bench`, and `racku/ai`. This page lists every export of each, in a table per topic, with links to the guides that show how to use them. Every export also has a JSDoc comment in the source, with its parameters, its return value, its errors, and when it may be called, which editors show.
+racku has five entry points: `racku`, `racku/std`, `racku/bench`, `racku/ai`, and `racku/racks`. This page lists every export of each, in a table per topic, with links to the guides that show how to use them. Every export also has a JSDoc comment in the source, with its parameters, its return value, its errors, and when it may be called, which editors show.
 
 ## racku
 
@@ -401,3 +401,31 @@ The forms of AI APIs, their converters, the container, the connectors, and the a
 | `AiKind` | type | A kind of the container, such as `"chat.request"`. |
 | `CodecLimits` | type | The bounds of the container: `maxBytes` and `maxDepth`. |
 | `SseEvent`, `SseReadOptions` | type | An event, and the options of reading. |
+
+## racku/racks
+
+The two devices that connect racks. See [Connected racks](../guides/connected-racks.md).
+
+| Export | Kind | What it is |
+|---|---|---|
+| `rackSwitch(spec)` | function | Makes a switch, the default export of a device file: a device that offers the ports of its needs to other racks. |
+| `uplink(spec)` | function | Makes an uplink, the default export of a device file: a device that provides ports which a switch offers in another rack, and the port `uplink`. |
+| `Uplink` | constant | `uplink/v1`, the connector of the port `uplink`: `state`, which says how the connection is, and the event `changed`. See [Watching the connection](../guides/connected-racks.md#watching-the-connection). |
+| `SwitchSpec` | type | What `rackSwitch()` takes: the `model`, and the `needs`, which are connectors, without `own()`, `patched()`, or `every()`. |
+| `UplinkSpec` | type | What `uplink()` takes: the `model`, and the ports that it `provides`, none of them named `uplink`. |
+
+The manifest configures both. A `config` that doesn't fit fails the device's start with `RACK_INVALID_CONFIG`.
+
+| Field of a switch | Default | Meaning |
+|---|---|---|
+| `port` | required | 0 to 65 535. 0, such as in a test, picks a free port, which the switch keeps until its rack stops, and which `status()` and the log's `listening` entry show. |
+| `hostname` | `127.0.0.1` | The address to listen on. Without `tls`, it has to be a loopback address itself, such as `127.0.0.1` or `::1`. |
+| `tls` | none | `{ cert, key }`: paths of PEM files, relative to the base directory. |
+| `token` | required | The secret of at least 32 characters that the switch and its uplinks share. |
+
+| Field of an uplink | Default | Meaning |
+|---|---|---|
+| `url` | required | Where the switch is: a `wss:` URL, or a `ws:` URL with a loopback address itself, such as `ws://127.0.0.1:7000/`. It has no user, no password, and no fragment. |
+| `ca` | none | The path of a PEM file, relative to the base directory, with the certificates that the uplink trusts in place of the authorities that Bun knows. |
+| `wait` | 15 000 ms | How long calls wait for a connection, from the moment at which the last one broke, or the uplink started. 0 has them fail at once. |
+| `token` | required | The token of the switch. |

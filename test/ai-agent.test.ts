@@ -807,6 +807,14 @@ describe("limits, retries, and failures", () => {
     expect(thrown.error).toMatchObject({ code: "AI_AGENT", data: { where: "model" } });
   });
 
+  // @decision .agents/decisions/261226_183908-connected-racks.md#impact
+  test("a model is asked again once the connection to its rack broke, though it may have worked on the call", async () => {
+    const broke = new RackError("RACK_LINK_DOWN", "the connection to wss://models.example/ broke");
+    const model = scripted(broke, say("ok"));
+    const { status } = await agent({ model, limits: { retries: [1] } }).run("go").done;
+    expect([status, model.requests.length]).toEqual(["done", 2]);
+  });
+
   test("a model that doesn't answer in time is retried, then fails", async () => {
     const model: ChatModel = { complete: () => new Promise(() => {}) };
     const result = await agent({ model, limits: { modelTimeout: 10, retries: [1] } }).run("go")

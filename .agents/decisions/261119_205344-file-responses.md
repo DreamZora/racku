@@ -85,6 +85,7 @@ Measured on 2026-11-19 with Bun 1.4.4 on Linux, with probe scripts outside the r
 - The panel, in `src/std/http-panel.ts`: `fileAnswer()` checks that the path is absolute, or answers 502 with `RACK_INVALID_OUTPUT`, and that it names a file the panel can read, or answers 502 with `RACK_DEVICE_FAULT` and logs the path; then it answers `new Response(Bun.file(path))`. Its listener's `error` handler gives the same answer for a file that Bun can't open after that check.
 - Tests: "http-panel files" in `test/http-panel.test.ts`, with a file of 20 MiB, above `streamThreshold`, its `HEAD`, `inline` and a device's own `Content-Disposition`, files that can't be read, and a relative path, beside a test of `httpHandler` alone; and "fileResponse" in `test/listeners.test.ts`. A file that goes away between the panel's check and Bun's opening of it has no test, since a test can't time it.
 - The documentation: "Files" in `docs/guides/listeners.md`, "Requests" in `docs/guides/http.md`, the API reference, and the skill's pitfalls.
+- **Across racks**, since 2027-01-02, by [What crosses](261226_183908-connected-racks.md#what-crosses): an answer that names a file crosses as a stream of the file's bytes, so its client gets no `Content-Length`, and an uplink refuses an answer that names a path.
 
 ## Confirmation
 

@@ -482,7 +482,7 @@ function isFunction(value: unknown): value is (...args: never[]) => unknown {
  *
  * @decision .agents/decisions/261122_011655-security-review-fixes.md#the-http-panel-and-listeners
  */
-function isLoopback(hostname: string): boolean {
+export function isLoopback(hostname: string): boolean {
   const host = normalHost(hostname);
   return (
     /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||

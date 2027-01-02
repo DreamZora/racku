@@ -120,13 +120,14 @@ What works, on Linux, macOS, and Windows:
 - a dashboard in the browser, from `rack dashboard`, that shows a running rack and its recent events, and operates it;
 - a rack in one executable, from `rack compile`, whose devices files beside it replace, at a reload or, with `--watch`, as they change;
 - hot-plug directories, whose devices come and go with their files and are left out when they can't run, every needs that reach them, and commands that hosts discover;
+- racks connected to each other, on one machine or, with TLS, across machines: through a switch in one and an uplink in the other, devices call those of the other rack, get their events, and stream bytes;
 - `racku/ai`: converters between the chat APIs of Anthropic and OpenAI, fourteen APIs of image and video generation, and five decision services, through vendor-neutral forms with MessagePack as their container; request functions that send them to the vendor that a caller's setting names, and an AI device that sends them for other devices, which switch vendors and keys while they run; and an agent loop with tools, hooks, approvals, and runs that go on across swaps.
 
 racku follows semantic versioning from 1.0.0: only a major version breaks the public API, what the documents of the [reference](docs/README.md#reference) give. It isn't on npm yet, so apps add it through git, at the tag of a version, as [Getting started](docs/getting-started.md#add-racku) shows.
 
 ### Not supported yet
 
-- Racks connected to each other.
+- For connected racks: Unix sockets, several addresses for one uplink, and a switch that connects to its uplinks, as a rack behind a NAT would need.
 
 ## Documentation
 

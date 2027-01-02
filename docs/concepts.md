@@ -15,6 +15,8 @@ racku names its parts after a server rack. The names make the parts easy to pict
 | Patch | An explicit connection, needed when several devices provide the same connector. |
 | Panel | A device that owns external connections, such as the standard [HTTP panel](guides/http.md), and passes the work to other devices through the backplane. |
 | Listener | An HTTP server, WebSocket included, that a device opens with `ctx.serve()`, and that the rack hands over when the device swaps. |
+| Switch | A device that offers ports of its rack to other racks. |
+| Uplink | A device that provides ports which the switch of another rack offers, as if their devices ran in its own rack. |
 | Firmware | The hashed bundle a device file is built into; the hash is its version. |
 | Swap | The one process behind replace, hot reload, plug, and unplug. |
 
@@ -99,6 +101,12 @@ External connections belong to devices. A device opens HTTP and WebSocket listen
 ## Hot-plug devices
 
 A scanned rack can name hot-plug directories, whose devices start on their own and come and go with their files while the rack runs, without an edit of the manifest. Nothing that the plan file records depends on them: a host device reaches them through an every need, which reaches every device below that provides a connector, so a hot-plug device that fails is left out and the rest of the rack runs as before. An app defines its extension points as connectors, which hot-plug devices provide, and they offer calls of their own through the standard `commands/v1`. [Hot-plug devices](guides/hotplug.md) gives the rules.
+
+## Connected racks
+
+A rack can use devices of another one, in another process or on another machine. Two devices connect the racks: a **switch** offers ports of its rack, and an **uplink** provides them in the other one, where devices need them like the ports of any device. Calls, events, and streams cross between the two over a WebSocket. Each side first proves that it knows the token that both hold, and beyond one machine, TLS protects the connection.
+
+Each rack starts, updates, and fails on its own, so the connection can be down while both run. Calls wait for it for a while, and then fail with `RACK_LINK_DOWN`, and one that was under way as it broke may have run. What was emitted meanwhile comes once it is back, and the uplink says when some of it is missing. [Connected racks](guides/connected-racks.md) sets them up, and says what differs from one rack.
 
 ## Watching a rack
 

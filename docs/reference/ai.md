@@ -957,7 +957,7 @@ They go to `onEvent` and the run's options' `onEvent`, and to `run.events()`, an
 - `agent()` checks the limits when it is called. A limit left out, or given as `undefined` or `null`, takes its default; another value, `NaN`, `Infinity`, and a string included, fails `agent()` with `AI_INVALID`, whose message names the limit, its range, and the value. A whole number is a safe integer.
 - The runs that an agent starts or resumes use its limits as `agent()` checked them, from a copy of its own, so a change to the definition's limits after `agent()` reaches no run. `agent.definition` stays the object that the caller gave, whose `limits` no run reads: they hold none of the defaults that the caller left out.
 - Each timeout, and each wait of `retries`, waits its whole value, a fraction of a millisecond rounded up.
-- Retried: `AI_VENDOR` of the types `rate_limit`, `overloaded`, `server`, and `timeout`; `RACK_TIMEOUT`, `RACK_LINK_DOWN`, and `RACK_OVERLOADED`; a model call past its timeout; and a stream that ends before its end.
+- Retried: `AI_VENDOR` of the types `rate_limit`, `overloaded`, `server`, and `timeout`; `RACK_TIMEOUT`, `RACK_LINK_DOWN`, and `RACK_OVERLOADED`; a model call past its timeout; and a stream that ends before its end. So a model in [another rack](../guides/connected-racks.md#without-a-connection) can work on one call twice, when the connection breaks under it.
 - Beyond `maxSteps`, `maxToolCalls`, `maxContinues`, or `maxStateBytes`, the run fails with `AI_LIMIT`, naming the limit. A run fails with `AI_AGENT` for a model, a hook, or a `tools` function that throws something other than a `RackError`.
 
 ### The agent connector

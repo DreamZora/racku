@@ -876,7 +876,7 @@ function hasNumbers(value: Record<string, unknown>, fields: readonly string[]): 
  * Whether `value` is a {@link WireError} that a `RackError` can be made of: its message must be
  * text, which the `Error` constructor converts, and fails to for some objects.
  */
-function isWireError(value: unknown): value is WireError {
+export function isWireError(value: unknown): value is WireError {
   return isRecord(value) && typeof value.code === "string" && typeof value.message === "string";
 }
 
@@ -1290,7 +1290,7 @@ function isResult(value: Record<string, unknown>): boolean {
 }
 
 /** Whether `value` is a {@link StreamSlot}: a key, which is text or `null`, and a stream id. */
-function isSlot(value: unknown): value is StreamSlot {
+export function isSlot(value: unknown): value is StreamSlot {
   return (
     Array.isArray(value) &&
     value.length === 2 &&
@@ -1305,7 +1305,7 @@ function isSlot(value: unknown): value is StreamSlot {
  * the window when the stream opens and then the size of each piece that its reader takes, so a
  * chunk and a credit both lie in that range.
  */
-function isStreamMessage(value: Record<string, unknown>): boolean {
+export function isStreamMessage(value: Record<string, unknown>): boolean {
   if (!isWhole(value.s)) return false;
   switch (value.k) {
     case "chunk":

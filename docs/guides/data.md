@@ -1,6 +1,6 @@
 # Binary data and streams
 
-Calls and events copy their data from one Worker to the next. For large binary data, a device can move the data or share it instead. What a device of the form `chassis` sends and takes also crosses between two processes, as [What crosses a process](#what-crosses-a-process) describes.
+Calls and events copy their data from one Worker to the next. For large binary data, a device can move the data or share it instead. What a device of the form `chassis` sends and takes also crosses between two processes, as [What crosses a process](#what-crosses-a-process) describes, and what goes to or from another rack crosses a connection, as [Connected racks](connected-racks.md#what-crosses) describes.
 
 ## Moving buffers
 
@@ -36,7 +36,7 @@ const packed = await ctx.ports.gzip.compress({ bytes: data }, { transfer: [data.
 
 ## Sharing buffers
 
-**Sharing** a `SharedArrayBuffer` gives every receiver the same memory, so nothing is copied. This works in the input or the result of a call, in an event, and with `rack.call`, and a typed array on a `SharedArrayBuffer` is shared too. Declare such a field with `v.instance(SharedArrayBuffer)`. The devices that share it run `sled`: a `chassis` device's process shares no memory, and a shared buffer to or from it is refused, as [What crosses a process](#what-crosses-a-process) says. The rack cannot see or order access to shared memory, so these rules are up to the devices:
+**Sharing** a `SharedArrayBuffer` gives every receiver the same memory, so nothing is copied. This works in the input or the result of a call, in an event, and with `rack.call`, and a typed array on a `SharedArrayBuffer` is shared too. Declare such a field with `v.instance(SharedArrayBuffer)`. The devices that share it run `sled`: a `chassis` device's process shares no memory, and a shared buffer to or from it is refused, as [What crosses a process](#what-crosses-a-process) says, and so is one to or from [another rack](connected-racks.md#what-crosses). The rack cannot see or order access to shared memory, so these rules are up to the devices:
 
 - **A shared buffer belongs to the call that carries it.** The caller leaves it alone until the call succeeds. The provider neither keeps it nor uses it after returning.
 - **Drop the buffer after a failed call.** After a call fails, times out, or is cancelled, do not reuse the buffer: the provider may still be running and writing to it.
@@ -74,6 +74,7 @@ for await (const chunk of bytes) total += chunk.byteLength;
 - **Swaps and faults:** the open streams of a device that is hot swapped go on until its old instance retires, at most `drainTimeout` after the switch, and then fail with `RACK_LINK_DOWN`. So a long-lived stream, such as server-sent events, doesn't hold a state handover. A cold swap or a restart cuts the streams once the calls have returned, with `RACK_LINK_DOWN`, and a crash or a watchdog bite fails them with `RACK_DEVICE_FAULT`. A stream whose source has ended by then isn't open any more: its reader still gets the pieces that it hasn't taken.
 - **Calls from outside the rack:** `rack.call` streams the same way, in both directions.
 - **`chassis` devices:** a stream to or from a `chassis` device works the same way, within the same bounds. Its pieces hold up nothing for long, so it is the way to send such a device large data.
+- **Other racks:** a stream to or from [another rack](connected-racks.md) works the same way, within the same bounds, and fails with `RACK_LINK_DOWN` when the connection breaks.
 - **Counters:** in `rack.metrics()`, each RPC member whose calls carried streams gains `streams`, with `opened`, `open`, `bytesSent`, `bytesReceived`, and `errors` by code. `active` and `pending` count a call until its streams end, while `inFlight` in `status()` counts it until its result.
 - **Limits:** the streams of a need are bounded by its unfinished calls, at most `queueLimit`, each with up to 256 KiB, or one piece of up to 1 MiB, in flight. With the defaults, that is about 2.4 GiB per need and direction, and up to 9.8 GiB in pieces of 1 MiB. Lower `queueLimit` for needs that can have many streams stalled at once.
 
