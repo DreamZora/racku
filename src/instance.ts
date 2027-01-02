@@ -692,9 +692,10 @@ export class Instance {
   /**
    * Ends the instance, as {@link terminate} does, and waits for its thread to stop. A Worker that
    * hangs in JavaScript stops within milliseconds, or a tenth of a second when the instance has
-   * listeners, but one blocked in native code only when that call returns. A `chassis` instance's
-   * thread counts as stopped once its bridge has ended, after its child and its child's process
-   * group have.
+   * listeners, but one blocked in native code only when that call returns. Outside Windows, one
+   * whose loop calls a native function at each turn, such as `Date.now()`, takes tens of
+   * milliseconds, and seconds on a busy machine. A `chassis` instance's thread counts as stopped
+   * once its bridge has ended, after its child and its child's process group have.
    *
    * @returns Whether the Worker's thread stopped within `timeout` ms.
    */

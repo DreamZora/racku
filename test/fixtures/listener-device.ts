@@ -95,9 +95,14 @@ let lateServe: string | undefined;
 /** What the calls of `hold` wait for, until a request for `/let-go` comes. */
 const letGo = Promise.withResolvers<undefined>();
 
+/**
+ * Keeps the thread busy in JavaScript for `ms`. It reads the clock only at every 1,000th turn: a
+ * loop that calls `Date.now()` at each turn is nearly always in that native function, where a
+ * termination doesn't take effect, so that on a busy machine its thread takes seconds to end.
+ */
 function spin(ms: number): void {
   const until = Date.now() + ms;
-  while (Date.now() < until) {
+  for (let turn = 1; turn % 1_000 !== 0 || Date.now() < until; turn++) {
     // Busy on purpose: the event loop gets no turn.
   }
 }
