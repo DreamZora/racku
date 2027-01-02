@@ -2129,7 +2129,7 @@ async function serve(
   // Only a result that succeeded carries the buffers, and sending it detaches them.
   const transfer = result.ok && moving !== undefined ? [...moving] : undefined;
   try {
-    reply(result, transfer);
+    reply(answerTo(result, controller.signal), transfer);
   } catch {
     // DataCloneError: the provider reports uncloneable output, or a listed buffer that got
     // detached after it was listed.
@@ -2141,7 +2141,7 @@ async function serve(
     };
     sender?.cancel(new RackError("RACK_CANCELLED", `${address}: the call failed`));
     try {
-      reply(result, undefined);
+      reply(answerTo(result, controller.signal), undefined);
     } catch {
       // The link is closed: its consumer is gone and nobody waits for the result.
     }
@@ -2167,6 +2167,21 @@ async function serve(
   answered = true;
   finishIfDone();
   checkDrains();
+}
+
+/**
+ * What the caller hears of a call's result. A call that fails once its deadline has passed has timed
+ * out, whatever its implementation made of that, such as the `RACK_CANCELLED` of a call of its own
+ * that had the `signal`: the caller's timer, which would say so, can come later than the deadline
+ * here. The provider's counters keep the error that the implementation failed with.
+ *
+ * @decision .agents/decisions/261116_024226-backplane-links.md#rpc
+ */
+function answerTo(result: CallResult, signal: AbortSignal): CallResult {
+  if (result.ok) return result;
+  const reason: unknown = signal.reason;
+  const late = reason instanceof RackError && reason.code === "RACK_TIMEOUT";
+  return late ? { ...result, error: toWireError(reason) } : result;
 }
 
 /** The reason an aborted call's signal carries, as a `RackError`. */

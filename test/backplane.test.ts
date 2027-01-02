@@ -5,9 +5,17 @@
  * @decision .agents/decisions/261116_024226-backplane-links.md#error-model
  * @decision .agents/decisions/261116_024226-backplane-links.md#events
  */
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { type StartOptions, slot } from "racku";
-import { codeOf, errorOf, useRacks, useTimerWarnings, waitFor } from "./fixtures/app.ts";
+import {
+  codeOf,
+  errorOf,
+  type TempApp,
+  tempApp,
+  useRacks,
+  useTimerWarnings,
+  waitFor,
+} from "./fixtures/app.ts";
 
 const startRack = useRacks();
 const timerWarnings = useTimerWarnings();
@@ -29,6 +37,55 @@ async function pair(options: StartOptions = {}) {
     running.call("relay.relay", "call", { member, input, ...extra }) as Promise<Relayed>;
   return { running, relay };
 }
+
+/** An app of a test's own. */
+let app: TempApp | undefined;
+afterEach(async () => {
+  await app?.remove();
+  app = undefined;
+});
+
+const NAP = `import { connector, rpc } from "racku";
+import * as v from "valibot";
+
+export const Nap = connector("nap/v1", { nap: rpc(v.string(), v.undefined()) });
+`;
+/** A device whose calls last until they are given up. */
+const RESTS = `import { device } from "racku";
+import { Nap } from "./nap.ts";
+
+export default device({
+  model: "rests",
+  provides: { nap: Nap },
+  powerOn: () => ({
+    nap: {
+      nap: (_how, { signal }) =>
+        new Promise((resolve) => signal.addEventListener("abort", () => resolve(undefined))),
+    },
+  }),
+});
+`;
+/** A device whose calls give up as their signal aborts, in the ways that there are. */
+const GIVES_UP = `import { setTimeout as sleep } from "node:timers/promises";
+import { device, RackError } from "racku";
+import { Nap } from "./nap.ts";
+
+export default device({
+  model: "gives-up",
+  needs: { below: Nap },
+  provides: { nap: Nap },
+  powerOn: (ctx) => ({
+    nap: {
+      async nap(how, { signal }) {
+        if (how === "passes it on") await ctx.ports.below.nap(how, { signal });
+        if (how === "hands it to a library") await sleep(60_000, undefined, { signal });
+        await new Promise((resolve) => signal.addEventListener("abort", resolve));
+        throw new RackError("GAVE_UP", "nobody waits for it");
+      },
+    },
+  }),
+});
+`;
 
 describe("RPC", () => {
   // @doc docs/reference/api.md#the-rack-handle
@@ -152,6 +209,34 @@ describe("RPC", () => {
     );
     expect(error.code).toBe("RACK_TIMEOUT");
     expect(Date.now() - startedAt).toBeLessThan(2_000);
+  });
+
+  // @doc docs/reference/errors.md#codes
+  test("a call times out, too, when its provider's deadline comes first, whatever the implementation makes of its signal", async () => {
+    app = await tempApp();
+    await app.write("nap.ts", NAP);
+    await app.write("rests.ts", RESTS);
+    await app.write("gives-up.ts", GIVES_UP);
+    const { running } = await startRack(
+      { slots: { 1: slot("./rests.ts"), 2: slot("./gives-up.ts") } },
+      { baseDir: app.dir },
+    );
+    for (const how of ["passes it on", "hands it to a library", "fails by itself"]) {
+      // The caller's timer, which the call arms before it returns, comes only after the answer.
+      const arm = globalThis.setTimeout;
+      const late = (task: () => void, ms: number) => arm(task, ms + 60_000);
+      const timer = spyOn(globalThis, "setTimeout").mockImplementation(late as typeof setTimeout);
+      const call = running.call("gives-up.nap", "nap", how, { timeout: 20 });
+      expect(timer).toHaveBeenCalledTimes(1);
+      timer.mockRestore();
+      const { code, message } = await errorOf(call);
+      expect([code, message]).toEqual(["RACK_TIMEOUT", "gives-up.nap.nap: deadline passed"]);
+    }
+    // The provider counts what its implementation failed with.
+    const counts = (await running.metrics()).devices.at(1)?.provides.nap?.nap;
+    expect(counts).toMatchObject({
+      errors: { RACK_CANCELLED: 1, RACK_DEVICE_FAULT: 1, GAVE_UP: 1 },
+    });
   });
 
   // @doc docs/reference/api.md#start
