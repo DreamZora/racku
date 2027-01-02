@@ -280,6 +280,17 @@ describe("what the container refuses", () => {
     cyclic.push(cyclic);
     expect(codeOf(() => encode(cyclic))).toBe("AI_LIMIT");
   });
+
+  // The connection between two racks gives this bound, and the options of racku/ai have none of it.
+  // @decision .agents/decisions/261226_183908-connected-racks.md#where-this-decision-changes-others
+  test("a bound of the arrays and maps in a value counts each of them, and nothing else", () => {
+    const value = { a: [[], {}, "x", new Uint8Array(1)], b: { c: null } };
+    const bytes = encode(value);
+    expect(decode(bytes, { maxContainers: 5 })).toEqual(value);
+    const error = errorOf(() => decode(bytes, { maxContainers: 4 }));
+    expect([error.code, error.data]).toEqual(["AI_LIMIT", { limit: "maxContainers", value: 4 }]);
+    expect(decode(new Uint8Array([0x93, 0x80, 0x80, 0x80]))).toEqual([{}, {}, {}]);
+  });
 });
 
 describe("frames in a stream", () => {

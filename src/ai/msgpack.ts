@@ -15,6 +15,17 @@ export interface CodecLimits {
   maxDepth?: number;
 }
 
+/**
+ * Bounds of decoding, with one that the options of `racku/ai` go on without: the connection between
+ * two racks gives it, since a byte of the input can become an empty map that takes far more.
+ *
+ * @decision .agents/decisions/261226_183908-connected-racks.md#where-this-decision-changes-others
+ */
+export interface DecodeLimits extends CodecLimits {
+  /** The most arrays and maps in one value; as many as its bytes hold by default. */
+  maxContainers?: number;
+}
+
 /** The default bound of bytes of one value. */
 export const MAX_BYTES = 64 * 1024 * 1024;
 /** The default bound of containers nested in one value. */
@@ -250,11 +261,14 @@ class Reader {
   position = 0;
   /** The entries that the open containers still wait for, each of which takes at least one byte. */
   private owed = 0;
+  /** The arrays and maps read so far. */
+  private containers = 0;
   private readonly view: DataView;
 
   constructor(
     private readonly bytes: Uint8Array,
     private readonly maxDepth: number,
+    private readonly maxContainers: number,
   ) {
     this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
@@ -347,6 +361,12 @@ class Reader {
       throw limit(`the value nests more than ${this.maxDepth} containers`, {
         limit: "maxDepth",
         value: this.maxDepth,
+      });
+    }
+    if (++this.containers > this.maxContainers) {
+      throw limit(`the value holds more than ${this.maxContainers} arrays and maps`, {
+        limit: "maxContainers",
+        value: this.maxContainers,
       });
     }
     // Each entry takes at least one byte, so counts that together go beyond the bytes left can't be
@@ -470,7 +490,7 @@ class Reader {
  * @throws RackError `AI_INVALID` for bytes outside the container's subset, input that ends early
  *   or goes on after the value, and `AI_LIMIT` beyond a bound.
  */
-export function decode(bytes: Uint8Array, limits?: CodecLimits): unknown {
+export function decode(bytes: Uint8Array, limits?: DecodeLimits): unknown {
   const { maxBytes, maxDepth } = bounds(limits);
   if (bytes.length > maxBytes) {
     throw limit(`the value takes more than ${maxBytes} bytes`, {
@@ -478,7 +498,7 @@ export function decode(bytes: Uint8Array, limits?: CodecLimits): unknown {
       value: maxBytes,
     });
   }
-  const reader = new Reader(bytes, maxDepth);
+  const reader = new Reader(bytes, maxDepth, limits?.maxContainers ?? Number.POSITIVE_INFINITY);
   const value = reader.value(0);
   if (reader.position !== bytes.length) {
     throw invalid(`${bytes.length - reader.position} bytes follow the value`, {
