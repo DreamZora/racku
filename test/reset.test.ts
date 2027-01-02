@@ -651,8 +651,8 @@ describe("resets while a provider is down", () => {
       e: { needs: ["D"], gives: "E", passes: true },
       x: { needs: ["E"], calls: true },
     });
-    await waitFor(() => waits().length > 0);
-    expect(waits().at(-1)).toBe("x waits for d before it starts again");
+    // It waits for `e` first when that one isn't back from its own crash as it starts.
+    await waitFor(() => waits().at(-1) === WAITS);
     expect([state("e"), state("x"), crashes("x")]).toEqual(["online", "resetting", 0]);
     await goOn();
     await waitFor(() => state("x") === "online");
