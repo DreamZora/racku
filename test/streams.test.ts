@@ -438,6 +438,27 @@ describe("streams in calls", () => {
     await waitFor(() => cancelled.seen.cancelled === "RACK_CANCELLED");
   });
 
+  // As the HTTP panel gives up a call whose device takes nothing of an upload for too long.
+  test("a source that gives up its call as it is cancelled ends its stream once", async () => {
+    const { running } = await startRack(RACK);
+    const gaveUp = new AbortController();
+    const bytes = new ReadableStream<Uint8Array>({
+      pull: () => new Promise(() => {}),
+      cancel: () => gaveUp.abort(),
+    });
+    const options = { streamTimeout: 100, signal: gaveUp.signal };
+    expect(await codeOf(consume(running, { bytes }, options))).toBe("RACK_CANCELLED");
+    const counted = (await running.metrics()).outside.ports["streamer.streams"]?.consume;
+    expect(counted).toMatchObject({ kind: "rpc", pending: 0, errors: { RACK_CANCELLED: 1 } });
+    expect((counted as CalledRpcMetrics).streams).toEqual({
+      opened: 1,
+      open: 0,
+      bytesSent: 0,
+      bytesReceived: 0,
+      errors: { RACK_TIMEOUT: 1 },
+    });
+  });
+
   test("a call that fails before its provider reads its input cancels the stream at its source", async () => {
     const { running } = await startRack(RACK, { queueLimit: 1 });
     const invalid = source(MiB, 64 * KiB);

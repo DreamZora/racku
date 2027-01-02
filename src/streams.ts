@@ -346,6 +346,8 @@ export class StreamSender {
 
   #end(error: RackError, notify: boolean, cancelSource: boolean): void {
     if (this.#done) return;
+    // First, since a source can give up its call as it is cancelled, which cancels this stream too.
+    this.#done = true;
     if (notify) {
       this.#channel?.post({ t: "stream", k: "error", s: this.#id, error: toWireError(error) });
     }

@@ -259,6 +259,7 @@ Measured on 2026-11-18 on the local machine, Ubuntu 26.04.1 LTS, Linux 7.0.0-43-
 
   - So a stream between devices carries 18 times what a 1 Gbit/s network carries at 16 KiB, and 4 times what 10 Gbit/s carries at 64 KiB.
 - **Streams that outlast a drain**, since 2026-12-26, by [the events decision](261226_001038-events-across-swaps.md#the-protocol): they fail with `RACK_LINK_DOWN` as before, by the request `fail`, and their link stays until the instance ends, for the events that it still emits.
+- **A source that gives up its call as it is cancelled**, as the Agent fixed on 2027-01-02: it cancels its own stream, too, which then ended a second time in `StreamSender`. So [Observation](#observation)'s `open` was one too low from then on, and `errors` counted two. The HTTP panel is such a source, when a device takes nothing of an upload for too long. 1.2.0 does so too. It now notes that the stream has ended before it cancels the source. `test/streams.test.ts` tests it.
 
 ## Confirmation
 
