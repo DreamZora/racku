@@ -307,7 +307,8 @@ export class Cli {
    * @param cwd Working directory.
    * @param env Extra environment variables of the command. On Windows, the console host doesn't
    *   take them: it is a Bun process too, in which Bun's options among them, such as `--inspect`
-   *   in `BUN_OPTIONS`, would act first, and it gives them to the command alone.
+   *   in `BUN_OPTIONS`, would act first, and it gives them to the command alone. Nor does it read
+   *   a `.env` in `cwd`, whose variables it would pass on to a command that reads none.
    * @param command Replaces the whole command line, for running the CLI another way.
    * @param input `"pipe"` runs the command directly with its standard input a pipe, as
    *   `--stop-on-stdin-close` does. `"console"` runs it on a console of its own on Windows, as
@@ -335,7 +336,7 @@ export class Cli {
     this.#detached = detached && !WINDOWS;
     const base = { ...process.env, XDG_RUNTIME_DIR: CONTROL_DIR };
     this.process = Bun.spawn(
-      this.#hosted ? [process.execPath, CONSOLE_HOST, ...command] : command,
+      this.#hosted ? [process.execPath, "--no-env-file", CONSOLE_HOST, ...command] : command,
       {
         cwd,
         env: this.#hosted ? { ...base, [COMMAND_ENV]: JSON.stringify(env) } : { ...base, ...env },

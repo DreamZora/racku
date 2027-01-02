@@ -7,6 +7,7 @@
  * - `bun console-host.ts <command...>` runs the command, with this process's environment and the
  *   variables of `RACKU_TEST_COMMAND_ENV`, a JSON object, which this process doesn't take, so
  *   that Bun's options among them, such as `--inspect` in `BUN_OPTIONS`, act in the command alone.
+ *   It runs with `--no-env-file`, so that a `.env` is read by the command, or by none.
  *   Each line on stdin names a signal: `SIGINT` sends Ctrl+C, and `SIGBREAK` sends Ctrl+Break, to
  *   the command's console. Any other signal ends the command at once, and so does the end of
  *   stdin. The command's output passes through, and this process exits with the command's exit
