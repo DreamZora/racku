@@ -5,8 +5,10 @@
  *
  * A test steers the next instance through `RACKU_TEST_LISTENER` in the environment, which a
  * Worker copies when it starts: JSON with
- * - `fail`: the hook that the instance fails, with the URL of its first listener in the message,
- *   and with `busyMs` how long its thread is busy after that;
+ * - `fail`: the hook that the instance fails, with the URL of its first listener in the message;
+ * - `busyMs`: how long the instance keeps its thread busy as the rack has it stop its listeners,
+ *   before they stop;
+ * - `lateMs`: how long it does once it listens, before the rack hears of that;
  * - `wait`: the hook that waits before it goes on, for how many ms, and logs that it does, or
  *   `serve`, by which it does so between its first listener and the next;
  * - `spin`: the hook that keeps the thread busy, and for how many ms;
@@ -68,6 +70,7 @@ type Data = { id: number };
 const steer = JSON.parse(process.env.RACKU_TEST_LISTENER ?? "{}") as {
   fail?: string;
   busyMs?: number;
+  lateMs?: number;
   wait?: { hook: string; ms: number };
   spin?: { hook: string; ms: number };
   jam?: string;
@@ -79,7 +82,21 @@ const steer = JSON.parse(process.env.RACKU_TEST_LISTENER ?? "{}") as {
   badClose?: boolean;
   exited?: string;
 };
-const { endMs, exited, loads } = steer;
+const { busyMs = 0, endMs, exited, lateMs = 0, loads } = steer;
+if (busyMs > 0 || lateMs > 0) {
+  // racku stops a listener with stop(), and a server that only checks a port with stop(true).
+  const serve = Bun.serve;
+  Reflect.set(Bun, "serve", (options: Parameters<typeof serve>[0]) => {
+    const server = serve(options);
+    const { stop } = server;
+    server.stop = (force) => {
+      if (force !== true) spin(busyMs);
+      return stop.call(server, force);
+    };
+    spin(lateMs);
+    return server;
+  });
+}
 if (exited !== undefined) process.on("exit", () => writeFileSync(exited, "exited"));
 if (endMs !== undefined) process.exit = () => Bun.sleepSync(endMs) as never;
 if (loads !== undefined) while (!existsSync(loads)) await Bun.sleep(1);
@@ -116,8 +133,6 @@ async function steered(hook: string, log: { info(message: string): void }): Prom
   if (steer.spin?.hook === hook) spin(steer.spin.ms);
   if (steer.jamIn === hook && steer.jam !== undefined) readFileSync(steer.jam);
   if (steer.fail !== hook) return;
-  // Once the failure has gone out, and before the rack's answer to it can come.
-  if (steer.busyMs !== undefined) setImmediate(spin, steer.busyMs);
   throw new RackError("TEST_FAILED", `${hook} failed on purpose at ${first?.url.href}`);
 }
 

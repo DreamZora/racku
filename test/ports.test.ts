@@ -863,7 +863,8 @@ describe("a hot swap whose listeners wait for a thread to end", () => {
         listenerRack({ port }, "./devices/listener-state.ts"),
       );
       const old = await who(port);
-      // The new instance's thread is busy for longer than the rack waits for it to stop.
+      // The new instance's thread is busy, from when the rack asks it to stop, for longer than the
+      // rack waits for that.
       steer({ fail: "restore", busyMs: 2_000 });
       const requests = spyOn(Instance.prototype, "request");
       const asked: Promise<unknown>[] = [];
@@ -889,8 +890,8 @@ describe("a hot swap whose listeners wait for a thread to end", () => {
     },
   );
 
-  // The rack's thread is busy from when it asks the new instance to listen until that is too late,
-  // and gives up before it hears that the new one does. That one takes a while to end.
+  // The new instance listens, and keeps its thread busy until the rack has given up on its answer.
+  // That one takes a while to end.
   test("where listeners bind alone, the old instance listens again once a new one has stopped that the rack didn't know to listen", async () => {
     bindAlone();
     const port = await freePort();
@@ -898,18 +899,9 @@ describe("a hot swap whose listeners wait for a thread to end", () => {
       hookTimeout: 1_000,
     });
     const old = await who(port);
-    steer({ endMs: 700 });
-    const requests = spyOn(Instance.prototype, "request");
-    try {
-      const swapped = errorOf(running.swap("listener-state"));
-      while (!requests.mock.calls.some(([request]) => request.op === "listen")) {
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-      Bun.sleepSync(1_500);
-      expect((await swapped).message).toContain("listen timed out");
-    } finally {
-      requests.mockRestore();
-    }
+    steer({ endMs: 700, lateMs: 1_500 });
+    const swapped = errorOf(running.swap("listener-state"));
+    expect((await swapped).message).toContain("listen timed out");
     expect(statusOf(running, "listener-state")).toMatchObject({ state: "degraded", stuck: [] });
     expect(await who(port)).toBe(old);
   });
