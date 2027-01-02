@@ -8,12 +8,17 @@
  * only as fast as the reader takes chunks. Each end fails the stream with `RACK_TIMEOUT` when
  * nothing moves for the stream's idle timeout, and every stream ends with its channel.
  *
+ * A link and the data channel take every message. A channel that doesn't always, such as the
+ * connection between two racks, says when it has room, and its streams wait for that with their
+ * pieces, and take turns.
+ *
  * @decision .agents/decisions/261118_071155-backplane-streams.md#streams-in-calls
  * @decision .agents/decisions/261118_071155-backplane-streams.md#transport
  * @decision .agents/decisions/261118_071155-backplane-streams.md#flow-control
  * @decision .agents/decisions/261118_071155-backplane-streams.md#timeouts
  * @decision .agents/decisions/261118_071155-backplane-streams.md#cancellation-and-errors
  * @decision .agents/decisions/261210_222347-long-timeouts.md#calls-and-streams
+ * @decision .agents/decisions/261226_183908-connected-racks.md#bounds
  * @decision .agents/decisions/270102_051400-answers-that-stream-as-in-buns-server.md#decision
  */
 import { fromWireError, RackError, toWireError, type WireError } from "./errors.ts";
@@ -89,6 +94,11 @@ export interface StreamOptions {
   onEnd: (error: RackError | undefined) => void;
   /** For a sending end: runs right before the source is cancelled with `error`. */
   onCancel?: (error: RackError) => void;
+  /**
+   * For a receiving end whose other end may not wait for credit, as in another rack: runs as a piece
+   * comes without any. What it throws goes to who passed the message on, and the piece is dropped.
+   */
+  onExcess?: () => void;
 }
 
 /** Errors of cancelling a source are the source's own; the stream has ended either way. */
@@ -288,24 +298,37 @@ export class StreamSender {
     this.#end(error, false, true);
   }
 
+  /** Called by {@link StreamChannel.resume}: there is room for the piece that waited for it. */
+  turn(): void {
+    this.#sendPiece();
+    this.#flush();
+  }
+
   #flush(): void {
     while (!this.#done && this.#pieces.length > 0) {
-      const piece = this.#pieces[0] as Uint8Array<ArrayBuffer>;
+      const { byteLength } = this.#pieces[0] as Uint8Array<ArrayBuffer>;
       // A piece larger than the credit left goes once nothing of the stream is in flight.
-      if (piece.byteLength > this.#credit && this.#credit < STREAM_WINDOW) return;
-      this.#pieces.shift();
-      // Counted before the post, which detaches the piece's buffer and empties the piece.
-      const size = piece.byteLength;
-      this.#credit -= size;
-      this.#channel?.post({ t: "stream", k: "chunk", s: this.#id, data: piece.buffer }, [
-        piece.buffer,
-      ]);
-      this.#options.counters.bytesSent += size;
-      this.#arm();
+      if (byteLength > this.#credit && this.#credit < STREAM_WINDOW) return;
+      if (this.#channel?.takes(this) === false) return;
+      this.#sendPiece();
     }
     if (!this.#done && this.#channel !== undefined && this.#credit > 0 && !this.#reading) {
       this.#read();
     }
+  }
+
+  #sendPiece(): void {
+    const piece = this.#pieces.shift();
+    if (piece === undefined) return;
+    // Counted before the post, which detaches the piece's buffer and empties the piece.
+    const size = piece.byteLength;
+    this.#credit -= size;
+    this.#channel?.post({ t: "stream", k: "chunk", s: this.#id, data: piece.buffer }, [
+      piece.buffer,
+    ]);
+    this.#options.counters.bytesSent += size;
+    // A connection between two racks can end as it takes the piece, and the stream with it.
+    if (!this.#done) this.#arm();
   }
 
   #read(): void {
@@ -315,6 +338,7 @@ export class StreamSender {
         this.#reading = false;
         if (this.#done) return;
         if (done) {
+          this.#done = true;
           this.#channel?.post({ t: "stream", k: "end", s: this.#id });
           this.#finish(undefined);
           return;
@@ -353,7 +377,8 @@ export class StreamSender {
 
   #end(error: RackError, notify: boolean, cancelSource: boolean): void {
     if (this.#done) return;
-    // First, since a source can give up its call as it is cancelled, which cancels this stream too.
+    // First, since both steps can come back here: a connection between two racks can end as it takes
+    // the message, and a source can give up its call as it is cancelled.
     this.#done = true;
     if (notify) {
       this.#channel?.post({ t: "stream", k: "error", s: this.#id, error: toWireError(error) });
@@ -386,8 +411,9 @@ export class StreamReceiver {
   readonly #id: number;
   readonly #options: StreamOptions;
   #controller: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>> | undefined;
-  /** Pieces that arrived and the reader hasn't taken; the credit bounds them. */
+  /** Pieces that arrived and the reader hasn't taken, and their bytes; the credit bounds them. */
   #queue: Uint8Array<ArrayBuffer>[] = [];
+  #unread = 0;
   #ended = false;
   /** The source's error, which the reader gets once it has taken the pieces sent before it. */
   #failure: RackError | undefined;
@@ -395,7 +421,7 @@ export class StreamReceiver {
   #wake: (() => void) | undefined;
   #timer: LongTimer | undefined;
 
-  /** Opens the receiving end and grants the window. Use {@link StreamChannel.receive}. */
+  /** Makes the receiving end, which begins with {@link open}. Use {@link StreamChannel.receive}. */
   constructor(channel: StreamChannel, id: number, options: StreamOptions) {
     this.#channel = channel;
     this.#id = id;
@@ -413,8 +439,11 @@ export class StreamReceiver {
     );
     options.counters.opened++;
     options.counters.open++;
-    channel.post({ t: "stream", k: "credit", s: id, bytes: STREAM_WINDOW });
-    this.#arm();
+  }
+
+  /** Called by {@link StreamChannel.receive}: grants the window, and starts the idle timeout. */
+  open(): void {
+    this.#grant(STREAM_WINDOW);
   }
 
   /** The stream has ended, failed, or been cancelled. */
@@ -425,6 +454,11 @@ export class StreamReceiver {
   /** A piece arrived. */
   chunk(data: ArrayBuffer): void {
     if (this.#done) return;
+    // A piece that comes alone may be larger than the window.
+    if (this.#unread > 0 && this.#unread + data.byteLength > STREAM_WINDOW) {
+      this.#options.onExcess?.();
+    }
+    this.#unread += data.byteLength;
     this.#options.counters.bytesReceived += data.byteLength;
     this.#queue.push(new Uint8Array(data));
     this.#arm();
@@ -473,9 +507,9 @@ export class StreamReceiver {
     if (this.#done) return;
     const piece = this.#queue.shift();
     if (piece !== undefined) {
+      this.#unread -= piece.byteLength;
       controller.enqueue(piece);
-      this.#channel.post({ t: "stream", k: "credit", s: this.#id, bytes: piece.byteLength });
-      this.#arm();
+      this.#grant(piece.byteLength);
       if (this.#queue.length === 0) {
         if (this.#failure !== undefined) this.#fail(this.#failure, false);
         else if (this.#ended) this.#close();
@@ -489,6 +523,13 @@ export class StreamReceiver {
     return new Promise<void>((resolve) => {
       this.#wake = resolve;
     }).then(() => this.#pull(controller));
+  }
+
+  /** Lets the sending end send so much more. */
+  #grant(bytes: number): void {
+    this.#channel.post({ t: "stream", k: "credit", s: this.#id, bytes });
+    // A connection between two racks can end as it takes the credit, and the stream with it.
+    if (!this.#done) this.#arm();
   }
 
   #wakeUp(): void {
@@ -517,6 +558,8 @@ export class StreamReceiver {
             "RACK_CANCELLED",
             `${this.#options.where}: the reader cancelled the stream`,
           );
+    // First, as in the sending end.
+    this.#done = true;
     this.#channel.post({ t: "stream", k: "cancel", s: this.#id, error: toWireError(error) });
     this.#queue = [];
     this.#finish(error);
@@ -525,6 +568,7 @@ export class StreamReceiver {
 
   #fail(error: RackError, notify: boolean): void {
     if (this.#done) return;
+    this.#done = true;
     if (notify) {
       this.#channel.post({ t: "stream", k: "cancel", s: this.#id, error: toWireError(error) });
     }
@@ -558,15 +602,26 @@ export class StreamReceiver {
 /** The streams of one end of a channel, in both directions. */
 export class StreamChannel {
   readonly #post: (message: StreamMessage, transfer?: ArrayBuffer[]) => void;
+  readonly #room: (() => boolean) | undefined;
+  /** The senders that wait for room, each with a piece that its credit covers, in their order. */
+  readonly #waiting = new Set<StreamSender>();
   /** Streams this end sends, by the id it chose. */
   readonly #senders = new Map<number, StreamSender>();
   /** Streams the other end sends, by the id it chose. */
   readonly #receivers = new Map<number, StreamReceiver>();
   #nextId = 1;
 
-  /** @param post Posts a message on the channel, moving the buffers in `transfer`. */
-  constructor(post: (message: StreamMessage, transfer?: ArrayBuffer[]) => void) {
+  /**
+   * @param post Posts a message on the channel, moving the buffers in `transfer`.
+   * @param room Whether the channel takes another piece of a stream now; left out for a channel
+   *   that always does. Who gives it calls {@link resume} once there is room again.
+   */
+  constructor(
+    post: (message: StreamMessage, transfer?: ArrayBuffer[]) => void,
+    room?: () => boolean,
+  ) {
     this.#post = post;
+    this.#room = room;
   }
 
   /** Streams open at this end, in both directions. */
@@ -587,10 +642,33 @@ export class StreamChannel {
     return id;
   }
 
+  /**
+   * Whether a sender may send its next piece now. One that may not waits behind those that wait
+   * already, and keeps its piece until its {@link StreamSender.turn}.
+   */
+  takes(sender: StreamSender): boolean {
+    if (this.#room === undefined) return true;
+    if (this.#waiting.size === 0 && this.#room()) return true;
+    this.#waiting.add(sender);
+    return false;
+  }
+
+  /** Has the streams that wait for room go on, a piece each in turn, for as long as there is room. */
+  resume(): void {
+    for (const sender of this.#waiting) {
+      if (this.#room?.() === false) return;
+      // One that has more joins the end, where this loop comes to it again.
+      this.#waiting.delete(sender);
+      sender.turn();
+    }
+  }
+
   /** Opens the receiving end of the stream that the other end sends with `id`. */
   receive(id: number, options: StreamOptions): StreamReceiver {
     const receiver = new StreamReceiver(this, id, options);
-    if (!receiver.done) this.#receivers.set(id, receiver);
+    // Before it says anything, since a connection that ends with that ends the streams that it has.
+    this.#receivers.set(id, receiver);
+    receiver.open();
     return receiver;
   }
 
@@ -637,7 +715,10 @@ export class StreamChannel {
 
   /** Called by a sending end once it has ended. */
   forgetSender(id: number): void {
+    const sender = this.#senders.get(id);
+    if (sender === undefined) return;
     this.#senders.delete(id);
+    this.#waiting.delete(sender);
   }
 
   /** Called by a receiving end once it has ended. */
