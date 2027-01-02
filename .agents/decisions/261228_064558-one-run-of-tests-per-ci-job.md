@@ -98,3 +98,4 @@ Why two macOS jobs now:
 
 - Built on 2026-12-28: the jobs `linux-alternating` and `macos-chassis` in `.github/workflows/check.yml`, whose passes ran as second steps of `linux-chassis` and `macos` before. The step of `linux` for the tests that need settings of the system keeps its condition.
 - `test/bun-version.test.ts` holds the nine jobs to their names, runners, and Bun versions, and the `describe` "CI" of `test/test-chassis.test.ts` to their steps, conditions, and bounds.
+- The first run on `main` in which all nine jobs passed is 53250604376, on `0aec2ef`, on 2027-01-01, at its first attempt. Windows took 22.6 minutes, macOS 18.5, Linux 16.1, and 16.8 with the latest Bun, and the five passes took 11.2 to 14.8. So no job comes near the 35 minutes past which one gets a decision. Of the two runs with nine jobs before it, 52324096191 got no runner for macOS, and 52342306731 found a test wrong there, which `8418880` corrects.

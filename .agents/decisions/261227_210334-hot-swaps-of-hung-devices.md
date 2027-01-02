@@ -273,3 +273,4 @@ It goes on with the new instance, which stands ready or is about to:
 - `src/backplane.ts`: a slot has one hold at a time, whose markers everyone gets who asks for it. `hold()` finds the devices above by their wires when the slot has no instance, and leaves out those that the same operation replaces.
 - Tests: `test/hung-swaps.test.ts`, which runs both forms itself, so that the chassis passes need not run it; two tests in `test/ending.test.ts` and one in `test/listeners.test.ts`, which held that such a swap fails; and a comment in `test/ports.test.ts`.
 - The documentation that [Documentation](#documentation) lists.
+- `net-tool.yml` built and smoke-tested the installers on Linux, macOS, and Windows at `0e2dee8`, which has this decision's changes, in run 52325907581, whose macOS job got a runner only at its second attempt, on 2027-01-01.
