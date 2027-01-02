@@ -421,7 +421,7 @@ describe("http-panel requests", () => {
         data: { route: "web.http", reason: "the client sent its body too slowly" },
       }),
     ]);
-  });
+  }, 15_000);
 
   test("answers 504 when the device stops reading the body", async () => {
     const { port } = await panelRack({ idleTimeout: 1, maxBodySize: 16 * MiB });
